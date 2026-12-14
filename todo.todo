@@ -156,6 +156,10 @@
     来源（灰区 4）：D-28 的"后端运行时可配置面"在 todo 里只有 M5-21（工程语义模型）与 M5-22（运行时改采集），**通道与 XCP 设置至今全是 CLI flag**（`--channel`/`--xcp-udp`/`--daq-event`/`--address-extension`/`--daq-timestamp`/`--dto-header`），而图上已有"配置文件"组件。做法：配置文件 schema（带版本字段、容忍未知字段，沿用 `cal-core/src/config.rs` 的三条约定）+ 装载成 `BootConfig`，flag 覆盖文件；配置面经 proto 让 GUI 读写。与工程语义分开：**工程 = A2L/ELF 与观测量/标定量，配置 = 连线与协议选项**。依赖 M5-21 定下 proto 风格，可与 M5-22 并行。
 [ ] M5-33 feat(cal-core/daemon)：quirk 归属与真机侧供给 → 验收：文档写明真机 ECU 的 quirk 由谁提供、以什么形式进 daemon，并有一条只读加载路径
     来源（灰区 3）：扩展点在 `cal-core::Quirks`（`quirk.rs:78`），实现（TOML → trait）只在 sim-ecu（M5-06/07），真机 ECU 的 quirk 归谁没定，daemon 侧也没有加载开关。先出决策草案（谁写、放哪、怎么标"这条 quirk 是猜的"），再谈实现；别先写加载器。
+[ ] M5-34 chore(ci)：Windows 侧门禁（`windows-latest` 编译与单测 job）→ 验收：PR 与 main 推送都跑，Windows 编译面回归在 CI 可见而不靠真机
+    来源（2026-11-09，Windows 稳定性三层里的空档）：`.github/workflows/ci.yml` 七个 job 全是 `ubuntu-latest`，于是"只在 Linux 编得过"的代码（`openaped` 在 Windows 编不出来、桌面壳只能对替身验生命周期）能原样过门。要做：① 加 `windows-latest` job——`cargo check --workspace --all-targets` 与 `cargo clippy`，重点覆盖只在 Windows 才编的 crate（`bus-zlg`、`ui-tauri`）；② vcan / socketcan 测试在 Windows 上按包或 `cfg` 跳过，不让 job 因"没有 vcan"红；③ 工作流仍是 `.agents/rules/commit.md` 门禁节的下游副本，改动只落工作流不往门禁节加条款。验收：PR 上 Windows job 绿，且把 `bus-zlg` 改坏能让它变红。**前提是 M5-20 先落地**（现在 Windows 根本编不过，job 无从变绿），故排 M5-20 之后。
+[ ] M5-35 test(bus-zlg/ui-tauri)：Windows 适配层测试覆盖（FFI、句柄生命周期与平台分支）→ 验收：适配层分支有断言，纯逻辑部分在 Linux 也能跑
+    来源（2026-11-09）：契约/不变量测试只覆盖 Linux 侧，Windows 适配层（`bus-zlg` 的 FFI 与句柄生命周期、daemon 的 `--channel` 平台分流、壳的打包态路径查找）没有任何断言。做法：① 纯逻辑抽成跨平台单测——帧编解码、能力位映射、平台分流决策、DLL 缺失时的错误口径；② `cfg(windows)` 面写无硬件可跑的测试——DLL 缺失路径、句柄成对释放、同一通道的并发锁冲突；③ 真机收发仍归 M5-08，不在本项。依赖 M5-20（`bus-zlg` 先能在 Windows 编过）。
 
 [x] RH-01 chore(rust)：按 rust-best-practices / rust-async-patterns / rust-testing 三 skill 收口代码健康（7 小项，不动契约面）→ 验收：`cargo clippy --workspace --all-targets --locked -- -D warnings` 与全量测试全绿；生产代码 `unwrap/expect` **0 处**（比原定的"剩两处"更严，见进度）；暂停握手与去 sleep 各有回归证据
     来源（2026-11-10 代码审查）：三个 rust skill 对照全仓扫过一遍，结论是**基线比预期干净**——`panic!`/`todo!` 全在测试模块、`unsafe_code` 已 forbid、CI 已有 `-D warnings`、579 个测试，没有需要“大修”的地方。以下 7 条是按 skill 口径能直接动手的点，编号对应审查里的序号 1/2/4/5/6/9/11。**注意本条只动单 crate 内部**，契约 crate 公开面那三条另记 RH-02。
