@@ -12,6 +12,7 @@
 | [fetch-cdf-xsd.sh](fetch-cdf-xsd.sh) | 取 ASAM CDF 2.0.0 规范 XSD 到 `tmp/cdf/`，按固定 sha256 校验后安装；XSD 不入库的理由见 [D-26](../docs/decisions.md#d-26-cdf-规范-xsd-随夹具入库) 更正段 | 手动（复核实现依据、搭环境时） |
 | [vendor-a2ltool.sh](vendor-a2ltool.sh) | 从上游 `DanielT/a2ltool`（默认 tag v3.4.2）重新生成 `vendor/a2ltool-dwarf`：只复制 `src/debuginfo/`、`src/symbol.rs` 与双 LICENSE，复制后打印 diff 核对口径 | 手动（升级上游时） |
 | [xcplite-interop.sh](xcplite-interop.sh) | M5-12 互通验收：构建 XCPlite（MIT，`tmp/XCPlite`，缺则提示 clone `github.com/vectorgrp/XCPlite`）→ 起 `hello_xcp` 从站（UDP 5555，CTR 头）→ 算 `global_counter` 符号偏移 → 跑 `#[ignore]` 互通测试。依赖 cmake/gcc | 手动（互通复验时） |
+| [perf-loopback.py](perf-loopback.py) | Linux UDP 基线。先运行 `cargo build --locked -p openape-daemon -p openape-cli` 和 `cargo build --locked -p openape-sim-ecu --example perf_udp`，再运行 `python3 script/perf-loopback.py`，输出 `tmp/perf-loopback/report.json` | M5-19 本机复测 |
 | [verify-all.sh](verify-all.sh) | 一键门禁：check-links / check-frontmatter / check-markers + 钩子活性双探针（坏信息必拒、好信息必过）；固化自 M0 迁移期探针 | 手动（全量门禁、环境或钩子变更后） |
 
 ## 外部构建件台账

@@ -16,12 +16,13 @@
 //! 微秒时间戳除以 1e6 再进来。通道单位文本暂未落盘（`mf4-rs` 的 writer
 //! 没有便捷路径），需要时写 `##TX` 并补 `unit_addr` 链接即可。
 
+mod encode;
+
 use std::path::Path;
 
 use mf4_rs::api::mdf::MDF;
 use mf4_rs::blocks::common::DataType;
 use mf4_rs::error::MdfError;
-use mf4_rs::parsing::decoder::DecodedValue;
 use mf4_rs::writer::mdf_writer::MdfWriter;
 use thiserror::Error;
 
@@ -171,9 +172,7 @@ impl Writer {
             // 只是给同一次借用里的显式收尾路径留个闸。正常流程到不了。
             return Err(Error::AlreadyFinished);
         }
-        let mut record = Vec::with_capacity(self.channels + 1);
-        record.push(DecodedValue::Float(time_s));
-        record.extend(values.iter().map(|value| DecodedValue::Float(*value)));
+        let record = encode::encode_row(time_s, values);
         self.inner.write_record(&self.cg_id, &record)?;
         Ok(())
     }

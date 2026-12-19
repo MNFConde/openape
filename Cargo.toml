@@ -39,6 +39,7 @@ ablf = "0.2"
 async-trait = "0.1"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 proptest = "1"
 prost = "0.14"
 roxmltree = "0.21"

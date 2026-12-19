@@ -11,5 +11,12 @@ authors.workspace = true
 mf4-rs.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+
 [lints]
 workspace = true
+
+[[bench]]
+name = "encode_row"
+harness = false

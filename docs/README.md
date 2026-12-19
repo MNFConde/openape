@@ -2,7 +2,7 @@
 type: architecture
 status: active
 summary: "docs/ 文档地图：OpenAPE 治理文档索引与稳定度分组"
-updated: 2026-11-05
+updated: 2026-12-20
 ---
 
 # docs/ 文档地图
@@ -26,6 +26,7 @@ OpenAPE（Rust 开放汽车标定工具）项目文档索引。所有文档为�
 | [10-axis-binding-rfc.md](10-axis-binding-rfc.md) | Curve/Map 轴点注记约定：轴独立实体、维度顺序、绑定配置格式、校验与 golden | 设计/实现变量模型、绑定或 ELF→A2L 导出时 |
 | [12-hardware-checklist.md](12-hardware-checklist.md) | 真机抽验检查点矩阵：链路、传输层、协议语义、作业前确认四组，含通过判据与记录表 | 里程碑合入前、接新硬件/新 ECU 时 |
 | [13-deployment.md](13-deployment.md) | 部署形态与网关边界：本机/独立服务/车载盒子三形态、daemon 对外四条契约、前端三条纪律、nginx 与 Caddy 反代示例 | 部署 daemon、接反向代理、决定监听地址时 |
+| [14-performance.md](14-performance.md) | 采集和录制性能基线与复测条件 | 修改采集热路径或判断回归时 |
 | [90-env.md](90-env.md) | 开发环境：uv 管理 Python、vcan 虚拟总线、pyXCP 对照 master、浏览器侧验证环境、本机 agent 工具链 | 搭环境/复现实验时 |
 | [AGENTS.md](AGENTS.md) | docs/ 写作约束：frontmatter、编号、单一事实源、存档 | 写/改 docs/ 前 |
 
