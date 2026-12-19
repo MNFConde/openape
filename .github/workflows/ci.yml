@@ -1,7 +1,8 @@
 name: CI
 
-# 门禁口径的单一源是 .agents/rules/commit.md 的门禁流水线节：本文件的每个 job
-# 对应那节的一条命令，改门禁先改那节再改这里，顺序保持一致。
+# 门禁口径的单一源是 .agents/rules/commit.md 的门禁流水线节：门禁 job 对应那节
+# 的命令，改门禁先改那节再改这里，顺序保持一致。`perf-smoke` 是 M5-19 L3 的
+# PR 基准冒烟，不属于提交门禁，脚本入口与口径见 script/scripts.md。
 # 不在本文件的：socketcand / XCPlite 等外部构建件的互通测试（需要手工构建，
 # 见 script/scripts.md 台账）、真机抽验（档三，M5-08）。
 
@@ -175,3 +176,25 @@ jobs:
         with:
           baseline-rev: origin/${{ github.base_ref }}
           rust-toolchain: manual
+
+  perf-smoke:
+    name: 性能基准冒烟
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 按 rust-toolchain.toml 装工具链
+        run: rustup show
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-protoc
+      - name: 脚本单测
+        run: python3 -m unittest discover -s script -p 'test_*.py'
+      - name: 编译基准并验证四组结果
+        run: python3 script/perf-gate.py smoke

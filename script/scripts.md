@@ -13,7 +13,12 @@
 | [vendor-a2ltool.sh](vendor-a2ltool.sh) | 从上游 `DanielT/a2ltool`（默认 tag v3.4.2）重新生成 `vendor/a2ltool-dwarf`：只复制 `src/debuginfo/`、`src/symbol.rs` 与双 LICENSE，复制后打印 diff 核对口径 | 手动（升级上游时） |
 | [xcplite-interop.sh](xcplite-interop.sh) | M5-12 互通验收：构建 XCPlite（MIT，`tmp/XCPlite`，缺则提示 clone `github.com/vectorgrp/XCPlite`）→ 起 `hello_xcp` 从站（UDP 5555，CTR 头）→ 算 `global_counter` 符号偏移 → 跑 `#[ignore]` 互通测试。依赖 cmake/gcc | 手动（互通复验时） |
 | [perf-loopback.py](perf-loopback.py) | Linux UDP 基线。先运行 `cargo build --locked -p openape-daemon -p openape-cli` 和 `cargo build --locked -p openape-sim-ecu --example perf_udp`，再运行 `python3 script/perf-loopback.py`，输出 `tmp/perf-loopback/report.json` | M5-19 本机复测 |
+| [perf-gate.py](perf-gate.py) | M5-19 L3 Criterion 门：同机同配置分别跑固定基准提交与当前提交的 `daq_layout_decode` / `header_mode_unwrap_all` / `encode_row`；严格校验三项数据与基准集一致，缺数据判红；夜间连续超容差失败、噪声返回复测码，PR 只做冒烟报告 | `ci.yml` 的 `perf-smoke`（PR）；[nightly-perf.yml](../.github/workflows/nightly-perf.yml)（夜间/手动，固定 runner 标签 `openape-perf`） |
+| [test_perf_gate.py](test_perf_gate.py) | `perf-gate.py` 纯标准库单测：Criterion 解析、连续越界、噪声复测、缺数据判红、符号链接与非有限值防护 | `python3 -m unittest discover -s script -p 'test_*.py'`；`perf-smoke` 与夜间探测先跑 |
+| [test_perf_loopback.py](test_perf_loopback.py) | 构造 UDP 接收队列溢出，并验证缺少或存在多个套接字时拒绝给出读数 | 同上，限 Linux |
 | [verify-all.sh](verify-all.sh) | 一键门禁：check-links / check-frontmatter / check-markers + 钩子活性双探针（坏信息必拒、好信息必过）；固化自 M0 迁移期探针 | 手动（全量门禁、环境或钩子变更后） |
+
+本机完整采样使用 `cargo bench --locked --bench daq_layout_decode --bench header_mode_unwrap_all --bench encode_row -- --noplot`。夜间基线单一配置点为 [nightly-perf.yml](../.github/workflows/nightly-perf.yml) 的 `OPENAPE_PERF_BASELINE`（完整固定提交 SHA，必须含三项 bench）；判定规则见[性能基线](../docs/14-performance.md)。PR 只运行 `python3 script/perf-gate.py smoke`，无需基准分支已有 bench。
 
 ## 外部构建件台账
 
