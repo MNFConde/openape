@@ -75,18 +75,12 @@
 [x] M4-15 feat(ui)：标定量写入与页对比视图 → 验收：写入经确认，故障进统一面板，不自造错误类型
 [x] M4-16 feat(bus-zlg)：ZLG FFI 后端（仅 Windows）+ 装配层按配置选后端，随后执行档三抽验 → 验收：代码面无硬件即验（能力位如实、帧路径与 socketcan 行为对等、装配不按后端名分支）；真机面填实 H-01–H-17 与写入类第五节，硬件不在场时整段标「未验」且不阻塞本项
 [x] M4-17 docs：M4 收尾（12 号清单新增写入类第五节、dataset 与 CDF 说明、状态回写，并更正 gateway 方法名与 CAN-FD 的 MVP 归属）→ 验收：文档与实现、文档之间均无矛盾
-[ ] 未排期（无里程碑挂载）：CDF/CDFX 轴引用解析——`SW-AXIS-CONTS/SW-AXIS-CONT/SW-INSTANCE-REF` 目前整个跳过（曲线与 map 只导入取值、无自带轴）。动工条件：要曲线/map 的轴在界面可编辑时才排；验收：引用式轴与内联轴两种写法都能还原成轴序列
-[ ] M5 录制与离线重开分析 + 怪癖配置层 + 真机后端（CAN-FD 与复验）+ XCP-on-Ethernet + 交付面（35 项）
+# 首版交付路线（2026-12-20 更正，目标 v0.4.0，实际版本按契约变更确定）
+# 取代原 M5 五步排期及各项旧排期。保留原编号供追溯，归属按所在阶段，旧 M5 共完成 15/35，拆分后按各阶段独立统计。
+# M5～M8 只用自动化结果验收。每项随实现提交正反用例，关联需求、平台、测试名和报告。人工验收只在 M9，模拟通过不得记作真机通过。
+# PR 与 main 在 GitHub Actions 跑适用平台快速回归，夜间跑长测，候选版本按同一提交复跑全套。门禁与脚本入口分别见 .agents/rules/commit.md 和 script/scripts.md。
 
-    执行顺序（2026-12-20 更正，取代下方旧排期，编号保留供引用；RH 项不计入 M5 进度）
-    1. 建基线、修互斥。先做 M5-19 的 L1、L2 和 UDP 回环对照，再做 RH-07。L3 延后到基线可重复时，M5-18 随各模块改动先补行为测试，最后核清全仓台账。
-    2. 收口架构。RH-07 → M5-28/29 同批迁移 → M5-31 更新图文并复验。并行推进 RH-03 写闸门和 RH-06 观测量 ID 决策，分别供 M5-27 和 M5-21/24 使用。
-    3. 打通 Windows。M5-28/29 → M5-20 → M5-34/35。M5-20 后即可并行验 M5-13，分别留存无硬件 CI 结果和打包后双击启动真 daemon 的记录。
-    4. 建运行时接口。RH-04 先拆服务，与 RH-06 一起作为 M5-21 的前置。M5-21 后先定 M5-32 配置边界，再并行实现 M5-32 与 M5-22。M5-22 和 RH-03 完成后接 M5-27。
-    5. 交付工作台。M5-22 → M5-23 提供演示环境。M5-21 与 RH-06 后可做 M5-24。RH-05 在 M5-25/26 前完成，先用演示环境验 M5-25，再接 M5-26；写入验收须过 M5-27，CAN 混合观测须过 M5-24。
-    穿插验证：有设备即分批跑 M5-08，按检查点记录环境、结果和未验原因。M5-33 先用实测差异形成决策，再接 M5-32 的配置入口。无设备时保留未验项。
-    暂缓：RH-02 等契约破坏性变更窗口复核。M5-30 等第二种原生 XCP 实现有明确接入需求再启动，不阻塞上述五步；仍保留未勾，关闭 M5 前须完成或明确迁出。
-
+[ ] M5 工程基础与跨平台自动验证
 [x] M5-01 refactor(ui)：抽出数据源接口（实时流与文件同一入口），曲线页只经接口取数——离线与实时必须共用同一接口 → 验收：换成假数据源时组件零改动
     完成说明（2026-11-08）：`ui/src/sample-source.ts` 定义 `SampleSource`（points() 出异步迭代）、`GrpcSampleSource`（DTO 布局知识收口在解码一处）、`ArraySampleSource`（给定点回放，兼作离线源原型）；main.ts 曲线组件只认接口，换源只动 import 与构造两行。未引入前端测试器（M5-14 才定前端检查），验收证据：tsc 与 vite build 通过，曲线路径无 gRPC 与 DataView 残留。
 [x] M5-02 feat(format-mf4)：crate 成立 + MDF4 写入（录制）→ 验收：产物能被 mf4-rs 与第三方工具读回，通道与时间戳与样本一致
@@ -101,7 +95,6 @@
     完成说明（2026-11-08）：cal-core::quirk——QuirkConfig（TOML，deny_unknown_fields + 字段全默认）与 Quirks trait（规范默认落在方法缺省实现），ConfiguredQuirks 把配置填进 trait。MVP 三个差异点：pad_dtos / dto_padding / page_echo（standard|short），选它们是因为 M5-07 可在 vcan 上从站侧复现。坏配置：拼错字段当场报且错误文本带原因、期望字段清单与指引。验收测试：两份 TOML 两种行为无代码改动、部分配置保留默认、错误提示三例。
 [x] M5-07 feat(sim-ecu)：怪癖注入，复现 M5-06 的配置（前置 M5-06）→ 验收：注入的填充与回显差异在 vcan 上可复现
     完成说明（2026-11-08）：SimEcu 持 Box<dyn Quirks>（Quirks 加 Debug supertrait 保 derive(Debug)），with_quirks(QuirkConfig) 注入；dto_of 按 pad_dtos/dto_padding 补齐，GET_CAL_PAGE 按 page_echo 分支。vcan 复现：注入侧 DTO 补齐 8 尾填 FF 且页回显只回页号，空配置对照实长帧与标准回显；master.set_cal_page 的读回确认在短回显下必败（怪癖差异的直接证据，测试切页绕开 master API）。单元测试覆盖无 vcan 环境。
-[ ] M5-08 docs/test：真机复验——复测 M4 遗留的「未验」项（H-01–H-17 与写入类检查点）→ 验收：12 号记录表无「未验」残留
 [x] M5-09 feat(bus-socketcan)：CAN-FD 收发与能力位，经典帧不回归 → 验收：H-02 能力位与驱动一致，FD 帧双向收发通
     完成说明（2026-11-08）：能力位按接口 MTU 判（`/sys/class/net/<ch>/mtu >= 72`，与内核发送路径 `dev->mtu >= CANFD_MTU` 同一条判据，避免"报了 FD 但内核拒发"；读不到 MTU 按经典处理，宁少报不假报）——MTU 72 报 `FrameKinds::BOTH`，MTU 16 报经典 only。**一个 socket 收两种帧形态**：FD 链路上开 `CanFdSocket`（兼容经典帧），不设第二个接收队列（两队列的到达顺序无法保证）；发送按长度分支——>8 字节走 FD 帧（不设 BRS，切波特率是上层的事），<=8 保持经典形态（经典节点收不到 FD 帧，8 字节帧变形就是真回归）；接收跳过远程帧与错误帧。vcan 验收：64 字节 FD 双向、8 字节帧在总线上仍是经典形态（探针 socket 直接看 `CanAnyFrame::Normal`）、FD 链路经典帧不回归、MTU 16 链路不报 FD。真机能力位与驱动一致性仍归 M5-08 抽验（H-02 记录口径不变）。夹具坑：vcan 的 MTU 必须在 `ip link set up` **之前**设，up 后 change_mtu 回 EBUSY、表象是"建链路失败"。cli e2e 的 `can_fd=false` 断言改用 MTU 16 的链路（WSL vcan 默认 MTU 2060，内核允许 FD，报 true 是对的）。crapper/dryer 新增面 CRAP ≤ 3.0、无重复候选。
 [x] M5-10 feat(bus-replay)：BLF / ASC 日志回放后端（按用户请求触发）→ 验收：回放与实时走同一条采集通路
@@ -117,8 +110,6 @@
     入口与可见性（2026-11-08）：`--dto-header standard|xcplite`（值枚举，`requires = "xcp_udp"`，默认 `standard`）成为选档案的唯一入口，`DtoHeader::profile()` 一处映到常量；`DaqStats` 加 `rejected`（到了总线但按当前档案解不成的帧数）+ 采集泵首次解不出时一条 `warn`，所以配错档案不再静默。证据：`a_wrong_dto_header_yields_no_samples_but_grows_the_reject_counter` 端到端跑 sim-ecu，故意选 xcplite → 样本零、rejected 涨。**M5-12 仍未勾**：勾掉还差「相对号→绝对号映射」（`RelativeToDaqList` 目前只声明语义）与 XCPlite 从站上的端到端复验（要外部件）。`rejected` 尚未进 `Metrics`/proto 契约，性能面板看不到，补它要动三个 crate 并定"算不算一等指标"。
     相对号→绝对号映射（2026-11-08）：`DaqLayout` 存「list 号 → 首个绝对 ODT 编号」，由 `start_and_map` 原地登记（编号本来就是它算的），`absolute_pid()` 还原，list 未登记或越过 `PID_DAQ_MAX` 返回 `None`；采集泵按档案 `PidKind` 分支，`RelativeToDaqList` 缺 list 号或首号一律跳过并计入 `rejected`。证据四条单测 + CAN 主站一处断言证明 `configure_daq` 真登记了首号。
     完成说明（2026-11-08）：**端到端复验通过，本项收口**。链路：`UdpXcpBus`（无头/CTR 头双模式，一条包可装多条消息）+ sim-ecu UDP 端点 + daemon `--xcp-udp` / `--xcp-udp-headered`；DTO 头按 [D-27](docs/decisions.md#d-27-对端私有-dto-布局的适配层次标准--描述式配置--脚本) 落成描述式档案（`dto_profile.rs`：字段表 + 唯一解释器 + `STANDARD`/`XCPLITE` + 宏生成的黄金样本 + 拒绝型用例），daemon 侧 `--dto-header standard|xcplite` 是选档案的唯一入口，采集泵按档案剥头、`DaqStats::rejected` 记"解不出来"的帧并在首次时告警，私有头的相对编号经 `DaqLayout::list_first` + `absolute_pid` 还原成绝对 ODT 号。**复验（本机 WSL + 真外部件）**：`script/xcplite-interop.sh` 构建 vectorgrp/XCPlite（MIT）的 `hello_xcp` 从站，协议面测试绿（CONNECT/事件发现/动态 DAQ 全序列被接受，DTO 每 1ms 一拍且 `global_counter` 递增）；随后起 daemon 走生产路径：`--xcp-udp 127.0.0.1:5555 --xcp-udp-headered --dto-header xcplite --daq-event 1 --address-extension 0x01 --daq-timestamp --sample <counter 符号偏移>:4`，`openape metrics` 读到「采集 4613 帧 · 约 930 fps · 丢帧 0」，即私有头被正确剥掉、相对号映射到位、样本进流。**复验途中揪出并修掉两个真缺口**：daemon 原来把事件号与地址扩展硬编码成 0（XCPlite 上先是 `0x24 AccessDenied`，因为事件 0 是 calc_power、地址扩展 0 是标定段相对），以及没有时间戳位时 `SET_DAQ_LIST_MODE` 被拒（`0x21`）——故新增 `--daq-event` / `--address-extension` / `--daq-timestamp` 三个参数，全部由 `DaqOptions` 一处拼成 `DaqListSpec`。**仍留白（不属本项验收线）**：从站时间戳只提取不进 `DaqSample::timestamp_us`（D-25 禁混源，另需定录制与触发口径）、`rejected` 尚未进 `Metrics`/proto（性能面板看不到）、地址扩展的真值仍靠人工给而非从 A2L/段信息探测。
-[ ] M5-13 feat(ui-tauri)：桌面壳与 daemon sidecar（仅 Windows，D-21）→ 验收：双击启动可用，sidecar 生命周期与崩溃重启正确
-    进展（2026-11-09）：`crates/ui-tauri`（bin `openape-desktop`）落地，壳的验收项已实测通过，但**本项不勾**——真 sidecar 在 Windows 上还编不出来，见下条 M5-20。分层按"逻辑可测、窗口薄"切：`supervisor`（起停/退避重起/健康探测，纯 std，Linux 上可跑 22 条单测）、`launch`（拼 daemon 参数 + 真起进程，含"壳自己管 `--listen`/`--static-dir`，用户透传的同名列必须丢掉"）、`paths`（打包态并排 / 开发态上溯找 `openaped.exe` 与 `ui/dist`）、`page`（失败页拼 `data:` URL）、`main.rs` 只有窗口那点事。**界面零改动**：壳不内嵌前端，而是把窗口**导航到 daemon 自己发的页面**，于是 `location.origin` 天然等于 daemon，[13-deployment](docs/13-deployment.md) 的"地址一律相对"纪律照旧成立，gRPC 同源、不需要 CORS。**实测四条**（`tmp/verify-shell.ps1` 等，tmp 不入库）：① 双击/直起 → 窗口起、拉起 sidecar、`/healthz` 200、界面渲染出真实 `ui/dist`；② 杀掉 sidecar → 2s 内按退避重起（新 pid）并重新导航；③ 关窗 → sidecar 一起收掉，无残留；④ 47711 上已有 daemon 就复用它、不再起第二个（避免和 CLI 抢设备锁），关窗也不动它。对着 WSL 里的真 daemon（`OPENAPE_PORT=47799`）复验：窗口里 gRPC 真的通（性能面板读到「采集 0 帧 · 0.0 fps · 丢帧 0」，不是 NOT_FOUND）。**踩到的坑**：Windows 上往没人听的端口 connect 可能两秒才回"被拒"，而 `TcpStream::connect` 没有超时参数——一次探测就把启动预算吃光，表现成"窗口停在启动页好几秒"；改 `connect_timeout`（300 ms）后稳定，并加了断言守住"单次探测不得拖过 2 s"。另：PowerShell 5.1 读无 BOM 的 UTF-8 脚本会把中文字节里的 `0x5C` 当反斜杠吃掉引号，验收脚本因此必须带 BOM。
 [x] M5-14 chore(ci)：GitHub Actions（cargo 四门 + 前端检查 + 文档三检查 + golden）→ 验收：PR 上全绿且与本机结论一致
     完成说明（2026-11-08）：仓库推上公开 GitHub（`MNFConde/openape`）后落地 `.github/workflows/ci.yml`，七个 job 一一对应 `.agents/rules/commit.md` 门禁流水线节（文档三检查、fmt+clippy、全量测试、golden 基线、前端检查、依赖审计、PR 加 semver-checks）；命令的唯一源仍是那一节，工作流是下游副本。实跑两轮收敛：**首轮 semver 红**——`check-release` 去 crates.io 找基线，本 workspace 的 crate 都没发布，报 `openape-assembly not found in registry`；改 `baseline-rev: origin/<base>` + `rust-toolchain: manual`（别让 action 换成最新 stable），与本机 `cargo semver-checks --baseline-rev` 的 202 checks 结论一致。**首轮缓存存不下**：测试以 root 跑（vcan 夹具要 `CAP_NET_ADMIN`）把 `~/.cargo` 写成 root 所有，打包时 tar 权限被拒，改为跑完把 `target`、`~/.cargo`、`~/.rustup` 归属交还。vcan 面按项目自己的教训做了两条硬约束：模块缺失直接失败（不让 `VcanGuard` 静默跳过掩盖没测），并对 `vcan_carries_frames_back_to_a_second_socket`、`daq_frames_carry_the_signal_values`、`read_returns_the_ecus_memory`、`twenty_samples_reach_a_grpc_client` 四点做「确实跑过」断言。PR #1 七个 job 全绿（3 分 05 秒），main 推送同套绿；未覆盖项：socketcand/XCPlite 互通（要手建外部件，见 `script/scripts.md` 台账）、真机抽验（档三，M5-08）、`headless_chrome_renders_the_curve`（`#[ignore]`，要 Chrome）。
 [x] M5-15 test/docs：契约 crate 的 examples/（D-20 完成标准）+ cargo semver-checks 门 → 验收：每个契约 crate 有只用公开 API 的流程，semver 检查可跑
@@ -127,56 +118,6 @@
     完成说明（2026-11-08）：cli `openape doctor` 五类判定一次收集——channels（枚举）、channel（探测，--channel 才查）、xcp（建链，--connect 才碰 ECU）、source（--elf/--a2l）、daemon（--daemon）。判定本体复用 probe 系同一批函数（xcp_connect 从 probe_xcp 拆出共用、装载与连通直接调同一函数），判定条件只有一份。缺省类别 skip 不猜；有 fail 时明细先落 stdout（json 消费者也拿得到）、统一故障面板走 stderr、退出码非零。验收：vcan 环境五类跑通，fail/skip/pass 三态与退出码验证。
 [x] M5-17 feat(ui)：性能面板 + CLI 实时视图（五项一等指标）→ 验收：指标出口的数据在界面与终端都可见
     完成说明（2026-11-08）：ui 性能面板（2s 轮询 GetMetrics，五项一等指标一行文本，界面只搬运数字不二次加工）；cli `openape metrics`（经 --via-daemon，--watch 每秒行内重画 \r 清行，--json 走契约 snake_case）。两侧同一 RPC 同一口径。验证：idle daemon 起→终端人类/JSON 双模拉通；ui tsc 与 vite build 过。M5-03 说明里的顺路项（daemon 实时录制 --record 接 recorder）不在本项验收线，未做，留待录制面单独排。
-[ ] M5-18 test：mutator/crapper 全仓台账分类——前置条件是先补行为测试钉住，再拆 → 验收：台账每项有「豁免（三类之一）/真缺口已杀/待拆」三态结论
-    台账（2026-11-08 全仓首扫）：mutator 104 存活（sim-ecu 29、cal-core 21、diag 15、format-dbc 11、xcp 9、format-cdf 6、session 4、mf4/a2l 各 3、daemon 2、socketcan 1）；本轮新增面已处理（xcp 事件查询拆纯函数+断言补齐即杀、upload_name_cap 不可达分支收紧、WRITE_DAQ bit_offset 进帧断言、synch_fallback 属外部依赖环境限制豁免）。crapper 高 CRAP：cli doctor CC23/cov0、format-cdf label CC17/cov0、cli resolve CC20/cov29.9、session write_one CC10/cov0、unlock CC10——cov 0 的拆分前置是先补行为测试（Refactoring 第一步 pin 行为），不能裸拆。dryer 0.82 的 xcp-proto decode_* 群已登记协议分派例外（command.rs 注释）。
-[ ] M5-19 test(perf)：性能哨兵与基准基线（三层，L1 先做）→ 验收：L1 进 cargo test 常态跑、L2 有本机基线与 bench 编译门、L3 形态固定且不误报
-    重构前留档：记录提交号、工具链、机器、输入规模和采样时长。固定事件周期、每拍样本数和录制开关，重复跑回环，记录吞吐、丢帧与 CPU 范围。M5-28/29 与 M5-22 后同条件复测，异常先定位再更新基线。
-    规划（2026-11-08）：不追绝对帧率，只盯不变量与回归。真实链路量级作参照——CAN 经典 1Mbps ≈ 8 千帧/s（8 字节满载）、CAN-FD 5Mbps 数据段 ≈ 1.1 万帧/s（64 字节）、标定现场每 list 1kHz × 几十 list ≈ 几万帧/s；几十万帧/s 只有千兆 UDP 合成压测能到，只当余量参考，不进验收线。
-    - **L1 不变量哨兵（先做，成本最低、免疫 CI 抖动）**：不加计时、不比数值，只断言——采集泵空转不吃 CPU（无 DAQ 配置时不忙轮询）；`DaqStream` 环形缓冲满时丢弃计数与实际丢失一致（沿用 M5-02/03 的背压记账恒等式口径）；MF4 写出端背压时内存不无限涨（队列长度有上界且可观测）。形态是 `#[test]`，进现有 `cargo test` 与 CI 的 test job，无需新设施。
-    - **L2 数据面微基准（一次投入，排在 M5-12 的 DTO 头解码之后）**：只压三个无 IO、无 tokio 的纯热点——`DaqLayout::decode` 的字节切分、`HeaderMode::unwrap_all` 的包内分帧、MF4 单样本写出前的编码。需引入 criterion（dev-dependency，须过 `cargo audit`）。产出**本机基线数**用于回归比较，不设绝对阈值；DTO 头解码未落地前基线会白定，故顺序不能提前。
-    - **L3 CI 回归门（最后做）**：默认形态 `workflow_dispatch` + 夜间 cron 跑 L2 bench，结果存 artifact，退化由人看；PR 上只跑 L1 哨兵 + bench smoke（能编译、能跑完，不判数值）。GitHub 托管机方差大，真要判数值须 `--baseline` 文件比对并把阈值放宽到 15% 以上，或改走自建 runner。
-    - **端到端速率**：用 `--xcp-udp` 回环（sim-ecu 天然无限供数）量丢帧计数与 CPU 占比，不走 vcan——vcan 那档测的是内核 socket 缓冲，不是我们的代码。
-[ ] M5-20 feat(daemon)：Windows 侧可编可跑（socketcan 按平台门控）→ 验收：Windows 上 `openaped.exe` 起得来，桌面壳双击后拉起的是真 daemon
-    来源（2026-11-09，M5-13 暴露的真缺口）：daemon 无条件依赖 `openape-bus-socketcan`，而 `socketcan` crate 只支持 Linux，整个 `openaped` 在 Windows 上编不出来；`bus-zlg` 虽为 Windows 而写，却从未在 Windows 编译过（`win.rs` 的 `#![allow(unsafe_code)]` 与 workspace 的 `unsafe_code = "forbid"` 冲突，另有 9 处类型错误），所以桌面壳目前只能对着替身验生命周期。要做：① `bus-socketcan` 依赖改成 `cfg(unix)`，`boot.rs` 的 `--channel` 分支按平台分流，Windows 走 `bus-zlg` 并在 DLL 缺失时说人话；② 把 `bus-zlg` 修到能在 Windows 编过（unsafe 的豁免方式、`ZCAN_Transmit` 参数类型），真机收发仍归 M5-08；③ 打包时把 `ui/dist` 作为资源带上（现在壳靠上溯找 `ui/dist`，只覆盖开发态）。
-    排期（2026-11-09）：本项是 M5-21～M5-26 那条工作台线的前提——先把 daemon 与前端一起打包带上，才谈得上"双击就是一个完整软件"。线内顺序：M5-20 → M5-21（语义模型先定）→ M5-22（运行时改采集）→ M5-23（演示环境，GUI 的验收靶子）→ M5-25 / M5-26，M5-24 与 M5-25 可并行。
-[ ] M5-21 feat(proto/daemon)：工程语义模型与装载面（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界)）→ 验收：不碰 GUI 也能"装工程 → 列观测量/标定量"，每条带单位与值含义
-    拆解（2026-11-09）：proto 长出 `LoadProject` / `ListMeasurements` / `ListCharacteristics`，语义字段按 D-28 第 2 条定（名称、别名、地址、类型、换算、单位、值含义、形状、默认周期）——**先把 schema 定下来再写实现**，因为没有形状信息就没有后面的 curve/map 编辑器。A2L 侧取 `COMPU_METHOD`/`UNIT`/枚举文本/`MATRIX_DIM`/`AXIS_DESCR`，ELF 侧取符号与类型别名；两者交叉校验冲突进故障列表（沿用现有 `load_variables` 口径）。CLI 加一条 `openape project` 作无 GUI 验收手段，也是 M5-23 演示环境的前置。
-[ ] M5-22 feat(session)：运行时连接与采集配置（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界)）→ 验收：换观测集/改周期不断链、曲线不归零；连接与断开不重启进程
-    异常验收：非法配置在切换前拒绝，保留原采集；切换中途失败须恢复旧配置或明确报告已停采，查询状态与实际数据流一致。反复断连重连后仅有一个采集泵，旧订阅不串入新会话。
-    拆解（2026-11-09）：`Connect`/`Disconnect`/`SetCapture`（含事件通道与周期）；session 内做"重建 DAQ 列表"——停表、重配、重启动，期间的样本不丢也不混。**本轮风险最高的一项**，先写测试钉住"重配期间不断流"，再动实现；周期粒度（按观测量/按 list/按事件+预分频）属 D-28 遗留待定，定下来才写接口。
-[ ] M5-23 feat(daemon)：演示环境 `--demo`（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界)）→ 验收：无硬件、无 vcan、无 root，也能点完"装工程 → 连 → 曲线在动 → 改标定量 → 读回一致"
-    拆解（2026-11-09）：进程内 sim-ecu（复用现有 DAQ 面）+ 一块可读写的假标定页 + 合成观测量，配 `fixtures/` 下的示例 A2L/ELF，符号与假页对得上。它是 GUI 的回归靶子（M5-25/26 的验收都靠它），也是 CI 里 ui 冒烟的入口。**边界**：只用于看软件行为，不承诺复现真 ECU 怪癖——怪癖归 sim-ecu 的 quirk 注入。
-[ ] M5-24 feat(format-dbc/bus)：CAN 信号并入观测量（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界)）→ 验收：DBC 装载后，CAN 信号与 XCP 观测量在同一列表、能一起出曲线
-    拆解（2026-11-09）：DBC 装载 + 信号解码（解码仍在 daemon 一侧），与 XCP 观测量共用观测量 ID 空间（D-28 遗留待定第 3 条）。可与 M5-25 并行推进，不阻塞主界面。
-[ ] M5-25 feat(ui)：工作台主界面（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界)）→ 验收：从空窗口到"选量 → 出曲线"不需要任何启动参数
-    拆解（2026-11-09，按操作习惯定布局）：主区左列表右曲线——左侧是已选观测量（名称、别名、原始值、物理值、单位、值含义、周期，周期可改），右侧曲线图；连接与配置（网络通道、XCP 事件/地址扩展、工程装载）收进可召唤的面板而不是摊在主区；空态给引导（先装工程）而不是空白页。表格按"上万行"预留虚拟滚动，深色主题与壳的启动页统一。**纪律**：界面里不出现任何字节偏移与地址运算（D-28 第 3 条），否则打回。**待定（灰区 5）**：界面调 daemon 走 gRPC 还是进程内直调，代码里还没有落点——壳目前只做 sidecar 起停（M5-13），动手前先定这一条，否则面板的失败提示与超时口径会两套。
-[ ] M5-26 feat(ui)：标定悬浮窗（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界)）→ 验收：快捷键唤出；标量/CURVE/MAP 都能编辑；多选批量写走一次事务并在审计里查得到
-    拆解（2026-11-09）：悬浮窗形态（可召唤、不挤占主区），单值、curve、map 三种编辑器，复杂标定量支持多选批量修改——批量写在 daemon 侧是一次事务（一批读回 + 一条审计），失败口径待 D-28 遗留待定第 2 条定。依赖 M5-21 的形状信息；curve/map 先做表格式编辑，图形化留后。
-[ ] M5-27 feat(session/proto)：驱动者归属与写权接管（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界) 第 4 条）→ 验收：审计能回答"这个值是谁改的"；人和 AI 交替操作时不互相覆盖；失败给出机器可判读的原因与下一步
-    补验：区分客户端自报署名与会话持权依据。两个客户端同名也不能互借写权；接管、超时和断线后旧持有者再次写入须被拒，核对拒绝原因与审计归属。
-    拆解（2026-11-09）：三件事一起做，因为它们互为前提——① **actor 归属**：`human`/`ai`/`cli` 加会话标识贯穿审计与 proto（现在界面把署名写死成 `"ui"`），批量写也要落到同一个 actor 下；② **写权接管与让位**：写权从"谁先连上算谁的"改成显式独占资源，带查询与转移（形态见 D-28 遗留待定第 5 条，先按带超时的租约做，别先上令牌），界面要能显示当前持有者并请求接管；③ **机器可读的失败原因**：给 `Fault` 的 code 定"可重试 / 需人介入 / 放弃"三档与建议动作，让客户端不必按键面文本猜（覆盖面见遗留待定第 7 条）。依赖 M5-21/M5-22 的状态面，可与 M5-25 并行；验收里必须有一条"人正在写、AI 请求接管被拒或排队"的端到端。
-[ ] M5-28 refactor(session/assembly)：设备锁与通道探测上移装配层 → 验收：`session` 不再依赖任何具体后端 crate，加一种后端不动 `session`
-    迁移验收：先把枚举与探测从 session 移出，再统一 CLI 直连与 daemon 的打开路径。锁随物理通道使用期持有，探测结束、打开失败和断开均释放；回放不占硬件锁。用假后端验证失败清理和重复打开，避免 session 反向依赖 assembly。
-    来源（2026-11-10 边界自查，换设备抽象的第 1 处摩擦）：`Session::open` 直接 `DeviceLock::acquire(openape_bus_socketcan::BACKEND, …)` + `SocketCanBus::open(…)`（`crates/session/src/engine.rs:73-74`），`probe_channel`/`list_channels` 同（`:196`/`:207`）——编排层编译期依赖具体后端，与 [11-architecture-layers](docs/11-architecture-layers.md#三道屏蔽墙)"`session` 只认三个 trait"不符。`open_with_bus` 虽已存在（`:89`）但 `_lock: None`（`:98`），即"设备锁归谁"只对 socketcan 成立。做法：装配层打开后端时一并拿锁，把 `(backend, channel, Arc<dyn Bus>, DeviceLock)` 打包成 `OpenedBus` 传下去，`session` 只收这个包；探测与枚举随 M5-29 搬走。验收补一条构建图断言：`cargo tree -p openape-session` 里不出现 `openape-bus-socketcan`。**文档面已按现实改过**（2026-11-10）：11 号文档"现状与归责"表把装配记为 `assembly` / `session` / `boot` / `ui-tauri` 四段，本条做完要把它改成"唯一一处"，并同步 daemon 图上"引擎持设备锁"的位置（锁改由装配层开出，见 M5-31）。
-[ ] M5-29 feat(bus/assembly)：后端工厂与通道发现能力 → 验收：设备枚举与探测对任一后端可用，`session` 里没有后端专有分支
-    工厂验收：区分不支持枚举、枚举为空与探测失败。显式指定后端失败时，用调用计数证明其他工厂未被打开。
-    来源（第 2 处摩擦）：`Bus` 只有实例方法（`send`/`recv`/`capabilities`/`backend`/`channel`），没有"发现设备"那一侧，所以 `list_channels` 只能是 socketcan 专有实现。做法：`bus` 加 `BackendFactory`（`name` / `enumerate` / `open` 三件），`assembly` 维护"后端名 → 工厂"表。**保留现有单一选择点纪律**：仍不做"先试 socketcan 再试 zlg"这类兜底（试错会打开用户没指定的设备，见 `assembly/src/backend.rs:44` 注释），第 3 处摩擦（选择是 enum + match，加后端要动表与 flag）随这张表一并收口——新后端 = 一个工厂 impl + 表里一行 + daemon 一个 flag，`session`/`xcp` 不动。与 M5-28 同批做：一个搬锁、一个搬枚举，分开做会改两遍 `open_*_session`。
-[ ] M5-30 refactor(session/xcp)：`Session` 接 `Box<dyn XcpConnection>`，为原生 XCP 设备留第二接缝 → 验收：一个不通 CAN 帧的假 XCP 实现能跑通 CONNECT/读/写/DAQ，`session` 不再点名 `CanXcpMaster`
-    来源（第 4 处摩擦 + 接缝分工）：`Session.master` 是具体类型 `CanXcpMaster`（`engine.rs:49`）；`XcpConnection` trait 在 `crates/xcp/src/connection.rs:56` 只有一处 `impl`、没有任何 `dyn` 注入点。**要写进 11-architecture-layers 的结论**：`Bus` 是"面向帧的传输"（gRPC 中继 CAN 帧、UDP、socketcand 都走这条，`UdpXcpBus` 已验证），`XcpConnection` 是"面向协议"（设备原生就说 CONNECT/DAQ/SHORT_UP）；把原生协议设备塞进 `Bus` 只能靠假造 CAN 帧，那是错接缝。真换设备时按这两条分诊，别在一处硬套。本项不阻塞工作台线，但 M5-28/29 别把它焊死。
-[ ] M5-31 docs：架构图与分层文档补图面缺口 → 验收：图上能看出"谁拿两把锁""从站布局档案在哪""装配归责是谁""CLI 是第二种形态"
-    来源（2026-11-10，权责边界自查 + 架构复核）：① **锁归属**——图上"会话"画在 daemon 内、构造在 assembly，读图看不出锁归谁；随 M5-28 改完在图上标出持有方。② **从站布局档案没有位置**——`dto_profile` 落在 `crates/xcp-proto/src/dto_profile.rs`（解析侧，位置对），但选档案的开关在 daemon flag，图上 daemon 里没有这个组件。③ **"配置文件"是图先于代码**——**原表述作废（2026-11-10 复核）**：四份候选里没有任何"配置文件"组件，组件 label 与 sublabel 都没有，"图上已有该组件"不成立；真缺口是运行时配置装载面本身未建（M5-32），图上刻意留白等 schema 定稿，先画只会把未决项固化成几何。
-    已做（2026-11-10，候选与 HTML 都已重生成，四张全过 validate/deliver/check/browser-check）：④ **装配归责**——daemon 图新增 `assembly` 组件（`boot → assembly → bus`），`boot` 的 sublabel 改"参数 → 装配 + 清单 + 写入上下文"；11 号文档增"现状与归责"表：装配现分 `assembly` / `session` / `daemon::boot` / `ui-tauri::launch` 四段，只有第一段符合"装配层唯一"。⑤ **两把锁的命名**——图上"会话锁"拆成"写闸门 Mutex<Session>"（进程内，daemon 持有）与"引擎持设备锁"（跨进程，Session 持有），11 号文档增两把锁对照表。⑥ **CLI 形态**——`cli` 节点进的是 **daemon 内部图**（"CLI 进程（另一个）"，一条"自己开通道"的边到总线）：它不经过 daemon，放总图会横穿主通路（那版候选被 archify 的 crossing 校验打回，故放弃该画法），总图上改为一张"两种外壳"卡片讲清。⑦ **XCP 两条接缝的分工**——daemon 图两条边改标 `XcpConnection` / `Bus`（标签长度受 80px 列间距限制，长名放不下），`bus` 节点名改"总线（帧面）"、`xcp` 的 sublabel 写"XcpConnection · UDP 走 Bus"，11 号文档增"两条接缝的分工"节。
-    待做（每次改候选都要走一遍）：重跑 finalize 生成 HTML 并过 browser-check，`--out-dir` 每次换新目录；工具不在本仓，要在装了 archify 的环境执行（命令见 `.archify/README.md`）。M5-28 改完设备锁归属后，图上"引擎持设备锁"与 11 号文档那张表要跟着改（届时锁归 assembly 开出的 `OpenedBus`），而 daemon 图左上角的 CLI 进程框也要跟着挪到"装配层开出总线"那一侧。
-[ ] M5-32 feat(daemon/proto)：运行时配置装载面（配置文件 + 网络通道/XCP 设置）→ 验收：一份 TOML 定下通道、XCP 事件/地址扩展/DTO 档案，命令行仍可覆盖
-    更正：M5-31 已核实图上没有配置文件组件。先明确默认值、文件、显式命令行参数的覆盖顺序，区分需重连和可在线修改的字段。验证冲突输入、无效值、有效配置回读，以及拒绝后原配置不变。
-    来源（灰区 4）：D-28 的"后端运行时可配置面"在 todo 里只有 M5-21（工程语义模型）与 M5-22（运行时改采集），**通道与 XCP 设置至今全是 CLI flag**（`--channel`/`--xcp-udp`/`--daq-event`/`--address-extension`/`--daq-timestamp`/`--dto-header`），而图上已有"配置文件"组件。做法：配置文件 schema（带版本字段、容忍未知字段，沿用 `cal-core/src/config.rs` 的三条约定）+ 装载成 `BootConfig`，flag 覆盖文件；配置面经 proto 让 GUI 读写。与工程语义分开：**工程 = A2L/ELF 与观测量/标定量，配置 = 连线与协议选项**。依赖 M5-21 定下 proto 风格，可与 M5-22 并行。
-[ ] M5-33 feat(cal-core/daemon)：quirk 归属与真机侧供给 → 验收：文档写明真机 ECU 的 quirk 由谁提供、以什么形式进 daemon，并有一条只读加载路径
-    来源（灰区 3）：扩展点在 `cal-core::Quirks`（`quirk.rs:78`），实现（TOML → trait）只在 sim-ecu（M5-06/07），真机 ECU 的 quirk 归谁没定，daemon 侧也没有加载开关。先出决策草案（谁写、放哪、怎么标"这条 quirk 是猜的"），再谈实现；别先写加载器。
-[ ] M5-34 chore(ci)：Windows 侧门禁（`windows-latest` 编译与单测 job）→ 验收：PR 与 main 推送都跑，Windows 编译面回归在 CI 可见而不靠真机
-    来源（2026-11-09，Windows 稳定性三层里的空档）：`.github/workflows/ci.yml` 七个 job 全是 `ubuntu-latest`，于是"只在 Linux 编得过"的代码（`openaped` 在 Windows 编不出来、桌面壳只能对替身验生命周期）能原样过门。要做：① 加 `windows-latest` job——`cargo check --workspace --all-targets` 与 `cargo clippy`，重点覆盖只在 Windows 才编的 crate（`bus-zlg`、`ui-tauri`）；② vcan / socketcan 测试在 Windows 上按包或 `cfg` 跳过，不让 job 因"没有 vcan"红；③ 工作流仍是 `.agents/rules/commit.md` 门禁节的下游副本，改动只落工作流不往门禁节加条款。验收：PR 上 Windows job 绿，且把 `bus-zlg` 改坏能让它变红。**前提是 M5-20 先落地**（现在 Windows 根本编不过，job 无从变绿），故排 M5-20 之后。
-[ ] M5-35 test(bus-zlg/ui-tauri)：Windows 适配层测试覆盖（FFI、句柄生命周期与平台分支）→ 验收：适配层分支有断言，纯逻辑部分在 Linux 也能跑
-    来源（2026-11-09）：契约/不变量测试只覆盖 Linux 侧，Windows 适配层（`bus-zlg` 的 FFI 与句柄生命周期、daemon 的 `--channel` 平台分流、壳的打包态路径查找）没有任何断言。做法：① 纯逻辑抽成跨平台单测——帧编解码、能力位映射、平台分流决策、DLL 缺失时的错误口径；② `cfg(windows)` 面写无硬件可跑的测试——DLL 缺失路径、句柄成对释放、同一通道的并发锁冲突；③ 真机收发仍归 M5-08，不在本项。依赖 M5-20（`bus-zlg` 先能在 Windows 编过）。
-
 [x] RH-01 chore(rust)：按 rust-best-practices / rust-async-patterns / rust-testing 三 skill 收口代码健康（7 小项，不动契约面）→ 验收：`cargo clippy --workspace --all-targets --locked -- -D warnings` 与全量测试全绿；生产代码 `unwrap/expect` **0 处**（比原定的"剩两处"更严，见进度）；暂停握手与去 sleep 各有回归证据
     来源（2026-11-10 代码审查）：三个 rust skill 对照全仓扫过一遍，结论是**基线比预期干净**——`panic!`/`todo!` 全在测试模块、`unsafe_code` 已 forbid、CI 已有 `-D warnings`、579 个测试，没有需要“大修”的地方。以下 7 条是按 skill 口径能直接动手的点，编号对应审查里的序号 1/2/4/5/6/9/11。**注意本条只动单 crate 内部**，契约 crate 公开面那三条另记 RH-02。
     前置：① `[lints] workspace = true` 在 `crates/assembly`、`crates/bus-replay`、`crates/format-dbc` 三个 crate 里**缺失**（其余 18 个都有），先补这三行，否则第 3/5 条的 lint 面管不到它们；② 动 lint 面前先在 WSL 跑一次 `cargo clippy --workspace --all-targets --locked -- -D warnings` 存档作基线（Windows 侧 daemon 编不出来，见 M5-20）；③ 注意 `unwrap_used`/`expect_used` 在 `--all-targets` 下**也扫测试模块**，必须先有 `clippy.toml` 的 `allow-*-in-tests`，否则一开就红一片。
@@ -191,36 +132,116 @@
     位置说明：本条排在 RH 段首位、紧挨 RH-02，优先级由这句标注承担而不靠位置；若哪天需要"位置上的最优先"，把它整段放回 M4 里程碑头之前即可。
     进度（2026-11-11，按 5→3→4→7→6→1+2 执行，**全部完成**）：前 5 项已合入 main（`ce1d7b6` 收紧 missing_docs 并补三个 crate 的 lint 继承、`96cceb4` 生产代码 expect 收进 lint 与编译期校验、`488a900` 豁免改 expect、`b521d07` 去固定等待、`83684ba` 三条性质测试）；第 1+2 条（采集泵暂停握手 + 收工走命令通道）经 [PR #2](https://github.com/MNFConde/openape/pull/2) 合入（`a9136ed`），CI 七个 job 全绿。执行中三处与该条原估不符，已按根因改判：①"生产代码 unwrap/expect 只剩两处"低估了实际数量——全仓 25 处，其中 19 处是"序号/标识符是常量"的同一前提，改为 `FaultCode::from_const` 与 `CanId::standard_const` 两个编译期构造器（越界编译不过），零 expect；余 4 处运行期序号 + `Entry::new` + 回放队列锁共 6 处挂 `#[expect(..., reason)]`，所以最终是 **0 处裸 expect** 而不是两处。②第 3 条还要处理 tests/ 下 95 处 expect：`allow-*-in-tests` 只认 `cfg(test)` 模块与 `#[test]` 函数，23 个集成测试文件各补一行文件级 allow。第 4 条的 `format-a2l convert.rs:177` 实测是**过期豁免**（换 expect 立刻报 unfulfilled），已连属性一起删。③删 `DaqCapture::set_paused` 触发 semver breaking，workspace 版本随之升 0.3.0（`43bf5a4`）——0.x 阶段 minor 即 breaking 窗口，与 M5-12 bump 0.2.0 同口径。另修了 CI 自身一处缺陷（`a874eab`）：四个 job 卡在 `apt-get install protobuf-compiler` 的 DNS 解析失败上，改为 composite action 取 GitHub Releases 的预编译 protoc（版本 36.2 钉在 `.github/actions/setup-protoc/action.yml`），不再依赖 ubuntu 源。
 
+[ ] M5-36 test：统一回归入口与需求矩阵 → 本地与 GitHub Actions 共用场景清单，按平台列必跑项。报告含提交号、平台、用例数、失败日志与跳过原因；注入失败、缺报告、必跑项零执行或跳过均使汇总失败
+[ ] M5-37 ci：扩展 GitHub Actions 平台矩阵 → Ubuntu 保留 vcan、CAN-FD、socketcand 与前端检查；Windows 原生任务随 M5-20/34 接入。两端共跑协议、文件格式、UDP 回环、设备锁和 CLI/daemon 集成，平台专属项显式列出，单端失败仍收集另一端报告
+    顺序：先做 M5-19 的 L1/L2 与回环基线 → RH-07 → M5-28/29 同批 → M5-20 → M5-34/35。M5-36/37 随各步接入，L3 在基线稳定后启用。
+[ ] M5-19 test(perf)：性能哨兵与基准基线（三层，L1 先做）→ 验收：L1 进 cargo test 常态跑、L2 有本机基线与 bench 编译门、L3 形态固定且不误报
+    重构前留档：记录提交号、工具链、机器、输入规模和采样时长。固定事件周期、每拍样本数和录制开关，重复跑回环，记录吞吐、丢帧与 CPU 范围。M5-28/29 与 M5-22 后同条件复测，异常先定位再更新基线。
+    规划（2026-11-08）：不追绝对帧率，只盯不变量与回归。真实链路量级作参照——CAN 经典 1Mbps ≈ 8 千帧/s（8 字节满载）、CAN-FD 5Mbps 数据段 ≈ 1.1 万帧/s（64 字节）、标定现场每 list 1kHz × 几十 list ≈ 几万帧/s；几十万帧/s 只有千兆 UDP 合成压测能到，只当余量参考，不进验收线。
+    - **L1 不变量哨兵（先做，成本最低、免疫 CI 抖动）**：不加计时、不比数值，只断言——采集泵空转不吃 CPU（无 DAQ 配置时不忙轮询）；`DaqStream` 环形缓冲满时丢弃计数与实际丢失一致（沿用 M5-02/03 的背压记账恒等式口径）；MF4 写出端背压时内存不无限涨（队列长度有上界且可观测）。形态是 `#[test]`，进现有 `cargo test` 与 CI 的 test job，无需新设施。
+    - **L2 数据面微基准（一次投入，排在 M5-12 的 DTO 头解码之后）**：只压三个无 IO、无 tokio 的纯热点——`DaqLayout::decode` 的字节切分、`HeaderMode::unwrap_all` 的包内分帧、MF4 单样本写出前的编码。需引入 criterion（dev-dependency，须过 `cargo audit`）。产出**本机基线数**用于回归比较，不设绝对阈值；DTO 头解码未落地前基线会白定，故顺序不能提前。
+    - **L3 CI 回归门**：PR 跑哨兵与基准冒烟，夜间按同平台同配置重复采样并对比基线，连续超出已记录容差则失败。噪声过大自动转固定 runner 复测，缺可比数据不得判绿。
+    - **端到端速率**：用 `--xcp-udp` 回环（sim-ecu 天然无限供数）量丢帧计数与 CPU 占比，不走 vcan——vcan 那档测的是内核 socket 缓冲，不是我们的代码。
+[ ] RH-07 fix(session)：修复跨进程设备锁竞争与 Windows 存活判断，Linux 验收先于 M5-28/29
+    风险：当前 lock.rs 先建文件再写 PID，竞争者可能把空文件当陈旧锁删除；按路径删除也可能误删后继者的锁。依赖 /proc 判断存活在 Windows 上不成立。
+    实现：先用独立子进程和同步屏障复现竞争。优先验证系统文件锁，按后端与通道确定稳定锁对象，句柄持有至释放，PID 仅供诊断。区分占用与权限错误，禁止把读写失败当成可抢占。
+    验收：同通道两进程同时申请仅一个成功，不同通道互不阻塞；正常退出和强制终止后均能重新获取，第三进程不能抢走新持有者的锁。Linux 先验，Windows 复验由 M5-35 承接并纳入 M5-34，暂不阻塞迁移，M5-28 迁移后复用同组用例。
+[ ] M5-28 refactor(session/assembly)：设备锁与通道探测上移装配层 → 验收：`session` 不再依赖任何具体后端 crate，加一种后端不动 `session`
+    迁移验收：先把枚举与探测从 session 移出，再统一 CLI 直连与 daemon 的打开路径。锁随物理通道使用期持有，探测结束、打开失败和断开均释放；回放不占硬件锁。用假后端验证失败清理和重复打开，避免 session 反向依赖 assembly。
+    来源（2026-11-10 边界自查，换设备抽象的第 1 处摩擦）：`Session::open` 直接 `DeviceLock::acquire(openape_bus_socketcan::BACKEND, …)` + `SocketCanBus::open(…)`（`crates/session/src/engine.rs:73-74`），`probe_channel`/`list_channels` 同（`:196`/`:207`）——编排层编译期依赖具体后端，与 [11-architecture-layers](docs/11-architecture-layers.md#三道屏蔽墙)"`session` 只认三个 trait"不符。`open_with_bus` 虽已存在（`:89`）但 `_lock: None`（`:98`），即"设备锁归谁"只对 socketcan 成立。做法：装配层打开后端时一并拿锁，把 `(backend, channel, Arc<dyn Bus>, DeviceLock)` 打包成 `OpenedBus` 传下去，`session` 只收这个包；探测与枚举随 M5-29 搬走。验收补一条构建图断言：`cargo tree -p openape-session` 里不出现 `openape-bus-socketcan`。**文档面已按现实改过**（2026-11-10）：11 号文档"现状与归责"表把装配记为 `assembly` / `session` / `boot` / `ui-tauri` 四段，本条做完要把它改成"唯一一处"，并同步 daemon 图上"引擎持设备锁"的位置（锁改由装配层开出，见 M5-31）。
+[ ] M5-29 feat(bus/assembly)：后端工厂与通道发现能力 → 验收：设备枚举与探测对任一后端可用，`session` 里没有后端专有分支
+    工厂验收：区分不支持枚举、枚举为空与探测失败。显式指定后端失败时，用调用计数证明其他工厂未被打开。
+    来源（第 2 处摩擦）：`Bus` 只有实例方法（`send`/`recv`/`capabilities`/`backend`/`channel`），没有"发现设备"那一侧，所以 `list_channels` 只能是 socketcan 专有实现。做法：`bus` 加 `BackendFactory`（`name` / `enumerate` / `open` 三件），`assembly` 维护"后端名 → 工厂"表。**保留现有单一选择点纪律**：仍不做"先试 socketcan 再试 zlg"这类兜底（试错会打开用户没指定的设备，见 `assembly/src/backend.rs:44` 注释），第 3 处摩擦（选择是 enum + match，加后端要动表与 flag）随这张表一并收口——新后端 = 一个工厂 impl + 表里一行 + daemon 一个 flag，`session`/`xcp` 不动。与 M5-28 同批做：一个搬锁、一个搬枚举，分开做会改两遍 `open_*_session`。
+[ ] M5-31 docs：架构图与分层文档补图面缺口 → 验收：图上能看出"谁拿两把锁""从站布局档案在哪""装配归责是谁""CLI 是第二种形态"
+    来源（2026-11-10，权责边界自查 + 架构复核）：① **锁归属**——图上"会话"画在 daemon 内、构造在 assembly，读图看不出锁归谁；随 M5-28 改完在图上标出持有方。② **从站布局档案没有位置**——`dto_profile` 落在 `crates/xcp-proto/src/dto_profile.rs`（解析侧，位置对），但选档案的开关在 daemon flag，图上 daemon 里没有这个组件。③ **"配置文件"是图先于代码**——**原表述作废（2026-11-10 复核）**：四份候选里没有任何"配置文件"组件，组件 label 与 sublabel 都没有，"图上已有该组件"不成立；真缺口是运行时配置装载面本身未建（M5-32），图上刻意留白等 schema 定稿，先画只会把未决项固化成几何。
+    已做（2026-11-10，候选与 HTML 都已重生成，四张全过 validate/deliver/check/browser-check）：④ **装配归责**——daemon 图新增 `assembly` 组件（`boot → assembly → bus`），`boot` 的 sublabel 改"参数 → 装配 + 清单 + 写入上下文"；11 号文档增"现状与归责"表：装配现分 `assembly` / `session` / `daemon::boot` / `ui-tauri::launch` 四段，只有第一段符合"装配层唯一"。⑤ **两把锁的命名**——图上"会话锁"拆成"写闸门 Mutex<Session>"（进程内，daemon 持有）与"引擎持设备锁"（跨进程，Session 持有），11 号文档增两把锁对照表。⑥ **CLI 形态**——`cli` 节点进的是 **daemon 内部图**（"CLI 进程（另一个）"，一条"自己开通道"的边到总线）：它不经过 daemon，放总图会横穿主通路（那版候选被 archify 的 crossing 校验打回，故放弃该画法），总图上改为一张"两种外壳"卡片讲清。⑦ **XCP 两条接缝的分工**——daemon 图两条边改标 `XcpConnection` / `Bus`（标签长度受 80px 列间距限制，长名放不下），`bus` 节点名改"总线（帧面）"、`xcp` 的 sublabel 写"XcpConnection · UDP 走 Bus"，11 号文档增"两条接缝的分工"节。
+    待做（每次改候选都要走一遍）：重跑 finalize 生成 HTML 并过 browser-check，`--out-dir` 每次换新目录；工具不在本仓，要在装了 archify 的环境执行（命令见 `.archify/README.md`）。M5-28 改完设备锁归属后，图上"引擎持设备锁"与 11 号文档那张表要跟着改（届时锁归 assembly 开出的 `OpenedBus`），而 daemon 图左上角的 CLI 进程框也要跟着挪到"装配层开出总线"那一侧。
+[ ] M5-20 feat(daemon)：Windows 侧可编可跑（socketcan 按平台门控）→ 验收：Windows 上 `openaped.exe` 起得来，CI 自动启动后健康检查通过，桌面打包另见 M5-13
+    来源（2026-11-09，M5-13 暴露的真缺口）：daemon 无条件依赖 `openape-bus-socketcan`，而 `socketcan` crate 只支持 Linux，整个 `openaped` 在 Windows 上编不出来；`bus-zlg` 虽为 Windows 而写，却从未在 Windows 编译过（`win.rs` 的 `#![allow(unsafe_code)]` 与 workspace 的 `unsafe_code = "forbid"` 冲突，另有 9 处类型错误），所以桌面壳目前只能对着替身验生命周期。要做：① `bus-socketcan` 依赖改成 `cfg(unix)`，`boot.rs` 的 `--channel` 分支按平台分流，Windows 走 `bus-zlg` 并在 DLL 缺失时说人话；② 把 `bus-zlg` 修到能在 Windows 编过（unsafe 的豁免方式、`ZCAN_Transmit` 参数类型），真机收发仍归 M5-08；③ 打包时把 `ui/dist` 作为资源带上（现在壳靠上溯找 `ui/dist`，只覆盖开发态）。
+[ ] M5-34 chore(ci)：Windows 侧门禁（`windows-latest` 编译与单测 job）→ 验收：PR 与 main 推送都跑，Windows 编译面回归在 CI 可见而不靠真机
+    来源（2026-11-09，Windows 稳定性三层里的空档）：`.github/workflows/ci.yml` 七个 job 全是 `ubuntu-latest`，于是"只在 Linux 编得过"的代码（`openaped` 在 Windows 编不出来、桌面壳只能对替身验生命周期）能原样过门。要做：① 加 `windows-latest` job——`cargo check --workspace --all-targets` 与 `cargo clippy`，重点覆盖只在 Windows 才编的 crate（`bus-zlg`、`ui-tauri`）；② vcan / socketcan 测试在 Windows 上按包或 `cfg` 跳过，不让 job 因"没有 vcan"红；③ 工作流仍是 `.agents/rules/commit.md` 门禁节的下游副本，改动只落工作流不往门禁节加条款。验收：PR 上 Windows job 绿，且把 `bus-zlg` 改坏能让它变红。**前提是 M5-20 先落地**（现在 Windows 根本编不过，job 无从变绿），故排 M5-20 之后。
+[ ] M5-35 test(bus-zlg/ui-tauri)：Windows 适配层测试覆盖（FFI、句柄生命周期与平台分支）→ 验收：适配层分支有断言，纯逻辑部分在 Linux 也能跑
+    来源（2026-11-09）：契约/不变量测试只覆盖 Linux 侧，Windows 适配层（`bus-zlg` 的 FFI 与句柄生命周期、daemon 的 `--channel` 平台分流、壳的打包态路径查找）没有任何断言。做法：① 纯逻辑抽成跨平台单测——帧编解码、能力位映射、平台分流决策、DLL 缺失时的错误口径；② `cfg(windows)` 面写无硬件可跑的测试——DLL 缺失路径、句柄成对释放、同一通道的并发锁冲突；③ 真机收发仍归 M9 的 M5-08。依赖 M5-20（`bus-zlg` 先能在 Windows 编过）。
+[ ] M5-18 test：mutator/crapper 全仓台账分类——前置条件是先补行为测试钉住，再拆 → 验收：台账每项有「豁免（三类之一）/真缺口已杀/待拆」三态结论
+    台账（2026-11-08 全仓首扫）：mutator 104 存活（sim-ecu 29、cal-core 21、diag 15、format-dbc 11、xcp 9、format-cdf 6、session 4、mf4/a2l 各 3、daemon 2、socketcan 1）；本轮新增面已处理（xcp 事件查询拆纯函数+断言补齐即杀、upload_name_cap 不可达分支收紧、WRITE_DAQ bit_offset 进帧断言、synch_fallback 属外部依赖环境限制豁免）。crapper 高 CRAP：cli doctor CC23/cov0、format-cdf label CC17/cov0、cli resolve CC20/cov29.9、session write_one CC10/cov0、unlock CC10——cov 0 的拆分前置是先补行为测试（Refactoring 第一步 pin 行为），不能裸拆。dryer 0.82 的 xcp-proto decode_* 群已登记协议分派例外（command.rs 注释）。
+
+[ ] M6 工程、运行时采集与安全写入
+    RH-04 和 RH-06 先于 M5-21。工程模型确定后并行做通道配置与动态采集，RH-03 与 M5-22 完成后接 M5-27。M5-33 用已知差异样本自动验，实际设备留 M9。
+[ ] M6-01 test(sim-ecu)：建立可重复场景 → 固定样本、事件序列和故障触发点，模拟超时、断链、拒绝解锁、部分写失败及读回不符，断言错误码、资源释放与重连状态
+[ ] RH-03 refactor(session/daemon)：把写闸门收成 `session` 的单一入口 → 验收：daemon 的写类 RPC 里不再各抄一遍"暂停泵 + 取锁 + 审计"，新增一条写路径不必重复这四步
+    来源（2026-11-10 架构复核）：写闸门序列在 `crates/daemon/src/service.rs` 手抄了 6 份——`write_memory`（:475）、`get_cal_page`（:508）、`set_cal_page`（:525）、`diff_pages`（:553）、`unlock`（:592）各一份 `pause_capture()` + `require_session()` + `lock().await`，`read_memory`（:298）还自己手写了一份不用 `CapturePause` 守卫的版本。M5-22（运行时重配）、M5-26（多选批量写一次事务）、M5-27（写权租约 + actor 归属）都要在同一条路上加东西：按现在形状每条新 RPC 都要再抄一遍，接管与让位会被迫写在 L5 外壳里，与 11 号文档"编排在 session 内"冲突。
+    做法：`session` 出一个独占事务入口（名字先定，语义是"取写闸门 + 停采集泵 + 交回结果 + 恢复 + 一条带同一 actor 的审计"），形态二选一：`Session::with_write_gate(async |s| …)` 或 `session::tx::Exclusive` 守卫；daemon 侧每个 RPC 只留"解析参数 → 调入口 → 映射 proto"。写权租约（M5-27）落在这个入口上，不另套一层。
+    前置：RH-01 第 1 条的暂停去轮询（`PumpCmd::Pause` + ack）先落地，否则入口里的"停泵"仍是尽力而为。可与其他项同系列提交，但单独 commit。
+    位置：不阻塞工作台线前三项，但 M5-26 / M5-27 应排在它之后。
+[ ] RH-04 refactor(proto)：gRPC 按域拆 service（ACL 粒度）→ 验收：网关能按 service 前缀授"只读 / 可写 / 可录制"，且在 M5-21 加 RPC 之前拆完
+    来源（2026-11-10 架构复核）：16 条 RPC 全在 `OpenApe` 一个 service 下（`crates/proto/proto/openape/v1/openape.proto:289-317`），混了会话（ListChannels/ProbeChannel/ReadMemory/GetSession/Health）、指标（GetMetrics）、录制（OpenRecording/StreamSamples）、写入与页（WriteMemory/GetCalPage/SetCalPage/DiffPages/Unlock/ListAudit）、变量与故障（ListVariables/ListFaults）。D-22 把方法级权限交给前置网关，而网关能看到的粒度就是 gRPC path——同一 service 前缀下 ACL 只能全开或全关。
+    做法：按 Session / Write / Recording / Project / Metrics 拆五个 service（M5-21/22/24/27 还要再加约 8 条 RPC，拆完再加）。Rust 侧一个 `impl` 可同时实现多个 service trait，`OpenApeService` 结构不动；daemon 路由与 UI 生成客户端跟着改。
+    代价与门禁：动的是 L1 契约公开面，必过 `cargo semver-checks`（第七条门禁），0.x 走 minor bump；`cli --json` 与 proto 的 serde 面不受影响（拆 service 不碰消息类型）。
+    顺序：先拆、后加 M5-21 的 RPC——反过来等于加完再搬一次。
+[ ] RH-06 chore(cal-core/session)：定观测量 ID 空间的归属（先决策、再落点）→ 验收：XCP 观测量与 CAN 信号是否共用 ID 空间有 D 决策，M5-24 不再临时拍
+    来源（2026-11-10 架构复核）：D-28 遗留待定第 3 条（观测量与 CAN 信号是否共用 ID 空间）在 todo 里没挂任何一项的验收，而 M5-24（CAN 信号并入观测量）与 M5-21（工程语义模型的形状）都要先知道它。代码侧现状是 XCP 观测量走 `session` 的 DAQ 布局、DBC 信号走 `session/src/dbc_observer.rs`，两侧还没有共同的编号概念。
+    做法两步：① 出决策草案记进 decisions.md——ID 由谁发、跨重启是否稳定、DBC 信号与 A2L 变量撞名如何处置；② 把落点写进 `cal-core`（在已有观测/标定量模型上扩还是新开一层），`session` 只做消费，`proto` 只做转述。
+    为什么不能顺手定：M5-21 的形状信息与 M5-24 的解码都在它下游，定错一次要连带改 proto 与界面；这也是它排在文件末尾、不塞进某项验收的原因。
+[ ] M5-21 feat(proto/daemon)：工程语义模型与装载面（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界)）→ 验收：不碰 GUI 也能"装工程 → 列观测量/标定量"，每条带单位与值含义
+    拆解（2026-11-09）：proto 长出 `LoadProject` / `ListMeasurements` / `ListCharacteristics`，语义字段按 D-28 第 2 条定（名称、别名、地址、类型、换算、单位、值含义、形状、默认周期）——**先把 schema 定下来再写实现**，因为没有形状信息就没有后面的 curve/map 编辑器。A2L 侧取 `COMPU_METHOD`/`UNIT`/枚举文本/`MATRIX_DIM`/`AXIS_DESCR`，ELF 侧取符号与类型别名；两者交叉校验冲突进故障列表（沿用现有 `load_variables` 口径）。CLI 加一条 `openape project` 作无 GUI 验收手段，也是 M5-23 演示环境的前置。
+[ ] M5-32 feat(daemon/proto)：运行时配置装载面（配置文件 + 网络通道/XCP 设置）→ 验收：一份 TOML 定下通道、XCP 事件/地址扩展/DTO 档案，命令行仍可覆盖
+    更正：M5-31 已核实图上没有配置文件组件。先明确默认值、文件、显式命令行参数的覆盖顺序，区分需重连和可在线修改的字段。验证冲突输入、无效值、有效配置回读，以及拒绝后原配置不变。
+    来源（灰区 4）：D-28 的"后端运行时可配置面"在 todo 里只有 M5-21（工程语义模型）与 M5-22（运行时改采集），**通道与 XCP 设置至今全是 CLI flag**（`--channel`/`--xcp-udp`/`--daq-event`/`--address-extension`/`--daq-timestamp`/`--dto-header`），而图上已有"配置文件"组件。做法：配置文件 schema（带版本字段、容忍未知字段，沿用 `cal-core/src/config.rs` 的三条约定）+ 装载成 `BootConfig`，flag 覆盖文件；配置面经 proto 让 GUI 读写。与工程语义分开：**工程 = A2L/ELF 与观测量/标定量，配置 = 连线与协议选项**。依赖 M5-21 定下 proto 风格，可与 M5-22 并行。
+[ ] M5-33 feat(cal-core/daemon)：quirk 归属与真机侧供给 → 验收：文档写明真机 ECU 的 quirk 由谁提供、以什么形式进 daemon，并有一条只读加载路径
+    来源（灰区 3）：扩展点在 `cal-core::Quirks`（`quirk.rs:78`），实现（TOML → trait）只在 sim-ecu（M5-06/07），真机 ECU 的 quirk 归谁没定，daemon 侧也没有加载开关。先出决策草案（谁写、放哪、怎么标"这条 quirk 是猜的"），再谈实现；别先写加载器。
+[ ] M5-22 feat(session)：运行时连接与采集配置（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界)）→ 验收：换观测集/改周期不断链、曲线不归零；连接与断开不重启进程
+    异常验收：非法配置在切换前拒绝，保留原采集；切换中途失败须恢复旧配置或明确报告已停采，查询状态与实际数据流一致。反复断连重连后仅有一个采集泵，旧订阅不串入新会话。
+    拆解（2026-11-09）：`Connect`/`Disconnect`/`SetCapture`（含事件通道与周期）；session 内做"重建 DAQ 列表"——停表、重配、重启动，期间的样本不丢也不混。**本轮风险最高的一项**，先写测试钉住"重配期间不断流"，再动实现；周期粒度（按观测量/按 list/按事件+预分频）属 D-28 遗留待定，定下来才写接口。
+[ ] M5-27 feat(session/proto)：驱动者归属与写权接管（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界) 第 4 条）→ 验收：审计能回答"这个值是谁改的"；人和 AI 交替操作时不互相覆盖；失败给出机器可判读的原因与下一步
+    补验：区分客户端自报署名与会话持权依据。两个客户端同名也不能互借写权；接管、超时和断线后旧持有者再次写入须被拒，核对拒绝原因与审计归属。
+    拆解（2026-11-09）：三件事一起做，因为它们互为前提——① **actor 归属**：`human`/`ai`/`cli` 加会话标识贯穿审计与 proto（现在界面把署名写死成 `"ui"`），批量写也要落到同一个 actor 下；② **写权接管与让位**：写权从"谁先连上算谁的"改成显式独占资源，带查询与转移（形态见 D-28 遗留待定第 5 条，先按带超时的租约做，别先上令牌），界面要能显示当前持有者并请求接管；③ **机器可读的失败原因**：给 `Fault` 的 code 定"可重试 / 需人介入 / 放弃"三档与建议动作，让客户端不必按键面文本猜（覆盖面见遗留待定第 7 条）。依赖 M5-21/M5-22 的状态面，可与 M5-25 并行；验收里必须有一条"人正在写、AI 请求接管被拒或排队"的端到端。
+[ ] M5-23 feat(daemon)：演示环境 `--demo`（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界)）→ 验收：无硬件、无 vcan、无 root，也能点完"装工程 → 连 → 曲线在动 → 改标定量 → 读回一致"
+    拆解（2026-11-09）：进程内 sim-ecu（复用现有 DAQ 面）+ 一块可读写的假标定页 + 合成观测量，配 `fixtures/` 下的示例 A2L/ELF，符号与假页对得上。它是 GUI 的回归靶子（M5-25/26 的验收都靠它），也是 CI 里 ui 冒烟的入口。**边界**：只用于看软件行为，不承诺复现真 ECU 怪癖——怪癖归 sim-ecu 的 quirk 注入。
+[ ] M5-24 feat(format-dbc/bus)：CAN 信号并入观测量（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界)）→ 验收：DBC 装载后，CAN 信号与 XCP 观测量在同一列表、能一起出曲线
+    拆解（2026-11-09）：DBC 装载 + 信号解码（解码仍在 daemon 一侧），与 XCP 观测量共用观测量 ID 空间（D-28 遗留待定第 3 条）。可与 M5-25 并行推进，不阻塞主界面。
+
+[ ] M6-02 test：双平台端到端回归 → 启动真实 daemon 和模拟 ECU，装工程、连接、选量、改周期、录制、断开、重开 MF4，核对样本值、时间戳及丢帧计数
+[ ] M6-03 test：标定事务回归 → 两客户端竞争写权，覆盖解锁、切页、批量写、读回、回滚与审计；拒写时内存不变，回滚失败须报告未恢复项，禁止误报成功
+
+[ ] M7 工作台与 Windows 桌面交付
+    RH-05 先于界面开发。M5-23 提供无硬件演示，M5-24 支撑混合观测，M5-27 支撑标定写入。M5-13 依赖 M5-20，可提前并行。
+[ ] RH-05 refactor(ui)：前端切出视图层结构（M5-25 / M5-26 的前置）→ 验收：新增一个面板不改 `main.ts` 的既有函数，曲线与表格能各自独立构造
+    来源（2026-11-10 架构复核）：`ui/src/main.ts` 一个文件 332 行吃下曲线渲染、故障面板、性能面板、页对比、dataset 视图与 URL 参数分派；M5-01 只抽了数据源（`sample-source.ts`），视图侧没切。M5-25 工作台主界面（左观测列表 + 右曲线 + 可召唤的连接/配置面板）与 M5-26 标定悬浮窗都要落在这块，按现在形状两个特性会挤进同一个文件。
+    做法：按"数据源（已有）→ 视图模块 → 页面装配"三层切：每个面板一个模块（导出 mount/update，不引前端框架，保持零依赖），`main.ts` 只做"读参数 → 建源 → 装配页面"。不引入前端测试器（前端检查形态由 M5-14 定的 tsc + vite build 承担），但每个模块要能被单页试渲染（`?panel=metrics` 这类入口）。
+    顺序：在 M5-25 动工前做完；边做界面边重构等于两遍。
+[ ] M5-25 feat(ui)：工作台主界面（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界)）→ 验收：从空窗口到"选量 → 出曲线"不需要任何启动参数
+    拆解（2026-11-09，按操作习惯定布局）：主区左列表右曲线——左侧是已选观测量（名称、别名、原始值、物理值、单位、值含义、周期，周期可改），右侧曲线图；连接与配置（网络通道、XCP 事件/地址扩展、工程装载）收进可召唤的面板而不是摊在主区；空态给引导（先装工程）而不是空白页。表格按"上万行"预留虚拟滚动，深色主题与壳的启动页统一。**纪律**：界面里不出现任何字节偏移与地址运算（D-28 第 3 条），否则打回。**待定（灰区 5）**：界面调 daemon 走 gRPC 还是进程内直调，代码里还没有落点——壳目前只做 sidecar 起停（M5-13），动手前先定这一条，否则面板的失败提示与超时口径会两套。
+[ ] M5-26 feat(ui)：标定悬浮窗（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界)）→ 验收：快捷键唤出；标量/CURVE/MAP 都能编辑；多选批量写走一次事务并在审计里查得到
+    拆解（2026-11-09）：悬浮窗形态（可召唤、不挤占主区），单值、curve、map 三种编辑器，复杂标定量支持多选批量修改——批量写在 daemon 侧是一次事务（一批读回 + 一条审计），失败口径待 D-28 遗留待定第 2 条定。依赖 M5-21 的形状信息；curve/map 先做表格式编辑，图形化留后。
+[ ] M5-13 feat(ui-tauri)：桌面壳与 daemon sidecar（仅 Windows，D-21）→ 验收：Windows 自动化启动打包程序可用，sidecar 生命周期与崩溃重启正确
+    进展（2026-11-09）：`crates/ui-tauri`（bin `openape-desktop`）落地，壳的验收项已实测通过，但**本项不勾**——真 sidecar 在 Windows 上还编不出来，见下条 M5-20。分层按"逻辑可测、窗口薄"切：`supervisor`（起停/退避重起/健康探测，纯 std，Linux 上可跑 22 条单测）、`launch`（拼 daemon 参数 + 真起进程，含"壳自己管 `--listen`/`--static-dir`，用户透传的同名列必须丢掉"）、`paths`（打包态并排 / 开发态上溯找 `openaped.exe` 与 `ui/dist`）、`page`（失败页拼 `data:` URL）、`main.rs` 只有窗口那点事。**界面零改动**：壳不内嵌前端，而是把窗口**导航到 daemon 自己发的页面**，于是 `location.origin` 天然等于 daemon，[13-deployment](docs/13-deployment.md) 的"地址一律相对"纪律照旧成立，gRPC 同源、不需要 CORS。**实测四条**（`tmp/verify-shell.ps1` 等，tmp 不入库）：① 双击/直起 → 窗口起、拉起 sidecar、`/healthz` 200、界面渲染出真实 `ui/dist`；② 杀掉 sidecar → 2s 内按退避重起（新 pid）并重新导航；③ 关窗 → sidecar 一起收掉，无残留；④ 47711 上已有 daemon 就复用它、不再起第二个（避免和 CLI 抢设备锁），关窗也不动它。对着 WSL 里的真 daemon（`OPENAPE_PORT=47799`）复验：窗口里 gRPC 真的通（性能面板读到「采集 0 帧 · 0.0 fps · 丢帧 0」，不是 NOT_FOUND）。**踩到的坑**：Windows 上往没人听的端口 connect 可能两秒才回"被拒"，而 `TcpStream::connect` 没有超时参数——一次探测就把启动预算吃光，表现成"窗口停在启动页好几秒"；改 `connect_timeout`（300 ms）后稳定，并加了断言守住"单次探测不得拖过 2 s"。另：PowerShell 5.1 读无 BOM 的 UTF-8 脚本会把中文字节里的 `0x5C` 当反斜杠吃掉引号，验收脚本因此必须带 BOM。
+
+[ ] M7-01 test(ui)：Playwright 在 Ubuntu、Windows 驱动同一 Web 前端 → 从空工程到混合曲线、标定回读、录制回放，断言数据和错误提示，失败上传 trace 与截图
+[ ] M7-02 test(desktop)：Windows CI 启动打包后的 Tauri 与真 sidecar → 自动验证页面就绪、端口冲突、崩溃重启、退出无残留；需交互桌面的用例用具备该能力的隔离 Windows runner，缺环境不得算通过
+
+[ ] M8 交付准备与候选版本自动回归
+[ ] M8-01 test：双平台夜间稳定性 → 托管机跑短测，长时 runner 连续采集录制 8 小时、重连 100 次，分段留存指标。按 M5-19 基线设置内存与句柄增长上限，核对无死锁、无重复泵、丢帧账平
+[ ] M8-02 test：恢复与数据保护 → 注入磁盘满、配置损坏、进程异常退出，断言故障可定位、已完成录制可重开、恢复后不自动重放写请求
+[ ] M8-03 ci：按提交构建 Linux daemon/CLI/Web 包和 Windows 桌面包 → 干净 runner 验安装、启动、配置迁移、卸载与用户数据保留，产物附版本及校验值
+[ ] M8-04 test：自动核对 golden → 对比原基线，差异须匹配预期清单并通过独立解析或语义断言，纯重构零差异；保存累计差异供 M9 复核，禁止自动覆盖原基线
+[ ] M8-05 docs：首版使用说明与示例工程 → CI 在两端按文档示例启动演示、采集和回放，检查链接、样例及支持范围说明齐全
+[ ] M8-06 ci：候选包准入 → 同一提交的两平台必跑任务、长测、安装和回归全绿，自动汇总需求覆盖、产物校验值、已知限制与 M9 清单；缺项阻止进入 M9
+
+[ ] M9 初版产品集中人工验收与交付
+    只验 M8 产出的候选包。逐项记录包校验值、设备与驱动版本、预期、实测、证据和结论。失败回灌自动用例，重跑 M8，按影响范围复验并关联新包。
+[ ] M5-08 docs/test：真机复验——复测 M4 遗留的「未验」项（H-01–H-17 与写入类检查点）→ 验收：12 号记录表无「未验」残留
+[ ] M9-01 真机通信与格式 → 作为 M5-08 分项，在周立功设备与目标 ECU 核对经典 CAN、CAN-FD、能力位、断线恢复与 quirk；用实际工程抽验 A2L、DBC、CDF 和 MF4 互通，复核累计 golden 差异
+[ ] M9-02 真机标定 → 作为 M5-08 分项，在获准的台架和可恢复测试区确认原值与快照，验证解锁、切页、写入、读回、回滚和审计，恢复原值并复核
+[ ] M9-03 使用体验 → 在干净 Windows 机器安装并双击启动，另用浏览器连接 Linux daemon，按用户流程完成建工程、采集、标定、回放，核对缩放、快捷键与错误提示
+[ ] M9-04 交付确认 → 必验项无未验或失败、阻断缺陷清零，核对最终包与验收记录一致，附支持矩阵、使用说明、已知限制和恢复步骤，确认首版交付
+
+# 首版后候选（不阻塞 M9）
+[ ] M5-30 （第二种原生 XCP 实现有明确需求时启动）refactor(session/xcp)：`Session` 接 `Box<dyn XcpConnection>`，为原生 XCP 设备留第二接缝 → 验收：一个不通 CAN 帧的假 XCP 实现能跑通 CONNECT/读/写/DAQ，`session` 不再点名 `CanXcpMaster`
+    来源（第 4 处摩擦 + 接缝分工）：`Session.master` 是具体类型 `CanXcpMaster`（`engine.rs:49`）；`XcpConnection` trait 在 `crates/xcp/src/connection.rs:56` 只有一处 `impl`、没有任何 `dyn` 注入点。**要写进 11-architecture-layers 的结论**：`Bus` 是"面向帧的传输"（gRPC 中继 CAN 帧、UDP、socketcand 都走这条，`UdpXcpBus` 已验证），`XcpConnection` 是"面向协议"（设备原生就说 CONNECT/DAQ/SHORT_UP）；把原生协议设备塞进 `Bus` 只能靠假造 CAN 帧，那是错接缝。真换设备时按这两条分诊，别在一处硬套。本项不阻塞工作台线，但 M5-28/29 别把它焊死。
 [ ] RH-02 chore(contract)：三 skill 审查里**当前动不了**的三条——等契约层 breaking 窗口再一起做（不排期，属记录+前置判断）
     阻塞原因：三条都要改契约 crate 的公开面（`openape-bus` 的 trait 签名与帧类型），必过 `cargo-semver-checks` 门（第七条门禁）并需要一条 D 决策；而且三处改动互相牵连——拆开做等于连改两次公开面，所以要**单独一次 breaking 窗口打包处理**，谁先来就检查这一项是否到期。
     3. `Bus::recv(&self, timeout: Duration)`（`crates/bus/src/lib.rs:39`）把「等多久」写进 trait，逼得采集侧只能靠超时切片轮询（`crates/session/src/capture.rs:20` 的 `RECV_SLICE` 就是它的产物，RH-01 第 1 条改完这条注释的理由会自动失效）。惯用形态是调用点 `tokio::time::timeout(...)` + 独立取消信号；改签名即动 L1 契约，`UdpXcpBus`/`SocketcandBus`/`ReplayBus`/`bus-zlg` 四处实现与全部测试桩都要跟改。
     7. `CanFrame.data` 是 `Vec<u8>`（`crates/bus/src/frame.rs:52`、`:67` 的 `new(id, impl Into<Vec<u8>>)`，上限恰 64 字节），采集侧又 `decoded.payload.to_vec()` 复制一次（`crates/session/src/capture.rs:140`）——每帧两次堆分配，1kHz × 多 DTO 是**持续的小对象 churn**。改 `[u8; 64] + len` 可零分配，`DaqSample::payload` 一并受益；代价是全仓构帧点与测试夹具的构造方式要跟着改，故同窗口处理。
     8. `#[async_trait]` 让 `Arc<dyn Bus>` 的每次 `recv` 都装箱一次 future（`crates/bus/src/lib.rs:24`），1kHz 热路径下是固有成本。**结论是记录取舍而非待改**：dyn 是必须的（多后端运行时选择），为消掉这次装箱改回泛型会毁掉 M5-29 的后端表；本项只要求把这条取舍写进 `bus` crate 的 crate 文档与 [11-architecture-layers](docs/11-architecture-layers.md) 的屏蔽墙一节，别让它只活在评审记录里。放本项而非 RH-01，是因为它与上面两条同属 `bus` 公开面的说明面，一次文档面收口。
     附：type-state 模式（skill ch.7）的候选也归本窗口评估——`Option<ConnectInfo>` + `require_session()`（`crates/xcp/src/can.rs:62`/`:81`、`crates/daemon/src/service.rs:29`/`:164`，共 8 处运行时检查）是教科书式的 `Connected` 状态型候选，但动的是公共 API；**先看 3 与 7 的 breaking 是否真发生，发生了就顺路评估，别为它单独开一次窗口**。
-
-[ ] RH-03 refactor(session/daemon)：把写闸门收成 `session` 的单一入口 → 验收：daemon 的写类 RPC 里不再各抄一遍"暂停泵 + 取锁 + 审计"，新增一条写路径不必重复这四步
-    来源（2026-11-10 架构复核）：写闸门序列在 `crates/daemon/src/service.rs` 手抄了 6 份——`write_memory`（:475）、`get_cal_page`（:508）、`set_cal_page`（:525）、`diff_pages`（:553）、`unlock`（:592）各一份 `pause_capture()` + `require_session()` + `lock().await`，`read_memory`（:298）还自己手写了一份不用 `CapturePause` 守卫的版本。M5-22（运行时重配）、M5-26（多选批量写一次事务）、M5-27（写权租约 + actor 归属）都要在同一条路上加东西：按现在形状每条新 RPC 都要再抄一遍，接管与让位会被迫写在 L5 外壳里，与 11 号文档"编排在 session 内"冲突。
-    做法：`session` 出一个独占事务入口（名字先定，语义是"取写闸门 + 停采集泵 + 交回结果 + 恢复 + 一条带同一 actor 的审计"），形态二选一：`Session::with_write_gate(async |s| …)` 或 `session::tx::Exclusive` 守卫；daemon 侧每个 RPC 只留"解析参数 → 调入口 → 映射 proto"。写权租约（M5-27）落在这个入口上，不另套一层。
-    前置：RH-01 第 1 条的暂停去轮询（`PumpCmd::Pause` + ack）先落地，否则入口里的"停泵"仍是尽力而为。可与其他项同系列提交，但单独 commit。
-    位置：不阻塞工作台线前三项，但 M5-26 / M5-27 应排在它之后。
-
-[ ] RH-04 refactor(proto)：gRPC 按域拆 service（ACL 粒度）→ 验收：网关能按 service 前缀授"只读 / 可写 / 可录制"，且在 M5-21 加 RPC 之前拆完
-    来源（2026-11-10 架构复核）：16 条 RPC 全在 `OpenApe` 一个 service 下（`crates/proto/proto/openape/v1/openape.proto:289-317`），混了会话（ListChannels/ProbeChannel/ReadMemory/GetSession/Health）、指标（GetMetrics）、录制（OpenRecording/StreamSamples）、写入与页（WriteMemory/GetCalPage/SetCalPage/DiffPages/Unlock/ListAudit）、变量与故障（ListVariables/ListFaults）。D-22 把方法级权限交给前置网关，而网关能看到的粒度就是 gRPC path——同一 service 前缀下 ACL 只能全开或全关。
-    做法：按 Session / Write / Recording / Project / Metrics 拆五个 service（M5-21/22/24/27 还要再加约 8 条 RPC，拆完再加）。Rust 侧一个 `impl` 可同时实现多个 service trait，`OpenApeService` 结构不动；daemon 路由与 UI 生成客户端跟着改。
-    代价与门禁：动的是 L1 契约公开面，必过 `cargo semver-checks`（第七条门禁），0.x 走 minor bump；`cli --json` 与 proto 的 serde 面不受影响（拆 service 不碰消息类型）。
-    顺序：先拆、后加 M5-21 的 RPC——反过来等于加完再搬一次。
-
-[ ] RH-05 refactor(ui)：前端切出视图层结构（M5-25 / M5-26 的前置）→ 验收：新增一个面板不改 `main.ts` 的既有函数，曲线与表格能各自独立构造
-    来源（2026-11-10 架构复核）：`ui/src/main.ts` 一个文件 332 行吃下曲线渲染、故障面板、性能面板、页对比、dataset 视图与 URL 参数分派；M5-01 只抽了数据源（`sample-source.ts`），视图侧没切。M5-25 工作台主界面（左观测列表 + 右曲线 + 可召唤的连接/配置面板）与 M5-26 标定悬浮窗都要落在这块，按现在形状两个特性会挤进同一个文件。
-    做法：按"数据源（已有）→ 视图模块 → 页面装配"三层切：每个面板一个模块（导出 mount/update，不引前端框架，保持零依赖），`main.ts` 只做"读参数 → 建源 → 装配页面"。不引入前端测试器（前端检查形态由 M5-14 定的 tsc + vite build 承担），但每个模块要能被单页试渲染（`?panel=metrics` 这类入口）。
-    顺序：在 M5-25 动工前做完；边做界面边重构等于两遍。
-
-[ ] RH-06 chore(cal-core/session)：定观测量 ID 空间的归属（先决策、再落点）→ 验收：XCP 观测量与 CAN 信号是否共用 ID 空间有 D 决策，M5-24 不再临时拍
-    来源（2026-11-10 架构复核）：D-28 遗留待定第 3 条（观测量与 CAN 信号是否共用 ID 空间）在 todo 里没挂任何一项的验收，而 M5-24（CAN 信号并入观测量）与 M5-21（工程语义模型的形状）都要先知道它。代码侧现状是 XCP 观测量走 `session` 的 DAQ 布局、DBC 信号走 `session/src/dbc_observer.rs`，两侧还没有共同的编号概念。
-    做法两步：① 出决策草案记进 decisions.md——ID 由谁发、跨重启是否稳定、DBC 信号与 A2L 变量撞名如何处置；② 把落点写进 `cal-core`（在已有观测/标定量模型上扩还是新开一层），`session` 只做消费，`proto` 只做转述。
-    为什么不能顺手定：M5-21 的形状信息与 M5-24 的解码都在它下游，定错一次要连带改 proto 与界面；这也是它排在文件末尾、不塞进某项验收的原因。
-
-[ ] RH-07 fix(session)：修复跨进程设备锁竞争与 Windows 存活判断，Linux 验收先于 M5-28/29
-    风险：当前 lock.rs 先建文件再写 PID，竞争者可能把空文件当陈旧锁删除；按路径删除也可能误删后继者的锁。依赖 /proc 判断存活在 Windows 上不成立。
-    实现：先用独立子进程和同步屏障复现竞争。优先验证系统文件锁，按后端与通道确定稳定锁对象，句柄持有至释放，PID 仅供诊断。区分占用与权限错误，禁止把读写失败当成可抢占。
-    验收：同通道两进程同时申请仅一个成功，不同通道互不阻塞；正常退出和强制终止后均能重新获取，第三进程不能抢走新持有者的锁。Linux 先验，Windows 复验由 M5-35 承接并纳入 M5-34，暂不阻塞迁移，M5-28 迁移后复用同组用例。
+[ ] 未排期（无里程碑挂载）：CDF/CDFX 轴引用解析——`SW-AXIS-CONTS/SW-AXIS-CONT/SW-INSTANCE-REF` 目前整个跳过（曲线与 map 只导入取值、无自带轴）。动工条件：要曲线/map 的轴在界面可编辑时才排；验收：引用式轴与内联轴两种写法都能还原成轴序列
