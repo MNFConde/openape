@@ -232,6 +232,63 @@ mod tests {
         assert_eq!(stats.produced, 10);
     }
 
+    #[tokio::test]
+    async fn a_full_ring_accounts_for_every_lost_sample() {
+        const CAPACITY: usize = 4;
+        const PUSHED: u8 = 10;
+
+        let stream = DaqStream::new(CAPACITY);
+        let mut reader = stream.subscribe();
+        for n in 0..PUSHED {
+            stream.push(0, vec![n]);
+        }
+
+        let full = stream.stats();
+        assert_eq!(full.backlog, CAPACITY, "队列满后长度封顶");
+        assert_eq!(
+            full.dropped_slow_consumer, 0,
+            "消费者还没取数时，丢弃数尚未被观测"
+        );
+
+        for expected in PUSHED - CAPACITY as u8..PUSHED {
+            let sample = reader.recv().await.expect("缓冲里还留着最新样本");
+            assert_eq!(sample.payload, vec![expected]);
+            assert_ring_accounting(stream.stats());
+            if expected == PUSHED - CAPACITY as u8 {
+                let after_lag = stream.stats();
+                assert_eq!(
+                    after_lag.dropped_slow_consumer,
+                    u64::from(PUSHED - CAPACITY as u8),
+                    "首次取数时要把被覆盖的份数一次记账"
+                );
+                assert_eq!(after_lag.backlog, CAPACITY - 1);
+            }
+        }
+
+        let drained = stream.stats();
+        assert_eq!(drained.backlog, 0);
+        assert_eq!(drained.delivered, CAPACITY as u64);
+        assert_eq!(
+            drained.dropped_slow_consumer,
+            u64::from(PUSHED - CAPACITY as u8),
+            "丢弃计数要等于实际没取到的份数"
+        );
+        assert_eq!(
+            drained.dropped_slow_consumer,
+            drained.produced - drained.delivered
+        );
+        assert_ring_accounting(drained);
+    }
+
+    fn assert_ring_accounting(stats: DaqStats) {
+        let backlog = u64::try_from(stats.backlog).expect("测试容量远小于 u64");
+        assert_eq!(
+            stats.produced,
+            stats.delivered + stats.dropped_slow_consumer + backlog,
+            "产出必须等于已取走 + 已丢弃 + 仍在缓冲：{stats:?}"
+        );
+    }
+
     #[test]
     fn pushing_without_consumers_neither_blocks_nor_counts_as_drop() {
         let stream = DaqStream::new(4);

@@ -147,6 +147,11 @@ async fn pump(
     stream: Arc<DaqStream>,
     mut cmd_rx: mpsc::Receiver<PumpCmd>,
 ) {
+    if layout.is_empty() {
+        park_until_shutdown(cmd_rx).await;
+        return;
+    }
+
     let mut warned = false;
     loop {
         // 命令优先于收帧：暂停必须在下一次 recv 之前生效，否则它会吃掉命令
@@ -227,6 +232,20 @@ async fn pump(
     }
 }
 
+/// 无 DAQ 配置时没有 DTO 可解，也不该为了空转反复碰总线；停在命令通道上，
+/// 只响应暂停、恢复与收工。
+async fn park_until_shutdown(mut cmd_rx: mpsc::Receiver<PumpCmd>) {
+    loop {
+        match cmd_rx.recv().await {
+            Some(PumpCmd::Pause(ack)) => {
+                let _ = ack.send(());
+            }
+            Some(PumpCmd::Resume) => {}
+            Some(PumpCmd::Shutdown) | None => return,
+        }
+    }
+}
+
 /// 采集参数。
 #[derive(Debug, Clone)]
 pub struct CaptureConfig {
@@ -268,6 +287,7 @@ impl CaptureConfig {
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use openape_bus::{BusCapabilities, BusError, CanFrame};
@@ -492,6 +512,7 @@ mod tests {
     /// 需要在泵停下来之后再放帧进去。
     struct ChannelBus {
         frames: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<CanFrame>>,
+        recv_calls: Arc<AtomicUsize>,
     }
 
     impl ChannelBus {
@@ -500,6 +521,7 @@ mod tests {
             (
                 Self {
                     frames: tokio::sync::Mutex::new(rx),
+                    recv_calls: Arc::new(AtomicUsize::new(0)),
                 },
                 tx,
             )
@@ -525,6 +547,7 @@ mod tests {
         }
 
         async fn recv(&self, timeout: Duration) -> Result<CanFrame, BusError> {
+            self.recv_calls.fetch_add(1, Ordering::Relaxed);
             let mut frames = self.frames.lock().await;
             match tokio::time::timeout(timeout, frames.recv()).await {
                 Ok(Some(frame)) => Ok(frame),
@@ -538,6 +561,29 @@ mod tests {
 
     fn response_id() -> CanId {
         CanId::standard(0x601).expect("合法")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_daq_layout_parks_without_polling_the_bus() {
+        let (bus, _frames) = ChannelBus::pair();
+        let recv_calls = Arc::clone(&bus.recv_calls);
+        let capture = spawn(
+            Arc::new(bus),
+            response_id(),
+            DaqLayout::default(),
+            &CaptureConfig::default(),
+        );
+
+        capture.pause().await;
+        capture.resume();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            recv_calls.load(Ordering::Relaxed),
+            0,
+            "没有 DAQ 配置时泵只等命令，不该轮询总线"
+        );
+        capture.shutdown().await;
     }
 
     #[tokio::test(start_paused = true)]

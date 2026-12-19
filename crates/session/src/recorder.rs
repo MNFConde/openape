@@ -24,10 +24,10 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc as std_mpsc;
 
 use crate::daq_stream::DaqSample;
 use crate::seq;
+use tokio::sync::mpsc;
 
 /// 队列缺省容量（行数）。20 帧/秒下约 50 秒的余量，与 DAQ 缓冲同量级。
 pub const DEFAULT_QUEUE_CAPACITY: usize = 1024;
@@ -77,7 +77,7 @@ pub struct RecorderConfig {
     pub notes: Vec<String>,
 }
 
-/// 一次录制的统计。`written + dropped_backpressure == received` 恒成立。
+/// 一次录制的统计。成功收尾后，`written + dropped_backpressure == received` 恒成立。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RecorderStats {
     /// 解出行并交给队列的样本数。
@@ -128,7 +128,7 @@ impl Counters {
 /// 在 async 上下文里也不会阻塞采集泵；[`Recorder::finish`] 的 join 是
 /// 阻塞的，daemon 侧接入时（M5-17）包一层 `spawn_blocking` 即可。
 pub struct Recorder {
-    tx: std_mpsc::SyncSender<RecordRow>,
+    tx: mpsc::Sender<RecordRow>,
     channels: Arc<[RecorderChannel]>,
     counters: Arc<Counters>,
     handle: Option<std::thread::JoinHandle<Result<(), Fault>>>,
@@ -145,6 +145,12 @@ impl std::fmt::Debug for Recorder {
 fn recorder_fault(message: String) -> Fault {
     let code = FaultCode::from_const(Domain::Session, seq::RECORDER);
     Fault::new(code, Severity::Error, message)
+}
+
+fn try_enqueue(tx: &mpsc::Sender<RecordRow>, counters: &Counters, row: RecordRow) {
+    if tx.try_send(row).is_err() {
+        counters.dropped.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl Recorder {
@@ -179,6 +185,10 @@ impl Recorder {
             config.queue_capacity
         };
 
+        if capacity > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(recorder_fault(format!("录制队列容量 {capacity} 超出上限")));
+        }
+
         // MF4 的写出器不能跨线程 move（内部是 Write+Seek 的 trait 对象），
         // 真文件由写出线程建；这里只做"路径此刻可建"的预检，让配置错误在
         // 起录制时报，而不是等收尾才发现。预检留下一个空文件，写出线程
@@ -197,7 +207,7 @@ impl Recorder {
         write_csv_header(&mut csv, &config.channels, &config.notes)
             .map_err(|err| recorder_fault(format!("{} 写表头失败：{err}", config.csv.display())))?;
 
-        let (tx, rx) = std_mpsc::sync_channel(capacity);
+        let (tx, rx) = mpsc::channel(capacity);
         let counters = Arc::new(Counters::default());
         let loop_counters = Arc::clone(&counters);
         let specs = channels_to_specs(&config.channels);
@@ -227,14 +237,17 @@ impl Recorder {
         };
         // 队列满或写出任务已死都算丢：前者是慢盘，后者会在 finish 时以
         // 故障暴露——两种情形这批数都到不了盘上，计数不掩盖。
-        if self.tx.try_send(row).is_err() {
-            self.counters.dropped.fetch_add(1, Ordering::Relaxed);
-        }
+        try_enqueue(&self.tx, &self.counters, row);
     }
 
     /// 取一份统计快照。
     pub fn stats(&self) -> RecorderStats {
         self.counters.snapshot()
+    }
+
+    /// 当前写出队列深度；上界为配置的 `queue_capacity`（0 取默认值）。
+    pub fn queue_depth(&self) -> usize {
+        self.tx.max_capacity() - self.tx.capacity()
     }
 
     /// 收尾：关队列、等写出线程把两份文件落干净，返回最终统计。
@@ -254,7 +267,7 @@ impl Recorder {
 
 /// 写出线程：先建 MF4（本线程独占），再从队列取行写两份文件。
 fn run(
-    rx: std_mpsc::Receiver<RecordRow>,
+    mut rx: mpsc::Receiver<RecordRow>,
     mf4_path: PathBuf,
     specs: Vec<openape_format_mf4::ChannelSpec>,
     mut csv: BufWriter<std::fs::File>,
@@ -263,7 +276,7 @@ fn run(
 ) -> Result<(), Fault> {
     let mut mf4 = Mf4Writer::create(&mf4_path, &specs)
         .map_err(|err| recorder_fault(format!("{} 建不出来：{err}", mf4_path.display())))?;
-    for row in rx.iter() {
+    while let Some(row) = rx.blocking_recv() {
         let time_s = row.timestamp_us as f64 / 1e6;
         mf4.write_row(time_s, &row.values)
             .map_err(|err| recorder_fault(format!("MF4 写失败：{err}")))?;
@@ -384,6 +397,13 @@ mod tests {
         stream.push_at(0, at, payload);
     }
 
+    fn queued_row(value: u16) -> RecordRow {
+        RecordRow {
+            timestamp_us: u64::from(value),
+            values: vec![f64::from(value)],
+        }
+    }
+
     #[tokio::test]
     async fn a_recording_lands_both_files_with_matching_counts() {
         let stream = crate::daq_stream::DaqStream::new(64);
@@ -444,12 +464,14 @@ mod tests {
         let mut reader = stream.subscribe();
         let layout = layout();
         let recorder = Recorder::start(config("backpressure", 4), &layout).expect("录制必须能起");
+        assert_eq!(recorder.queue_depth(), 0, "新录制的队列必须为空");
         for i in 0..200u16 {
             push_sample(&stream, u64::from(i) * 50_000, i);
         }
         drop(stream); // 关采集侧：recv 把缓冲排空后返回 None，循环才有终点
         while let Some(sample) = reader.recv().await {
             recorder.feed_sample(&layout, &sample);
+            assert!(recorder.queue_depth() <= 4, "队列深度必须受配置容量约束");
         }
         let stats = recorder.finish().expect("收尾必须成功");
         assert_eq!(
@@ -460,6 +482,58 @@ mod tests {
         assert!(
             stats.dropped_backpressure > 0,
             "容量 4 喂 200 条，必然有背压丢帧：{stats:?}"
+        );
+    }
+
+    #[test]
+    fn oversized_queue_is_rejected_before_creating_files() {
+        let config = config("oversized", usize::MAX);
+        let path = config.mf4.clone();
+        assert!(Recorder::start(config, &layout()).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn bounded_queue_caps_depth_and_counts_every_dropped_row() {
+        const CAPACITY: usize = 4;
+        const FEED: u16 = 100;
+
+        let (tx, mut rx) = mpsc::channel(CAPACITY);
+        let counters = Counters::default();
+        for value in 0..FEED {
+            try_enqueue(&tx, &counters, queued_row(value));
+            assert!(
+                tx.max_capacity() - tx.capacity() <= CAPACITY,
+                "队列深度必须被容量封顶"
+            );
+        }
+        assert_eq!(
+            tx.max_capacity() - tx.capacity(),
+            CAPACITY,
+            "无消费者时队列填满即停"
+        );
+        assert_eq!(
+            counters.dropped.load(Ordering::Relaxed),
+            u64::from(FEED) - CAPACITY as u64,
+            "每一条进不了队列的行都要记为背压丢弃"
+        );
+
+        for _ in 0..CAPACITY {
+            let _ = rx.try_recv().expect("队列里应有已接纳的行");
+        }
+        assert_eq!(tx.max_capacity() - tx.capacity(), 0);
+
+        drop(rx);
+        try_enqueue(&tx, &counters, queued_row(FEED));
+        assert_eq!(
+            tx.max_capacity() - tx.capacity(),
+            0,
+            "发送失败不能占用队列容量"
+        );
+        assert_eq!(
+            counters.dropped.load(Ordering::Relaxed),
+            u64::from(FEED) - CAPACITY as u64 + 1,
+            "写出端已退出时同样记为丢帧"
         );
     }
 
