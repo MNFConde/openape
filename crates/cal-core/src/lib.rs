@@ -27,7 +27,8 @@ pub use dataset::{
 
 pub use ir::{
     Axis, AxisBinding, AxisKind, AxisSpec, BadId, BadRange, BadSymbol, BindingError, BindingSpec,
-    BoundValue, ByteOrder, Diagnostic, DuplicateSymbol, ElemType, EmptyUnit, Id, Range, Role, Rule,
+    BoundValue, ByteOrder, Diagnostic, DuplicateMeasurement, DuplicateSymbol, ElemType, EmptyUnit,
+    Id, MeasurementCatalog, MeasurementId, MeasurementKey, MeasurementSource, Range, Role, Rule,
     Scale, Semantics, Severity, Symbol, Unit, ValueKind, ValueSpec, Variable, VariableTree,
 };
 pub use notice::{Notice, NoticeSeverity};

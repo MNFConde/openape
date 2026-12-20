@@ -194,7 +194,8 @@
     做法：按 Session / Write / Recording / Project / Metrics 拆五个 service（M5-21/22/24/27 还要再加约 8 条 RPC，拆完再加）。Rust 侧一个 `impl` 可同时实现多个 service trait，`OpenApeService` 结构不动；daemon 路由与 UI 生成客户端跟着改。
     代价与门禁：动的是 L1 契约公开面，必过 `cargo semver-checks`（第七条门禁），0.x 走 minor bump；`cli --json` 与 proto 的 serde 面不受影响（拆 service 不碰消息类型）。
     顺序：先拆、后加 M5-21 的 RPC——反过来等于加完再搬一次。
-[ ] RH-06 chore(cal-core/session)：定观测量 ID 空间的归属（先决策、再落点）→ 验收：XCP 观测量与 CAN 信号是否共用 ID 空间有 D 决策，M5-24 不再临时拍
+[x] RH-06 chore(cal-core/session)：定观测量 ID 空间的归属（先决策、再落点）→ 验收：XCP 观测量与 CAN 信号是否共用 ID 空间有 D 决策，M5-24 不再临时拍
+    2026-12-20 D-29 采用稳定文本 ID，DBC 位 31 保留帧类型。覆盖率行 83.20%、区域 82.78%、函数 82.26%。
     来源（2026-11-10 架构复核）：D-28 遗留待定第 3 条（观测量与 CAN 信号是否共用 ID 空间）在 todo 里没挂任何一项的验收，而 M5-24（CAN 信号并入观测量）与 M5-21（工程语义模型的形状）都要先知道它。代码侧现状是 XCP 观测量走 `session` 的 DAQ 布局、DBC 信号走 `session/src/dbc_observer.rs`，两侧还没有共同的编号概念。
     做法两步：① 出决策草案记进 decisions.md——ID 由谁发、跨重启是否稳定、DBC 信号与 A2L 变量撞名如何处置；② 把落点写进 `cal-core`（在已有观测/标定量模型上扩还是新开一层），`session` 只做消费，`proto` 只做转述。
     为什么不能顺手定：M5-21 的形状信息与 M5-24 的解码都在它下游，定错一次要连带改 proto 与界面；这也是它排在文件末尾、不塞进某项验收的原因。

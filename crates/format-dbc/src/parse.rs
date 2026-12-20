@@ -8,17 +8,33 @@ use std::collections::BTreeMap;
 
 use crate::{ByteOrder, Error};
 
+const EXTENDED_FLAG: u32 = 1 << 31;
+const ID_MASK: u32 = 0x1FFF_FFFF;
+
 /// 一份 DBC。
 #[derive(Debug, Clone, Default)]
 pub struct Database {
-    messages: BTreeMap<u32, Message>,
+    messages: BTreeMap<(u32, bool), Message>,
     skipped: Vec<String>,
 }
 
 impl Database {
-    /// 按消息 id 查。
+    /// 按消息 id 查。带扩展帧标志时按扩展帧查；否则优先精确匹配标准帧，
+    /// 找不到再回退到同号的扩展帧，兼容只给出 29 位数值的旧调用。
     pub fn message(&self, id: u32) -> Option<&Message> {
-        self.messages.get(&id)
+        if id & EXTENDED_FLAG != 0 {
+            return self.message_exact(id & ID_MASK, true);
+        }
+        self.message_exact(id, false)
+            .or_else(|| self.message_exact(id, true))
+    }
+
+    /// 按 29 位消息 id 与帧类型精确查。
+    pub fn message_exact(&self, id: u32, extended: bool) -> Option<&Message> {
+        if id > ID_MASK {
+            return None;
+        }
+        self.messages.get(&(id, extended))
     }
 
     /// 全部消息，按 id 升序。
@@ -36,6 +52,7 @@ impl Database {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Message {
     id: u32,
+    extended: bool,
     name: String,
     dlc: usize,
     signals: Vec<Signal>,
@@ -45,6 +62,15 @@ impl Message {
     /// 报文 id（11 位或 29 位，不含标志位）。
     pub fn id(&self) -> u32 {
         self.id
+    }
+    /// DBC 原始编号，位 31 标记扩展帧。
+    pub fn dbc_id(&self) -> u32 {
+        self.id | if self.extended { EXTENDED_FLAG } else { 0 }
+    }
+
+    /// 是否扩展帧。DBC 用最高位标记，不属于 29 位标识符本身。
+    pub fn is_extended(&self) -> bool {
+        self.extended
     }
 
     /// 报文名。
@@ -249,7 +275,9 @@ pub fn load_str(text: &str) -> Result<Database, Error> {
         let trimmed = line.trim();
         if let Some(message) = parse_bo(trimmed) {
             if let Some(previous) = current.take() {
-                database.messages.insert(previous.id, previous);
+                database
+                    .messages
+                    .insert((previous.id, previous.extended), previous);
             }
             current = Some(message);
             continue;
@@ -264,7 +292,9 @@ pub fn load_str(text: &str) -> Result<Database, Error> {
         note_skipped(trimmed, &mut database.skipped);
     }
     if let Some(message) = current {
-        database.messages.insert(message.id, message);
+        database
+            .messages
+            .insert((message.id, message.extended), message);
     }
     if database.messages.is_empty() {
         return Err(Error::NoMessages);
@@ -296,8 +326,8 @@ fn parse_bo(line: &str) -> Option<Message> {
     let name = parts.next()?.strip_suffix(':')?.to_owned();
     let dlc: usize = parts.next()?.split_whitespace().next()?.parse().ok()?;
     Some(Message {
-        // DBC 里最高位是扩展帧标志，不属于 id 本身。
-        id: id & 0x1FFF_FFFF,
+        id: id & ID_MASK,
+        extended: id & EXTENDED_FLAG != 0,
         name,
         dlc,
         signals: Vec::new(),
@@ -459,5 +489,35 @@ BO_ 256 EngineData: 8 ECU
                 actual: 4
             })
         ));
+    }
+
+    #[test]
+    fn standard_and_extended_messages_keep_separate_identities() {
+        let text = r#"
+BO_ 256 StandardData: 8 ECU
+ SG_ Value : 0|8@1+ (1,0) [0|255] "" TESTER
+BO_ 2147483904 ExtendedData: 8 ECU
+ SG_ Value : 0|8@1+ (1,0) [0|255] "" TESTER
+"#;
+        let database = load_str(text).expect("能解析");
+        assert_eq!(database.messages().count(), 2, "同号标准帧与扩展帧不能相撞");
+
+        let standard = database.message_exact(256, false).expect("标准帧在");
+        assert_eq!(standard.name(), "StandardData");
+        assert!(!standard.is_extended());
+
+        let extended = database.message_exact(256, true).expect("扩展帧在");
+        assert_eq!(extended.name(), "ExtendedData");
+        assert!(extended.is_extended());
+        assert_eq!(
+            database.message(0x8000_0100).map(Message::name),
+            Some("ExtendedData"),
+            "带 DBC 扩展标志的原始 id 应直接命中扩展帧"
+        );
+        assert_eq!(
+            database.message(256).map(Message::name),
+            Some("StandardData"),
+            "裸数值优先命中标准帧"
+        );
     }
 }

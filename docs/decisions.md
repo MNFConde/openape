@@ -2,14 +2,14 @@
 type: adr
 status: accepted
 summary: "OpenAPE 决策记录（D-xx 单文件形态）"
-updated: 2026-11-09
+updated: 2026-12-20
 ---
 
 # 决策记录
 
 单文件形态（约 10 条以内）；超过 10 条拆 `adr/` 一篇一文件。需求"做什么"见 [requirements.md](requirements.md)，本文只记"为什么这么选"。
 
-> 现状（2026-11-09）：已 28 条（含 D-28 草案），超阈值。拆分需迁移全部 `#d-xx` 锚点与外部引用，风险高于收益，故并入 M1 文档工作一并处理，此处登记为技术债，不静默破例。
+> 现状（2026-12-20）：已 29 条（含 D-28 草案），超阈值。拆分需迁移全部 `#d-xx` 锚点与外部引用，风险高于收益，故并入 M1 文档工作一并处理，此处登记为技术债，不静默破例。
 
 ## D-01 协议与范围
 
@@ -330,5 +330,22 @@ updated: 2026-11-09
   6. **actor 的身份强度**：自称（`actor=ai`）够不够，还是要与前置网关的认证身份绑定？单机回环下两者差别不大，一旦部署网关就不同——这条与 [D-22](#d-22-远程接入由前置网关承担) 的边界要一起定。
   7. **机器可读失败原因的覆盖面**：现有 `Fault` 的 code 是否足以让客户端判断"可重试 / 需人介入 / 放弃"三档？要不要给每个 code 定 `retryable` 属性与建议动作，而不是让调用方按键面文本猜？
   8. **AI 是否默认只读**：给"看数据、跑扫描"的 AI 一个只读档、写操作显式开权，还是与人的权限完全等同？
+- 遗留待定第 3 条已由 [D-29](#d-29-观测量-id-空间归属) 定案（2026-12-20，RH-06）：XCP 观测量与 CAN 信号共用 ID 空间，身份按来源区分。
+
+## D-29 观测量 ID 空间归属
+
+- 状态：已决策
+- 日期：2026-12-20
+- 规范位置：[11-architecture-layers.md](11-architecture-layers.md#接口一致性)、[measurement.rs](../crates/cal-core/src/ir/measurement.rs)
+- 背景：D-28 遗留待定第 3 条需要明确 XCP 观测量与 CAN 信号是否共用 ID 空间。代码侧 XCP 观测量来自变量树，CAN 信号由 `session` 的 DBC 观测器解出，两侧没有共同身份；M5-21 的工程语义列表与 M5-24 的混合曲线都要先有稳定键，否则会在 proto 与界面各自临时编一套。
+- 决策：
+  1. **共用一套 ID 空间，来源是身份的一部分。** XCP 观测量与 CAN 信号同属 `cal-core` 的观测量目录，可同列混排并一起出曲线。XCP 身份由变量符号定位，CAN 身份由报文 ID 与报文内信号名定位；编码分别为 `xcp:<symbol>` 与 `can:<8 位十六进制报文 id>:<signal>`。报文编号沿用 DBC 位 31 扩展帧标志，避免同号标准帧和扩展帧碰撞。编码是稳定约定，客户端必须把 ID 当不透明字符串，不得解析后自行重组。
+  2. **ID 只由 `cal-core` 发。** `MeasurementKey` 规范化来源与定位信息，`MeasurementId` 由键确定性生成，`MeasurementCatalog` 负责唯一性校验；不随机、不按登记序号发号。`session` 只消费 ID，`proto` 只转述字符串（M5-21/M5-24 新增字段时也不得自行编号）。
+  3. **跨重启稳定，且不因无关增删漂移。** 同一来源与定位信息无论进程重启、加载顺序变化，还是增删其他观测量，都得到同一个 ID；不依赖会随排序变化的稠密编号，也不依赖进程内计数器。
+  4. **撞名不合并。** A2L 变量与 DBC 信号同名时仍是两个不同 ID，列表须用来源标识或限定名区分，禁止静默覆盖或合并；同一来源内同一键重复登记返回错误。不同 DBC 报文里的同名信号也因报文 ID 不同而各自独立。
+  5. **身份层独立于 `Variable`。** CAN 信号没有 ECU 地址与变量树维度，不塞进 `Variable` 造成假字段；`cal-core::ir::measurement` 新开来源无关的身份层，`Variable` 只在 `Role::Measurement` 时暴露其测量身份。
+- 依据：（1）混合曲线与同列列表必须用同一键关联选择项、样本与录制，临时编号会在两个特性之间产生第二套规则；（2）字节/位宽/地址语义本就不同，硬塞进 `Variable` 会让 CAN 信号携带无意义的地址与维度；（3）源内名字不等于全局身份——不同 DBC 报文可有同名信号，A2L 与 DBC 也可能同名，带来源和定位信息的身份才能既不误合并也不误拒绝；（4）确定性文本 ID 没有哈希碰撞与 JavaScript 53 位整数精度问题，重启后天然可复现，代价只是字符串略长。
+- 影响：`cal-core` 公开 `MeasurementSource` / `MeasurementKey` / `MeasurementId` / `MeasurementCatalog`；`session` 的 DBC 解码结果携带 ID；M5-21/M5-24 在 proto 中以 `string` 透传该 ID 并复用同一目录，界面只做显示别名，不重新发号。
+- 落地（2026-12-20，RH-06）：`crates/cal-core/src/ir/measurement.rs` 落地身份与目录，证据为 `same_name_from_xcp_and_can_stays_two_measurements`、`same_signal_name_in_different_messages_gets_distinct_ids`、`ids_do_not_depend_on_registration_order_or_unrelated_entries`、`duplicate_key_is_rejected_without_overwriting`、`only_measurement_role_variables_enter_the_id_space`；`session` 侧由 `can_signals_and_xcp_measurements_use_one_id_space_without_merging_names` 与 `same_signal_name_in_different_messages_gets_distinct_ids` 验证 DBC 解码直接消费同一套 ID。
 
 

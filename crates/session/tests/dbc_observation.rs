@@ -8,6 +8,9 @@
 
 use std::path::Path;
 
+use openape_cal_core::{
+    Address, ElemType, MeasurementCatalog, MeasurementKey, Role, Symbol, Variable,
+};
 use openape_format_dbc::load_str;
 use openape_session::CanObserver;
 
@@ -85,5 +88,79 @@ fn every_signal_of_the_message_is_reported() {
         names,
         vec!["EngineSpeed", "CoolantTemp", "ThrottlePos", "BigEndianMix"],
         "定义顺序要保留，否则界面上信号会跳来跳去"
+    );
+}
+
+#[test]
+fn can_signals_and_xcp_measurements_use_one_id_space_without_merging_names() {
+    let observer = observer();
+    let decoded = observer.decode(256, &[0u8; 8]).expect("报文在");
+    let can_speed = decoded
+        .signals()
+        .iter()
+        .find(|signal| signal.name() == "EngineSpeed")
+        .expect("信号在");
+    let can_id = can_speed.measurement_id().clone();
+
+    let xcp_speed = Variable::new(
+        Symbol::new("EngineSpeed").expect("符号合法"),
+        Address::new(0x2000),
+        ElemType::U16,
+    )
+    .with_role(Role::Measurement);
+    let xcp_id = xcp_speed.measurement_id().expect("观测量有 ID");
+
+    assert_ne!(xcp_id, can_id, "同名但来源不同，不能合并成一个观测量");
+
+    let mut catalog = MeasurementCatalog::new();
+    assert_eq!(
+        catalog
+            .register(xcp_speed.measurement_key().expect("观测量有身份"))
+            .expect("XCP 观测量首次登记"),
+        xcp_id
+    );
+    assert_eq!(
+        catalog
+            .register(MeasurementKey::can(256, "EngineSpeed"))
+            .expect("CAN 信号与同名 XCP 观测量可并存"),
+        can_id
+    );
+    assert_eq!(catalog.len(), 2);
+}
+
+#[test]
+fn same_signal_name_in_different_messages_gets_distinct_ids() {
+    let text = r#"VERSION ""
+NS_ :
+BS_:
+BU_: ECU
+BO_ 256 First: 8 ECU
+ SG_ Shared : 0|8@1+ (1,0) [0|255] "" ECU
+BO_ 2147483904 Extended: 8 ECU
+ SG_ Shared : 0|8@1+ (1,0) [0|255] "" ECU
+BO_ 512 Second: 8 ECU
+ SG_ Shared : 0|8@1+ (1,0) [0|255] "" ECU
+"#;
+    let observer = CanObserver::new(load_str(text).expect("内联 DBC 可解析"));
+    let first = observer
+        .decode(256, &[0u8; 8])
+        .expect("第一条报文在")
+        .signals()[0]
+        .measurement_id()
+        .clone();
+    let second = observer
+        .decode(512, &[0u8; 8])
+        .expect("第二条报文在")
+        .signals()[0]
+        .measurement_id()
+        .clone();
+
+    assert_ne!(first, second, "报文 ID 是 CAN 信号身份的一部分");
+    assert_eq!(first.as_str(), "can:00000100:Shared");
+    assert_eq!(second.as_str(), "can:00000200:Shared");
+    let extended = observer.decode(0x8000_0100, &[0; 8]).expect("同号扩展帧");
+    assert_eq!(
+        extended.signals()[0].measurement_id().as_str(),
+        "can:80000100:Shared"
     );
 }

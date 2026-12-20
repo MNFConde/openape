@@ -7,11 +7,13 @@
 //! 原始位一定要留着。物理值经过因子与偏移，一旦 DBC 的单位写错，只有原始位
 //! 还说得清到底收到了什么。
 
+use openape_cal_core::{MeasurementId, MeasurementKey};
 use openape_format_dbc::{Database, Message};
 
 /// 一个解出来的信号：原始位与物理值并排。
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedSignal {
+    measurement_id: MeasurementId,
     name: String,
     raw: i64,
     physical: f64,
@@ -19,6 +21,11 @@ pub struct DecodedSignal {
 }
 
 impl DecodedSignal {
+    /// 观测量 ID。由 `cal-core` 按报文 ID 与信号名发放，跨重启稳定。
+    pub fn measurement_id(&self) -> &MeasurementId {
+        &self.measurement_id
+    }
+
     /// 信号名。
     pub fn name(&self) -> &str {
         &self.name
@@ -78,11 +85,15 @@ impl CanObserver {
         let signals = message
             .signals()
             .iter()
-            .map(|signal| DecodedSignal {
-                name: signal.name().to_owned(),
-                raw: signal.sign_extended_raw(frame),
-                physical: signal.decode(frame),
-                unit: signal.unit().to_owned(),
+            .map(|signal| {
+                let measurement_id = MeasurementKey::can(message.dbc_id(), signal.name()).id();
+                DecodedSignal {
+                    measurement_id,
+                    name: signal.name().to_owned(),
+                    raw: signal.sign_extended_raw(frame),
+                    physical: signal.decode(frame),
+                    unit: signal.unit().to_owned(),
+                }
             })
             .collect();
         Some(DecodedFrame {

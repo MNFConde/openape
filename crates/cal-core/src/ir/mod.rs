@@ -18,10 +18,14 @@ use serde::{Deserialize, Serialize};
 use crate::types::{Address, ByteLen};
 
 pub mod axis;
+pub mod measurement;
 
 pub use axis::{
     Axis, AxisBinding, AxisKind, AxisSpec, BadId, BindingError, BindingSpec, BoundValue,
     Diagnostic, Id, Rule, Severity, ValueKind, ValueSpec,
+};
+pub use measurement::{
+    DuplicateMeasurement, MeasurementCatalog, MeasurementId, MeasurementKey, MeasurementSource,
 };
 
 /// 为"非空且首尾无空白"的字符串 newtype 生成整套样板：`new`、`as_str`、
