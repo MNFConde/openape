@@ -52,7 +52,10 @@ mod desktop {
     impl Handshake {
         fn cancel(&self) {
             self.cancel.store(true, Ordering::SeqCst);
-            let mut done = self.done.lock().expect("握手锁没被毒化");
+            let mut done = self
+                .done
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let deadline = Instant::now() + SHUTDOWN_WAIT;
             while !*done {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -63,13 +66,16 @@ mod desktop {
                 done = self
                     .cond
                     .wait_timeout(done, left)
-                    .expect("握手锁没被毒化")
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .0;
             }
         }
 
         fn finish(&self) {
-            *self.done.lock().expect("握手锁没被毒化") = true;
+            *self
+                .done
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
             self.cond.notify_all();
         }
 
@@ -82,7 +88,7 @@ mod desktop {
         let handshake = Arc::new(Handshake::default());
         let worker_handshake = Arc::clone(&handshake);
 
-        let app = tauri::Builder::default()
+        let app = match tauri::Builder::default()
             .setup(move |app| {
                 let window = app
                     .get_webview_window("main")
@@ -91,7 +97,13 @@ mod desktop {
                 Ok(())
             })
             .build(tauri::generate_context!())
-            .expect("桌面外壳建不起来");
+        {
+            Ok(app) => app,
+            Err(err) => {
+                log(&format!("桌面外壳建不起来：{err}"));
+                std::process::exit(1);
+            }
+        };
 
         app.run(move |_app, event| {
             if matches!(

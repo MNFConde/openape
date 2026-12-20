@@ -11,7 +11,6 @@ authors.workspace = true
 async-trait.workspace = true
 openape-session.workspace = true
 openape-bus.workspace = true
-openape-bus-socketcan.workspace = true
 openape-bus-zlg.workspace = true
 openape-cal-core.workspace = true
 openape-diag.workspace = true
@@ -22,6 +21,9 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+openape-bus-socketcan.workspace = true
 
 [lints]
 workspace = true

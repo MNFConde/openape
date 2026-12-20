@@ -13,11 +13,13 @@ async-trait.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 
 [dev-dependencies]
-openape-bus-socketcan.workspace = true
 openape-sim-ecu.workspace = true
 openape-xcp.workspace = true
 openape-xcp-proto.workspace = true
 openape-cal-core.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+openape-bus-socketcan.workspace = true
 
 [lints]
 workspace = true

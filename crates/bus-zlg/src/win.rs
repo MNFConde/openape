@@ -1,40 +1,53 @@
-//! Windows 侧的 `zlgcan.dll` 绑定。
+//! Windows 侧的 `zlgcan.dll` 动态绑定。
 //!
-//! 三个 FFI 面（[D-11] 已核实）：开设备、发、收。其余全是厂商库的内部细节，
-//! 本文件只对着厂商头文件的布局填结构体，不做协议处理。
-//!
-//! **本文件只在 Windows 上编译**，开发机是 Linux，因此这里的内容**未经编译
-//! 验证**；真机抽验与 Windows 构建链见 12 号清单与 `docs/90-env.md` 的缺口。
-//! 允许在这里放开 `unsafe`：FFI 是本仓唯一必须放开的位置，且收在本模块内，
-//! 上层仍 `forbid(unsafe_code)`。
-//!
-//! [D-11]: ../../../docs/decisions.md#d-11-automotive-后端外挂裁决
+//! 运行时再加载 DLL，而不是在链接期写死 `zlgcan.lib`：这样无硬件的 Windows
+//! 单测也能编译运行，且 DLL 缺失时会得到带下一步的故障。厂商库 ABI 仍只在本
+//! 文件里出现；上层只认 [`crate::driver::Driver`]。
 
 #![allow(unsafe_code)]
 
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::ffi::c_void;
+use std::fmt;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::Arc;
 
-use openape_bus::{BusError, CanFrame, CanId};
-use openape_diag::{Domain, Fault, FaultCode, Severity};
+use openape_diag::Fault;
 
-use crate::{BACKEND, ZlgConfig, wire_id};
+use crate::ZlgConfig;
+use crate::driver::{Driver, dll_load_fault, dll_symbol_fault};
+use crate::wire::WireFrame;
 
-/// 厂商库的句柄类型。
-type Handle = *mut std::ffi::c_void;
+type RawHandle = *mut c_void;
+type OpenDeviceFn = unsafe extern "system" fn(u32, u32, u32) -> RawHandle;
+type CloseDeviceFn = unsafe extern "system" fn(RawHandle) -> u32;
+type InitCanFn = unsafe extern "system" fn(RawHandle, u32, *mut InitConfig) -> RawHandle;
+type StartCanFn = unsafe extern "system" fn(RawHandle) -> u32;
+type TransmitFn = unsafe extern "system" fn(RawHandle, *const TransmitData, u32) -> u32;
+type ReceiveFn = unsafe extern "system" fn(RawHandle, *mut ReceiveData, u32, i32) -> u32;
 
-/// 打开的设备 + 通道。
-#[derive(Debug)]
-pub struct Device {
-    device: Handle,
-    channel: Handle,
-    /// 厂商库的收发接口不是线程安全的，收与发必须串行。
-    io: Mutex<()>,
+type SetValueFn = unsafe extern "system" fn(RawHandle, *const u8, *const u8) -> u32;
+
+// 这里只构造 CAN-FD 分支。经典 CAN 使用另一套初始化和收发结构。
+#[repr(C)]
+#[derive(Default)]
+struct InitConfig {
+    can_type: u32,
+    acc_code: u32,
+    acc_mask: u32,
+    abit_timing: u32,
+    dbit_timing: u32,
+    brp: u32,
+    filter: u8,
+    mode: u8,
+    pad: u16,
+    reserved: u32,
 }
-
-// 句柄只在 FFI 调用里用；`Bus` 要求 `Send + Sync`，而串行化由 `io` 保证。
-unsafe impl Send for Device {}
-unsafe impl Sync for Device {}
+const _: () = {
+    assert!(std::mem::size_of::<InitConfig>() == 32);
+    assert!(std::mem::size_of::<TransmitData>() == 76);
+    assert!(std::mem::size_of::<ReceiveData>() == 80);
+};
 
 /// 一帧的厂商表示。字段布局取自厂商头文件 `canfd_frame`。
 #[repr(C)]
@@ -48,179 +61,238 @@ struct CanFdFrame {
     data: [u8; 64],
 }
 
-/// `ZCAN_Transmit_Data`。
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct TransmitData {
-    frame: CanFdFrame,
-    transmit_type: u8,
+impl Default for CanFdFrame {
+    fn default() -> Self {
+        Self {
+            can_id: 0,
+            len: 0,
+            flags: 0,
+            __res0: 0,
+            __res1: 0,
+            data: [0; 64],
+        }
+    }
 }
 
-/// `ZCAN_Receive_Data`。
+impl From<&WireFrame> for CanFdFrame {
+    fn from(frame: &WireFrame) -> Self {
+        Self {
+            can_id: frame.can_id,
+            len: frame.len,
+            flags: 0,
+            __res0: 0,
+            __res1: 0,
+            data: frame.data,
+        }
+    }
+}
+
+impl From<CanFdFrame> for WireFrame {
+    fn from(frame: CanFdFrame) -> Self {
+        Self {
+            can_id: frame.can_id,
+            len: frame.len,
+            data: frame.data,
+        }
+    }
+}
+
+/// `ZCAN_TransmitFD_Data`。
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+struct TransmitData {
+    frame: CanFdFrame,
+    transmit_type: u32,
+}
+
+/// `ZCAN_ReceiveFD_Data`。
+#[repr(C)]
 struct ReceiveData {
     frame: CanFdFrame,
     timestamp: u64,
 }
 
-#[link(name = "zlgcan")]
+#[allow(non_snake_case)]
+#[link(name = "kernel32")]
 unsafe extern "system" {
-    fn ZCAN_OpenDevice(device_type: u32, device_index: u32, reserved: u32) -> Handle;
-    fn ZCAN_CloseDevice(device: Handle) -> u32;
-    fn ZCAN_InitCAN(device: Handle, channel_index: u32, config: *mut CanFdFrame) -> Handle;
-    fn ZCAN_StartCAN(channel: Handle) -> u32;
-    fn ZCAN_Transmit(channel: Handle, frames: *const TransmitData, len: u32) -> u32;
-    fn ZCAN_Receive(channel: Handle, frames: *mut ReceiveData, len: u32, wait_time: i32) -> u32;
+    fn LoadLibraryW(file_name: *const u16) -> RawHandle;
+    fn GetProcAddress(module: RawHandle, name: *const u8) -> *mut c_void;
+    fn FreeLibrary(module: RawHandle) -> i32;
 }
 
-impl Device {
-    /// 开设备、初始化通道、启动通道。任一步失败都关掉已开的部分。
-    pub fn open(channel_name: &str, config: &ZlgConfig) -> Result<Self, Fault> {
-        // SAFETY: 句柄在使用期内有效；失败路径负责关闭。
+struct DllApi {
+    module: RawHandle,
+    open_device: OpenDeviceFn,
+    close_device: CloseDeviceFn,
+    init_can: InitCanFn,
+    set_value: SetValueFn,
+    start_can: StartCanFn,
+    transmit: TransmitFn,
+    receive: ReceiveFn,
+}
+
+impl fmt::Debug for DllApi {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DllApi")
+            .field("module", &self.module)
+            .finish_non_exhaustive()
+    }
+}
+
+// 函数指针本身不携带可变状态；同一 Device 的收发由 `driver::Device::io` 串行。
+unsafe impl Send for DllApi {}
+unsafe impl Sync for DllApi {}
+
+impl Drop for DllApi {
+    fn drop(&mut self) {
+        // SAFETY: module 来自成功的 LoadLibraryW，且这里只释放一次。
         unsafe {
-            let device = ZCAN_OpenDevice(config.device_type, config.device_index, 0);
-            if device.is_null() {
-                return Err(fault(
-                    format!(
-                        "{channel_name}: 打不开周立功设备（类型 {} 第 {} 台）",
-                        config.device_type, config.device_index
-                    ),
-                    "确认驱动已装、设备已插好、型号号与设备一致",
-                ));
-            }
-            let mut init = CanFdFrame {
-                can_id: config.nominal_bitrate,
-                len: 0,
-                flags: u8::from(config.can_fd()),
-                __res0: 0,
-                __res1: 0,
-                data: [0; 64],
-            };
-            let channel = ZCAN_InitCAN(device, config.channel_index, &mut init);
-            if channel.is_null() {
-                ZCAN_CloseDevice(device);
-                return Err(fault(
-                    format!(
-                        "{channel_name}: 周立功通道 {} 初始化失败",
-                        config.channel_index
-                    ),
-                    "确认波特率与线束一致；FD 需要数据段波特率",
-                ));
-            }
-            if ZCAN_StartCAN(channel) == 0 {
-                ZCAN_CloseDevice(device);
-                return Err(fault(
-                    format!(
-                        "{channel_name}: 周立功通道 {} 启动失败",
-                        config.channel_index
-                    ),
-                    "确认设备未被别的进程占用",
-                ));
-            }
-            Ok(Self {
-                device,
-                channel,
-                io: Mutex::new(()),
-            })
+            FreeLibrary(self.module);
         }
     }
+}
 
-    pub fn send(&self, frame: &CanFrame) -> Result<(), BusError> {
-        let (can_id, extended) =
-            wire_id(frame.id).ok_or_else(|| BusError::Transport("标识符超出范围".to_owned()))?;
-        let mut vendor = CanFdFrame {
-            can_id: if extended {
-                can_id | 0x8000_0000
-            } else {
-                can_id
-            },
-            len: u8::try_from(frame.data.len()).unwrap_or(0),
-            flags: 0,
-            __res0: 0,
-            __res1: 0,
-            data: [0; 64],
+/// 仅加载程序目录里的 `zlgcan.dll`。
+pub(crate) fn load_driver(channel_name: &str) -> Result<Arc<dyn Driver>, Fault> {
+    let exe = std::env::current_exe()
+        .map_err(|e| dll_load_fault(channel_name, Path::new("zlgcan.dll"), &e.to_string()))?;
+    load_from(channel_name, &exe.with_file_name("zlgcan.dll"))
+}
+
+fn load_from(channel_name: &str, dll: &Path) -> Result<Arc<dyn Driver>, Fault> {
+    let wide: Vec<u16> = dll
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: wide 以 NUL 结尾且在调用期间有效。
+    let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if module.is_null() {
+        let detail = std::io::Error::last_os_error().to_string();
+        return Err(dll_load_fault(channel_name, dll, &detail));
+    }
+
+    macro_rules! symbol {
+        ($name:literal, $ty:ty) => {{
+            // SAFETY: module 有效；名称是静态 NUL 结尾的 C 字符串。
+            let raw = unsafe { GetProcAddress(module, concat!($name, "\0").as_ptr()) };
+            if raw.is_null() {
+                // SAFETY: symbol 失败路径尚未构造 DllApi，需要在这里释放模块。
+                unsafe {
+                    FreeLibrary(module);
+                }
+                return Err(dll_symbol_fault(channel_name, dll, $name));
+            }
+            // SAFETY: Windows API 指针来自 GetProcAddress，且此处目标类型与调用约定固定。
+            unsafe { std::mem::transmute::<*mut c_void, $ty>(raw) }
+        }};
+    }
+
+    let open_device: OpenDeviceFn = symbol!("ZCAN_OpenDevice", OpenDeviceFn);
+    let close_device: CloseDeviceFn = symbol!("ZCAN_CloseDevice", CloseDeviceFn);
+    let set_value = symbol!("ZCAN_SetValue", SetValueFn);
+    let init_can: InitCanFn = symbol!("ZCAN_InitCAN", InitCanFn);
+    let start_can: StartCanFn = symbol!("ZCAN_StartCAN", StartCanFn);
+    let transmit: TransmitFn = symbol!("ZCAN_TransmitFD", TransmitFn);
+    let receive: ReceiveFn = symbol!("ZCAN_ReceiveFD", ReceiveFn);
+    Ok(Arc::new(DllApi {
+        module,
+        open_device,
+        close_device,
+        init_can,
+        set_value,
+        start_can,
+        transmit,
+        receive,
+    }))
+}
+
+impl Driver for DllApi {
+    fn open_device(&self, device_type: u32, device_index: u32) -> usize {
+        let function = self.open_device;
+        // SAFETY: 函数指针由 GetProcAddress 得到，参数与厂商声明一致。
+        let handle = unsafe { function(device_type, device_index, 0) };
+        handle as usize
+    }
+
+    fn close_device(&self, device: usize) -> u32 {
+        let function = self.close_device;
+        // SAFETY: device 句柄来自成功的 ZCAN_OpenDevice。
+        unsafe { function(device as RawHandle) }
+    }
+
+    fn init_channel(&self, device: usize, channel_index: u32, config: &ZlgConfig) -> usize {
+        if !config.can_fd() {
+            return 0;
+        }
+        for (key, rate) in [
+            ("canfd_abit_baud_rate", config.nominal_bitrate),
+            ("canfd_dbit_baud_rate", config.data_bitrate),
+        ] {
+            let path = format!("{channel_index}/{key}\0");
+            let value = format!("{rate}\0");
+            // SAFETY: 两个字符串在调用期间有效，结尾有 NUL。
+            if unsafe { (self.set_value)(device as RawHandle, path.as_ptr(), value.as_ptr()) } != 1
+            {
+                return 0;
+            }
+        }
+        let mut init = InitConfig {
+            can_type: 1,
+            ..Default::default()
         };
-        vendor.data[..frame.data.len()].copy_from_slice(&frame.data);
+        let function = self.init_can;
+        // SAFETY: device 有效，init 在调用期间有效且布局按厂商头文件。
+        let handle = unsafe { function(device as RawHandle, channel_index, &mut init) };
+        handle as usize
+    }
+
+    fn start_channel(&self, channel: usize) -> u32 {
+        let function = self.start_can;
+        // SAFETY: channel 句柄来自成功的 ZCAN_InitCAN。
+        unsafe { function(channel as RawHandle) }
+    }
+
+    fn transmit(&self, channel: usize, frame: &WireFrame) -> u32 {
         let transmit = TransmitData {
-            frame: vendor,
+            frame: frame.into(),
             transmit_type: 0,
         };
-        let _guard = self.io.lock().map_err(|_| BusError::Closed)?;
-        // SAFETY: 结构体布局按厂商头文件；句柄在 open 后有效。
-        let sent = unsafe { ZCAN_Transmit(self.channel, &transmit, 1) };
-        if sent == 0 {
-            return Err(BusError::Transport(
-                "厂商库拒绝发送（通道忙或离线）".to_owned(),
-            ));
-        }
-        Ok(())
+        let function = self.transmit;
+        // SAFETY: channel 有效，transmit 在调用期间有效且布局按厂商头文件。
+        unsafe { function(channel as RawHandle, &transmit, 1) }
     }
 
-    pub fn recv(&self, timeout: Duration) -> Result<CanFrame, BusError> {
-        let wait_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-        let deadline = Instant::now() + timeout;
-        loop {
-            let mut received = ReceiveData {
-                frame: CanFdFrame {
-                    can_id: 0,
-                    len: 0,
-                    flags: 0,
-                    __res0: 0,
-                    __res1: 0,
-                    data: [0; 64],
-                },
-                timestamp: 0,
-            };
-            let count = {
-                let _guard = self.io.lock().map_err(|_| BusError::Closed)?;
-                // SAFETY: 同上；`received` 在本轮内有效。
-                unsafe { ZCAN_Receive(self.channel, &mut received, 1, wait_ms) }
-            };
-            if count > 0 {
-                return to_frame(received).ok_or_else(|| {
-                    BusError::Transport("厂商库回了长度或标识符非法的帧".to_owned())
-                });
-            }
-            if Instant::now() >= deadline {
-                return Err(BusError::Timeout {
-                    waited_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                });
-            }
-        }
+    fn receive(&self, channel: usize, wait_ms: i32) -> Option<WireFrame> {
+        let mut received = ReceiveData {
+            frame: CanFdFrame::default(),
+            timestamp: 0,
+        };
+        let function = self.receive;
+        // SAFETY: channel 有效，received 在调用期间有效且布局按厂商头文件。
+        let count = unsafe { function(channel as RawHandle, &mut received, 1, wait_ms) };
+        (count == 1).then(|| received.frame.into())
     }
 }
 
-fn to_frame(received: ReceiveData) -> Option<CanFrame> {
-    let len = usize::from(received.frame.len);
-    if len > received.frame.data.len() {
-        return None;
-    }
-    let extended = received.frame.can_id & 0x8000_0000 != 0;
-    let raw = received.frame.can_id & 0x1FFF_FFFF;
-    let id = if extended {
-        CanId::extended(raw)?
-    } else {
-        CanId::standard(u16::try_from(raw).ok()?)
-    };
-    CanFrame::new(id, received.frame.data[..len].to_vec())
-}
+#[cfg(test)]
+mod tests {
+    use openape_diag::Domain;
 
-impl Drop for Device {
-    fn drop(&mut self) {
-        // SAFETY: 句柄在 Drop 里只关一次。
-        unsafe {
-            ZCAN_CloseDevice(self.device);
-        }
-    }
-}
+    use super::*;
 
-fn fault(message: String, hint: &str) -> Fault {
-    Fault::new(
-        FaultCode::from_const(Domain::Bus, 41),
-        Severity::Error,
-        message,
-    )
-    .with_context("backend", BACKEND.to_owned())
-    .with_hint(hint)
+    #[test]
+    fn a_missing_dll_is_a_clear_fault() {
+        let path =
+            std::env::temp_dir().join(format!("openape-missing-zlgcan-{}.dll", std::process::id()));
+        let Err(fault) = load_from("zlg:0", &path) else {
+            panic!("临时路径没有这个 DLL");
+        };
+        assert_eq!(fault.code().domain(), Domain::Bus);
+        assert!(fault.message().contains("加载"), "{fault}");
+        assert!(
+            fault.hint().is_some_and(|hint| hint.contains("zlgcan.dll")),
+            "{fault}"
+        );
+    }
 }

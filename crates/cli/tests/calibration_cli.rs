@@ -1,3 +1,5 @@
+//! 依赖 Linux SocketCAN 的在环测试。
+#![cfg(target_os = "linux")]
 //! `write` / `page` / `dataset` 三条命令的端到端行为。
 //!
 //! 走子进程：命令行的价值就在参数与输出形状上，直接调函数测不到那一段。

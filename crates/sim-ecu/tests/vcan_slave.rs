@@ -1,3 +1,5 @@
+//! 依赖 Linux SocketCAN 的在环测试。
+#![cfg(target_os = "linux")]
 //! 从站在真总线上的行为。命令语义由 crate 内单测覆盖，这里只证明
 //! `serve` 的收发循环、帧过滤与响应编码在 CAN 上成立。
 

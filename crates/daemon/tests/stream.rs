@@ -4,17 +4,25 @@
 
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 use axum::body::Body;
 use http_body_util::BodyExt;
+#[cfg(target_os = "linux")]
 use openape_bus_socketcan::SocketCanBus;
+#[cfg(target_os = "linux")]
 use openape_bus_socketcan::testing::VcanGuard;
+#[cfg(target_os = "linux")]
 use openape_cal_core::{Address, ByteLen};
 use openape_diag::Metrics;
+#[cfg(target_os = "linux")]
 use openape_proto as proto;
+#[cfg(target_os = "linux")]
 use openape_session::SessionConfig;
+#[cfg(target_os = "linux")]
 use openape_sim_ecu::{SimEcu, SimEcuConfig};
+#[cfg(target_os = "linux")]
 use openape_xcp::{DaqListSpec, DaqSignal};
 use tower::ServiceExt;
 
@@ -142,6 +150,7 @@ async fn the_built_ui_is_served_from_the_same_port() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg(target_os = "linux")]
 async fn twenty_samples_reach_a_grpc_client() {
     let Some(vcan) = VcanGuard::create("s1") else {
         eprintln!("跳过：本机没有可用的 vcan");
@@ -215,6 +224,7 @@ async fn twenty_samples_reach_a_grpc_client() {
 /// `cargo test -p openape-daemon -- --ignored headless`
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "需要 google-chrome，手工跑"]
+#[cfg(target_os = "linux")]
 async fn headless_chrome_renders_the_curve() {
     let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui/dist");
     assert!(dist.is_dir(), "先跑 script/frontend-check.sh 生成 ui/dist");

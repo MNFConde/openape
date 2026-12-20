@@ -25,6 +25,7 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "resources": {"../../ui/dist/": "ui/dist/"},
     "icon": ["icons/icon.ico"]
   }
 }

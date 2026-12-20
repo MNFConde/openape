@@ -1,3 +1,5 @@
+//! 依赖 Linux SocketCAN 的在环测试。
+#![cfg(target_os = "linux")]
 //! socketcand 端到端（M5-11）：真守护进程 + vcan + sim-ecu 从站，
 //! master 经 socketcand 走 CONNECT 与 DAQ。
 //!

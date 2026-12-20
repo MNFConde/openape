@@ -11,22 +11,30 @@ const MAX_UP: usize = 4;
 
 /// daemon 可执行文件名（带平台后缀）。
 pub fn daemon_file_name() -> String {
-    format!("openaped{}", std::env::consts::EXE_SUFFIX)
+    executable_name("openaped", std::env::consts::EXE_SUFFIX)
+}
+
+fn executable_name(stem: &str, suffix: &str) -> String {
+    format!("{stem}{suffix}")
 }
 
 /// 从 `exe_dir` 找 daemon：并排优先，其次开发态的 `target/{debug,release}`。
 pub fn find_daemon(exe_dir: &Path) -> Option<PathBuf> {
+    find_daemon_named(exe_dir, &daemon_file_name())
+}
+
+fn find_daemon_named(exe_dir: &Path, daemon_name: &str) -> Option<PathBuf> {
     let mut dir = Some(exe_dir);
     let mut up = 0;
     while let Some(current) = dir {
-        let beside = current.join(daemon_file_name());
+        let beside = current.join(daemon_name);
         if beside.is_file() {
             return Some(beside);
         }
         if up < MAX_UP {
             let target = current.join("target");
             for profile in ["debug", "release"] {
-                let candidate = target.join(profile).join(daemon_file_name());
+                let candidate = target.join(profile).join(daemon_name);
                 if candidate.is_file() {
                     return Some(candidate);
                 }
@@ -139,6 +147,128 @@ mod tests {
         assert_eq!(
             find_ui_dir(exe_dir),
             Some(ui.parent().expect("有父目录").to_path_buf())
+        );
+    }
+
+    #[test]
+    fn executable_suffix_selects_the_platform_name() {
+        assert_eq!(executable_name("openaped", ".exe"), "openaped.exe");
+        assert_eq!(executable_name("openaped", ""), "openaped");
+        assert_eq!(
+            daemon_file_name(),
+            executable_name("openaped", std::env::consts::EXE_SUFFIX)
+        );
+    }
+
+    #[test]
+    fn a_windows_packaged_layout_finds_sidecar_and_dist_beside_the_shell() {
+        let sandbox = Sandbox::new("windows-packaged");
+        let exe = sandbox.touch("app/openape-desktop.exe");
+        let daemon = sandbox.touch("app/openaped.exe");
+        let ui = sandbox.touch("app/ui/dist/index.html");
+        let exe_dir = exe.parent().expect("有父目录");
+
+        assert_eq!(
+            find_daemon_named(exe_dir, "openaped.exe"),
+            Some(daemon),
+            "Windows 打包态要认 .exe"
+        );
+        assert_eq!(
+            find_ui_dir(exe_dir),
+            Some(ui.parent().expect("有父目录").to_path_buf()),
+            "打包态不依赖仓库根，并排 ui/dist 也要认"
+        );
+    }
+
+    #[test]
+    fn a_packaged_ui_dir_wins_over_a_nested_dist_directory() {
+        let sandbox = Sandbox::new("ui-priority");
+        let exe = sandbox.touch("app/openape-desktop.exe");
+        sandbox.touch("app/ui/index.html");
+        sandbox.touch("app/ui/dist/index.html");
+        let exe_dir = exe.parent().expect("有父目录");
+
+        assert_eq!(
+            find_ui_dir(exe_dir),
+            Some(exe_dir.join("ui")),
+            "同层 ui 与 ui/dist 都能用时，保持现有优先级"
+        );
+    }
+
+    #[test]
+    fn find_daemon_named_requires_the_exact_platform_file_name() {
+        let sandbox = Sandbox::new("exe-name");
+        let exe = sandbox.touch("app/openape-desktop.exe");
+        sandbox.touch("app/openaped");
+        let exe_dir = exe.parent().expect("有父目录");
+
+        assert_eq!(
+            find_daemon_named(exe_dir, "openaped.exe"),
+            None,
+            "无后缀文件不能冒充 Windows sidecar"
+        );
+        let daemon = sandbox.touch("app/openaped.exe");
+        assert_eq!(find_daemon_named(exe_dir, "openaped.exe"), Some(daemon));
+    }
+
+    #[test]
+    fn a_sidecar_beside_the_shell_wins_over_a_workspace_build() {
+        let sandbox = Sandbox::new("beside-priority");
+        sandbox.touch("Cargo.toml");
+        let exe = sandbox.touch("dist/openape-desktop.exe");
+        let beside = sandbox.touch("dist/openaped.exe");
+        sandbox.touch("target/debug/openaped.exe");
+
+        assert_eq!(
+            find_daemon_named(exe.parent().expect("有父目录"), "openaped.exe"),
+            Some(beside),
+            "安装目录里并排的 sidecar 优先于开发态 target"
+        );
+    }
+
+    #[test]
+    fn dev_daemon_search_falls_back_to_the_release_profile() {
+        let sandbox = Sandbox::new("release-fallback");
+        sandbox.touch("Cargo.toml");
+        let exe = sandbox.touch("openape-desktop.exe");
+        let daemon = sandbox.touch("target/release/openaped");
+
+        assert_eq!(
+            find_daemon_named(exe.parent().expect("有父目录"), "openaped"),
+            Some(daemon)
+        );
+    }
+
+    #[test]
+    fn ui_walk_up_requires_a_repository_marker() {
+        let sandbox = Sandbox::new("repo-marker");
+        let exe = sandbox.touch("app/bin/openape-desktop.exe");
+        let ui = sandbox.touch("ui/dist/index.html");
+        let exe_dir = exe.parent().expect("有父目录");
+
+        assert_eq!(
+            find_ui_dir(exe_dir),
+            None,
+            "没有 Cargo.toml 时不能把任意祖先目录当仓库根"
+        );
+        sandbox.touch("Cargo.toml");
+        assert_eq!(
+            find_ui_dir(exe_dir),
+            Some(ui.parent().expect("有父目录").to_path_buf())
+        );
+    }
+
+    #[test]
+    fn ui_walk_up_stops_at_the_depth_limit() {
+        let sandbox = Sandbox::new("depth-limit");
+        sandbox.touch("Cargo.toml");
+        sandbox.touch("ui/dist/index.html");
+        let exe = sandbox.touch("a/b/c/d/e/openape-desktop.exe");
+
+        assert_eq!(
+            find_ui_dir(exe.parent().expect("有父目录")),
+            None,
+            "超过 MAX_UP 后不能继续向盘根扫描"
         );
     }
 

@@ -202,3 +202,76 @@ jobs:
         run: python3 -m unittest discover -s script -p 'test_*.py'
       - name: 编译基准并验证四组结果
         run: python3 script/perf-gate.py smoke
+
+  regression:
+    name: 回归 / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+        working-directory: ui
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/setup-protoc
+      - if: runner.os == 'Linux'
+        run: |
+          if ! sudo modprobe vcan; then
+            sudo apt-get update
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe vcan
+          fi
+          sudo env "PATH=$PATH" "HOME=$HOME" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" python3 script/regression.py run
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'protoc.zip'
+          Invoke-WebRequest https://github.com/protocolbuffers/protobuf/releases/download/v36.2/protoc-36.2-win64.zip -OutFile $archive
+          Expand-Archive $archive "$env:RUNNER_TEMP/protoc"
+          "$env:RUNNER_TEMP/protoc/bin" >> $env:GITHUB_PATH
+      - if: runner.os == 'Windows'
+        run: npm run build
+        working-directory: ui
+      - if: runner.os == 'Windows'
+        run: cargo check --workspace --exclude openape-bus-socketcan --all-targets --locked
+      - if: runner.os == 'Windows'
+        run: cargo clippy --workspace --exclude openape-bus-socketcan --all-targets --locked -- -D warnings
+      - if: runner.os == 'Windows'
+        run: cargo build --locked -p openape-daemon
+      - if: runner.os == 'Windows'
+        name: 启动 Windows daemon 并检查健康端点
+        run: python script/daemon-smoke.py
+      - if: runner.os == 'Windows'
+        run: python script/regression.py run
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-${{ runner.os }}
+          path: tmp/regression/
+          if-no-files-found: error
+
+  regression-summary:
+    needs: regression
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: regression-*
+          path: tmp/reports
+      - run: python3 script/regression.py aggregate --platform linux --platform windows --report-dir tmp/reports --expected-commit "$GITHUB_SHA" --output tmp/summary.json
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: summary
+          path: tmp/summary.json

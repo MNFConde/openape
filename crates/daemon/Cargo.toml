@@ -17,7 +17,6 @@ openape-format-a2l.workspace = true
 openape-format-elf.workspace = true
 openape-format-mf4.workspace = true
 openape-bus.workspace = true
-openape-bus-socketcan.workspace = true
 openape-bus-replay.workspace = true
 openape-bus-socketcand.workspace = true
 openape-cal-core.workspace = true
@@ -41,6 +40,9 @@ tracing-subscriber.workspace = true
 http-body-util.workspace = true
 openape-sim-ecu.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+openape-bus-socketcan.workspace = true
 
 [lints]
 workspace = true

@@ -7,19 +7,26 @@
 #![allow(clippy::expect_used)]
 
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use openape_bus_socketcan::SocketCanBus;
+#[cfg(target_os = "linux")]
 use openape_bus_socketcan::testing::VcanGuard;
-use openape_daemon::boot::{self, SampleSpec};
+use openape_daemon::boot;
+#[cfg(target_os = "linux")]
+use openape_daemon::boot::SampleSpec;
 use openape_daemon::service::OpenApeService;
 use openape_diag::Metrics;
 use openape_proto as proto;
 use openape_proto::open_ape_server::OpenApe as _;
+#[cfg(target_os = "linux")]
 use openape_sim_ecu::{SimEcu, SimEcuConfig};
 use tonic::Request;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg(target_os = "linux")]
 async fn the_service_answers_over_an_attached_channel() {
     let Some(vcan) = VcanGuard::create("sv") else {
         eprintln!("跳过：本机没有可用的 vcan");
@@ -225,6 +232,7 @@ async fn faults_are_the_diag_type_mapped_not_reinvented() {
 }
 
 /// 建一份带变量树与写入上下文的状态：`--elf` / `--a2l` 那条启动路径的等价物。
+#[cfg(target_os = "linux")]
 async fn state_with_descriptors(
     channel: &str,
     elf: &std::path::Path,
@@ -262,6 +270,7 @@ async fn state_with_descriptors(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg(target_os = "linux")]
 async fn write_memory_goes_through_the_daemon_and_leaves_an_audit_record() {
     let Some(vcan) = VcanGuard::create("dw") else {
         eprintln!("跳过：本机没有可用的 vcan");
@@ -327,6 +336,7 @@ async fn write_memory_goes_through_the_daemon_and_leaves_an_audit_record() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg(target_os = "linux")]
 async fn write_memory_refuses_a_symbol_that_is_not_at_that_address() {
     let Some(vcan) = VcanGuard::create("dx") else {
         eprintln!("跳过：本机没有可用的 vcan");

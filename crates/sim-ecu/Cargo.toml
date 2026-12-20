@@ -17,8 +17,10 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-openape-bus-socketcan.workspace = true
 openape-xcp.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+openape-bus-socketcan.workspace = true
 
 [lints]
 workspace = true

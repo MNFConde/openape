@@ -27,6 +27,22 @@ use std::time::Duration;
 
 struct SocketCan;
 struct Zlg;
+#[cfg(not(target_os = "linux"))]
+impl BackendFactory for SocketCan {
+    fn name(&self) -> &'static str {
+        "socketcan"
+    }
+    fn enumerate(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn open(&self, channel: &str) -> Result<Arc<dyn Bus>, Fault> {
+        Err(unknown_channel(
+            channel,
+            "SocketCAN 仅在 Linux 可用，请选择本机支持的后端",
+        ))
+    }
+}
+#[cfg(target_os = "linux")]
 impl BackendFactory for SocketCan {
     fn name(&self) -> &'static str {
         openape_bus_socketcan::BACKEND

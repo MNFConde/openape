@@ -1,3 +1,5 @@
+//! 依赖 Linux SocketCAN 的在环测试。
+#![cfg(target_os = "linux")]
 //! `--via-daemon`：设备锁在 daemon 手里时，CLI 仍然能读，而且不去抢锁。
 //!
 //! 这一条同时守住两件事：daemon 独占时直连必须撞锁（真独占），经 daemon

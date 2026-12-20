@@ -1,3 +1,5 @@
+//! 依赖 Linux SocketCAN 的在环测试。
+#![cfg(target_os = "linux")]
 //! 浏览器的路径：HTTP/1.1 + grpc-web 帧，服务端流式。
 //!
 //! 这里不用 gRPC 客户端、也不用浏览器自动化，而是手写 HTTP/1.1 请求并解析

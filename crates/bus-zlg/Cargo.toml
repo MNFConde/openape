@@ -15,5 +15,13 @@ async-trait.workspace = true
 [dev-dependencies]
 tokio.workspace = true
 
-[lints]
-workspace = true
+# 根 workspace 对 unsafe_code 用 forbid，FFI 模块无法局部放开；
+# 这里保留同等约束，只把 unsafe_code 降到 deny 供 win.rs 内的 FFI 使用。
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "deny"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+todo = "warn"

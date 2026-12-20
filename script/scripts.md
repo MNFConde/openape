@@ -4,6 +4,9 @@
 
 | 脚本 | 用途 | 门禁挂点 |
 |---|---|---|
+| [regression.py](regression.py) | `list --json` 列出矩阵，`run` 执行本机必跑项，`aggregate --platform linux --platform windows --report-dir tmp/regression` 汇总同一提交。Linux 需 vcan 和建链权限，先在 ui 执行 npm ci。 | M5-36/37 双平台 |
+| [test_regression.py](test_regression.py) | `python3 -B -m unittest discover -s script -p 'test_*.py'` 覆盖缺失、跳过、零执行、失败和提交不一致 | 回归入口自测 |
+| [daemon-smoke.py](daemon-smoke.py) | 构建 debug daemon 后运行，分配回环端口、检查健康响应、回收进程 | Windows 启动检查 |
 | [check-links.py](check-links.py) | 校验 docs/（+cairn/）全部 Markdown：跨文件链接目标存在、站内/跨文件锚点与 GitHub slug 一致；递归含子域、跳过 archive_docs_v* | 提交门禁（命令单一源 `.agents/rules/commit.md` 门禁流水线节） |
 | [check-frontmatter.py](check-frontmatter.py) | 校验 docs/ 每篇 frontmatter 必填 4 项（type/status/summary/updated）与 status 枚举 | 提交门禁（同上） |
 | [check-markers.py](check-markers.py) | 校验方案状态标记两格式（行内简记=链接、块记=小标题+callout）结构 | 提交门禁（同上） |

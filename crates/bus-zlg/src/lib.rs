@@ -10,30 +10,38 @@
 //! 帧路径与 socketcan 后端对等：发送、接收、超时语义与能力位都走同一份
 //! [`Bus`] 契约，`xcp` 与 `session` 一行都不用改。
 //!
-//! **验证状态**：Windows 侧的 FFI 实现无法在 Linux 开发机上编译，因此本 crate
-//! 在开发机只验证非 Windows 路径与平台无关逻辑；真机面见
+//! **验证状态**：Windows FFI 与句柄生命周期可用内存假驱动在无硬件环境验收，
+//! 帧编解码与平台拒绝路径在 Linux 上直接单测；真机收发仍见
 //! [12-hardware-checklist.md](../../../docs/12-hardware-checklist.md)。
 //!
 //! [D-17]: ../../../docs/decisions.md#d-17-crate-分档与依赖方向
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use openape_bus::{Bus, BusCapabilities, BusError, CanFrame, CanId};
-use openape_diag::{Domain, Fault, FaultCode, Severity};
+use openape_diag::Fault;
+#[cfg(not(windows))]
+use openape_diag::{Domain, FaultCode, Severity};
 
 #[cfg(windows)]
 mod win;
 
+#[cfg(any(windows, test))]
+mod driver;
+
+#[cfg(any(windows, test))]
+mod wire;
+
 /// 后端名。设备锁与日志都用它，改名等于换后端。
 pub const BACKEND: &str = "zlg";
 
-/// 周立功设备的默认设备类型号：USB-CAN FD 系列。
+/// 周立功设备的默认设备类型号：USBCANFD-200U。
 ///
 /// 型号与设备的对应关系写在厂商头文件里，改这里要同步改真机清单。
-pub const DEFAULT_DEVICE_TYPE: u32 = 33;
+pub const DEFAULT_DEVICE_TYPE: u32 = 41;
 
 /// 打开通道时需要的参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,12 +54,12 @@ pub struct ZlgConfig {
     pub channel_index: u32,
     /// 仲裁段波特率（bit/s）。
     pub nominal_bitrate: u32,
-    /// 数据段波特率（bit/s）。等于仲裁段时按经典 CAN 开通道。
+    /// 数据段波特率（bit/s）。当前驱动仅接受 CAN-FD 配置。
     pub data_bitrate: u32,
 }
 
 impl ZlgConfig {
-    /// 按通道名解析出的默认配置：`zlg:0:0` 是"第 0 台的第 0 通道"。
+    /// 按通道名解析出的默认配置：`zlg:0` 是"第 0 台的第 0 通道"。
     ///
     /// CAN-FD 用 500 kbit/s 仲裁 + 2 Mbit/s 数据，这是最常见的一组时序；
     /// 真机要按实际线束改。
@@ -76,7 +84,7 @@ impl ZlgConfig {
 pub struct ZlgBus {
     channel: String,
     #[cfg(windows)]
-    handle: win::Device,
+    handle: driver::Device,
 }
 
 impl ZlgBus {
@@ -84,11 +92,12 @@ impl ZlgBus {
     pub fn open(channel: &str, config: ZlgConfig) -> Result<Self, Fault> {
         #[cfg(windows)]
         {
-            let handle = win::Device::open(channel, &config)?;
-            return Ok(Self {
+            let api = win::load_driver(channel)?;
+            let handle = driver::Device::open(api, channel, &config)?;
+            Ok(Self {
                 channel: channel.to_owned(),
                 handle,
-            });
+            })
         }
         #[cfg(not(windows))]
         {
@@ -120,9 +129,7 @@ impl Bus for ZlgBus {
     }
 
     fn capabilities(&self) -> BusCapabilities {
-        // 硬件支持 CAN-FD，但本后端只按经典帧路径收发：能力位要报实现能给出
-        // 的，不报硬件手册上写着的。FD 帧收发在 M5-09。
-        BusCapabilities::CLASSIC_SOFT_TIMESTAMP
+        backend_capabilities()
     }
 
     async fn send(&self, frame: CanFrame) -> Result<(), BusError> {
@@ -154,7 +161,19 @@ impl Bus for ZlgBus {
     }
 }
 
+fn backend_capabilities() -> BusCapabilities {
+    // 当前绑定只使用 FD 收发入口，不声明经典 CAN 队列可用。
+    BusCapabilities {
+        backends: openape_bus::FrameKinds {
+            classic: false,
+            fd: true,
+        },
+        ..BusCapabilities::CLASSIC_SOFT_TIMESTAMP
+    }
+}
+
 /// 本机没有这个后端时的故障。措辞要给下一步，而不是只说"不支持"。
+#[cfg(not(windows))]
 fn unavailable(channel: &str) -> Fault {
     Fault::new(
         FaultCode::from_const(Domain::Bus, 40),
@@ -203,14 +222,16 @@ mod tests {
 
     #[test]
     fn capabilities_report_what_the_backend_can_do_not_the_datasheet() {
-        // 硬件支持 FD，但本后端只走经典帧：能力位报实现能给的。
-        let capabilities = BusCapabilities::CLASSIC_SOFT_TIMESTAMP;
-        assert!(capabilities.classic_can());
-        assert!(!capabilities.can_fd());
+        let capabilities = backend_capabilities();
+        assert!(!capabilities.classic_can());
+        assert!(capabilities.can_fd());
+        assert!(!capabilities.hardware_timestamp);
+        assert!(capabilities.cro_padding);
     }
 
     #[test]
     fn identifiers_outside_eleven_bits_are_refused_on_the_standard_branch() {
+        assert_eq!(wire_id(CanId::Standard(0x800)), None);
         assert_eq!(
             wire_id(CanId::standard(0x7FF).expect("合法")),
             Some((0x7FF, false))
@@ -248,6 +269,14 @@ mod tests {
         assert!(
             format!("{error}").contains("仅 Windows"),
             "错误要说清平台限制：{error}"
+        );
+        let error = bus
+            .recv(Duration::from_millis(1))
+            .await
+            .expect_err("本机没有该后端");
+        assert!(
+            format!("{error}").contains("仅 Windows"),
+            "接收也要说清平台限制：{error}"
         );
     }
 }
