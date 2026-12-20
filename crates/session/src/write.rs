@@ -599,6 +599,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_preflight_rejects_invalid_size_and_length_without_io() {
+        let dir = tempdir();
+        let context =
+            WriteContext::open(&dir, "cli:alice", SourceMode::WithA2l).expect("写入上下文");
+        let bus = Arc::new(ScriptedBus::new(std::iter::empty()));
+        let mut session =
+            Session::open_with_bus(SessionConfig::new("fake0"), bus.clone()).expect("打开");
+        let target = Variable::new(symbol("kp"), Address::new(0x1000), ElemType::U16);
+        for writes in [
+            vec![],
+            vec![(target.clone(), vec![1, 2]); 257],
+            vec![(target, vec![1])],
+        ] {
+            let error = session
+                .write_batch(&writes, &context)
+                .await
+                .expect_err("无效批次");
+            assert!(error.unrestored.is_empty());
+        }
+        assert!(bus.sent_commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn changed_final_readback_cannot_be_audited_as_success() {
+        let dir = tempdir();
+        let context =
+            WriteContext::open(&dir, "cli:alice", SourceMode::WithA2l).expect("写入上下文");
+        let mut replies = write_dialog(&[0; 5], &[1; 5]);
+        replies[5] = ok(vec![2; 5]);
+        let bus = Arc::new(ScriptedBus::new(replies));
+        let mut session = Session::open_with_bus(SessionConfig::new("fake0"), bus).expect("打开");
+        session.connect(0).await.expect("连接");
+        let target = Variable::new(symbol("kp"), Address::new(0x1000), ElemType::U8)
+            .with_dims(vec![5])
+            .expect("维度");
+        let error = session
+            .write_one(&target, &[1; 5], &context)
+            .await
+            .expect_err("最后读回不符");
+        assert!(error.to_string().contains("最终读回值不符"));
+        assert!(context.audit().records().expect("审计").is_empty());
+    }
+
+    #[tokio::test]
     async fn write_one_rejects_a_wrong_length_before_touching_the_bus() {
         let dir = tempdir();
         let context =
