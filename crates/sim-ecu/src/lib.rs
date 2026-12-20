@@ -12,12 +12,15 @@ use std::time::Duration;
 use openape_bus::{Bus, CanFrame, CanId};
 use openape_diag::{Domain, Fault, FaultCode, Metrics, Severity};
 use openape_xcp_proto::{
-    Command, ErrorCode, ExampleSeedKey, HeaderMode, Response, SeedKey, resource,
+    Command, CommandCode, ErrorCode, ExampleSeedKey, HeaderMode, Response, SeedKey, resource,
 };
 
 pub mod daq;
+pub mod scenario;
 
 use daq::{DaqState, OdtEntry};
+use scenario::ScenarioRuntime;
+pub use scenario::{FaultPoint, ScenarioEvent, ScenarioFault, ScenarioOutcome, SimScenario};
 
 /// 虚拟内存大小（64 KiB），够放标定页与观测量。
 pub const MEM_SIZE: usize = 0x10000;
@@ -69,6 +72,8 @@ pub struct SimEcu {
     protection: Option<Arc<dyn SeedKey>>,
     /// 怪癖扩展点（D-06）。默认是全规范的空声明——没有怪的 ECU 不碰它。
     quirks: Box<dyn openape_cal_core::quirk::Quirks>,
+    /// 确定性场景（M6-01）。未启用时只走纯协议状态机。
+    scenario: Option<ScenarioRuntime>,
     /// 已发出、尚未用掉的种子。`None` 表示没取过或已被用掉。
     pending_seed: Option<Vec<u8>>,
     /// 取过几次种子。种子随次数变化，重放上一次的密钥不会成功。
@@ -93,6 +98,7 @@ impl SimEcu {
             daq: DaqState::default(),
             protection: None,
             quirks: Box::new(openape_cal_core::quirk::QuirkConfig::default().quirks()),
+            scenario: None,
             pending_seed: None,
             seed_counter: 0,
             unlocked: false,
@@ -115,6 +121,18 @@ impl SimEcu {
         self
     }
 
+    /// 启用确定性场景：先写入固定样本，再按触发点注入故障。
+    ///
+    /// 固定样本只写当前活动页（初始为页 0），不覆盖其它页。场景事件轨迹通过
+    /// [`Self::scenario_events`] 读取。
+    pub fn with_scenario(mut self, scenario: SimScenario) -> Self {
+        for (address, data) in scenario.samples() {
+            let _ = self.write_memory(*address, data);
+        }
+        self.scenario = Some(scenario.into_runtime());
+        self
+    }
+
     /// 配置。
     pub fn config(&self) -> &SimEcuConfig {
         &self.config
@@ -134,6 +152,36 @@ impl SimEcu {
     pub fn peek(&self, address: u32, len: usize) -> &[u8] {
         let start = address as usize;
         &self.memory()[start..start + len]
+    }
+
+    /// 场景记录到的命令事件序列；未启用场景时为空。
+    pub fn scenario_events(&self) -> &[ScenarioEvent] {
+        self.scenario.as_ref().map_or(&[], ScenarioRuntime::events)
+    }
+
+    /// 当前 XCP 会话是否已建立。
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    /// 受保护资源当前是否已解锁。
+    pub fn is_unlocked(&self) -> bool {
+        self.unlocked
+    }
+
+    /// 是否有已发出但尚未提交的解锁种子。
+    pub fn has_pending_seed(&self) -> bool {
+        self.pending_seed.is_some()
+    }
+
+    /// 是否有 DAQ list 正在发送。
+    pub fn daq_running(&self) -> bool {
+        self.daq.any_running()
+    }
+
+    /// 当前保留的 DAQ list 数量。
+    pub fn daq_list_count(&self) -> usize {
+        self.daq.list_count()
     }
 
     /// 推进一个事件 tick，返回本 tick 要发的 DTO 与丢弃数。
@@ -179,12 +227,144 @@ impl SimEcu {
         }
     }
 
+    /// 按配置的确定性场景处理一整帧。
+    ///
+    /// 未命中故障时与 [`Self::handle`] 等价；命中不回包的故障时返回 `None`。
+    /// 总线服务循环使用这个入口，所以同一份场景既可直接驱动状态机，也可在
+    /// vcan / UDP 上复现。
+    pub fn handle_scenario(&mut self, frame: &[u8]) -> Option<Response> {
+        let command = match Command::decode(frame) {
+            Ok(command) => command,
+            Err(_) => return Some(err(ErrorCode::CmdSyntax)),
+        };
+        let code = command.code();
+        if code != CommandCode::Connect
+            && self
+                .scenario
+                .as_ref()
+                .is_some_and(ScenarioRuntime::link_down)
+        {
+            self.record_scenario_event(code, ScenarioOutcome::Disconnected);
+            return None;
+        }
+        let fault = self
+            .scenario
+            .as_mut()
+            .and_then(|scenario| scenario.next_fault(code));
+        if let Some(action) = fault {
+            return self.apply_scenario_fault(command, action);
+        }
+        if code == CommandCode::Connect
+            && let Some(scenario) = self.scenario.as_mut()
+        {
+            scenario.reconnect();
+        }
+        let response = self.dispatch(command);
+        self.record_scenario_response(code, &response);
+        Some(response)
+    }
+
+    fn apply_scenario_fault(
+        &mut self,
+        command: Command,
+        action: ScenarioFault,
+    ) -> Option<Response> {
+        let code = command.code();
+        match action {
+            ScenarioFault::DropResponse => {
+                self.record_scenario_event(code, ScenarioOutcome::Dropped);
+                None
+            }
+            ScenarioFault::Disconnect => {
+                self.reset_session();
+                if let Some(scenario) = self.scenario.as_mut() {
+                    scenario.disconnect();
+                }
+                self.record_scenario_event(code, ScenarioOutcome::Disconnected);
+                None
+            }
+            ScenarioFault::RejectUnlock(error) => {
+                self.pending_seed = None;
+                self.unlocked = false;
+                self.record_scenario_event(code, ScenarioOutcome::Error(error as u8));
+                Some(err(error))
+            }
+            ScenarioFault::PartialWrite { accepted, error } => {
+                let response = self.partial_write(&command, accepted, error);
+                self.record_scenario_response(code, &response);
+                Some(response)
+            }
+            ScenarioFault::MismatchRead { offset, xor } => {
+                let is_read = matches!(
+                    &command,
+                    Command::Upload { .. } | Command::ShortUpload { .. }
+                );
+                let mut response = self.dispatch(command);
+                if is_read
+                    && let Response::Ok { payload } = &mut response
+                    && let Some(byte) = payload.get_mut(offset)
+                {
+                    *byte ^= xor;
+                }
+                self.record_scenario_response(code, &response);
+                Some(response)
+            }
+        }
+    }
+
+    fn partial_write(&mut self, command: &Command, accepted: usize, error: ErrorCode) -> Response {
+        let (address, data) = match command {
+            Command::Download { data, .. } => {
+                if let Err(code) = self.require_unlocked() {
+                    return err(code);
+                }
+                (self.mta, data.as_slice())
+            }
+            Command::ShortDownload {
+                address_extension,
+                address,
+                data,
+                ..
+            } => {
+                if let Err(code) = self.require_unlocked() {
+                    return err(code);
+                }
+                if *address_extension != 0 {
+                    return err(ErrorCode::OutOfRange);
+                }
+                (*address, data.as_slice())
+            }
+            _ => return self.dispatch(command.clone()),
+        };
+        let prefix = &data[..accepted.min(data.len())];
+        if self.write_memory(address, prefix) {
+            err(error)
+        } else {
+            err(ErrorCode::OutOfRange)
+        }
+    }
+
+    fn record_scenario_event(&mut self, command: CommandCode, outcome: ScenarioOutcome) {
+        if let Some(scenario) = self.scenario.as_mut() {
+            scenario.record(command, outcome);
+        }
+    }
+
+    fn record_scenario_response(&mut self, command: CommandCode, response: &Response) {
+        let outcome = match response {
+            Response::Ok { .. } => ScenarioOutcome::Ok,
+            Response::Err { code } => ScenarioOutcome::Error(*code),
+        };
+        self.record_scenario_event(command, outcome);
+    }
+
     /// 按命令分派到各自的处理。圈复杂度等于从站支持的命令条数（当前 26 条），
     /// 与 master 侧的编解码同属刻意保留的协议分派，不再拆分。
     fn dispatch(&mut self, command: Command) -> Response {
         let code = command.code() as u8;
         match command {
             Command::Connect { .. } => {
+                self.reset_session();
                 self.running = true;
                 // 标准 CONNECT 响应布局：resource、commMode、maxCto(byte)、
                 // maxDto(LE word)、protocol 版本、transport 版本——PID 加
@@ -203,7 +383,7 @@ impl SimEcu {
                 )
             }
             Command::Disconnect => {
-                self.running = false;
+                self.reset_session();
                 ok(code, vec![])
             }
             Command::GetStatus => {
@@ -384,6 +564,16 @@ impl SimEcu {
         }
     }
 
+    /// 释放一次会话占用的状态；标定页内存不随会话释放，重连后仍可读。
+    fn reset_session(&mut self) {
+        self.running = false;
+        self.mta = 0;
+        self.daq.free();
+        self.pending_seed = None;
+        self.unlocked = false;
+        self.upload_override = None;
+    }
+
     /// 发种子。没结论保护算法时按可选命令缺席处理，不假装成功。
     fn get_seed(&mut self, code: u8, mode: u8, resource: u8) -> Response {
         if self.protection.is_none() {
@@ -551,7 +741,7 @@ pub async fn serve_udp(
                 let message = mode
                     .unwrap(&buffer[..count])
                     .map_err(udp_fault)?;
-                let response = ecu.handle(message);
+                let Some(response) = ecu.handle_scenario(message) else { continue };
                 counter = counter.wrapping_add(1);
                 let packet = mode.wrap(&response.encode(), counter);
                 socket
@@ -565,6 +755,7 @@ pub async fn serve_udp(
                     metrics.record_dropped_frames(output.dropped as u64);
                 }
                 let Some(target) = peer else {
+                    next_tick = tokio::time::Instant::now() + next_delay(&config, &mut rng);
                     metrics.record_dropped_frames(output.frames.len() as u64);
                     continue;
                 };
@@ -654,7 +845,7 @@ fn respond(ecu: &mut SimEcu, config: &SimEcuConfig, frame: &CanFrame) -> Option<
     if frame.data.is_empty() {
         return None;
     }
-    let response = ecu.handle(&frame.data);
+    let response = ecu.handle_scenario(&frame.data)?;
     CanFrame::new(config.response_id, response.encode())
 }
 
@@ -1386,6 +1577,36 @@ mod tests {
         assert_eq!(
             expect_ok(send(&mut ecu, Command::GetStatus), CommandCode::GetStatus)[0],
             0
+        );
+    }
+
+    #[test]
+    fn scenario_faults_reach_the_bus_loop() {
+        let scenario = SimScenario::new().with_fault(FaultPoint::once(
+            CommandCode::Connect,
+            0,
+            ScenarioFault::DropResponse,
+        ));
+        let mut ecu = SimEcu::new(SimEcuConfig::default_ids()).with_scenario(scenario);
+        let config = ecu.config().clone();
+        let frame = CanFrame::new(
+            config.command_id,
+            Command::Connect { mode: 0 }
+                .encode()
+                .expect("CONNECT 编码成功"),
+        )
+        .expect("命令帧不超过 8 字节");
+
+        assert!(
+            respond(&mut ecu, &config, &frame).is_none(),
+            "场景丢弃的响应不能进入总线"
+        );
+        assert_eq!(
+            ecu.scenario_events(),
+            &[ScenarioEvent {
+                command: CommandCode::Connect,
+                outcome: ScenarioOutcome::Dropped,
+            }]
         );
     }
 }

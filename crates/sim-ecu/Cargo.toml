@@ -17,6 +17,7 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 openape-xcp.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

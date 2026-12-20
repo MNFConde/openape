@@ -142,3 +142,47 @@ async fn udp_recv_times_out_instead_of_hanging() {
     let cro = CanFrame::new(CanId::standard(0x600).expect("合法"), vec![0; 8]).expect("帧合法");
     bus.send(cro).await.expect("UDP send 允许对端缺席");
 }
+
+#[tokio::test]
+async fn udp_scenario_drops_only_the_first_connect() {
+    use openape_sim_ecu::{FaultPoint, ScenarioFault, SimScenario, serve_udp};
+    use openape_xcp_proto::CommandCode;
+    let socket = Arc::new(
+        tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("从站端口"),
+    );
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("主站端口");
+    client
+        .connect(socket.local_addr().expect("从站地址"))
+        .await
+        .expect("回环");
+    let ecu =
+        SimEcu::new(SimEcuConfig::default_ids()).with_scenario(SimScenario::new().with_fault(
+            FaultPoint::once(CommandCode::Connect, 0, ScenarioFault::DropResponse),
+        ));
+    let task = tokio::spawn(serve_udp(
+        ecu,
+        socket,
+        Arc::new(Metrics::new()),
+        HeaderMode::Headerless,
+    ));
+    let mut buf = [0u8; 32];
+    client.send(&[0xff, 0]).await.expect("首次 CONNECT");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), client.recv(&mut buf))
+            .await
+            .is_err()
+    );
+    client.send(&[0xff, 0]).await.expect("重发 CONNECT");
+    let n = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut buf))
+        .await
+        .expect("重发应答")
+        .expect("响应");
+    assert!(n > 1);
+    assert_eq!(buf[0], 0xff);
+    task.abort();
+    assert!(task.await.expect_err("关闭从站").is_cancelled());
+}
