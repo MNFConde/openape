@@ -562,24 +562,7 @@ impl proto::write_server::Write for OpenApeService {
             .map_err(to_status)?;
         drop(guard);
 
-        let (range_checked, range) = match written.range {
-            openape_session::RangeVerdict::Within { physical, min, max } => {
-                (true, Some(proto::RangeCheck { min, max, physical }))
-            }
-            openape_session::RangeVerdict::Unchecked => (false, None),
-        };
-        Ok(Response::new(proto::WriteResponse {
-            channel: link.channel().unwrap_or_default().to_owned(),
-            symbol: written.symbol.to_string(),
-            address: written.address.to_string(),
-            before_hex: spaced_hex(&written.before),
-            after_hex: spaced_hex(&written.after),
-            snapshot_path: written.snapshot.display().to_string(),
-            range_checked,
-            range,
-            audited_at: written.audit.at.to_string(),
-            len: u32::try_from(written.after.len()).unwrap_or(u32::MAX),
-        }))
+        Ok(Response::new(write_response(&link, written)))
     }
 
     async fn get_cal_page(
@@ -863,4 +846,85 @@ fn now_us() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_micros() as u64)
         .unwrap_or(0)
+}
+
+fn write_response(link: &Link, written: openape_session::Written) -> proto::WriteResponse {
+    let (range_checked, range) = match written.range {
+        openape_session::RangeVerdict::Within { physical, min, max } => {
+            (true, Some(proto::RangeCheck { min, max, physical }))
+        }
+        openape_session::RangeVerdict::Unchecked => (false, None),
+    };
+    proto::WriteResponse {
+        channel: link.channel().unwrap_or_default().to_owned(),
+        symbol: written.symbol.to_string(),
+        address: written.address.to_string(),
+        before_hex: spaced_hex(&written.before),
+        after_hex: spaced_hex(&written.after),
+        snapshot_path: written.snapshot.display().to_string(),
+        range_checked,
+        range,
+        audited_at: written.audit.at.to_string(),
+        len: u32::try_from(written.after.len()).unwrap_or(u32::MAX),
+    }
+}
+
+#[tonic::async_trait]
+impl proto::calibration_server::Calibration for OpenApeService {
+    async fn write_batch(
+        &self,
+        request: Request<proto::BatchWriteRequest>,
+    ) -> Result<Response<proto::BatchWriteResult>, Status> {
+        let token = crate::lease::token(&request)?;
+        let state = self.state.clone();
+        let reqs = request.into_inner().writes;
+        if reqs.is_empty() || reqs.len() > 256 {
+            return Err(Status::invalid_argument("批次须包含 1 至 256 项"));
+        }
+        let service = self.clone();
+        tokio::spawn(async move {
+            let link = state.link().await;
+            let active = state.project.read().await;
+            if active.as_ref().is_some_and(|p| !p.valid) {
+                return Err(Status::failed_precondition("工程校验失败"));
+            }
+            let tree = active
+                .as_ref()
+                .and_then(|p| p.tree.as_ref())
+                .or_else(|| state.tree().map(Arc::as_ref));
+            let context = state
+                .write_context()
+                .ok_or_else(|| Status::failed_precondition("没有审计上下文"))?;
+            let mut inputs = Vec::new();
+            for req in reqs {
+                let address = parse_address(&req.address)?;
+                let (target, data) = resolve_target(tree, &req.symbol, address, &req)?;
+                if address != target.address() || (req.len != 0 && req.len as usize != data.len()) {
+                    return Err(Status::invalid_argument("地址或长度与目标不一致"));
+                }
+                inputs.push((target, data));
+            }
+            let mut guard = link.exclusive().await?;
+            let (_lease, actor) = service.authorize(token).await?;
+            let result = guard.write_batch(&inputs, &context.with_actor(actor)).await;
+            let response = match result {
+                Ok(items) => proto::BatchWriteResult {
+                    committed: true,
+                    written: items
+                        .into_iter()
+                        .map(|item| write_response(&link, item))
+                        .collect(),
+                    ..Default::default()
+                },
+                Err(err) => proto::BatchWriteResult {
+                    failure: err.failure,
+                    unrestored: err.unrestored,
+                    ..Default::default()
+                },
+            };
+            Ok(Response::new(response))
+        })
+        .await
+        .map_err(|_| Status::internal("批次任务异常，请核对 ECU 与审计记录"))?
+    }
 }

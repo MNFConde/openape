@@ -106,4 +106,36 @@ mod tests {
             CanFrame::new(CanId::extended(1).expect("合法"), vec![0xAA]).expect("帧合法")
         );
     }
+
+    #[test]
+    fn a_standard_id_over_11_bits_reports_frame_zero() {
+        let error = replay_frame(0, 0x800, 0, vec![0x01]).expect_err("标准 ID 只有 11 位");
+        let ReplayError::Parse { line, detail } = error else {
+            panic!("要的是 Parse");
+        };
+        assert_eq!(line, 0);
+        assert!(detail.contains("超出 11 位"), "{detail}");
+    }
+
+    #[test]
+    fn a_standard_id_over_16_bits_reports_frame_zero() {
+        let error = replay_frame(0, 0x1_0000, 0, vec![0x01])
+            .expect_err("未置扩展位时，16 位以上也不是合法标准 ID");
+        let ReplayError::Parse { line, detail } = error else {
+            panic!("要的是 Parse");
+        };
+        assert_eq!(line, 0);
+        assert!(detail.contains("超出 16 位"), "{detail}");
+    }
+
+    #[test]
+    fn an_overlong_frame_reports_frame_zero() {
+        let error = replay_frame(0, 0x100, 0, vec![0; CanFrame::MAX_DATA_LEN + 1])
+            .expect_err("超过 64 字节不是合法帧");
+        let ReplayError::Parse { line, detail } = error else {
+            panic!("要的是 Parse");
+        };
+        assert_eq!(line, 0);
+        assert!(detail.contains("数据长度"), "{detail}");
+    }
 }

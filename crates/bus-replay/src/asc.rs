@@ -107,6 +107,17 @@ End TriggerBlock
     }
 
     #[test]
+    fn a_non_numeric_timestamp_is_reported_from_the_timestamp_column() {
+        let text = "not-a-time 1 Tx 600 1 11\n";
+        let error = parse(text).expect_err("坏时间戳必须报错");
+        let ReplayError::Parse { line, detail } = error else {
+            panic!("要的是 Parse");
+        };
+        assert_eq!(line, 1);
+        assert_eq!(detail, "时间戳不是数字：not-a-time");
+    }
+
+    #[test]
     fn dlc_beyond_classic_can_is_named_not_panic() {
         let text = "0.000000 1  Tx   600   64   11\n";
         let error = parse(text).expect_err("FD 长度必须报错");

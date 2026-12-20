@@ -1037,6 +1037,36 @@ export interface CanValue {
      */
     physical: number;
 }
+/**
+ * @generated from protobuf message openape.v1.BatchWriteRequest
+ */
+export interface BatchWriteRequest {
+    /**
+     * @generated from protobuf field: repeated openape.v1.WriteRequest writes = 1
+     */
+    writes: WriteRequest[];
+}
+/**
+ * @generated from protobuf message openape.v1.BatchWriteResult
+ */
+export interface BatchWriteResult {
+    /**
+     * @generated from protobuf field: bool committed = 1
+     */
+    committed: boolean;
+    /**
+     * @generated from protobuf field: string failure = 2
+     */
+    failure: string;
+    /**
+     * @generated from protobuf field: repeated string unrestored = 3
+     */
+    unrestored: string[];
+    /**
+     * @generated from protobuf field: repeated openape.v1.WriteResponse written = 4
+     */
+    written: WriteResponse[];
+}
 // @generated message type with reflection information, may provide speed optimized methods
 class Empty$Type extends MessageType<Empty> {
     constructor() {
@@ -4441,6 +4471,124 @@ class CanValue$Type extends MessageType<CanValue> {
  * @generated MessageType for protobuf message openape.v1.CanValue
  */
 export const CanValue = new CanValue$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class BatchWriteRequest$Type extends MessageType<BatchWriteRequest> {
+    constructor() {
+        super("openape.v1.BatchWriteRequest", [
+            { no: 1, name: "writes", kind: "message", repeat: 2 /*RepeatType.UNPACKED*/, T: () => WriteRequest }
+        ]);
+    }
+    create(value?: PartialMessage<BatchWriteRequest>): BatchWriteRequest {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.writes = [];
+        if (value !== undefined)
+            reflectionMergePartial<BatchWriteRequest>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: BatchWriteRequest): BatchWriteRequest {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* repeated openape.v1.WriteRequest writes */ 1:
+                    message.writes.push(WriteRequest.internalBinaryRead(reader, reader.uint32(), options));
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: BatchWriteRequest, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* repeated openape.v1.WriteRequest writes = 1; */
+        for (let i = 0; i < message.writes.length; i++)
+            WriteRequest.internalBinaryWrite(message.writes[i], writer.tag(1, WireType.LengthDelimited).fork(), options).join();
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.BatchWriteRequest
+ */
+export const BatchWriteRequest = new BatchWriteRequest$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class BatchWriteResult$Type extends MessageType<BatchWriteResult> {
+    constructor() {
+        super("openape.v1.BatchWriteResult", [
+            { no: 1, name: "committed", kind: "scalar", T: 8 /*ScalarType.BOOL*/ },
+            { no: 2, name: "failure", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 3, name: "unrestored", kind: "scalar", repeat: 2 /*RepeatType.UNPACKED*/, T: 9 /*ScalarType.STRING*/ },
+            { no: 4, name: "written", kind: "message", repeat: 2 /*RepeatType.UNPACKED*/, T: () => WriteResponse }
+        ]);
+    }
+    create(value?: PartialMessage<BatchWriteResult>): BatchWriteResult {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.committed = false;
+        message.failure = "";
+        message.unrestored = [];
+        message.written = [];
+        if (value !== undefined)
+            reflectionMergePartial<BatchWriteResult>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: BatchWriteResult): BatchWriteResult {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* bool committed */ 1:
+                    message.committed = reader.bool();
+                    break;
+                case /* string failure */ 2:
+                    message.failure = reader.string();
+                    break;
+                case /* repeated string unrestored */ 3:
+                    message.unrestored.push(reader.string());
+                    break;
+                case /* repeated openape.v1.WriteResponse written */ 4:
+                    message.written.push(WriteResponse.internalBinaryRead(reader, reader.uint32(), options));
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: BatchWriteResult, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* bool committed = 1; */
+        if (message.committed !== false)
+            writer.tag(1, WireType.Varint).bool(message.committed);
+        /* string failure = 2; */
+        if (message.failure !== "")
+            writer.tag(2, WireType.LengthDelimited).string(message.failure);
+        /* repeated string unrestored = 3; */
+        for (let i = 0; i < message.unrestored.length; i++)
+            writer.tag(3, WireType.LengthDelimited).string(message.unrestored[i]);
+        /* repeated openape.v1.WriteResponse written = 4; */
+        for (let i = 0; i < message.written.length; i++)
+            WriteResponse.internalBinaryWrite(message.written[i], writer.tag(4, WireType.LengthDelimited).fork(), options).join();
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.BatchWriteResult
+ */
+export const BatchWriteResult = new BatchWriteResult$Type();
 /**
  * @generated ServiceType for protobuf service openape.v1.Session
  */
@@ -4524,4 +4672,10 @@ export const WriteLease = new ServiceType("openape.v1.WriteLease", [
  */
 export const Observation = new ServiceType("openape.v1.Observation", [
     { name: "StreamMixed", serverStreaming: true, options: {}, I: MixedRequest, O: ObservationSample }
+]);
+/**
+ * @generated ServiceType for protobuf service openape.v1.Calibration
+ */
+export const Calibration = new ServiceType("openape.v1.Calibration", [
+    { name: "WriteBatch", options: {}, I: BatchWriteRequest, O: BatchWriteResult }
 ]);

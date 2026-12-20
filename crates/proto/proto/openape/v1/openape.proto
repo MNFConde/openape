@@ -439,3 +439,15 @@ message CanValue {
   sint64 raw = 3;
   double physical = 4;
 }
+
+// 服务端独占事务。committed=false 时必须查看失败项和未恢复项。
+service Calibration {
+  rpc WriteBatch(BatchWriteRequest) returns (BatchWriteResult);
+}
+message BatchWriteRequest { repeated WriteRequest writes = 1; }
+message BatchWriteResult {
+  bool committed = 1;
+  string failure = 2;
+  repeated string unrestored = 3;
+  repeated WriteResponse written = 4;
+}

@@ -186,7 +186,12 @@ async fn probe_bus_prints_human_readable_without_json() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn missing_channel_exits_with_the_bus_code() {
     let output = tokio::process::Command::new(openape())
-        .args(["probe", "bus", "--channel", "nosuchif0"])
+        .args([
+            "probe",
+            "bus",
+            "--channel",
+            &format!("noif{}", std::process::id()),
+        ])
         .output()
         .await
         .expect("能起子进程");

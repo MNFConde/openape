@@ -107,4 +107,22 @@ mod tests {
         let assigned = doc.assign(["kept", "only_in_cdf"]);
         assert!(assigned.is_complete());
     }
+
+    #[test]
+    fn a_cdf_only_entry_is_not_complete() {
+        let doc = doc();
+        let assigned = doc.assign(["kept"]);
+        assert!(assigned.name_only().is_empty());
+        assert_eq!(assigned.cdf_only().len(), 1);
+        assert!(!assigned.is_complete());
+    }
+
+    #[test]
+    fn a_name_only_entry_is_not_complete() {
+        let doc = doc();
+        let assigned = doc.assign(["kept", "only_in_cdf", "only_here"]);
+        assert!(assigned.cdf_only().is_empty());
+        assert_eq!(assigned.name_only(), &["only_here"]);
+        assert!(!assigned.is_complete());
+    }
 }

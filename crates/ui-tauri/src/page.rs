@@ -106,4 +106,13 @@ mod tests {
         );
         assert!(!page.contains(' '), "空格按 %20 转义，免得被某些解析器截断");
     }
+
+    #[test]
+    fn percent_encoding_keeps_only_the_unreserved_ascii_set() {
+        assert_eq!(
+            percent_encode("aZ09-_.~ /"),
+            "aZ09-_.~%20%2F",
+            "保留字符必须逐个放行，其余字符按字节转义"
+        );
+    }
 }

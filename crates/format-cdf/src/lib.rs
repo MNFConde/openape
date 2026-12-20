@@ -387,6 +387,31 @@ mod tests {
     }
 
     #[test]
+    fn every_schema_category_has_its_display_label() {
+        let labels = [
+            (Category::Ascii, "字符串"),
+            (Category::Boolean, "布尔"),
+            (Category::ComAxis, "共用轴"),
+            (Category::Curve, "曲线"),
+            (Category::CurveArray, "曲线数组"),
+            (Category::CurveAxis, "曲线轴"),
+            (Category::DependentValue, "从属值"),
+            (Category::Map, "map"),
+            (Category::MapArray, "map 数组"),
+            (Category::ResAxis, "分辨率轴"),
+            (Category::Structure, "结构体"),
+            (Category::StructureArray, "结构体数组"),
+            (Category::Union, "联合体"),
+            (Category::Value, "标量"),
+            (Category::ValueArray, "值数组"),
+            (Category::ValBlk, "值块"),
+        ];
+        for (category, label) in labels {
+            assert_eq!(category.label(), label);
+        }
+    }
+
+    #[test]
     fn scalar_keeps_text_as_text() {
         let text = Scalar::Text("1.0O".to_string());
         assert_eq!(text.as_number(), None);

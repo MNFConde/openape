@@ -163,6 +163,7 @@ SCENARIOS: tuple[Scenario, ...] = (
                 "recording",
                 "--test", "runtime_e2e",
                 "--test", "lease",
+                "--test", "transaction",
                 "--test", "mixed",
                 "--test", "control",
                 "--test", "demo",

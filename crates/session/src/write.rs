@@ -2,14 +2,12 @@
 //!
 //! [D-13] 的四条纪律在这里落地：
 //!
-//! 1. **单点写**。入口一次只接一个变量一个值，没有"整表写入"的函数——
-//!    批量写做不出来，就不会被误用。
+//! 1. **单点写**。D-28 增补受租约和独占事务约束的有限批次，逐项复用单点纪律。
 //! 2. **写前读回**。写之前先把现值读一遍，落进快照，回滚才有依据。
 //! 3. **写后校验**。读回与写入值不符即失败，并指出第一个差异字节。
 //! 4. **留痕**。每次写入落一份快照文件与一条审计记录。
 //!
-//! 回滚（[`Session::restore_snapshot`]）是唯一会连续写多个地址的路径，
-//! 它只接受快照文件——不是通用的批量写入口。
+//! 快照恢复与批次失败的逆序补偿独立。设备通信中断时不得承诺原子性。
 //!
 //! [D-13]: ../../../docs/decisions.md#d-13-信息源两档输入与写入安全
 
@@ -127,7 +125,106 @@ impl RangeVerdict {
     }
 }
 
+/// 事务未提交。未恢复列表包含任何无法确认恢复并记录审计的项目。
+#[derive(Debug)]
+pub struct BatchFailure {
+    /// 首个失败的操作及原因。
+    pub failure: String,
+    /// 回滚失败项的名称、地址与错误。
+    pub unrestored: Vec<String>,
+}
+impl BatchFailure {
+    fn new(err: impl ToString) -> Self {
+        Self {
+            failure: err.to_string(),
+            unrestored: Vec::new(),
+        }
+    }
+}
+
 impl Session {
+    /// 在调用方持有的独占事务中执行。预检不碰 ECU，失败恢复包含可能只写入前缀的当前项。
+    pub async fn write_batch(
+        &mut self,
+        writes: &[(Variable, Vec<u8>)],
+        context: &WriteContext,
+    ) -> Result<Vec<Written>, BatchFailure> {
+        if writes.is_empty() || writes.len() > 256 {
+            return Err(BatchFailure::new("批次须包含 1 至 256 项"));
+        }
+        let mut spans = Vec::new();
+        for (target, value) in writes {
+            let start = u64::from(target.address().get());
+            let end = start + value.len() as u64;
+            if target.role() == Some(openape_cal_core::Role::Measurement)
+                || target
+                    .byte_len()
+                    .is_none_or(|len| usize::from(len.get()) != value.len())
+                || end > u64::from(u32::MAX) + 1
+                || spans.iter().any(|&(a, b)| start < b && a < end)
+            {
+                return Err(BatchFailure::new(format!(
+                    "{} 非法、只读或地址重叠",
+                    target.address()
+                )));
+            }
+            check_range(target, value).map_err(BatchFailure::new)?;
+            spans.push((start, end));
+        }
+        let mut completed = Vec::new();
+        let mut originals = Vec::new();
+        for (target, value) in writes {
+            let address = target.address();
+            let result: Result<Written, Fault> = async {
+                let len = target.byte_len().ok_or_else(|| write_fault("长度无效"))?;
+                let before = self.read(address, len).await?;
+                originals.push((target, len, before.clone()));
+                let written = self
+                    .write_checked(target, value, context, Some(before))
+                    .await?;
+                Ok(written)
+            }
+            .await;
+            match result {
+                Ok(written) => completed.push(written),
+                Err(err) => {
+                    let mut failure = BatchFailure::new(format!("{address}: {err}"));
+                    for (item, len, bytes) in originals.into_iter().rev() {
+                        let addr = item.address();
+                        let restored = async {
+                            let current = self.read(addr, len).await?;
+                            if current == bytes {
+                                return Ok(());
+                            }
+                            self.write_raw(addr, &bytes).await?;
+                            let actual = self.read(addr, len).await?;
+                            if actual != bytes {
+                                return Err(restore_fault("回滚后读回不符"));
+                            }
+                            context.audit().append(&AuditRecord {
+                                at: Timestamp::now(),
+                                actor: format!("{} (回滚)", context.actor()),
+                                symbol: item.symbol().clone(),
+                                address: addr,
+                                before: current,
+                                after: actual,
+                                mode: context.mode(),
+                            })
+                        }
+                        .await;
+                        if let Err(e) = restored {
+                            failure
+                                .unrestored
+                                .push(format!("{} @ {addr}: {e}", item.symbol()));
+                        }
+                    }
+                    return Err(failure);
+                }
+            }
+        }
+        Ok(completed)
+    }
+
     /// 单点写：长度校验 → 写前读回 → 快照 → 写 → 读回 → 审计。
     ///
     /// 快照在写之前落盘：写到一半掉电或断线时，它是回滚的唯一依据，宁可多
@@ -137,6 +234,16 @@ impl Session {
         target: &Variable,
         value: &[u8],
         context: &WriteContext,
+    ) -> Result<Written, Fault> {
+        self.write_checked(target, value, context, None).await
+    }
+
+    async fn write_checked(
+        &mut self,
+        target: &Variable,
+        value: &[u8],
+        context: &WriteContext,
+        original: Option<Vec<u8>>,
     ) -> Result<Written, Fault> {
         let expected = target.byte_len().ok_or_else(|| {
             write_fault(format!("{} 的维度不合法，算不出字节长度", target.symbol()))
@@ -152,7 +259,10 @@ impl Session {
 
         let address = target.address();
         let range = check_range(target, value)?;
-        let before = self.read(address, expected).await?;
+        let before = match original {
+            Some(bytes) => bytes,
+            None => self.read(address, expected).await?,
+        };
         #[expect(
             clippy::expect_used,
             reason = "上面刚校验过长度非零，Entry::new 只对空字节串报警"
@@ -165,6 +275,9 @@ impl Session {
 
         self.write_raw(address, value).await?;
         let after = self.read(address, expected).await?;
+        if after != value {
+            return Err(write_fault("最终读回值不符"));
+        }
 
         let audit = AuditRecord {
             at: Timestamp::now(),
@@ -277,10 +390,25 @@ pub fn persist_snapshot(dir: &Path, snapshot: &Dataset) -> Result<PathBuf, Fault
         .entries()
         .first()
         .map_or_else(|| "empty".to_owned(), |entry| sanitize(entry.symbol()));
-    let path = dir.join(format!("{stamp}-{label}.json"));
-    std::fs::write(&path, snapshot.to_json())
-        .map_err(|err| snapshot_fault(format!("{} 写不进去：{err}", path.display())))?;
-    Ok(path)
+    use std::io::Write as _;
+    for index in 0..=u32::MAX {
+        let suffix = if index == 0 {
+            String::new()
+        } else {
+            format!("-{index}")
+        };
+        let path = dir.join(format!("{stamp}-{label}{suffix}.json"));
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                file.write_all(snapshot.to_json().as_bytes())
+                    .map_err(|e| snapshot_fault(e.to_string()))?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(snapshot_fault(format!("{} 写不进去：{e}", path.display()))),
+        }
+    }
+    Err(snapshot_fault("快照文件名耗尽"))
 }
 
 /// 从文件读回一份快照。
@@ -325,8 +453,16 @@ fn range_fault(message: impl Into<String>) -> Fault {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
     use super::*;
+    use crate::engine::SessionConfig;
+    use async_trait::async_trait;
+    use openape_bus::{Bus, BusCapabilities, BusError, CanFrame, CanId};
     use openape_cal_core::{ElemType, Range, Semantics, Symbol, VariableTree};
+    use openape_xcp_proto::Response;
 
     fn symbol(name: &str) -> Symbol {
         Symbol::new(name).expect("测试符号合法")
@@ -341,6 +477,215 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录");
         dir
+    }
+
+    struct ScriptedBus {
+        inbound: Mutex<VecDeque<CanFrame>>,
+        sent: Mutex<Vec<CanFrame>>,
+    }
+
+    impl ScriptedBus {
+        fn new(responses: impl IntoIterator<Item = Response>) -> Self {
+            let inbound = responses
+                .into_iter()
+                .map(|response| {
+                    CanFrame::new(CanId::standard_const(0x601), response.encode())
+                        .expect("测试响应不超过帧上限")
+                })
+                .collect();
+            Self {
+                inbound: Mutex::new(inbound),
+                sent: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn sent_commands(&self) -> Vec<u8> {
+            self.sent
+                .lock()
+                .expect("锁未中毒")
+                .iter()
+                .map(|frame| frame.data[0])
+                .collect()
+        }
+    }
+
+    #[async_trait]
+    impl Bus for ScriptedBus {
+        fn backend(&self) -> &'static str {
+            "scripted"
+        }
+
+        fn channel(&self) -> &str {
+            "scripted0"
+        }
+
+        fn capabilities(&self) -> BusCapabilities {
+            BusCapabilities::CLASSIC_SOFT_TIMESTAMP
+        }
+
+        async fn send(&self, frame: CanFrame) -> Result<(), BusError> {
+            self.sent.lock().expect("锁未中毒").push(frame);
+            Ok(())
+        }
+
+        async fn recv(&self, timeout: Duration) -> Result<CanFrame, BusError> {
+            self.inbound
+                .lock()
+                .expect("锁未中毒")
+                .pop_front()
+                .ok_or(BusError::Timeout {
+                    waited_ms: timeout.as_millis() as u64,
+                })
+        }
+    }
+
+    fn ok(payload: Vec<u8>) -> Response {
+        Response::Ok { payload }
+    }
+
+    fn connect_ok() -> Response {
+        ok(vec![0x05, 0x00, 8, 8, 0, 1, 1])
+    }
+
+    fn write_dialog(before: &[u8], after: &[u8]) -> Vec<Response> {
+        vec![
+            connect_ok(),
+            ok(before.to_vec()),
+            ok(Vec::new()),
+            ok(Vec::new()),
+            ok(after.to_vec()),
+            ok(after.to_vec()),
+        ]
+    }
+
+    #[tokio::test]
+    async fn write_one_reads_persists_writes_verifies_and_audits() {
+        let dir = tempdir();
+        let context =
+            WriteContext::open(&dir, "cli:alice", SourceMode::WithA2l).expect("写入上下文");
+        let bus = Arc::new(ScriptedBus::new(write_dialog(
+            &[0x00, 0x00, 0x00, 0x00, 0x01],
+            &[0x00, 0x00, 0x00, 0x00, 0x02],
+        )));
+        let mut session =
+            Session::open_with_bus(SessionConfig::new("fake0"), bus.clone()).expect("会话能打开");
+        session.connect(0).await.expect("从站能应答");
+        let target = Variable::new(symbol("kp"), Address::new(0x1000), ElemType::U8)
+            .with_dims(vec![5])
+            .expect("维度非零");
+
+        let written = session
+            .write_one(&target, &[0x00, 0x00, 0x00, 0x00, 0x02], &context)
+            .await
+            .expect("写入应完成");
+
+        assert_eq!(written.before, vec![0x00, 0x00, 0x00, 0x00, 0x01]);
+        assert_eq!(written.after, vec![0x00, 0x00, 0x00, 0x00, 0x02]);
+        assert_eq!(written.range, RangeVerdict::Unchecked);
+        let snapshot = read_snapshot(&written.snapshot).expect("快照可读回");
+        assert_eq!(snapshot.mode(), SourceMode::WithA2l);
+        assert_eq!(snapshot.entries().len(), 1);
+        assert_eq!(snapshot.entries()[0].address(), Address::new(0x1000));
+        assert_eq!(snapshot.entries()[0].raw(), &[0x00, 0x00, 0x00, 0x00, 0x01]);
+        assert_eq!(
+            context.audit().records().expect("审计可读回"),
+            vec![written.audit.clone()]
+        );
+        assert_eq!(
+            bus.sent_commands(),
+            vec![0xFF, 0xF4, 0xF6, 0xF0, 0xF4, 0xF4],
+            "建链后应依次写前读、SET_MTA、DOWNLOAD、内置校验和写后读"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_one_rejects_a_wrong_length_before_touching_the_bus() {
+        let dir = tempdir();
+        let context =
+            WriteContext::open(&dir, "cli:alice", SourceMode::WithA2l).expect("写入上下文");
+        let bus = Arc::new(ScriptedBus::new(std::iter::empty()));
+        let mut session =
+            Session::open_with_bus(SessionConfig::new("fake0"), bus.clone()).expect("会话能打开");
+        let target = Variable::new(symbol("kp"), Address::new(0x1000), ElemType::U16);
+
+        let error = session
+            .write_one(&target, &[0x01], &context)
+            .await
+            .expect_err("长度不符必须拒绝");
+
+        assert_eq!(
+            error.code(),
+            FaultCode::from_const(Domain::Session, seq::WRITE_LEN)
+        );
+        assert!(bus.sent_commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_a_snapshot_from_the_other_input_mode() {
+        let dir = tempdir();
+        let context =
+            WriteContext::open(&dir, "cli:alice", SourceMode::WithA2l).expect("写入上下文");
+        let snapshot = Dataset::new(
+            SourceMode::ElfOnly,
+            Timestamp::from_unix_ms(1),
+            vec![Entry::new(symbol("kp"), Address::new(0x1000), vec![0, 1]).expect("非空")],
+        )
+        .expect("快照合法");
+        let bus = Arc::new(ScriptedBus::new(std::iter::empty()));
+        let mut session =
+            Session::open_with_bus(SessionConfig::new("fake0"), bus.clone()).expect("会话能打开");
+
+        let error = session
+            .restore_snapshot(&snapshot, &context)
+            .await
+            .expect_err("不同输入档不能混写");
+
+        assert_eq!(
+            error.code(),
+            FaultCode::from_const(Domain::Session, seq::RESTORE)
+        );
+        assert!(bus.sent_commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_writes_each_entry_and_marks_the_rollback_actor() {
+        let dir = tempdir();
+        let context =
+            WriteContext::open(&dir, "cli:alice", SourceMode::WithA2l).expect("写入上下文");
+        let snapshot = Dataset::new(
+            SourceMode::WithA2l,
+            Timestamp::from_unix_ms(1),
+            vec![
+                Entry::new(symbol("kp"), Address::new(0x1000), vec![0, 0, 0, 0, 1]).expect("非空"),
+            ],
+        )
+        .expect("快照合法");
+        let bus = Arc::new(ScriptedBus::new(write_dialog(
+            &[0x00, 0x00, 0x00, 0x00, 0x02],
+            &[0x00, 0x00, 0x00, 0x00, 0x01],
+        )));
+        let mut session =
+            Session::open_with_bus(SessionConfig::new("fake0"), bus.clone()).expect("会话能打开");
+        session.connect(0).await.expect("从站能应答");
+
+        let written = session
+            .restore_snapshot(&snapshot, &context)
+            .await
+            .expect("回滚应完成");
+
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].before, vec![0x00, 0x00, 0x00, 0x00, 0x02]);
+        assert_eq!(written[0].after, vec![0x00, 0x00, 0x00, 0x00, 0x01]);
+        assert_eq!(written[0].audit.actor, "cli:alice (回滚)");
+        assert_eq!(
+            written[0].snapshot.as_path(),
+            context.snapshot_dir(),
+            "回滚不另造快照，返回上下文快照目录"
+        );
+        assert_eq!(
+            bus.sent_commands(),
+            vec![0xFF, 0xF4, 0xF6, 0xF0, 0xF4, 0xF4]
+        );
     }
 
     #[test]
@@ -360,6 +705,9 @@ mod tests {
             Some("1234-cal_gains_kp.json"),
             "文件名要能一眼看出时刻与对象"
         );
+        let second = persist_snapshot(&dir, &dataset).expect("同毫秒再写");
+        assert_ne!(path, second);
+        assert_eq!(read_snapshot(&second).expect("第二份"), dataset);
         assert_eq!(read_snapshot(&path).expect("能读回"), dataset);
     }
 

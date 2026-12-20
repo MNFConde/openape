@@ -164,3 +164,7 @@ M5-22 将 `/openape.v1.Control/` 留给连接操作员。离线时先通过 SetC
 本机通过 `--dbc fixtures/dbc/typical.dbc` 指定 DBC，可组合 CAN、socketcand 或 ASC/BLF 回放。UDP 和演示模式不携带原始 CAN 帧。DBC 启动时只读加载，改动需重启。目录 `Catalog/ListMeasurements` 将 DBC 信号与 XCP 观测量一同返回，CAN 项没有 ECU 地址，不能作为写入目标。
 
 采集权限可放行 `/openape.v1.Observation/StreamMixed`。一个接收泵按同一时钟分别输出原始 DAQ 样本和 CAN 信号的稳定 ID、原始位、物理值。请求的 can_ids 为空时返回全部绑定信号，非空时只返回选中项。XCP 仍由 SetCapture 配置，客户端沿用原始 PID 与 DTO 布局。两类样本按到达顺序交付，绘图按时间戳对齐。
+
+### 批量写访问控制
+
+网关默认拒绝 `/openape.v1.Calibration/WriteBatch`，只给获准写入的主体放行，并转发 `x-openape-lease`。请求体署名不能替代租约。RPC 成功返回仍须检查 `committed`。失败展示 `failure` 和所有 `unrestored` 项，逐址核对读回值、快照与审计。调用方断开后已启动的批次仍可继续，超时或断开后先核对结果，禁止盲目重放。
