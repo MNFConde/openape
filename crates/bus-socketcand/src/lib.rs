@@ -256,6 +256,78 @@ impl Bus for SocketcandBus {
 mod tests {
     use super::*;
     use openape_bus::CanId;
+    async fn exchange(stream: &mut TcpStream, expected: &[u8], reply: &[u8]) {
+        let mut bytes = vec![0; expected.len()];
+        stream.read_exact(&mut bytes).await.expect("读请求");
+        assert_eq!(bytes, expected);
+        stream.write_all(reply).await.expect("发响应");
+    }
+
+    #[tokio::test]
+    async fn loopback_preserves_frames_after_handshake_and_detects_eof() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("监听");
+        let addr = listener.local_addr().expect("端口");
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("连接");
+            stream.write_all(b"< hi >").await.expect("问候");
+            exchange(&mut stream, b"< open can0 >", b"< ok >").await;
+            exchange(
+                &mut stream,
+                b"< rawmode >",
+                b"< ok >< statistics >< frame 123 1.0 AB >",
+            )
+            .await;
+            exchange(&mut stream, b"< send 123 1 ab >", b"< frame 124 2.0 0102 >").await;
+        });
+        let bus = SocketcandBus::open(addr, "can0").await.expect("握手");
+        assert_eq!(bus.backend(), "socketcand");
+        assert_eq!(bus.channel(), "can0");
+        assert_eq!(
+            bus.capabilities(),
+            BusCapabilities::CLASSIC_SOFT_TIMESTAMP_UNPADDED
+        );
+        let timeout = Duration::from_secs(3);
+        let frame = bus.recv(timeout).await.expect("握手后第一帧");
+        assert_eq!(frame.data, [0xab]);
+        assert!(matches!(
+            bus.recv(Duration::ZERO).await,
+            Err(BusError::Timeout { .. })
+        ));
+        bus.send(frame).await.expect("回送");
+        let reply = bus.recv(timeout).await.expect("第二帧");
+        assert_eq!(reply.id, standard(0x124, &[]).id);
+        assert_eq!(reply.data, [1, 2]);
+        peer.await.expect("对端校验");
+        assert!(matches!(bus.recv(timeout).await, Err(BusError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn handshake_rejects_each_invalid_protocol_stage() {
+        for (channel, reply, reason) in [
+            ("can0", "< bye >", "问候"),
+            ("01234567890123456", "< hi >", "16"),
+            ("can0", "< hi >< error >", "open"),
+            ("can0", "< hi >< ok >< error >", "RAW"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("监听");
+            let addr = listener.local_addr().expect("端口");
+            let peer = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("连接");
+                stream.write_all(reply.as_bytes()).await.expect("答复");
+                stream
+                    .read_to_end(&mut Vec::new())
+                    .await
+                    .expect("客户端关闭");
+            });
+            let result = SocketcandBus::open(addr, channel).await;
+            assert!(matches!(result, Err(BusError::Transport(msg)) if msg.contains(reason)));
+            peer.await.expect("对端退出");
+        }
+    }
 
     fn standard(id: u16, data: &[u8]) -> CanFrame {
         CanFrame::new(CanId::standard(id).expect("合法"), data.to_vec()).expect("帧合法")

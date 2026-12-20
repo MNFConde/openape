@@ -18,7 +18,6 @@ openape-cal-core = { path = "crates/cal-core" }
 openape-format-a2l = { path = "crates/format-a2l" }
 openape-format-dbc = { path = "crates/format-dbc" }
 openape-format-elf = { path = "crates/format-elf" }
-openape-format-cdf = { path = "crates/format-cdf" }
 openape-format-mf4 = { path = "crates/format-mf4" }
 openape-xcp-proto = { path = "crates/xcp-proto" }
 openape-proto = { path = "crates/proto" }
@@ -32,7 +31,6 @@ openape-assembly = { path = "crates/assembly" }
 openape-session = { path = "crates/session" }
 openape-sim-ecu = { path = "crates/sim-ecu" }
 openape-daemon = { path = "crates/daemon" }
-openape-cli = { path = "crates/cli" }
 
 # 外部依赖：版本只在此处钉
 ablf = "0.2"
