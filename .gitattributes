@@ -1,2 +1,8 @@
 # sh 脚本必须 LF：CRLF 会破坏 sh 解析（autocrlf 环境下强制保留）
 .githooks/commit-msg text eol=lf
+
+# 固定格式夹具的检出字节，Windows 与 Linux 使用同一份快照。
+fixtures/** text=auto eol=lf
+fixtures/**/*.elf -text
+fixtures/**/*.mf4 -text
+fixtures/cdf/latin1.cdfx -text

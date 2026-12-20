@@ -1097,6 +1097,32 @@ export interface DaqValue {
      */
     physical: number;
 }
+/**
+ * @generated from protobuf message openape.v1.CalibrationSymbol
+ */
+export interface CalibrationSymbol {
+    /**
+     * @generated from protobuf field: string symbol = 1
+     */
+    symbol: string;
+}
+/**
+ * @generated from protobuf message openape.v1.CalibrationValues
+ */
+export interface CalibrationValues {
+    /**
+     * @generated from protobuf field: string symbol = 1
+     */
+    symbol: string;
+    /**
+     * @generated from protobuf field: repeated uint32 shape = 2
+     */
+    shape: number[];
+    /**
+     * @generated from protobuf field: repeated double values = 3
+     */
+    values: number[];
+}
 // @generated message type with reflection information, may provide speed optimized methods
 class Empty$Type extends MessageType<Empty> {
     constructor() {
@@ -4736,6 +4762,132 @@ class DaqValue$Type extends MessageType<DaqValue> {
  * @generated MessageType for protobuf message openape.v1.DaqValue
  */
 export const DaqValue = new DaqValue$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class CalibrationSymbol$Type extends MessageType<CalibrationSymbol> {
+    constructor() {
+        super("openape.v1.CalibrationSymbol", [
+            { no: 1, name: "symbol", kind: "scalar", T: 9 /*ScalarType.STRING*/ }
+        ]);
+    }
+    create(value?: PartialMessage<CalibrationSymbol>): CalibrationSymbol {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.symbol = "";
+        if (value !== undefined)
+            reflectionMergePartial<CalibrationSymbol>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: CalibrationSymbol): CalibrationSymbol {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* string symbol */ 1:
+                    message.symbol = reader.string();
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: CalibrationSymbol, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* string symbol = 1; */
+        if (message.symbol !== "")
+            writer.tag(1, WireType.LengthDelimited).string(message.symbol);
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.CalibrationSymbol
+ */
+export const CalibrationSymbol = new CalibrationSymbol$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class CalibrationValues$Type extends MessageType<CalibrationValues> {
+    constructor() {
+        super("openape.v1.CalibrationValues", [
+            { no: 1, name: "symbol", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 2, name: "shape", kind: "scalar", repeat: 1 /*RepeatType.PACKED*/, T: 13 /*ScalarType.UINT32*/ },
+            { no: 3, name: "values", kind: "scalar", repeat: 1 /*RepeatType.PACKED*/, T: 1 /*ScalarType.DOUBLE*/ }
+        ]);
+    }
+    create(value?: PartialMessage<CalibrationValues>): CalibrationValues {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.symbol = "";
+        message.shape = [];
+        message.values = [];
+        if (value !== undefined)
+            reflectionMergePartial<CalibrationValues>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: CalibrationValues): CalibrationValues {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* string symbol */ 1:
+                    message.symbol = reader.string();
+                    break;
+                case /* repeated uint32 shape */ 2:
+                    if (wireType === WireType.LengthDelimited)
+                        for (let e = reader.int32() + reader.pos; reader.pos < e;)
+                            message.shape.push(reader.uint32());
+                    else
+                        message.shape.push(reader.uint32());
+                    break;
+                case /* repeated double values */ 3:
+                    if (wireType === WireType.LengthDelimited)
+                        for (let e = reader.int32() + reader.pos; reader.pos < e;)
+                            message.values.push(reader.double());
+                    else
+                        message.values.push(reader.double());
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: CalibrationValues, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* string symbol = 1; */
+        if (message.symbol !== "")
+            writer.tag(1, WireType.LengthDelimited).string(message.symbol);
+        /* repeated uint32 shape = 2; */
+        if (message.shape.length) {
+            writer.tag(2, WireType.LengthDelimited).fork();
+            for (let i = 0; i < message.shape.length; i++)
+                writer.uint32(message.shape[i]);
+            writer.join();
+        }
+        /* repeated double values = 3; */
+        if (message.values.length) {
+            writer.tag(3, WireType.LengthDelimited).fork();
+            for (let i = 0; i < message.values.length; i++)
+                writer.double(message.values[i]);
+            writer.join();
+        }
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.CalibrationValues
+ */
+export const CalibrationValues = new CalibrationValues$Type();
 /**
  * @generated ServiceType for protobuf service openape.v1.Session
  */
@@ -4831,4 +4983,11 @@ export const Calibration = new ServiceType("openape.v1.Calibration", [
  */
 export const Telemetry = new ServiceType("openape.v1.Telemetry", [
     { name: "StreamValues", serverStreaming: true, options: {}, I: MixedRequest, O: TelemetryBatch }
+]);
+/**
+ * @generated ServiceType for protobuf service openape.v1.CalibrationView
+ */
+export const CalibrationView = new ServiceType("openape.v1.CalibrationView", [
+    { name: "ReadValues", options: {}, I: CalibrationSymbol, O: CalibrationValues },
+    { name: "Prepare", options: {}, I: CalibrationValues, O: WriteRequest }
 ]);

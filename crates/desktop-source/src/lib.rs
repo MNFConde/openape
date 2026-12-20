@@ -1,4 +1,5 @@
 //! 桌面回环订阅。协议类型在此终止，窗口只消费有界队列。
+pub mod editor;
 pub mod settings;
 use openape_proto::{MixedRequest, observation_sample::Sample, telemetry_client::TelemetryClient};
 use openape_workbench::{Event, Point, Raw};

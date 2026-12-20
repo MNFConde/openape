@@ -107,7 +107,7 @@ pub struct Written {
 pub enum RangeVerdict {
     /// 落在量程内。
     Within {
-        /// 物理值。
+        /// 标量物理值，数组为逐项校验后的首元素。
         physical: f64,
         /// 下限。
         min: f64,
@@ -358,24 +358,39 @@ fn check_range(target: &Variable, value: &[u8]) -> Result<RangeVerdict, Fault> {
     let Some(range) = semantics.range() else {
         return Ok(RangeVerdict::Unchecked);
     };
-    let physical =
-        openape_cal_core::value::to_physical(value, target.elem(), target.byte_order(), semantics)
-            .ok_or_else(|| {
-                range_fault(format!(
-                    "{} 的字节解不成数值（元素类型与字节序不匹配）",
-                    target.symbol()
-                ))
-            })?;
-    if !range.contains(physical) {
-        return Err(range_fault(format!(
-            "{} 写入 {physical} 越界：量程 {min}..={max}",
-            target.symbol(),
-            min = range.min(),
-            max = range.max()
-        ))
-        .with_context("symbol", target.symbol().to_string())
-        .with_context("physical", physical.to_string()));
+    if target
+        .byte_len()
+        .is_none_or(|len| usize::from(len.get()) != value.len())
+    {
+        return Err(range_fault("标定量字节长度与形状不匹配"));
     }
+    let mut first = None;
+    for (index, bytes) in value
+        .chunks_exact(usize::from(target.elem().width().get()))
+        .enumerate()
+    {
+        let physical = openape_cal_core::value::to_physical(
+            bytes,
+            target.elem(),
+            target.byte_order(),
+            semantics,
+        )
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| range_fault(format!("{} 第 {} 个元素无效", target.symbol(), index + 1)))?;
+        if !range.contains(physical) {
+            return Err(range_fault(format!(
+                "{} 第 {} 个值 {physical} 越界：量程 {min}..={max}",
+                target.symbol(),
+                index + 1,
+                min = range.min(),
+                max = range.max()
+            ))
+            .with_context("symbol", target.symbol().to_string())
+            .with_context("physical", physical.to_string()));
+        }
+        first.get_or_insert(physical);
+    }
+    let physical = first.ok_or_else(|| range_fault("标定量为空"))?;
     Ok(RangeVerdict::Within {
         physical,
         min: range.min(),
@@ -768,6 +783,31 @@ mod tests {
 
     fn ranged(name: &str, semantics: Semantics) -> Variable {
         Variable::new(symbol(name), Address::new(0x1000), ElemType::U16).with_semantics(semantics)
+    }
+
+    #[test]
+    fn complete_array_is_checked_including_last_element() {
+        let semantics = Semantics::none().with_range(Range::new(0.0, 100.0).expect("合法量程"));
+        let target = ranged("map", semantics)
+            .with_dims(vec![2, 2])
+            .expect("形状");
+        let mut bytes = [0, 1, 0, 2, 0, 3, 0, 100];
+        assert_eq!(
+            check_range(&target, &bytes).expect("逐项"),
+            RangeVerdict::Within {
+                physical: 1.,
+                min: 0.,
+                max: 100.
+            }
+        );
+        bytes[7] = 101;
+        assert!(
+            check_range(&target, &bytes)
+                .expect_err("末值越界")
+                .to_string()
+                .contains("第 4 个")
+        );
+        assert!(check_range(&target, &bytes[..6]).is_err());
     }
 
     #[test]

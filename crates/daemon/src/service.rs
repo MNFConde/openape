@@ -727,7 +727,7 @@ fn parse_hex_bytes(raw: &str) -> Result<Vec<u8>, Status> {
 }
 
 /// 字节串对外统一写作 `de ad be ef`：与既有 `ReadResponse` 一致。
-fn spaced_hex(bytes: &[u8]) -> String {
+pub(crate) fn spaced_hex(bytes: &[u8]) -> String {
     bytes
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -898,7 +898,26 @@ impl proto::calibration_server::Calibration for OpenApeService {
             let mut inputs = Vec::new();
             for req in reqs {
                 let address = parse_address(&req.address)?;
-                let (target, data) = resolve_target(tree, &req.symbol, address, &req)?;
+                // 双来源时保留主工程的身份校验，再使用 A2L 的角色和量程复核整批。
+                let semantic = active.as_ref().and_then(|p| p.a2l_tree.as_ref());
+                let selected = if let Some(symbol) = Symbol::new(req.symbol.trim())
+                    && let Some(var) = semantic.and_then(|t| t.get(&symbol))
+                {
+                    let primary = tree
+                        .and_then(|t| t.get(&symbol))
+                        .ok_or_else(|| Status::invalid_argument("主工程缺少目标"))?;
+                    if var.address() != primary.address()
+                        || var.elem() != primary.elem()
+                        || var.byte_len() != primary.byte_len()
+                        || var.byte_order() != primary.byte_order()
+                    {
+                        return Err(Status::failed_precondition("标定目标布局冲突"));
+                    }
+                    semantic
+                } else {
+                    tree
+                };
+                let (target, data) = resolve_target(selected, &req.symbol, address, &req)?;
                 if address != target.address() || (req.len != 0 && req.len as usize != data.len()) {
                     return Err(Status::invalid_argument("地址或长度与目标不一致"));
                 }

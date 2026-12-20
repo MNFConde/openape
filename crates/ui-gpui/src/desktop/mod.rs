@@ -1,4 +1,6 @@
 mod curve;
+mod editor;
+mod grid;
 mod settings;
 mod table;
 
@@ -115,6 +117,8 @@ struct Workspace {
     area: Entity<DockArea>,
     settings: Entity<settings::Settings>,
     expanded: bool,
+    form: Entity<editor::Form>,
+    _shortcut: Subscription,
     _model_observer: Subscription,
 }
 
@@ -122,6 +126,13 @@ impl Workspace {
     fn new(host: crate::host::Host, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = cx.new(|cx| WorkspaceModel::new(host.port, host.restart, cx));
         let settings = cx.new(|cx| settings::Settings::new(model.clone(), window, cx));
+        let form = cx.new(|cx| editor::Form::new(host.port, window, cx));
+        let shortcut_form = form.clone();
+        let shortcut = cx.observe_keystrokes(move |_, event, window, cx| {
+            if event.keystroke.key == "f4" && event.keystroke.modifiers == Modifiers::default() {
+                editor::Form::show(shortcut_form.clone(), window, cx);
+            }
+        });
         let selection_panel = cx.new(|cx| table::SelectionPanel::new(model.clone(), window, cx));
         let curve_panel = cx.new(|cx| curve::CurvePanel::new(model.clone(), cx));
 
@@ -142,6 +153,8 @@ impl Workspace {
             area,
             settings,
             expanded: false,
+            form,
+            _shortcut: shortcut,
             _model_observer: model_observer,
         }
     }
@@ -190,6 +203,13 @@ impl Render for Workspace {
                                 "观测信号 {}   ·   已选 {}   ·   DAQ 原始帧 {}   ·   拒收 {}",
                                 rows, selected, daq, rejected
                             )),
+                    )
+                    .child(
+                        gpui::component::button::Button::new("editor")
+                            .label("标定  F4")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                editor::Form::show(this.form.clone(), window, cx)
+                            })),
                     )
                     .child(
                         gpui::component::button::Button::new("settings")

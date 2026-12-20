@@ -11,6 +11,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      desktop:
+        description: 在隔离的 Windows 交互会话中验证本次构建
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -339,3 +344,35 @@ jobs:
         with:
           name: summary
           path: tmp/summary.json
+
+  desktop-smoke:
+    name: Windows 桌面与打包侧车
+    needs: [regression, regression-summary]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.desktop
+    runs-on: [self-hosted, windows, x64, openape-desktop]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: portable-debug-Windows-${{ github.sha }}
+          path: tmp/download
+      - name: 核验同一提交的便携包
+        shell: powershell
+        run: |
+          tar -C tmp -xzf "tmp/download/openape-Windows-$env:GITHUB_SHA.tar.gz"
+          if ($LASTEXITCODE -ne 0) { throw "Extraction failed" }
+          if ((Get-Content tmp/openape/COMMIT -Raw).Trim() -ne $env:GITHUB_SHA) { throw "Commit mismatch" }
+          python script/package_release.py --verify tmp/openape
+          if ($LASTEXITCODE -ne 0) { throw "Package verification failed" }
+      - name: 验证首帧、端口避让、重启、模拟写入和关闭
+        shell: powershell
+        run: ./script/desktop-smoke.ps1 -BinDir tmp/openape -OutputDirectory tmp/desktop-smoke -VerifyEditor
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-evidence-${{ github.sha }}
+          path: tmp/desktop-smoke/
+          if-no-files-found: error

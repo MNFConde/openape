@@ -361,3 +361,93 @@ async fn demo_can_restart_its_private_loopback_after_disconnect() {
     drop(service);
     std::fs::remove_dir_all(dir).expect("清理");
 }
+
+#[tokio::test]
+async fn editor_prepares_scalars_curves_and_maps_before_one_verified_batch() {
+    use proto::{
+        calibration_server::Calibration as _, calibration_view_server::CalibrationView as _,
+    };
+    let (args, dir) = demo_args("editor");
+    let s = OpenApeService::new(
+        boot::build_state(&args, Arc::new(Metrics::new()))
+            .await
+            .expect("演示"),
+    );
+    let auth = signed(&s, Default::default()).await;
+    fn request<T>(auth: &Request<proto::WriteRequest>, value: T) -> Request<T> {
+        let mut req = Request::new(value);
+        *req.metadata_mut() = auth.metadata().clone();
+        req
+    }
+    let symbol = |name: &str| proto::CalibrationSymbol {
+        symbol: name.into(),
+    };
+    assert!(s.read_values(Request::new(symbol("cal_kp"))).await.is_err());
+    assert!(
+        s.read_values(request(&auth, symbol("obs_flags")))
+            .await
+            .is_err()
+    );
+    let mut writes = vec![];
+    let mut expected = vec![];
+    for (name, n) in [
+        ("cal_kp", 1),
+        ("cal_axis_x", 3),
+        ("cal_map", 12),
+        ("cal_mode", 1),
+    ] {
+        let original = s
+            .read_values(request(&auth, symbol(name)))
+            .await
+            .expect("按工程读")
+            .into_inner();
+        assert_eq!(original.values.len(), n);
+        let mut draft = original.clone();
+        if name == "cal_kp" {
+            assert_eq!(draft.values, [1.5]);
+        }
+        for bad in [f64::NAN, f64::INFINITY, 2e9] {
+            draft.values[n - 1] = bad;
+            assert!(s.prepare(request(&auth, draft.clone())).await.is_err());
+        }
+        if name == "cal_mode" {
+            draft.values[0] = 1.25;
+            assert!(s.prepare(request(&auth, draft.clone())).await.is_err());
+        }
+        draft.values.pop();
+        assert!(s.prepare(request(&auth, draft.clone())).await.is_err());
+        draft.values = (0..n).map(|i| i as f64 + 2.).collect();
+        let write = s
+            .prepare(request(&auth, draft.clone()))
+            .await
+            .expect("整项预检")
+            .into_inner();
+        assert_eq!(
+            original,
+            s.read_values(request(&auth, symbol(name)))
+                .await
+                .expect("准备未写入")
+                .into_inner()
+        );
+        writes.push(write);
+        expected.push(draft);
+    }
+    let result = s
+        .write_batch(request(&auth, proto::BatchWriteRequest { writes }))
+        .await
+        .expect("写批次")
+        .into_inner();
+    assert!(result.committed, "{}", result.failure);
+    assert_eq!(result.written.len(), 4);
+    assert!(result.unrestored.is_empty());
+    for item in expected {
+        let read = s
+            .read_values(request(&auth, symbol(&item.symbol)))
+            .await
+            .expect("核对回读")
+            .into_inner();
+        assert_eq!(item, read);
+    }
+    drop(s);
+    std::fs::remove_dir_all(dir).expect("清理");
+}

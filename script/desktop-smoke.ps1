@@ -1,7 +1,8 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][ValidateNotNullOrEmpty()][string]$BinDir,
-    [string]$OutputDirectory = ''
+    [string]$OutputDirectory = '',
+    [switch]$VerifyEditor
 )
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
@@ -88,8 +89,102 @@ public static class SmokeWindow {
     public static void DpiAware() { SetThreadDpiAwarenessContext(new IntPtr(-4)); }
     public static bool Responsive(IntPtr window) { IntPtr result; return SendMessageTimeout(window, 0, IntPtr.Zero, IntPtr.Zero, 3, 1000, out result) != IntPtr.Zero; }
     public static bool Close(IntPtr window) { return PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero); }
+    public static bool Click(IntPtr window, int x, int y) {
+        IntPtr point = new IntPtr((y << 16) | (x & 0xFFFF));
+        return PostMessage(window, 0x0200, IntPtr.Zero, point) && PostMessage(window, 0x0201, new IntPtr(1), point) && PostMessage(window, 0x0202, IntPtr.Zero, point);
+    }
+    public static bool Key(IntPtr window, int key) {
+        return PostMessage(window, 0x0100, new IntPtr(key), new IntPtr(1)) && PostMessage(window, 0x0101, new IntPtr(key), new IntPtr(1));
+    }
+    public static bool Char(IntPtr window, int character) { return PostMessage(window, 0x0102, new IntPtr(character), new IntPtr(1)); }
 }
 '@
+}
+function Read-Audit([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    foreach ($line in [IO.File]::ReadLines($Path)) {
+        if ($line.Trim()) { $line | ConvertFrom-Json }
+    }
+}
+function JsonField($Entry, [string]$Name) {
+    $property = $Entry.PSObject.Properties[$Name]
+    if ($property) { return [string]$property.Value }
+    return ''
+}
+function Assert-EditorWindow($UiRecord, $DaemonRecord, [IntPtr]$Window) {
+    if (-not (Alive $UiRecord)) { throw "VerifyEditor UI PID $($UiRecord.Id) failed PID/creation/path verification" }
+    if (-not (Alive $DaemonRecord)) { throw "VerifyEditor daemon PID $($DaemonRecord.Id) failed PID/creation/path verification" }
+    if (-not [SmokeWindow]::Owned($Window, [int]$UiRecord.Id)) { throw "VerifyEditor window is not owned by verified UI PID $($UiRecord.Id)" }
+    $size = [SmokeWindow]::ClientSize($Window)
+    $width = if ($size.Length -eq 2) { [int]$size[0] } else { 0 }
+    $height = if ($size.Length -eq 2) { [int]$size[1] } else { 0 }
+    if ($width -ne 1650 -or $height -ne 1025) { throw "VerifyEditor requires an isolated 1650x1025 client window, got ${width}x${height}" }
+    if (-not [SmokeWindow]::Responsive($Window)) { throw "VerifyEditor window did not respond for verified UI PID $($UiRecord.Id)" }
+}
+function Click-EditorWindow($UiRecord, $DaemonRecord, [IntPtr]$Window, [int]$X, [int]$Y) {
+    Assert-EditorWindow $UiRecord $DaemonRecord $Window
+    if (-not [SmokeWindow]::Click($Window, $X, $Y)) { throw "Local click ($X,$Y) failed for verified UI PID $($UiRecord.Id)" }
+    Start-Sleep -Milliseconds 400
+}
+function Key-EditorWindow($UiRecord, $DaemonRecord, [IntPtr]$Window, [int]$Key) {
+    Assert-EditorWindow $UiRecord $DaemonRecord $Window
+    if (-not [SmokeWindow]::Key($Window, $Key)) { throw "Local key $Key failed for verified UI PID $($UiRecord.Id)" }
+    Start-Sleep -Milliseconds 150
+}
+function Char-EditorWindow($UiRecord, $DaemonRecord, [IntPtr]$Window, [int]$Character) {
+    Assert-EditorWindow $UiRecord $DaemonRecord $Window
+    if (-not [SmokeWindow]::Char($Window, $Character)) { throw "Local character $Character failed for verified UI PID $($UiRecord.Id)" }
+    Start-Sleep -Milliseconds 50
+}
+function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$StateDir, [string]$Prefix) {
+    Assert-EditorWindow $UiRecord $DaemonRecord $Window
+    Start-Sleep -Seconds 2
+    $editorPath = "$Prefix.editor.png"; $readPath = "$Prefix.editor-read.png"
+    $confirmPath = "$Prefix.editor-confirm.png"; $resultPath = "$Prefix.editor-result.png"
+    $auditPath = Join-Path $StateDir 'write-audit.jsonl'
+    Key-EditorWindow $UiRecord $DaemonRecord $Window 115
+    Start-Sleep -Milliseconds 800
+    [void](FrameColors $Window $editorPath)
+    Click-EditorWindow $UiRecord $DaemonRecord $Window 593 183
+    Click-EditorWindow $UiRecord $DaemonRecord $Window 500 231
+    foreach ($character in 'cal_kp'.ToCharArray()) { Char-EditorWindow $UiRecord $DaemonRecord $Window ([int]$character) }
+    Click-EditorWindow $UiRecord $DaemonRecord $Window 1190 231
+    [void](FrameColors $Window $readPath)
+    Click-EditorWindow $UiRecord $DaemonRecord $Window 630 281
+    Key-EditorWindow $UiRecord $DaemonRecord $Window 8
+    Char-EditorWindow $UiRecord $DaemonRecord $Window 54
+    Click-EditorWindow $UiRecord $DaemonRecord $Window 830 463
+    [void](FrameColors $Window $confirmPath)
+    $beforeConfirm = @(Read-Audit $auditPath)
+    if ($beforeConfirm.Count -ne 0) { throw "VerifyEditor wrote an audit entry before final confirmation ($($beforeConfirm.Count) found)" }
+    Log -Level PASS -Message 'Editor audit empty before final confirmation'
+    Click-EditorWindow $UiRecord $DaemonRecord $Window 830 463
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    $entries = @(); $parseError = $null
+    do {
+        try { $entries = @(Read-Audit $auditPath); $parseError = $null }
+        catch { $entries = @(); $parseError = $_.Exception.Message }
+        if ($entries.Count -ge 1) { break }
+        Assert-EditorWindow $UiRecord $DaemonRecord $Window
+        Start-Sleep -Milliseconds 200
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if ($entries.Count -lt 1) {
+        $detail = if ($parseError) { ": $parseError" } else { '' }
+        throw "VerifyEditor did not observe a write-audit entry after final confirmation$detail"
+    }
+    Start-Sleep -Milliseconds 300
+    $entries = @(Read-Audit $auditPath)
+    if ($entries.Count -ne 1) { throw "VerifyEditor expected exactly one audit entry, got $($entries.Count)" }
+    $entry = $entries[0]
+    $symbol = JsonField $entry 'symbol'; $before = JsonField $entry 'before'; $after = JsonField $entry 'after'
+    if ($symbol -cne 'cal_kp' -or $before -ne '0000c03f' -or $after -ne 'cdcccc3f') {
+        throw "VerifyEditor audit mismatch: symbol=$symbol before=$before after=$after"
+    }
+    [void](FrameColors $Window $resultPath)
+    Log -Level PASS -Message "Editor audit verified symbol=$symbol before=$before after=$after"
+    Click-EditorWindow $UiRecord $DaemonRecord $Window 692 183
+    Assert-EditorWindow $UiRecord $DaemonRecord $Window
+    Log -Level PASS -Message "VerifyEditor screenshots: $editorPath, $readPath, $confirmPath, $resultPath"
 }
 function FrameColors([IntPtr]$Window, [string]$Path) {
     [SmokeWindow]::DpiAware(); $size = [SmokeWindow]::ClientSize($Window); if ($size.Length -ne 2) { throw 'GetClientRect failed' }
@@ -136,6 +231,13 @@ try {
     $script:log = "$prefix.log"; [IO.File]::WriteAllText($script:log, '', $script:utf8)
     $uiPath = Join-Path $resolvedBin 'openape-ui-gpui.exe'; $script:daemonPath = Join-Path $resolvedBin 'openaped.exe'
     foreach ($path in @($uiPath, $script:daemonPath)) { if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing executable: $path" } }
+    $editorState = $null; $uiRecord = $null
+    if ($VerifyEditor) {
+        $editorState = "$prefix.editor-state"
+        if (Test-Path -LiteralPath $editorState) { throw "Editor state directory already exists: $editorState" }
+        [void](New-Item -ItemType Directory -Path $editorState)
+        Log "VerifyEditor state directory $editorState"
+    }
     Log "BinDir=$resolvedBin"; Add-WindowHelper
     do {
         $script:listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -148,17 +250,30 @@ try {
     try {
         [Environment]::SetEnvironmentVariable('OPENAPE_PORT', [string]$script:occupied, 'Process')
         [Environment]::SetEnvironmentVariable('OPENAPE_DAEMON', $null, 'Process'); [Environment]::SetEnvironmentVariable('OPENAPE_UI_DIR', $null, 'Process')
-        $script:ui = Start-Process -FilePath $uiPath -ArgumentList '--demo' -WorkingDirectory $resolvedBin `
+        $uiArgs = if ($VerifyEditor) { '--demo --state-dir "{0}"' -f $editorState } else { '--demo' }
+        $script:ui = Start-Process -FilePath $uiPath -ArgumentList $uiArgs -WorkingDirectory $resolvedBin `
             -RedirectStandardOutput "$prefix.ui.stdout.log" -RedirectStandardError "$prefix.ui.stderr.log" -PassThru
     } finally {
         foreach ($name in @('OPENAPE_PORT', 'OPENAPE_DAEMON', 'OPENAPE_UI_DIR')) { [Environment]::SetEnvironmentVariable($name, $script:saved[$name], 'Process') }
     }
-    Log -Level PASS -Message "Started UI PID $($script:ui.Id) with --demo"
+    Log -Level PASS -Message "Started UI PID $($script:ui.Id) with $uiArgs"
+    if ($VerifyEditor) {
+        $deadline = [DateTime]::UtcNow.AddSeconds(5)
+        do {
+            $owned = Proc $script:ui.Id $uiPath
+            if ($owned) { $uiRecord = Record $owned; break }
+            $script:ui.Refresh(); if ($script:ui.HasExited) { throw "UI PID $($script:ui.Id) exited before ownership verification" }
+            Start-Sleep -Milliseconds 100
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if (-not $uiRecord) { throw "Unable to verify UI PID $($script:ui.Id) creation time and path" }
+        Log -Level PASS -Message "Verified self-started UI PID $($uiRecord.Id), path $($uiRecord.Path)"
+    }
     $frame = WaitWindow $script:ui.Id "$prefix.first-frame.png"; $script:win = $frame.Window
     Log -Level PASS -Message ("Rendered first frame in main window 0x{0:X} ({1} x {2}, {3} color buckets)" -f $script:win.ToInt64(), $frame.Width, $frame.Height, $frame.Colors)
     $initial = WaitHealthy $script:ui.Id; Log -Level PASS -Message "Sidecar PID $($initial.Record.Id), healthy port $($initial.Port)"
     if (-not (StopOwned $initial.Record)) { throw "Unable to kill verified sidecar PID $($initial.Record.Id)" }; Log -Level PASS -Message "Killed verified sidecar PID $($initial.Record.Id)"
     $restarted = WaitHealthy -ParentId $script:ui.Id -OldPid $initial.Record.Id; Log -Level PASS -Message "Replacement sidecar PID $($restarted.Record.Id), healthy port $($restarted.Port)"
+    if ($VerifyEditor) { Verify-Editor $uiRecord $restarted.Record $script:win $editorState $prefix }
     if (-not [SmokeWindow]::Owned($script:win, $script:ui.Id) -or -not [SmokeWindow]::Responsive($script:win)) { throw 'Main window stopped responding after restart' }
     if (-not [SmokeWindow]::Close($script:win)) { throw 'PostMessage(WM_CLOSE) failed' }
     if (-not $script:ui.WaitForExit(10000)) { throw 'UI did not exit within 10 seconds after WM_CLOSE' }

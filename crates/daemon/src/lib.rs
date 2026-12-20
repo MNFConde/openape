@@ -9,6 +9,7 @@ pub mod boot;
 pub mod config;
 mod configuration;
 mod control;
+mod editor;
 mod lease;
 mod observation;
 mod project;

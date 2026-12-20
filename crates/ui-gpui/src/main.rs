@@ -1,4 +1,4 @@
-//! Windows 只读工作台入口。原有 Tauri 壳暂时独立保留。
+//! Windows 观测与标定工作台入口。原有 Tauri 壳暂时独立保留。
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]

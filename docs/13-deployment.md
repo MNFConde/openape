@@ -172,3 +172,9 @@ M5-22 将 `/openape.v1.Control/` 留给连接操作员。离线时先通过 SetC
 ## 2026-12-21 只读遥测补充
 
 网关需将 `/openape.v1.Telemetry/StreamValues` 纳入观测读取权限。该流含原始 DAQ 载荷与解码值，空 CAN 过滤列表会返回所有可用信号。过滤条件不能承担授权，未获全量观测权限的客户端不得直接访问。原 Observation 路由保留。
+
+## 2026-12-21 Windows 部署更正
+
+上文 Tauri 壳作为历史对照保留。Windows MSVC 已能构建 daemon 和 GPUI 工作台，CI 已通过健康检查。当前 Windows 调试包包含 openape-ui-gpui.exe、openaped.exe、openape.exe、demo 目录、许可、版本、提交和校验清单。解包后保持相对位置，运行 `openape-ui-gpui.exe --demo` 进入演示。Linux 包独立提供 Web。连接与操作说明见 [桌面工作台](16-gui.md)。
+
+写入网关将 `/openape.v1.CalibrationView/` 与 Calibration、WriteLease 一起限制为标定权限。ReadValues 读取设备原值，Prepare 返回写请求但不写设备，二者都需要写权令牌。不要将其加入公共观测白名单。

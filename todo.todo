@@ -136,6 +136,7 @@
 [x] M5-36 test：统一回归入口与需求矩阵 → 本地与 GitHub Actions 共用场景清单，按平台列必跑项。报告含提交号、平台、用例数、失败日志与跳过原因；注入失败、缺报告、必跑项零执行或跳过均使汇总失败
     2026-12-20 Linux 九场景 449 项通过，无跳过。脚本单测 30 项通过。入口见 script/scripts.md。
 [ ] M5-37 ci：扩展 GitHub Actions 平台矩阵 → Ubuntu 保留 vcan、CAN-FD、socketcand 与前端检查；Windows 原生任务随 M5-20/34 接入。两端共跑协议、文件格式、UDP 回环、设备锁和 CLI/daemon 集成，平台专属项显式列出，单端失败仍收集另一端报告
+    2026-12-21 CI 50653603829 的 Ubuntu 全绿，Windows MSVC 通过健康检查并执行回归，A2L JSON golden 因 autocrlf 引入 CRLF 失败。固定 fixtures 检出换行，保留原始严格比较。已验证 autocrlf=true 检出与工作树逐字节相同，托管复跑待验。
     2026-12-20 双平台矩阵已配置，fail-fast 关闭，独立上传并校验报告与提交。待 GitHub Actions 双端实跑。
     2026-12-20 首轮远端 507c954 的 Ubuntu 九场景有两项被跳过，vcan 依赖的 ui/dist 尚未构建，socketcand 未安装。改为前端先行，CI 编译固定版本 socketcand。移走 ui/dist 后本机 Linux 九场景 552 项全过且无跳过，仍需远端验证。见 https://github.com/MNFConde/openape/actions/runs/50635888738
     2026-12-21 本地两端回归汇总 1138 项零失败、零跳过（Linux 552，Windows GNU 在 Windows 实跑 586）。恢复 Linux 回归后缓存归属。托管 Ubuntu 与 Windows MSVC 待复验，保留未完成。
@@ -169,11 +170,13 @@
     来源（2026-11-10，权责边界自查 + 架构复核）：① **锁归属**——图上"会话"画在 daemon 内、构造在 assembly，读图看不出锁归谁；随 M5-28 改完在图上标出持有方。② **从站布局档案没有位置**——`dto_profile` 落在 `crates/xcp-proto/src/dto_profile.rs`（解析侧，位置对），但选档案的开关在 daemon flag，图上 daemon 里没有这个组件。③ **"配置文件"是图先于代码**——**原表述作废（2026-11-10 复核）**：四份候选里没有任何"配置文件"组件，组件 label 与 sublabel 都没有，"图上已有该组件"不成立；真缺口是运行时配置装载面本身未建（M5-32），图上刻意留白等 schema 定稿，先画只会把未决项固化成几何。
     已做（2026-11-10，候选与 HTML 都已重生成，四张全过 validate/deliver/check/browser-check）：④ **装配归责**——daemon 图新增 `assembly` 组件（`boot → assembly → bus`），`boot` 的 sublabel 改"参数 → 装配 + 清单 + 写入上下文"；11 号文档增"现状与归责"表：装配现分 `assembly` / `session` / `daemon::boot` / `ui-tauri::launch` 四段，只有第一段符合"装配层唯一"。⑤ **两把锁的命名**——图上"会话锁"拆成"写闸门 Mutex<Session>"（进程内，daemon 持有）与"引擎持设备锁"（跨进程，Session 持有），11 号文档增两把锁对照表。⑥ **CLI 形态**——`cli` 节点进的是 **daemon 内部图**（"CLI 进程（另一个）"，一条"自己开通道"的边到总线）：它不经过 daemon，放总图会横穿主通路（那版候选被 archify 的 crossing 校验打回，故放弃该画法），总图上改为一张"两种外壳"卡片讲清。⑦ **XCP 两条接缝的分工**——daemon 图两条边改标 `XcpConnection` / `Bus`（标签长度受 80px 列间距限制，长名放不下），`bus` 节点名改"总线（帧面）"、`xcp` 的 sublabel 写"XcpConnection · UDP 走 Bus"，11 号文档增"两条接缝的分工"节。
     待做（每次改候选都要走一遍）：重跑 finalize 生成 HTML 并过 browser-check，`--out-dir` 每次换新目录；工具不在本仓，要在装了 archify 的环境执行（命令见 `.archify/README.md`）。M5-28 改完设备锁归属后，图上"引擎持设备锁"与 11 号文档那张表要跟着改（届时锁归 assembly 开出的 `OpenedBus`），而 daemon 图左上角的 CLI 进程框也要跟着挪到"装配层开出总线"那一侧。
-[ ] M5-20 feat(daemon)：Windows 侧可编可跑（socketcan 按平台门控）→ 验收：Windows 上 `openaped.exe` 起得来，CI 自动启动后健康检查通过，桌面打包另见 M5-13
+[x] M5-20 feat(daemon)：Windows 侧可编可跑（socketcan 按平台门控）→ 验收：Windows 上 `openaped.exe` 起得来，CI 自动启动后健康检查通过，桌面打包另见 M5-13
+    2026-12-21 更正：0381fd6 托管 Windows MSVC 编译、启动和健康检查全部通过。
     2026-12-21 首轮 Windows MSVC 已链接 daemon 与工作台。健康响应校验成功后，输出中文被 CP1252 拒绝，后续回归未启动。本机 Windows 复现并验证 PYTHONIOENCODING=utf-8，远端复验前不勾选。
     2026-12-20 已按 Linux 门控 SocketCAN，Windows 缺 DLL 时按需报错，壳打包包含 ui/dist。交叉 Clippy 通过，已链接 x64 openaped.exe，Windows 原生健康检查待验。
     来源（2026-11-09，M5-13 暴露的真缺口）：daemon 无条件依赖 `openape-bus-socketcan`，而 `socketcan` crate 只支持 Linux，整个 `openaped` 在 Windows 上编不出来；`bus-zlg` 虽为 Windows 而写，却从未在 Windows 编译过（`win.rs` 的 `#![allow(unsafe_code)]` 与 workspace 的 `unsafe_code = "forbid"` 冲突，另有 9 处类型错误），所以桌面壳目前只能对着替身验生命周期。要做：① `bus-socketcan` 依赖改成 `cfg(unix)`，`boot.rs` 的 `--channel` 分支按平台分流，Windows 走 `bus-zlg` 并在 DLL 缺失时说人话；② 把 `bus-zlg` 修到能在 Windows 编过（unsafe 的豁免方式、`ZCAN_Transmit` 参数类型），真机收发仍归 M5-08；③ 打包时把 `ui/dist` 作为资源带上（现在壳靠上溯找 `ui/dist`，只覆盖开发态）。
-[ ] M5-34 chore(ci)：Windows 侧门禁（`windows-latest` 编译与单测 job）→ 验收：PR 与 main 推送都跑，Windows 编译面回归在 CI 可见而不靠真机
+[x] M5-34 chore(ci)：Windows 侧门禁（`windows-latest` 编译与单测 job）→ 验收：PR 与 main 推送都跑，Windows 编译面回归在 CI 可见而不靠真机
+    2026-12-21 PR 与 main 共用矩阵，0381fd6 的 main 托管 Windows 已执行 check、Clippy、链接和回归，格式夹具失败单列 M5-37。
     2026-12-20 已配置 Windows 独立任务。原生 PR 门禁与故障注入待验。
     来源（2026-11-09，Windows 稳定性三层里的空档）：`.github/workflows/ci.yml` 七个 job 全是 `ubuntu-latest`，于是"只在 Linux 编得过"的代码（`openaped` 在 Windows 编不出来、桌面壳只能对替身验生命周期）能原样过门。要做：① 加 `windows-latest` job——`cargo check --workspace --all-targets` 与 `cargo clippy`，重点覆盖只在 Windows 才编的 crate（`bus-zlg`、`ui-tauri`）；② vcan / socketcan 测试在 Windows 上按包或 `cfg` 跳过，不让 job 因"没有 vcan"红；③ 工作流仍是 `.agents/rules/commit.md` 门禁节的下游副本，改动只落工作流不往门禁节加条款。验收：PR 上 Windows job 绿，且把 `bus-zlg` 改坏能让它变红。**前提是 M5-20 先落地**（现在 Windows 根本编不过，job 无从变绿），故排 M5-20 之后。
 [x] M5-35 test(bus-zlg/ui-tauri)：Windows 适配层测试覆盖（FFI、句柄生命周期与平台分支）→ 验收：适配层分支有断言，纯逻辑部分在 Linux 也能跑
@@ -257,17 +260,22 @@
     做法：按"数据源（已有）→ 视图模块 → 页面装配"三层切：每个面板一个模块（导出 mount/update，不引前端框架，保持零依赖），`main.ts` 只做"读参数 → 建源 → 装配页面"。不引入前端测试器（前端检查形态由 M5-14 定的 tsc + vite build 承担），但每个模块要能被单页试渲染（`?panel=metrics` 这类入口）。
     顺序：在 M5-25 动工前做完；边做界面边重构等于两遍。
 [ ] M5-25 feat(desktop)：GPUI + GPUI Kit 停靠工作台，tonic 调用 daemon → 空窗口选量出混合曲线，万行列表虚拟滚动，空闲按需重绘
+    2026-12-21 Windows 实际回放 10000 行并验证滚动。预分频可调，声明周期只读，空闲重绘与深色主题仍需验证。
     进展（2026-12-21）：已接入 Telemetry/StreamValues、按采集布局解码、停靠表格与多曲线。配置面板、周期编辑、元数据列及万行实测待验。
     补充（2026-12-21）：配置面板支持工程重载、完整 TOML、连接与断开、事件和预分频，表格补充别名、单位、枚举说明与工程声明周期。Windows 实点 CAN 与 DAQ 两路各显示 860 点。万行滚动与空闲重绘待验。
     拆解（2026-11-09，按操作习惯定布局）：主区左列表右曲线——左侧是已选观测量（名称、别名、原始值、物理值、单位、值含义、周期，周期可改），右侧曲线图；连接与配置（网络通道、XCP 事件/地址扩展、工程装载）收进可召唤的面板而不是摊在主区；空态给引导（先装工程）而不是空白页。表格按"上万行"预留虚拟滚动，深色主题与壳的启动页统一。**纪律**：界面里不出现任何字节偏移与地址运算（D-28 第 3 条），否则打回。**待定（灰区 5）**：界面调 daemon 走 gRPC 还是进程内直调，代码里还没有落点——壳目前只做 sidecar 起停（M5-13），动手前先定这一条，否则面板的失败提示与超时口径会两套。
-[ ] M5-26 feat(desktop)：快捷键唤起 GPUI 标定窗 → 标量、CURVE、MAP 可编辑，批次经 Calibration/WriteBatch，显示租约主体、逐项审计与未恢复项
+[x] M5-26 feat(desktop)：快捷键唤起 GPUI 标定窗 → 标量、CURVE、MAP 可编辑，批次经 Calibration/WriteBatch，显示租约主体、逐项审计与未恢复项
+    2026-12-21 F4 浮窗、租约、标量与曲线及二维表编辑、确认及整批写入、审计和未恢复提示已接入。模拟 ECU 实测见 docs/16-gui.md。
     拆解（2026-11-09）：悬浮窗形态（可召唤、不挤占主区），单值、curve、map 三种编辑器，复杂标定量支持多选批量修改——批量写在 daemon 侧是一次事务（一批读回 + 一条审计），失败口径待 D-28 遗留待定第 2 条定。依赖 M5-21 的形状信息；curve/map 先做表格式编辑，图形化留后。
-[ ] M5-13 feat(desktop)：GPUI Windows 桌面壳复用进程监管，依赖 M5-20 → 自动启动打包程序，真 sidecar 生命周期、健康检查与崩溃重启正确
+[x] M5-13 feat(desktop)：GPUI Windows 桌面壳复用进程监管，依赖 M5-20 → 自动启动打包程序，真 sidecar 生命周期、健康检查与崩溃重启正确
+    2026-12-21 更正：打包目录实测首帧、端口冲突、真侧车被终止后重启、恢复标定和退出无残留均通过。
     进展（2026-12-21）：Windows GNU 本机 --demo 已验证端口冲突避让、真实子进程重启及退出清理，托管验收待复跑。
     进展（2026-11-09）：`crates/ui-tauri`（bin `openape-desktop`）落地，壳的验收项已实测通过，但**本项不勾**——真 sidecar 在 Windows 上还编不出来，见下条 M5-20。分层按"逻辑可测、窗口薄"切：`supervisor`（起停/退避重起/健康探测，纯 std，Linux 上可跑 22 条单测）、`launch`（拼 daemon 参数 + 真起进程，含"壳自己管 `--listen`/`--static-dir`，用户透传的同名列必须丢掉"）、`paths`（打包态并排 / 开发态上溯找 `openaped.exe` 与 `ui/dist`）、`page`（失败页拼 `data:` URL）、`main.rs` 只有窗口那点事。**界面零改动**：壳不内嵌前端，而是把窗口**导航到 daemon 自己发的页面**，于是 `location.origin` 天然等于 daemon，[13-deployment](docs/13-deployment.md) 的"地址一律相对"纪律照旧成立，gRPC 同源、不需要 CORS。**实测四条**（`tmp/verify-shell.ps1` 等，tmp 不入库）：① 双击/直起 → 窗口起、拉起 sidecar、`/healthz` 200、界面渲染出真实 `ui/dist`；② 杀掉 sidecar → 2s 内按退避重起（新 pid）并重新导航；③ 关窗 → sidecar 一起收掉，无残留；④ 47711 上已有 daemon 就复用它、不再起第二个（避免和 CLI 抢设备锁），关窗也不动它。对着 WSL 里的真 daemon（`OPENAPE_PORT=47799`）复验：窗口里 gRPC 真的通（性能面板读到「采集 0 帧 · 0.0 fps · 丢帧 0」，不是 NOT_FOUND）。**踩到的坑**：Windows 上往没人听的端口 connect 可能两秒才回"被拒"，而 `TcpStream::connect` 没有超时参数——一次探测就把启动预算吃光，表现成"窗口停在启动页好几秒"；改 `connect_timeout`（300 ms）后稳定，并加了断言守住"单次探测不得拖过 2 s"。另：PowerShell 5.1 读无 BOM 的 UTF-8 脚本会把中文字节里的 `0x5C` 当反斜杠吃掉引号，验收脚本因此必须带 BOM。
 
 [ ] M7-01 test(desktop)：跨平台无窗口测试面板与工作台状态，Windows 自动驱动 GPUI → 空工程、混合曲线、标定回读、录制回放，失败留日志和截图
+    2026-12-21 已实测混合回放、万行滚动、F4 标定改值。标量编辑和重启已固化进脚本，其余交互探针及空工程、录制重开待固化。
 [ ] M7-02 test(desktop)：Windows CI 启动打包后的 GPUI 工作台 与真 sidecar → 自动验证首帧、端口冲突、崩溃重启、退出无残留；交互用例缺隔离桌面不得算通过
+    2026-12-21 CI main 手动入口可选 desktop，使用同一运行生成的调试包。仓库当前没有自托管 runner，隔离桌面验证未执行。
 
 [ ] WEB-01 chore(web)：独立低优先级维护，保留 gRPC-Web、现有浏览器读写与安全修复，构建和 Playwright 冒烟独立验收，不阻塞桌面新增功能
 
@@ -275,6 +283,7 @@
 [ ] M8-01 test：双平台夜间稳定性 → 托管机跑短测，长时 runner 连续采集录制 8 小时、重连 100 次，分段留存指标。按 M5-19 基线设置内存与句柄增长上限，核对无死锁、无重复泵、丢帧账平
 [ ] M8-02 test：恢复与数据保护 → 注入磁盘满、配置损坏、进程异常退出，断言故障可定位、已完成录制可重开、恢复后不自动重放写请求
 [ ] M8-03 ci：按提交构建 Linux daemon/CLI/Web 包和 Windows 桌面包 → 干净 runner 验安装、启动、配置迁移、卸载与用户数据保留，产物附版本及校验值
+    2026-12-21 Linux 调试包已在托管环境生成，首页与包内文件比对及卸载副本保留外部数据在本机通过。Windows GNU 便携包实测通过，MSVC 产物受 M5-37 阻塞。
     进展（2026-12-21）：先用回归构建生成带版本、提交与 SHA256SUMS 的便携调试包，隔离目录验证 CLI 版本与演示服务。正式发布、配置迁移及卸载保留数据待验。
 [ ] M8-04 test：自动核对 golden → 对比原基线，差异须匹配预期清单并通过独立解析或语义断言，纯重构零差异；保存累计差异供 M9 复核，禁止自动覆盖原基线
 [ ] M8-05 docs：首版使用说明与示例工程 → CI 在两端按文档示例启动演示、采集和回放，检查链接、样例及支持范围说明齐全

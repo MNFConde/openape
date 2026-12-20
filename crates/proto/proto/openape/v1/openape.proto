@@ -465,3 +465,16 @@ message DaqValue {
   double raw = 2;
   double physical = 3;
 }
+
+// 桌面标定编辑。服务端负责地址、布局、单位和字节序。
+// Prepare 不写 ECU，返回值只能在同一写权租约下交给 Calibration.WriteBatch。
+service CalibrationView {
+  rpc ReadValues(CalibrationSymbol) returns (CalibrationValues);
+  rpc Prepare(CalibrationValues) returns (WriteRequest);
+}
+message CalibrationSymbol { string symbol = 1; }
+message CalibrationValues {
+  string symbol = 1;
+  repeated uint32 shape = 2;
+  repeated double values = 3;
+}
