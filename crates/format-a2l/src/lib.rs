@@ -15,6 +15,7 @@
 mod convert;
 mod error;
 mod layout;
+pub mod project;
 mod writer;
 
 pub use error::Error;
@@ -30,6 +31,7 @@ pub struct A2lSource {
     module: String,
     tree: VariableTree,
     binding: AxisBinding,
+    project_variables: Vec<project::Variable>,
     notes: Vec<Notice>,
 }
 
@@ -47,6 +49,11 @@ impl A2lSource {
     /// 轴与值的绑定。
     pub fn binding(&self) -> &AxisBinding {
         &self.binding
+    }
+
+    /// 工程语义抽取结果，供装配层组装面向前端的变量表。
+    pub fn project_variables(&self) -> &[project::Variable] {
+        &self.project_variables
     }
 
     /// 读入期提示：跳过的对象、降级的语义、`a2lfile` 的告警。
@@ -78,10 +85,12 @@ pub fn load_str(text: &str, module: Option<&str>) -> Result<A2lSource, Error> {
 
     let selected = select_module(&file, module)?;
     let (tree, binding) = convert::build(selected, &mut notes)?;
+    let project_variables = project::extract(selected, &tree, &mut notes);
     Ok(A2lSource {
         module: selected.get_name().to_owned(),
         tree,
         binding,
+        project_variables,
         notes,
     })
 }

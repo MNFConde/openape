@@ -478,9 +478,14 @@ pub async fn build_state(args: &Args, metrics: Arc<Metrics>) -> Result<Arc<AppSt
         (None, None, None, None) => AppState::idle(metrics),
     };
     state.backend = backend;
+    state.paths = (args.elf.clone(), args.a2l.clone());
     // 变量清单与是否接管硬件无关：可以只看描述文件不连 ECU。
     let state = match load_variables(args.elf.as_deref(), args.a2l.as_deref()) {
         Some(loaded) => {
+            if !loaded.valid || loaded.list.variables.is_empty() {
+                state.project_fault(&loaded);
+            }
+            *state.project.get_mut() = Some(loaded.clone());
             let mode = loaded.mode;
             let tree = loaded.tree;
             let state = state.with_variables(loaded.list);
@@ -506,11 +511,7 @@ pub fn state_dir(args: &Args) -> PathBuf {
 
 /// 当前状态的输入档：有变量树且有 A2L 才算带语义。
 fn state_mode(state: &AppState) -> openape_cal_core::SourceMode {
-    if state.tree().is_some() {
-        openape_cal_core::SourceMode::WithA2l
-    } else {
-        openape_cal_core::SourceMode::ElfOnly
-    }
+    state.mode
 }
 
 /// 组装好的路由与已绑定的监听口。

@@ -17,6 +17,8 @@ use tonic::{Request, Response, Status};
 /// daemon 的运行状态。
 #[derive(Debug)]
 pub struct AppState {
+    pub(crate) paths: (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
+    pub(crate) project: tokio::sync::RwLock<Option<openape_assembly::LoadedVariables>>,
     pub(crate) backend: Backend,
     metrics: Arc<Metrics>,
     /// 未接管硬件时的空流：客户端照常订阅，只是永远等不到样本。
@@ -32,7 +34,7 @@ pub struct AppState {
     /// 变量树。写入按符号查长度、量程与元素类型靠它；界面清单是它的投影。
     tree: Option<Arc<VariableTree>>,
     /// 输入档。两档数值不可混比，页对比要用同一个标记。
-    mode: SourceMode,
+    pub(crate) mode: SourceMode,
     /// 写入上下文：审计日志与快照目录。
     write_context: Option<WriteContext>,
     /// 最近的故障。只存 `openape_diag::Fault` 的映射结果，不另造类型。
@@ -50,6 +52,8 @@ impl AppState {
             session: None,
             channel: None,
             info: None,
+            paths: Default::default(),
+            project: Default::default(),
             variables: None,
             tree: None,
             mode: SourceMode::ElfOnly,
@@ -75,6 +79,8 @@ impl AppState {
             session: Some(tokio::sync::Mutex::new(session)),
             channel: Some(channel),
             info,
+            paths: Default::default(),
+            project: Default::default(),
             variables: None,
             tree: None,
             mode: SourceMode::ElfOnly,
@@ -210,7 +216,7 @@ impl AppState {
 /// 服务实现。
 #[derive(Debug, Clone)]
 pub struct OpenApeService {
-    state: Arc<AppState>,
+    pub(crate) state: Arc<AppState>,
 }
 
 impl OpenApeService {
@@ -324,6 +330,9 @@ impl proto::project_server::Project for OpenApeService {
         &self,
         _request: Request<proto::Empty>,
     ) -> Result<Response<proto::VariableList>, Status> {
+        if let Some(project) = self.state.project.read().await.as_ref() {
+            return Ok(Response::new(project.list.clone()));
+        }
         let list = match self.state.variables() {
             Some(list) => (**list).clone(),
             None => proto::VariableList {
@@ -473,7 +482,17 @@ impl proto::write_server::Write for OpenApeService {
             request.actor.trim().to_owned()
         };
         let address = parse_address(&request.address)?;
-        let (target, data) = resolve_target(self.state.tree(), &request.symbol, address, &request)?;
+        let active = self.state.project.read().await;
+        if active.as_ref().is_some_and(|p| !p.valid) {
+            return Err(Status::failed_precondition(
+                "工程校验失败，请先修正描述文件",
+            ));
+        }
+        let tree = active
+            .as_ref()
+            .and_then(|p| p.tree.as_ref())
+            .or_else(|| self.state.tree().map(Arc::as_ref));
+        let (target, data) = resolve_target(tree, &request.symbol, address, &request)?;
         if target.address() != address {
             return Err(Status::invalid_argument(format!(
                 "符号 {} 在 {address} 上不存在：它记录的首地址是 {}",
@@ -543,20 +562,30 @@ impl proto::write_server::Write for OpenApeService {
         request: Request<proto::PageDiffRequest>,
     ) -> Result<Response<proto::PageDiffResponse>, Status> {
         let request = request.into_inner();
-        let tree = self.state.tree().cloned().ok_or_else(|| {
-            Status::failed_precondition(
-                "没有变量清单，页对比无从取样：启动 daemon 时给 --elf 或 --a2l",
-            )
-        })?;
+        let active = self.state.project.read().await;
+        if active.as_ref().is_some_and(|p| !p.valid) {
+            return Err(Status::failed_precondition(
+                "工程校验失败，请先修正描述文件",
+            ));
+        }
+        let tree = active
+            .as_ref()
+            .and_then(|p| p.tree.as_ref())
+            .or_else(|| self.state.tree().map(Arc::as_ref))
+            .ok_or_else(|| {
+                Status::failed_precondition(
+                    "没有变量清单，页对比无从取样：启动 daemon 时给 --elf 或 --a2l",
+                )
+            })?;
         let reference = u8::try_from(request.reference_page)
             .map_err(|_| Status::invalid_argument("参考页号超出 0..=255"))?;
         let working = u8::try_from(request.working_page)
             .map_err(|_| Status::invalid_argument("工作页号超出 0..=255"))?;
-        let mode = self.state.mode;
+        let mode = active.as_ref().map_or(self.state.mode, |p| p.mode);
 
         let mut guard = self.state.exclusive().await?;
         let differences = guard
-            .diff_pages(&tree, reference, working, mode)
+            .diff_pages(tree, reference, working, mode)
             .await
             .map_err(to_status)?;
         drop(guard);
@@ -676,7 +705,7 @@ fn mode_label(mode: SourceMode) -> &'static str {
 /// 给了物理值时编码也在这里做：换算链只有 `cal_core::value` 一份，界面自己
 /// 编字节迟早出现"界面显示 5.0、ECU 里是别的数"。
 fn resolve_target(
-    tree: Option<&Arc<VariableTree>>,
+    tree: Option<&VariableTree>,
     symbol: &str,
     address: Address,
     request: &proto::WriteRequest,

@@ -423,3 +423,82 @@ async fn idle_write_service_rejects_commands_without_creating_an_audit_entry() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn project_rpc_without_a_configured_source_fails_closed() {
+    use proto::{catalog_server::Catalog as _, project_loader_server::ProjectLoader as _};
+    let state = openape_daemon::service::AppState::idle(Arc::new(Metrics::new()));
+    let service = OpenApeService::new(Arc::new(state));
+    let empty = || Request::new(proto::Empty {});
+    for status in [
+        service.load_project(empty()).await.expect_err("无来源"),
+        service
+            .list_measurements(empty())
+            .await
+            .expect_err("无工程"),
+        service
+            .list_characteristics(empty())
+            .await
+            .expect_err("无工程"),
+    ] {
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    }
+}
+
+#[tokio::test]
+async fn project_catalog_keeps_wire_units_meanings_and_enum_labels() {
+    use clap::Parser;
+    use proto::catalog_server::Catalog as _;
+    let dir = std::env::temp_dir().join(format!("openape-enum-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("目录");
+    let path = dir.join("enum.a2l");
+    std::fs::write(
+        &path,
+        r#"
+ASAP2_VERSION 1 71
+/begin PROJECT P ""
+ /begin MODULE ECU ""
+  /begin COMPU_METHOD cm_mode "" FORM "%d" "level"
+    STATUS_STRING_REF vt_mode
+  /end COMPU_METHOD
+  /begin COMPU_VTAB vt_mode "" IDENTICAL 2
+    0 "STOP"
+    1 "RUN"
+  /end COMPU_VTAB
+  /begin MEASUREMENT mode "operating mode" ULONG cm_mode 1 0.0 0 1
+    ECU_ADDRESS 0x2024
+  /end MEASUREMENT
+ /end MODULE
+/end PROJECT
+"#,
+    )
+    .expect("夹具");
+    let args = boot::Args::parse_from([
+        "openaped",
+        "--a2l",
+        path.to_str().expect("路径"),
+        "--state-dir",
+        dir.to_str().expect("目录"),
+    ]);
+    let state = boot::build_state(&args, Arc::new(Metrics::new()))
+        .await
+        .expect("启动");
+    let service = OpenApeService::new(state);
+    let report = service
+        .list_measurements(Request::new(proto::Empty {}))
+        .await
+        .expect("目录")
+        .into_inner();
+    let v = &report.items[0];
+    assert_eq!(v.meaning, "operating mode");
+    assert_eq!(v.unit, "level");
+    assert_eq!(
+        v.values[1],
+        proto::ValueLabel {
+            raw: 1,
+            label: "RUN".into()
+        }
+    );
+    drop(service);
+    std::fs::remove_dir_all(dir).expect("清理");
+}

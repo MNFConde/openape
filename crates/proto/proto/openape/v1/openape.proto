@@ -331,3 +331,38 @@ service Project {
 service Metrics {
   rpc GetMetrics(Empty) returns (MetricsSnapshot);
 }
+
+// 仅重新读取 daemon 启动时指定的工程文件。客户端不能传入服务器路径。
+message ProjectItem {
+  string id = 1;
+  string name = 2;
+  string alias = 3;
+  string address = 4;
+  string data_type = 5;
+  string conversion = 6;
+  string unit = 7;
+  string meaning = 8;
+  repeated string axis_names = 9;
+  repeated uint32 shape = 10;
+  uint32 default_period_us = 11;
+  repeated ValueLabel values = 12;
+}
+
+message ValueLabel {
+  sint64 raw = 1;
+  string label = 2;
+}
+
+message ProjectItems {
+  repeated ProjectItem items = 1;
+  repeated string notes = 2;
+}
+
+service ProjectLoader {
+  rpc LoadProject(Empty) returns (VariableList);
+}
+
+service Catalog {
+  rpc ListMeasurements(Empty) returns (ProjectItems);
+  rpc ListCharacteristics(Empty) returns (ProjectItems);
+}

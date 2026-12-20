@@ -221,6 +221,10 @@ pub async fn probe_xcp_via(url: &str, channel: &str, json: bool) -> Result<Strin
 /// 与同一个 daemon 建立的按域 gRPC 客户端。
 #[derive(Debug, Clone)]
 pub struct DaemonClients {
+    /// 只读工程目录。
+    pub catalog: openape_proto::catalog_client::CatalogClient<Channel>,
+    /// 装载已配置的工程。
+    pub loader: openape_proto::project_loader_client::ProjectLoaderClient<Channel>,
     /// 会话、通道探测、代读与健康检查。
     pub session: SessionClient<Channel>,
     /// 标定写入、页操作与审计。
@@ -241,6 +245,8 @@ pub async fn connect_daemon(url: &str) -> Result<DaemonClients, Fault> {
         .await
         .map_err(|err| daemon_fault(format!("连不上 daemon {url}：{err}")))?;
     Ok(DaemonClients {
+        catalog: openape_proto::catalog_client::CatalogClient::new(channel.clone()),
+        loader: openape_proto::project_loader_client::ProjectLoaderClient::new(channel.clone()),
         session: SessionClient::new(channel.clone()),
         write: WriteClient::new(channel.clone()),
         recording: RecordingClient::new(channel.clone()),

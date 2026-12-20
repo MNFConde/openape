@@ -768,6 +768,87 @@ export interface FaultList {
      */
     faults: FaultEvent[];
 }
+/**
+ * 仅重新读取 daemon 启动时指定的工程文件。客户端不能传入服务器路径。
+ *
+ * @generated from protobuf message openape.v1.ProjectItem
+ */
+export interface ProjectItem {
+    /**
+     * @generated from protobuf field: string id = 1
+     */
+    id: string;
+    /**
+     * @generated from protobuf field: string name = 2
+     */
+    name: string;
+    /**
+     * @generated from protobuf field: string alias = 3
+     */
+    alias: string;
+    /**
+     * @generated from protobuf field: string address = 4
+     */
+    address: string;
+    /**
+     * @generated from protobuf field: string data_type = 5
+     */
+    dataType: string;
+    /**
+     * @generated from protobuf field: string conversion = 6
+     */
+    conversion: string;
+    /**
+     * @generated from protobuf field: string unit = 7
+     */
+    unit: string;
+    /**
+     * @generated from protobuf field: string meaning = 8
+     */
+    meaning: string;
+    /**
+     * @generated from protobuf field: repeated string axis_names = 9
+     */
+    axisNames: string[];
+    /**
+     * @generated from protobuf field: repeated uint32 shape = 10
+     */
+    shape: number[];
+    /**
+     * @generated from protobuf field: uint32 default_period_us = 11
+     */
+    defaultPeriodUs: number;
+    /**
+     * @generated from protobuf field: repeated openape.v1.ValueLabel values = 12
+     */
+    values: ValueLabel[];
+}
+/**
+ * @generated from protobuf message openape.v1.ValueLabel
+ */
+export interface ValueLabel {
+    /**
+     * @generated from protobuf field: sint64 raw = 1
+     */
+    raw: bigint;
+    /**
+     * @generated from protobuf field: string label = 2
+     */
+    label: string;
+}
+/**
+ * @generated from protobuf message openape.v1.ProjectItems
+ */
+export interface ProjectItems {
+    /**
+     * @generated from protobuf field: repeated openape.v1.ProjectItem items = 1
+     */
+    items: ProjectItem[];
+    /**
+     * @generated from protobuf field: repeated string notes = 2
+     */
+    notes: string[];
+}
 // @generated message type with reflection information, may provide speed optimized methods
 class Empty$Type extends MessageType<Empty> {
     constructor() {
@@ -3269,6 +3350,259 @@ class FaultList$Type extends MessageType<FaultList> {
  * @generated MessageType for protobuf message openape.v1.FaultList
  */
 export const FaultList = new FaultList$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class ProjectItem$Type extends MessageType<ProjectItem> {
+    constructor() {
+        super("openape.v1.ProjectItem", [
+            { no: 1, name: "id", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 2, name: "name", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 3, name: "alias", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 4, name: "address", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 5, name: "data_type", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 6, name: "conversion", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 7, name: "unit", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 8, name: "meaning", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 9, name: "axis_names", kind: "scalar", repeat: 2 /*RepeatType.UNPACKED*/, T: 9 /*ScalarType.STRING*/ },
+            { no: 10, name: "shape", kind: "scalar", repeat: 1 /*RepeatType.PACKED*/, T: 13 /*ScalarType.UINT32*/ },
+            { no: 11, name: "default_period_us", kind: "scalar", T: 13 /*ScalarType.UINT32*/ },
+            { no: 12, name: "values", kind: "message", repeat: 2 /*RepeatType.UNPACKED*/, T: () => ValueLabel }
+        ]);
+    }
+    create(value?: PartialMessage<ProjectItem>): ProjectItem {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.id = "";
+        message.name = "";
+        message.alias = "";
+        message.address = "";
+        message.dataType = "";
+        message.conversion = "";
+        message.unit = "";
+        message.meaning = "";
+        message.axisNames = [];
+        message.shape = [];
+        message.defaultPeriodUs = 0;
+        message.values = [];
+        if (value !== undefined)
+            reflectionMergePartial<ProjectItem>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: ProjectItem): ProjectItem {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* string id */ 1:
+                    message.id = reader.string();
+                    break;
+                case /* string name */ 2:
+                    message.name = reader.string();
+                    break;
+                case /* string alias */ 3:
+                    message.alias = reader.string();
+                    break;
+                case /* string address */ 4:
+                    message.address = reader.string();
+                    break;
+                case /* string data_type */ 5:
+                    message.dataType = reader.string();
+                    break;
+                case /* string conversion */ 6:
+                    message.conversion = reader.string();
+                    break;
+                case /* string unit */ 7:
+                    message.unit = reader.string();
+                    break;
+                case /* string meaning */ 8:
+                    message.meaning = reader.string();
+                    break;
+                case /* repeated string axis_names */ 9:
+                    message.axisNames.push(reader.string());
+                    break;
+                case /* repeated uint32 shape */ 10:
+                    if (wireType === WireType.LengthDelimited)
+                        for (let e = reader.int32() + reader.pos; reader.pos < e;)
+                            message.shape.push(reader.uint32());
+                    else
+                        message.shape.push(reader.uint32());
+                    break;
+                case /* uint32 default_period_us */ 11:
+                    message.defaultPeriodUs = reader.uint32();
+                    break;
+                case /* repeated openape.v1.ValueLabel values */ 12:
+                    message.values.push(ValueLabel.internalBinaryRead(reader, reader.uint32(), options));
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: ProjectItem, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* string id = 1; */
+        if (message.id !== "")
+            writer.tag(1, WireType.LengthDelimited).string(message.id);
+        /* string name = 2; */
+        if (message.name !== "")
+            writer.tag(2, WireType.LengthDelimited).string(message.name);
+        /* string alias = 3; */
+        if (message.alias !== "")
+            writer.tag(3, WireType.LengthDelimited).string(message.alias);
+        /* string address = 4; */
+        if (message.address !== "")
+            writer.tag(4, WireType.LengthDelimited).string(message.address);
+        /* string data_type = 5; */
+        if (message.dataType !== "")
+            writer.tag(5, WireType.LengthDelimited).string(message.dataType);
+        /* string conversion = 6; */
+        if (message.conversion !== "")
+            writer.tag(6, WireType.LengthDelimited).string(message.conversion);
+        /* string unit = 7; */
+        if (message.unit !== "")
+            writer.tag(7, WireType.LengthDelimited).string(message.unit);
+        /* string meaning = 8; */
+        if (message.meaning !== "")
+            writer.tag(8, WireType.LengthDelimited).string(message.meaning);
+        /* repeated string axis_names = 9; */
+        for (let i = 0; i < message.axisNames.length; i++)
+            writer.tag(9, WireType.LengthDelimited).string(message.axisNames[i]);
+        /* repeated uint32 shape = 10; */
+        if (message.shape.length) {
+            writer.tag(10, WireType.LengthDelimited).fork();
+            for (let i = 0; i < message.shape.length; i++)
+                writer.uint32(message.shape[i]);
+            writer.join();
+        }
+        /* uint32 default_period_us = 11; */
+        if (message.defaultPeriodUs !== 0)
+            writer.tag(11, WireType.Varint).uint32(message.defaultPeriodUs);
+        /* repeated openape.v1.ValueLabel values = 12; */
+        for (let i = 0; i < message.values.length; i++)
+            ValueLabel.internalBinaryWrite(message.values[i], writer.tag(12, WireType.LengthDelimited).fork(), options).join();
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.ProjectItem
+ */
+export const ProjectItem = new ProjectItem$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class ValueLabel$Type extends MessageType<ValueLabel> {
+    constructor() {
+        super("openape.v1.ValueLabel", [
+            { no: 1, name: "raw", kind: "scalar", T: 18 /*ScalarType.SINT64*/, L: 0 /*LongType.BIGINT*/ },
+            { no: 2, name: "label", kind: "scalar", T: 9 /*ScalarType.STRING*/ }
+        ]);
+    }
+    create(value?: PartialMessage<ValueLabel>): ValueLabel {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.raw = 0n;
+        message.label = "";
+        if (value !== undefined)
+            reflectionMergePartial<ValueLabel>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: ValueLabel): ValueLabel {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* sint64 raw */ 1:
+                    message.raw = reader.sint64().toBigInt();
+                    break;
+                case /* string label */ 2:
+                    message.label = reader.string();
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: ValueLabel, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* sint64 raw = 1; */
+        if (message.raw !== 0n)
+            writer.tag(1, WireType.Varint).sint64(message.raw);
+        /* string label = 2; */
+        if (message.label !== "")
+            writer.tag(2, WireType.LengthDelimited).string(message.label);
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.ValueLabel
+ */
+export const ValueLabel = new ValueLabel$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class ProjectItems$Type extends MessageType<ProjectItems> {
+    constructor() {
+        super("openape.v1.ProjectItems", [
+            { no: 1, name: "items", kind: "message", repeat: 2 /*RepeatType.UNPACKED*/, T: () => ProjectItem },
+            { no: 2, name: "notes", kind: "scalar", repeat: 2 /*RepeatType.UNPACKED*/, T: 9 /*ScalarType.STRING*/ }
+        ]);
+    }
+    create(value?: PartialMessage<ProjectItems>): ProjectItems {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.items = [];
+        message.notes = [];
+        if (value !== undefined)
+            reflectionMergePartial<ProjectItems>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: ProjectItems): ProjectItems {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* repeated openape.v1.ProjectItem items */ 1:
+                    message.items.push(ProjectItem.internalBinaryRead(reader, reader.uint32(), options));
+                    break;
+                case /* repeated string notes */ 2:
+                    message.notes.push(reader.string());
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: ProjectItems, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* repeated openape.v1.ProjectItem items = 1; */
+        for (let i = 0; i < message.items.length; i++)
+            ProjectItem.internalBinaryWrite(message.items[i], writer.tag(1, WireType.LengthDelimited).fork(), options).join();
+        /* repeated string notes = 2; */
+        for (let i = 0; i < message.notes.length; i++)
+            writer.tag(2, WireType.LengthDelimited).string(message.notes[i]);
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.ProjectItems
+ */
+export const ProjectItems = new ProjectItems$Type();
 /**
  * @generated ServiceType for protobuf service openape.v1.Session
  */
@@ -3309,4 +3643,17 @@ export const Project = new ServiceType("openape.v1.Project", [
  */
 export const Metrics = new ServiceType("openape.v1.Metrics", [
     { name: "GetMetrics", options: {}, I: Empty, O: MetricsSnapshot }
+]);
+/**
+ * @generated ServiceType for protobuf service openape.v1.ProjectLoader
+ */
+export const ProjectLoader = new ServiceType("openape.v1.ProjectLoader", [
+    { name: "LoadProject", options: {}, I: Empty, O: VariableList }
+]);
+/**
+ * @generated ServiceType for protobuf service openape.v1.Catalog
+ */
+export const Catalog = new ServiceType("openape.v1.Catalog", [
+    { name: "ListMeasurements", options: {}, I: Empty, O: ProjectItems },
+    { name: "ListCharacteristics", options: {}, I: Empty, O: ProjectItems }
 ]);

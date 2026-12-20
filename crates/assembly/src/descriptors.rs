@@ -14,6 +14,10 @@ use openape_proto as proto;
 /// 加载出来的描述信息。
 #[derive(Debug, Clone)]
 pub struct LoadedVariables {
+    /// 同一份输入解析出的工程语义。
+    pub project: crate::project::Project,
+    /// 所有指定来源均已解析且无结构冲突，允许替换当前工程。
+    pub valid: bool,
     /// 给界面的清单。
     pub list: proto::VariableList,
     /// 变量树。写入按符号查长度、量程与元素类型都靠它。
@@ -29,16 +33,29 @@ pub fn load_variables(elf: Option<&Path>, a2l: Option<&Path>) -> Option<LoadedVa
         return None;
     }
     let mut notes = Vec::new();
-    let elf_tree = elf.and_then(|path| load_elf_tree(path, &mut notes));
-    let a2l_tree = a2l.and_then(|path| load_a2l_tree(path, &mut notes));
-    if let (Some(elf), Some(a2l)) = (&elf_tree, &a2l_tree) {
-        notes.extend(
-            crate::cross_check(elf, a2l)
-                .conflicts()
-                .iter()
-                .map(ToString::to_string),
-        );
-    }
+    let elf_source = elf.and_then(|path| {
+        openape_format_elf::load(path)
+            .map_err(|e| notes.push(format!("读 ELF 失败：{e}")))
+            .ok()
+    });
+    let a2l_source = a2l.and_then(|path| load_a2l(path, &mut notes));
+    let elf_tree = elf_source
+        .as_ref()
+        .and_then(|source| {
+            source
+                .to_ir()
+                .map_err(|e| notes.push(format!("ELF 进 IR 失败：{e}")))
+                .ok()
+        })
+        .map(|pair| pair.0);
+    let a2l_tree = a2l_source.as_ref().map(|s| s.tree().clone());
+    let mut project =
+        crate::project::from_sources(elf_source.as_ref(), a2l_source.as_ref()).unwrap_or_default();
+    notes.append(&mut project.notes);
+    project.notes.clone_from(&notes);
+    let valid = elf.is_some() == elf_tree.is_some()
+        && a2l.is_some() == a2l_tree.is_some()
+        && !matches!((&elf_tree, &a2l_tree), (Some(e), Some(a)) if crate::cross_check(e,a).has_conflicts());
     let primary = elf_tree.as_ref().or(a2l_tree.as_ref());
     // 只有 A2L 带语义；单独的 ELF 一律按 raw 对待（D-13）。
     let mode = if a2l_tree.is_some() {
@@ -47,6 +64,8 @@ pub fn load_variables(elf: Option<&Path>, a2l: Option<&Path>) -> Option<LoadedVa
         SourceMode::ElfOnly
     };
     Some(LoadedVariables {
+        project,
+        valid,
         list: proto::VariableList {
             variables: primary.map(entries).unwrap_or_default(),
             notes,
@@ -57,26 +76,7 @@ pub fn load_variables(elf: Option<&Path>, a2l: Option<&Path>) -> Option<LoadedVa
     })
 }
 
-fn load_elf_tree(path: &Path, notes: &mut Vec<String>) -> Option<VariableTree> {
-    let source = match openape_format_elf::load(path) {
-        Ok(source) => source,
-        Err(err) => {
-            notes.push(format!("读 ELF 失败：{err}"));
-            return None;
-        }
-    };
-    let (tree, elf_notes) = match source.to_ir() {
-        Ok(pair) => pair,
-        Err(err) => {
-            notes.push(format!("ELF 进 IR 失败：{err}"));
-            return None;
-        }
-    };
-    notes.extend(elf_notes.iter().map(ToString::to_string));
-    Some(tree)
-}
-
-fn load_a2l_tree(path: &Path, notes: &mut Vec<String>) -> Option<VariableTree> {
+fn load_a2l(path: &Path, notes: &mut Vec<String>) -> Option<openape_format_a2l::A2lSource> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) => {
@@ -91,8 +91,7 @@ fn load_a2l_tree(path: &Path, notes: &mut Vec<String>) -> Option<VariableTree> {
             return None;
         }
     };
-    notes.extend(source.notes().iter().map(ToString::to_string));
-    Some(source.tree().clone())
+    Some(source)
 }
 
 fn entries(tree: &VariableTree) -> Vec<proto::VariableEntry> {

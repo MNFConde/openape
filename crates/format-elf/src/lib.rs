@@ -23,6 +23,8 @@ use openape_cal_core::{Address, ByteOrder, Symbol, Variable, VariableTree};
 
 pub use openape_cal_core::{Notice, NoticeSeverity};
 
+pub mod project;
+
 /// 一个变量的形状。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
@@ -157,6 +159,7 @@ impl RawVar {
 #[derive(Debug, Clone)]
 pub struct ElfSource {
     vars: Vec<RawVar>,
+    project_variables: Vec<project::Variable>,
     notes: Vec<Notice>,
     byte_order: ByteOrder,
 }
@@ -165,6 +168,11 @@ impl ElfSource {
     /// 全部变量，按符号名排序。
     pub fn vars(&self) -> &[RawVar] {
         &self.vars
+    }
+
+    /// 工程语义抽取结果，供装配层组装面向前端的变量表。
+    pub fn project_variables(&self) -> &[project::Variable] {
+        &self.project_variables
     }
 
     /// 转成 `cal-core` 的变量树，供上层只认 IR 的部分使用。
@@ -335,6 +343,7 @@ pub fn load(path: &Path) -> Result<ElfSource, Error> {
     let byte_order = byte_order_of(&header_bytes(path)?)?;
 
     let mut vars = Vec::new();
+    let mut project_variables = Vec::new();
     for (name, list) in &debug.variables {
         let unique = list.len() == 1;
         if !unique {
@@ -344,13 +353,23 @@ pub fn load(path: &Path) -> Result<ElfSource, Error> {
             ));
         }
         for info in list {
-            vars.push(build_var(&debug, name, info, unique));
+            let raw = build_var(&debug, name, info, unique);
+            project::collect(
+                &debug,
+                raw.name(),
+                raw.address(),
+                info.typeref,
+                &mut project_variables,
+            );
+            vars.push(raw);
         }
     }
     vars.sort_by(|a, b| a.name.cmp(&b.name).then(a.address.cmp(&b.address)));
+    project_variables.sort_by(|a, b| a.name.cmp(&b.name).then(a.address.cmp(&b.address)));
 
     Ok(ElfSource {
         vars,
+        project_variables,
         notes,
         byte_order,
     })

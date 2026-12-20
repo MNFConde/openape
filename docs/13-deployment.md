@@ -119,7 +119,7 @@ daemon 一旦拿到设备锁，直接开总线的 CLI 就会撞锁。`--via-daem
 | 标定写入与审计 | `/openape.v1.Write/` |
 | 采样流与录制回放 | `/openape.v1.Recording/` |
 
-新增改变连接或工程状态的方法时，先将相应只读规则收窄为方法白名单。认证仍由前置网关承担。
+M5-21 补充：只读用户还可访问 `/openape.v1.Catalog/`。将 `/openape.v1.ProjectLoader/LoadProject` 单独授权给工程操作员。保留原 Project 服务签名，避免在现有 Rust trait 上增加必需方法。认证仍由前置网关承担。
 
 ## 自研精简网关的触发条件
 

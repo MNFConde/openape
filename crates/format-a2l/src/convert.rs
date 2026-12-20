@@ -417,7 +417,7 @@ impl Builder<'_> {
 ///
 /// 两者可以不同（对象名是人起的、符号名是编译器给的），真 ECU 的 A2L 常
 /// 只写前者；地址仍以对象为准，符号名只用于和 ELF 对照与显示。
-fn symbol_name(object_name: &str, link: Option<&a2lfile::SymbolLink>) -> String {
+pub(crate) fn symbol_name(object_name: &str, link: Option<&a2lfile::SymbolLink>) -> String {
     link.map(|link| link.symbol_name.clone())
         .unwrap_or_else(|| object_name.to_owned())
 }

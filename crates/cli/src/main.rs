@@ -42,6 +42,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// 列出当前工程的观测量与标定量。
+    Project {
+        /// 先重新加载 daemon 启动时指定的文件。
+        #[arg(long)]
+        reload: bool,
+    },
     /// 探测硬件与协议
     Probe {
         #[command(subcommand)]
@@ -303,8 +309,62 @@ fn parse_u32(text: &str) -> Result<u32, std::num::ParseIntError> {
     }
 }
 
+async fn project(cli: &Cli, reload: bool) -> Result<String, Fault> {
+    let mut clients = commands::connect_daemon(
+        cli.via_daemon
+            .as_deref()
+            .unwrap_or(commands::DAEMON_DEFAULT),
+    )
+    .await?;
+    let empty = openape_proto::Empty {};
+    if reload {
+        clients
+            .loader
+            .load_project(empty)
+            .await
+            .map_err(commands::daemon_fault)?;
+    }
+    let measurements = clients
+        .catalog
+        .list_measurements(empty)
+        .await
+        .map_err(commands::daemon_fault)?
+        .into_inner();
+    let characteristics = clients
+        .catalog
+        .list_characteristics(empty)
+        .await
+        .map_err(commands::daemon_fault)?
+        .into_inner();
+    #[derive(serde::Serialize)]
+    struct Report {
+        measurements: openape_proto::ProjectItems,
+        characteristics: openape_proto::ProjectItems,
+    }
+    let report = Report {
+        measurements,
+        characteristics,
+    };
+    commands::render(cli.json, &report, || {
+        let mut out = String::new();
+        for (label, list) in [
+            ("观测量", &report.measurements),
+            ("标定量", &report.characteristics),
+        ] {
+            for v in &list.items {
+                out.push_str(&format!(
+                    "{label} {} {} {} {} {}\n",
+                    v.name, v.address, v.data_type, v.unit, v.meaning
+                ));
+            }
+        }
+        out
+    })
+}
+
 async fn run(cli: &Cli) -> Result<String, Fault> {
     match &cli.command {
+        Command::Project { reload } => project(cli, *reload).await,
         Command::Probe { target } => probe(cli, target).await,
         Command::Metrics { watch } => metrics(cli, *watch).await,
         Command::Doctor(args) => doctor(cli, args).await,
