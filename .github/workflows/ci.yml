@@ -68,6 +68,10 @@ jobs:
       - uses: ./.github/actions/setup-protoc
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: 验证桌面依赖边界
+        run: |
+          python3 -B script/check-ui-boundary.py
+          python3 -B script/test_ui_boundary.py
       - name: 验证会话层不依赖具体总线后端
         run: |
           tree=$(cargo tree -p openape-session --locked --prefix none)
@@ -265,7 +269,7 @@ jobs:
       - if: runner.os == 'Windows'
         run: cargo clippy --workspace --exclude openape-bus-socketcan --all-targets --locked -- -D warnings
       - if: runner.os == 'Windows'
-        run: cargo build --locked -p openape-daemon
+        run: cargo build --locked -p openape-daemon -p openape-ui-gpui
       - if: runner.os == 'Windows'
         name: 启动 Windows daemon 并检查健康端点
         run: python script/daemon-smoke.py

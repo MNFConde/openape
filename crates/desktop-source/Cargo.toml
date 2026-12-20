@@ -1,0 +1,20 @@
+[package]
+name = "openape-desktop-source"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+openape-workbench.workspace = true
+openape-proto.workspace = true
+tonic.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio-stream = { workspace = true, features = ["net"] }

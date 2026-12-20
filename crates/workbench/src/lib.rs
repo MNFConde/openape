@@ -1,0 +1,213 @@
+//! 桌面会话的只读投影。仅接收已经解码的值，历史按订阅隔离。
+use std::collections::{HashMap, VecDeque};
+use std::num::NonZeroUsize;
+
+/// 一个物理量的采集点。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    /// 相对采集起点的微秒数。
+    pub time_us: u64,
+    /// 设备原始整数。
+    pub raw: i64,
+    /// 已换算的物理值。
+    pub value: f64,
+}
+
+/// 工作台订阅事件。
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    /// 已解码的信号和采集点。
+    Value(String, Point),
+    /// 原始 DTO 只计数，等待 daemon 提供已解码的观测量。
+    DaqReceived,
+    /// 服务端正常结束流。
+    End,
+    /// 连接或订阅失败。
+    Failed(String),
+}
+
+/// 一次订阅内按首次出现顺序排列的信号及其有界历史。
+pub struct Workbench {
+    status: Status,
+    daq: u64,
+    rejected: u64,
+    capacity: NonZeroUsize,
+    index: HashMap<String, usize>,
+    rows: Vec<(String, VecDeque<Point>)>,
+}
+
+/// 只读流生命周期。
+#[derive(Debug, PartialEq)]
+pub enum Status {
+    /// 尚未收到样本。
+    Waiting,
+    /// 接收中。
+    Live,
+    /// 正常结束。
+    Ended,
+    /// 失败原因。
+    Failed(String),
+}
+
+impl Workbench {
+    /// 按订阅顺序处理，终止后不再接受旧流消息。
+    pub fn apply(&mut self, event: Event) {
+        if matches!(self.status, Status::Ended | Status::Failed(_)) {
+            return;
+        }
+        self.status = match event {
+            Event::Value(id, p) => {
+                if !self.push(&id, p) {
+                    self.rejected += 1;
+                }
+                Status::Live
+            }
+            Event::DaqReceived => {
+                self.daq += 1;
+                Status::Live
+            }
+            Event::End => Status::Ended,
+            Event::Failed(reason) => Status::Failed(reason),
+        };
+    }
+
+    /// 当前流状态。
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
+    /// 原始 DTO 与拒收点数。
+    pub fn counts(&self) -> (u64, u64) {
+        (self.daq, self.rejected)
+    }
+
+    /// 每路至少保留一个点。
+    pub fn new(capacity: NonZeroUsize) -> Self {
+        Self {
+            status: Status::Waiting,
+            daq: 0,
+            rejected: 0,
+            capacity,
+            index: HashMap::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    // 拒绝非法值或同一路倒序数据。允许不同信号拥有各自的时钟进度。
+    fn push(&mut self, id: &str, point: Point) -> bool {
+        if id.is_empty() || !point.value.is_finite() {
+            return false;
+        }
+        let index = match self.index.get(id) {
+            Some(&i) => i,
+            None => {
+                let i = self.rows.len();
+                self.index.insert(id.to_owned(), i);
+                self.rows.push((id.to_owned(), VecDeque::new()));
+                i
+            }
+        };
+        let history = &mut self.rows[index].1;
+        if history
+            .back()
+            .is_some_and(|last| point.time_us < last.time_us)
+        {
+            return false;
+        }
+        if history.len() == self.capacity.get() {
+            history.pop_front();
+        }
+        history.push_back(point);
+        true
+    }
+
+    /// 表格只访问可见行。
+    pub fn table(&self) -> Table<'_> {
+        Table(self)
+    }
+
+    /// 取单路历史。未出现的信号没有曲线。
+    pub fn curve(&self, id: &str) -> Option<&VecDeque<Point>> {
+        self.index.get(id).map(|&i| &self.rows[i].1)
+    }
+}
+
+/// 表格投影，无需复制采样历史。
+pub struct Table<'a>(&'a Workbench);
+impl<'a> Table<'a> {
+    /// 有样本的信号数。
+    pub fn row_count(&self) -> usize {
+        self.0.rows.len()
+    }
+
+    /// 行号越界时返回空。
+    pub fn row(&self, index: usize) -> Option<(&'a str, Point)> {
+        let (id, history) = self.0.rows.get(index)?;
+        Some((id, *history.back()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_tracks_daq_and_terminal_events() {
+        let mut w = Workbench::new(NonZeroUsize::MIN);
+        assert_eq!(w.status(), &Status::Waiting);
+        w.apply(Event::DaqReceived);
+        assert_eq!(w.status(), &Status::Live);
+        w.apply(Event::Value("rpm".into(), point(1)));
+        w.apply(Event::Value("rpm".into(), point(0)));
+        w.apply(Event::End);
+        w.apply(Event::DaqReceived);
+        assert_eq!(w.status(), &Status::Ended);
+        assert_eq!(w.counts(), (1, 1));
+        let mut w = Workbench::new(NonZeroUsize::MIN);
+        w.apply(Event::Failed("offline".into()));
+        w.apply(Event::End);
+        assert_eq!(w.status(), &Status::Failed("offline".into()));
+    }
+
+    fn point(time_us: u64) -> Point {
+        Point {
+            time_us,
+            raw: -12,
+            value: 2.5,
+        }
+    }
+
+    #[test]
+    fn curve_keeps_last_two_in_order() {
+        let mut w = Workbench::new(NonZeroUsize::new(2).unwrap());
+        assert!(w.curve("a").is_none());
+        for t in [2, 3, 4] {
+            assert!(w.push("a", point(t)));
+        }
+        assert!(!w.push("a", point(1)));
+        assert_eq!(w.curve("a").unwrap(), &[point(3), point(4)]);
+    }
+
+    #[test]
+    fn visible_rows_keep_identity_and_latest_value() {
+        let mut w = Workbench::new(NonZeroUsize::MIN);
+        assert!(!w.push("", point(0)));
+        assert!(!w.push(
+            "invalid",
+            Point {
+                value: f64::NAN,
+                ..point(0)
+            }
+        ));
+        assert_eq!(w.table().row_count(), 0);
+        for i in 0..10_000 {
+            assert!(w.push(&format!("can:{i}"), point(10_000 - i)));
+        }
+        assert!(w.push("can:0", point(10_001)));
+        let t = w.table();
+        assert_eq!(t.row_count(), 10_000);
+        assert_eq!(t.row(0), Some(("can:0", point(10_001))));
+        assert_eq!(t.row(9999), Some(("can:9999", point(1))));
+        assert_eq!(t.row(10_000), None);
+    }
+}
