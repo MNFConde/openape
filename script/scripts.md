@@ -5,7 +5,7 @@
 | 脚本 | 用途 | 门禁挂点 |
 |---|---|---|
 | [gui_capture.rs](../crates/daemon/examples/gui_capture.rs) | 仓库根目录用 Bash 执行 `cargo run --locked -p openape-daemon --example gui_capture -- --demo --state-dir tmp/gui-state > tmp/capture.txt` 复采，固定对比使用仓库已存输入。 | M7-03 演示采集 |
-| [gui_spike.py](gui_spike.py) | Windows Python ≥3.11，`python script/gui_spike.py egui show`。候选 egui、cpui、gpui、nsh。动作 check、test、build、show、frames（300 个间隔）、bench（2 秒预热，10 秒采样）。交叉构建附加 `--target x86_64-pc-windows-gnu`。输出位于 tmp/gui-build 和 tmp/gui-target。 | M7-03，Windows CI 运行 egui 和 cpui 的 test |
+| [gui_spike.py](gui_spike.py) | Windows Python ≥3.11，`python script/gui_spike.py egui show`。候选 egui、cpui、gpui、nsh。动作 check、test、build、show、frames（300 个间隔）、bench（2 秒预热，10 秒采样）、summary（汇总仓内 Rust 1.100.1 三轮原始记录）。交叉构建附加 `--target x86_64-pc-windows-gnu`。输出位于 tmp/gui-build 和 tmp/gui-target。 | M7-03，Windows CI 对四个候选分别运行 test |
 | [Invoke-GuiBench.ps1](gui_bench/Invoke-GuiBench.ps1) | bench 调用的 Windows 计数器探针。可附加 `--presentmon 路径` 与 `--power-csv 路径`（外部功率计持续记录 timestamp、watts）。[自测](gui_bench/Test-GuiBench.ps1) 用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File script/gui_bench/Test-GuiBench.ps1`。 | CI 自测，M9 复测 |
 | [regression.py](regression.py) | `list --json` 列出矩阵（含两客户端事务回归），`run` 执行本机必跑项，`aggregate --platform linux --platform windows --report-dir tmp/regression` 汇总同一提交。Linux 需 vcan 和建链权限，先在 ui 执行 npm ci。 | M5-36/37 双平台 |
 | [test_regression.py](test_regression.py) | `python3 -B -m unittest discover -s script -p 'test_*.py'` 覆盖缺失、跳过、零执行、失败和提交不一致 | 回归入口自测 |
@@ -20,6 +20,7 @@
 | [xcplite-interop.sh](xcplite-interop.sh) | M5-12 互通验收：构建 XCPlite（MIT，`tmp/XCPlite`，缺则提示 clone `github.com/vectorgrp/XCPlite`）→ 起 `hello_xcp` 从站（UDP 5555，CTR 头）→ 算 `global_counter` 符号偏移 → 跑 `#[ignore]` 互通测试。依赖 cmake/gcc | 手动（互通复验时） |
 | [perf-loopback.py](perf-loopback.py) | Linux UDP 基线。先运行 `cargo build --locked -p openape-daemon -p openape-cli` 和 `cargo build --locked -p openape-sim-ecu --example perf_udp`，再运行 `python3 script/perf-loopback.py`，输出 `tmp/perf-loopback/report.json` | M5-19 本机复测 |
 | [perf-gate.py](perf-gate.py) | M5-19 L3 Criterion 门：同机同配置分别跑固定基准提交与当前提交的 `daq_layout_decode` / `header_mode_unwrap_all` / `encode_row`；严格校验三项数据与基准集一致，缺数据判红；夜间连续超容差失败、噪声返回复测码，PR 只做冒烟报告 | `ci.yml` 的 `perf-smoke`（PR）；[nightly-perf.yml](../.github/workflows/nightly-perf.yml)（夜间/手动，固定 runner 标签 `openape-perf`） |
+| [test_gui_spike.py](test_gui_spike.py) | GUI 回调分位数、重复样本和 GPU 缺测处理 | 同下方 Python 单测入口 |
 | [test_perf_gate.py](test_perf_gate.py) | `perf-gate.py` 纯标准库单测：Criterion 解析、连续越界、噪声复测、缺数据判红、符号链接与非有限值防护 | `python3 -m unittest discover -s script -p 'test_*.py'`；`perf-smoke` 与夜间探测先跑 |
 | [test_perf_loopback.py](test_perf_loopback.py) | 构造 UDP 接收队列溢出，并验证缺少或存在多个套接字时拒绝给出读数 | 同上，限 Linux |
 | [verify-all.sh](verify-all.sh) | 一键门禁：check-links / check-frontmatter / check-markers + 钩子活性双探针（坏信息必拒、好信息必过）；固化自 M0 迁移期探针 | 手动（全量门禁、环境或钩子变更后） |
@@ -36,9 +37,17 @@
 | XCPlite（MIT） | 见 [xcplite-interop.sh](xcplite-interop.sh) | 同上 |
 | ASAM CDF 2.0.0 规范 XSD（版权属 ASAM，不入分发） | 见 [fetch-cdf-xsd.sh](fetch-cdf-xsd.sh)：`--from <本地件>` 或 `--url <地址>` → `tmp/cdf/cdf_v2.0.0.sl.xsd`，按 sha256 校验 | `crates/format-cdf` 的实现依据；代码与测试不读它，缺席不影响构建 |
 
+## GUI 复测
+
+优先在 Windows 开发环境装 Windows SDK 的 fxc.exe，分别运行 `python script/gui_spike.py gpui frames` 和 `python script/gui_spike.py gpui bench`。替换候选名可测其余三项。用 `python script/gui_spike.py gpui summary` 复核归档数据。
+
+WSL 交叉 build 两种 D3D11 后端时，分别将 GPUI_SHADERS_DIR 指向相同版本原生构建 OUT_DIR 内 16 个非空 cso 所在目录。也可在 Windows 用 D3DCompile 按对应 build.rs 的 8 组入口生成 vs_4_1 与 ps_4_1。官方 GPUI 输入为 shaders.hlsl，NSH 使用 GPUI Fast 构建脚本生成的 rounded_clip_shaders.hlsl。先用 check 生成后者。交叉 test 需要对应 target runner，测试本身不启动 D3D11 窗口。
+
 ## 临时探针台账
 
 > 单/双次使用的诊断代码记一行（日期/内容/用途/次数）；跨会话累计 3 次的探针升级固化进本目录。写探针前先查本表。
 
 - 2026-11-04 `m0-probe.sh`：迁移期门禁+钩子双探针（多次使用）→ 2026-11-08 固化进 `script/verify-all.sh`，原件留 `tmp/`。
 
+
+- 2026-12-20 D-33 一次性探针：tmp/up-fxc.c 用 Windows D3DCompile 编译两组着色器，tmp/up-debug.ps1 定位启动失败。常规复跑和数据汇总见 GUI 复测。

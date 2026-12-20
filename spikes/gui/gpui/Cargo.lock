@@ -4670,6 +4670,7 @@ name = "openape-gsp-spike"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "log",
 ]
 
 [[package]]

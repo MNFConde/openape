@@ -1,5 +1,7 @@
 """在 tmp 隔离原型依赖，Windows 下可限时采样或运行性能探针。"""
 import argparse
+import csv
+from statistics import mean, median
 import os
 from pathlib import Path
 import shutil
@@ -12,15 +14,51 @@ TMP = ROOT / "tmp"
 PROBES = ROOT / "script/gui_bench"
 
 
+def frame_percentiles(path):
+    values = sorted(map(int, path.read_text().splitlines()))
+    if len(values) != 300 or min(values) <= 0:
+        raise ValueError(f"{path} 需要 300 个正数")
+    return values[149], values[284]
+
+
+def summarize(folder):
+    """按轮求分位数和计数器均值，再对三轮取中位数。"""
+    results = []
+    for index in range(1, 4):
+        run = folder / f"run-{index}"
+        p50, p95 = frame_percentiles(run / "frames-us.txt")
+        with (run / "samples.csv").open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        if [int(row["sampleIndex"]) for row in rows] != list(range(1, 11)):
+            raise ValueError(f"{run} 需要连续的 10 次采样")
+        cpu = mean(float(row["targetCpuPercentOfLogicalProcessors"]) for row in rows)
+        memory = mean(int(row["targetWorkingSetBytes"]) for row in rows) / (1024 * 1024)
+        gpu = None
+        if all(row["gpuTargetStatus"] == "measured" for row in rows):
+            gpu = mean(float(row["gpuTargetMaxEnginePercent"]) for row in rows)
+        results.append((p50 / 1000, p95 / 1000, cpu, memory, gpu))
+    print("轮次  p50(ms)  p95(ms)  CPU(%)  工作集(MiB)  GPU(%)")
+    for index, row in enumerate(results, 1):
+        print(index, *(round(x, 3) if x is not None else "缺测" for x in row))
+    print("中位数", *(round(median(col), 3) if None not in col else "缺测" for col in zip(*results)))
+
+
 def main():
     configs = tomllib.loads((ROOT / "Cargo.toml").read_text("utf8"))["workspace"]["metadata"]["gui"]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("name", choices=configs)
-    parser.add_argument("action", choices=["check", "test", "build", "frames", "bench", "show"])
+    parser.add_argument("action", choices=["check", "test", "build", "frames", "bench", "show", "summary"])
     parser.add_argument("--target")
     parser.add_argument("--power-csv", type=Path)
     parser.add_argument("--presentmon", type=Path)
     args = parser.parse_args()
+    if args.action == "summary":
+        summarize(GUI / args.name / "rust-1.100.1")
+        return
+    if (os.name != "nt" and args.target and "windows" in args.target
+            and args.name in ("gpui", "nsh") and args.action == "build"
+            and not os.environ.get("GPUI_SHADERS_DIR")):
+        parser.error("交叉构建可运行的 D3D11 原型需要 GPUI_SHADERS_DIR，见 script/scripts.md")
     config = configs[args.name]
     folder = TMP / "gui-build" / args.name
     folder.mkdir(parents=True, exist_ok=True)
@@ -36,7 +74,7 @@ path = "main.rs"
 [dependencies]
 {config['dependencies']}"""
     (folder / "Cargo.toml").write_text(manifest, encoding="utf8")
-    for src in (GUI / "workload.rs", GUI / "capture.txt", GUI / args.name / "main.rs"):
+    for src in (GUI / "workload.rs", GUI / "gui_log.rs", GUI / "capture.txt", GUI / args.name / "main.rs"):
         shutil.copy2(src, folder)
     command = ["cargo", args.action if args.action in ("check", "test") else "build"]
     lock = GUI / args.name / "Cargo.lock"
@@ -61,10 +99,7 @@ path = "main.rs"
         log.unlink(missing_ok=True)
         env["OPENAPE_FRAME_LOG"] = str(log)
         subprocess.run(launch, env=env, check=True, timeout=90)
-        values = sorted(map(int, log.read_text().splitlines()))
-        if len(values) != 300 or min(values) <= 0:
-            raise ValueError("采样不完整")
-        print("p50 / p95 (us)", values[149], values[284])
+        print("p50 / p95 (us)", *frame_percentiles(log))
     else:
         proc = subprocess.Popen(launch)
         try:

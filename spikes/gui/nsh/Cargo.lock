@@ -3996,6 +3996,7 @@ dependencies = [
 name = "openape-nsh-gpui-spike"
 version = "0.1.0"
 dependencies = [
+ "log",
  "nsh-base",
  "nsh-core",
  "nsh-platform-gpui",

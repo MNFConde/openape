@@ -25,3 +25,7 @@ script/ 目录约定（本文件只约束 script/ 内的脚本组织与固化；
 - 对策：钩子薄壳用 `-c` 实跑判定 + 第 4 级 `uv run --no-project python` 兜底；人工跑检查脚本直接用 uv 前缀。
 - 校验：`uv run --no-project python script/check-frontmatter.py` 输出 OK。
 - 详情：[.agents/rules/commit.md](../.agents/rules/commit.md) 坑登记第 1 条（2026-11-04 实测）。
+
+### 2. GPUI 的 D3D11 交叉编译
+
+- 非 Windows 主机 dev 构建可能链接空着色器。分别提供对应后端的 GPUI_SHADERS_DIR，再用窗口采样复核。详情见 本地 cairn/code-quality.md。

@@ -3,12 +3,13 @@
     windows_subsystem = "windows"
 )]
 
+mod gui_log;
 mod workload;
 use workload::Workload;
 
 extern crate gpui_kit as gpui;
 
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{cell::RefCell, rc::Rc};
 
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
@@ -176,7 +177,11 @@ impl Render for CurvePanel {
                 h_flex()
                     .justify_between()
                     .items_center()
-                    .child(div().font_semibold().child("8 路滚动曲线"))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("8 路滚动曲线"),
+                    )
                     .child(
                         div()
                             .text_sm()
@@ -424,7 +429,6 @@ impl TableDelegate for EditableCells {
 }
 
 struct TablePanel {
-    model: Entity<DemoModel>,
     table: Entity<TableState<EditableCells>>,
     _table_events: Subscription,
     _model_observer: Subscription,
@@ -457,7 +461,6 @@ impl TablePanel {
         let model_observer = cx.observe(&model, |_, _, cx| cx.notify());
 
         Self {
-            model,
             table,
             _table_events: table_events,
             _model_observer: model_observer,
@@ -515,7 +518,11 @@ impl Render for TablePanel {
                 h_flex()
                     .justify_between()
                     .items_center()
-                    .child(div().font_semibold().child("虚拟化标定表"))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("虚拟化标定表"),
+                    )
                     .child(
                         div()
                             .text_sm()
@@ -589,7 +596,7 @@ impl Render for InspectorPanel {
             .size_full()
             .p_4()
             .gap_3()
-            .child(div().font_semibold().child("M7-03 · GPUI Kit"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("M7-03 · GPUI Kit"))
             .child(
                 div()
                     .text_sm()
@@ -667,7 +674,16 @@ impl WorkspaceWindow {
 }
 
 impl Render for WorkspaceWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 主窗口只推进一次共享采样，附加窗口只观察同一份状态。
+        if self.serial == 1 {
+            cx.on_next_frame(window, |this, _, cx| {
+                this.model.update(cx, |model, cx| {
+                    model.advance();
+                    cx.notify();
+                });
+            });
+        }
         let frame = self.model.read(cx).frame;
 
         v_flex()
@@ -684,7 +700,7 @@ impl Render for WorkspaceWindow {
                     .border_color(cx.theme().border)
                     .child(
                         div()
-                            .font_semibold()
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child(format!("OpenAPE GSP #{}", self.serial)),
                     )
                     .child(
@@ -718,25 +734,8 @@ fn bind_keys(cx: &mut App) {
     ]);
 }
 
-fn spawn_workload_loop(cx: &mut App, model: Entity<DemoModel>) {
-    cx.spawn(async move |cx| {
-        loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(33))
-                .await;
-            cx.update(|cx| {
-                model.update(cx, |model, cx| {
-                    model.advance();
-                    cx.notify();
-                });
-            });
-        }
-    })
-    .detach();
-}
-
 fn open_demo_window(cx: &mut App, model: Entity<DemoModel>, serial: usize) {
-    let bounds = Bounds::centered(None, size(px(1440.), px(880.)), cx);
+    let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
     gpui_kit::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -754,6 +753,7 @@ fn open_demo_window(cx: &mut App, model: Entity<DemoModel>, serial: usize) {
 }
 
 fn main() {
+    gui_log::init();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
@@ -766,7 +766,6 @@ fn main() {
                 frame: 0,
                 next_window_serial: 0,
             });
-            spawn_workload_loop(cx, model.clone());
 
             let serial = model.update(cx, |model, _| model.claim_window_serial());
             open_demo_window(cx, model, serial);

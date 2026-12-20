@@ -24,7 +24,11 @@ env:
 
 jobs:
   gui-spike:
-    name: Windows 原型功能回归
+    name: Windows 原型功能回归 ${{ matrix.gui }}
+    strategy:
+      fail-fast: false
+      matrix:
+        gui: [egui, cpui, gpui, nsh]
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -33,9 +37,10 @@ jobs:
         with:
           python-version: "3.12"
       - run: rustup show
-      - run: python script/gui_spike.py egui test
-      - run: python script/gui_spike.py cpui test
-      - run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File script/gui_bench/Test-GuiBench.ps1
+      - run: python script/gui_spike.py ${{ matrix.gui }} test
+      - if: matrix.gui == 'egui'
+        name: 性能探针自测
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File script/gui_bench/Test-GuiBench.ps1
 
   docs:
     name: 文档三检查

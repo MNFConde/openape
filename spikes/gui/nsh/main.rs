@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+mod gui_log;
 mod workload;
 
 use std::{
@@ -13,7 +14,7 @@ use std::{
 };
 
 use nsh_base::{
-    dock::{DockAreaLayout, DockLayout, DockPanel, DockPlacement, DockRegion, DockTab},
+    dock::{DockAreaLayout, DockLayout, DockPanel, DockPlacement, DockRegion, DockTab, dock_area},
     input,
 };
 use nsh_core::{
@@ -567,12 +568,13 @@ fn detail_window(
 }
 
 fn main() -> std::process::ExitCode {
+    gui_log::init();
     set_ui_sets(vec![nsh_base::registry()]);
 
     let options = AppOptions {
         app_id: String::from("dev.openape.nsh-spike"),
         title: String::from("OpenAPE · NSH / GPUI prototype"),
-        size: (1_280, 820),
+        size: (1_440, 900),
         ..AppOptions::default()
     };
 
