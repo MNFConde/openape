@@ -8,13 +8,16 @@ import uPlot from 'uplot';
 import 'uplot/dist/uPlot.min.css';
 
 import { GrpcWebFetchTransport } from '@protobuf-ts/grpcweb-transport';
+import type { RpcOptions } from '@protobuf-ts/runtime-rpc';
 
 import {
   MetricsClient,
   ProjectClient,
   RecordingClient,
   WriteClient,
+  WriteLeaseClient,
 } from './generated/openape/v1/openape.client';
+import type { LeaseHolder } from './generated/openape/v1/openape';
 
 import { GrpcRecordingSource, GrpcSampleSource, SampleSource, type SamplePoint } from './sample-source';
 
@@ -24,13 +27,31 @@ const MAX_POINTS = 600;
 /** 横轴窗口（毫秒）。 */
 const WINDOW_MS = 10_000;
 
-/** 写入的审计署名。谁按了按钮，追溯时看这一栏。 */
+/**
+ * 当前页面的自报署名。
+ *
+ * 写入时仍随请求发送，但真正的写权归属由服务端按凭据判定；这个字符串
+ * 不能替代 x-openape-lease，也不参与令牌的持有判断。
+ */
 const ACTOR = 'ui';
+
+const LEASE_METADATA = 'x-openape-lease';
+const REASON_METADATA = 'x-openape-reason';
+const ACTION_METADATA = 'x-openape-action';
+
+const INVALID_CREDENTIAL_REASONS = new Set([
+  'lease_expired',
+  'lease_invalid_token',
+  'lease_malformed_token',
+  'lease_taken_over',
+  'lease_released',
+]);
 
 const transport = new GrpcWebFetchTransport({ baseUrl: location.origin });
 const recordingClient = new RecordingClient(transport);
 const projectClient = new ProjectClient(transport);
 const writeClient = new WriteClient(transport);
+const leaseClient = new WriteLeaseClient(transport);
 const metricsClient = new MetricsClient(transport);
 
 /**
@@ -59,16 +80,20 @@ function requireElement<T extends Element>(selector: string): T {
 
 const statusLine = requireElement<HTMLParagraphElement>('#status');
 const chartHost = requireElement<HTMLDivElement>('#chart');
+const leaseHolderLabel = requireElement<HTMLElement>('#lease-holder');
+const leaseNote = requireElement<HTMLParagraphElement>('#lease-note');
 const variableBody = requireElement<HTMLTableSectionElement>('#variables');
 const variableNote = requireElement<HTMLParagraphElement>('#variables-note');
 const writeResult = requireElement<HTMLParagraphElement>('#write-result');
 const faultList = requireElement<HTMLUListElement>('#faults');
 const calPageLabel = requireElement<HTMLElement>('#cal-page');
+const pageNote = requireElement<HTMLParagraphElement>('#page-note');
 const diffNote = requireElement<HTMLParagraphElement>('#page-diff-note');
 const diffBody = requireElement<HTMLTableSectionElement>('#page-diff-rows');
 
 const timestamps: number[] = [];
 const values: number[] = [];
+let leaseToken = '';
 
 const plot = new uPlot(
   {
@@ -163,6 +188,142 @@ function rangeText(range: { min: number; max: number } | undefined): string {
   return range ? `量程 ${range.min}..=${range.max}` : '';
 }
 
+function leaseOptions(): RpcOptions {
+  return {
+    meta: {
+      [LEASE_METADATA]: leaseToken,
+    },
+  };
+}
+
+function requireLease(target: HTMLElement): boolean {
+  if (leaseToken !== '') {
+    return true;
+  }
+  target.textContent = '当前没有写权凭据。请先申请 human 写权，或在确认后接管现有持有者。';
+  return false;
+}
+
+function leaseHolderText(holder: LeaseHolder | undefined): string {
+  const actor = holder?.actor.trim() ?? '';
+  if (actor === '') {
+    return '无人持有';
+  }
+  const remainingMs = holder === undefined ? 0 : Number(holder.remainingMs);
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) {
+    return actor;
+  }
+  return `${actor}（剩余 ${Math.ceil(remainingMs / 1000)} 秒）`;
+}
+
+function renderLeaseHolder(holder: LeaseHolder | undefined): void {
+  leaseHolderLabel.textContent = leaseHolderText(holder);
+}
+
+async function refreshLeaseHolder(quiet = false): Promise<void> {
+  try {
+    const { response } = await leaseClient.getHolder({});
+    renderLeaseHolder(response);
+  } catch (err) {
+    leaseHolderLabel.textContent = '未知';
+    if (!quiet) {
+      reportFailure(err);
+    }
+  }
+}
+
+/**
+ * 主动申请 human 写权。
+ *
+ * 申请不会抢占当前持有者。被占用时 daemon 会连同原因与下一步动作一起拒绝，
+ * 页面必须由用户看到持有者后再决定是否显式接管。
+ */
+async function acquireLease(): Promise<void> {
+  leaseNote.textContent = '正在申请 human 写权…';
+  try {
+    const { response } = await leaseClient.acquire({
+      kind: 'human',
+      name: ACTOR,
+    });
+    if (response.token === '') {
+      throw new Error('服务端没有返回写权凭据');
+    }
+    leaseToken = response.token;
+    if (response.holder !== undefined) {
+      renderLeaseHolder(response.holder);
+    } else {
+      await refreshLeaseHolder();
+    }
+    leaseNote.textContent = '已取得 human 写权；凭据只保留在当前页面内存中。';
+  } catch (err) {
+    const invalidated = reportFailure(err);
+    if (!invalidated) {
+      leaseNote.textContent = '申请写权失败，详情见上方故障面板。';
+    }
+    await refreshLeaseHolder(true);
+  }
+}
+
+/**
+ * 显式接管当前持有者的写权。
+ *
+ * 接管会让原令牌立即失效，所以必须先弹出确认并把当前持有者写进确认文案，
+ * 不在申请失败时自动升级为接管。
+ */
+async function takeOverLease(): Promise<void> {
+  const holder = leaseHolderLabel.textContent || '未知';
+  const confirmed = window.confirm(
+    `确认接管写权？\n\n当前持有者：${holder}\n\n接管后，原持有者的写权凭据会立即失效。`,
+  );
+  if (!confirmed) {
+    return;
+  }
+
+  leaseNote.textContent = '正在接管写权…';
+  try {
+    const { response } = await leaseClient.takeOver({
+      kind: 'human',
+      name: ACTOR,
+    });
+    if (response.token === '') {
+      throw new Error('服务端没有返回写权凭据');
+    }
+    leaseToken = response.token;
+    if (response.holder !== undefined) {
+      renderLeaseHolder(response.holder);
+    } else {
+      await refreshLeaseHolder();
+    }
+    leaseNote.textContent = '已接管 human 写权；凭据只保留在当前页面内存中。';
+  } catch (err) {
+    const invalidated = reportFailure(err);
+    if (!invalidated) {
+      leaseNote.textContent = '接管写权失败，详情见上方故障面板。';
+    }
+    await refreshLeaseHolder(true);
+  }
+}
+
+/** 释放只使用当前页面内存中的凭据，未持权时不发无意义的 Release。 */
+async function releaseLease(): Promise<void> {
+  if (leaseToken === '') {
+    leaseNote.textContent = '当前页面没有可释放的写权凭据。';
+    return;
+  }
+  try {
+    await leaseClient.release({}, leaseOptions());
+    leaseToken = '';
+    leaseNote.textContent = '已释放写权。';
+    await refreshLeaseHolder();
+  } catch (err) {
+    const invalidated = reportFailure(err);
+    if (!invalidated) {
+      leaseNote.textContent = '释放写权失败，详情见上方故障面板。';
+    }
+    await refreshLeaseHolder(true);
+  }
+}
+
 /**
  * 一行的写入控件。
  *
@@ -197,6 +358,9 @@ async function submitWrite(symbol: string, address: number, raw: string): Promis
     writeResult.textContent = '给一个值再写：数字按物理值，其它按十六进制字节。';
     return;
   }
+  if (!requireLease(writeResult)) {
+    return;
+  }
   if (!window.confirm(`写入 ${symbol} @ ${hexAddress(address)}？`)) {
     return;
   }
@@ -206,14 +370,17 @@ async function submitWrite(symbol: string, address: number, raw: string): Promis
   try {
     // 数字按物理值送：编码留在 daemon（cal_core::value 一份换算链），界面
     // 不重复实现字节序与换算。
-    const { response } = await writeClient.writeMemory({
-      address: hexAddress(address),
-      len: isNumber ? 0 : dataHex.length / 2,
-      dataHex,
-      symbol,
-      actor: ACTOR,
-      value: isNumber ? asNumber : undefined,
-    });
+    const { response } = await writeClient.writeMemory(
+      {
+        address: hexAddress(address),
+        len: isNumber ? 0 : dataHex.length / 2,
+        dataHex,
+        symbol,
+        actor: ACTOR,
+        value: isNumber ? asNumber : undefined,
+      },
+      leaseOptions(),
+    );
     writeResult.textContent = [
       `${response.symbol} ${response.address}`,
       `写前 ${response.beforeHex}`,
@@ -240,10 +407,28 @@ async function refreshPage(): Promise<void> {
 }
 
 async function setPage(page: number): Promise<void> {
+  if (!requireLease(pageNote)) {
+    return;
+  }
   try {
-    const { response } = await writeClient.setCalPage({ page });
+    const { response } = await writeClient.setCalPage({ page }, leaseOptions());
     calPageLabel.textContent = String(response.page);
+    pageNote.textContent = `已切到页 ${response.page}。`;
   } catch (err) {
+    reportFailure(err);
+  }
+}
+
+async function unlock(): Promise<void> {
+  if (!requireLease(pageNote)) {
+    return;
+  }
+  pageNote.textContent = '正在解锁…';
+  try {
+    const { response } = await writeClient.unlock({}, leaseOptions());
+    pageNote.textContent = `已解锁 ${response.channel}。`;
+  } catch (err) {
+    pageNote.textContent = '解锁失败，详情见故障面板。';
     reportFailure(err);
   }
 }
@@ -256,11 +441,17 @@ async function setPage(page: number): Promise<void> {
 async function diffPages(reference: number, working: number): Promise<void> {
   diffBody.replaceChildren();
   diffNote.textContent = '';
+  if (!requireLease(diffNote)) {
+    return;
+  }
   try {
-    const { response } = await writeClient.diffPages({
-      referencePage: reference,
-      workingPage: working,
-    });
+    const { response } = await writeClient.diffPages(
+      {
+        referencePage: reference,
+        workingPage: working,
+      },
+      leaseOptions(),
+    );
     if (response.differences.length === 0) {
       diffNote.textContent = `页 ${reference} 与页 ${working} 一致，无差异`;
       return;
@@ -292,13 +483,72 @@ async function diffPages(reference: number, working: number): Promise<void> {
  * 只搬运 daemon 或传输层给的文字，不另写一套措辞：界面上的故障必须能与
  * 日志里的同一条对上，否则查不下去。
  */
-function reportFailure(err: unknown): void {
+function reportFailure(err: unknown): boolean {
   const item = document.createElement('li');
   const head = document.createElement('strong');
   head.textContent = '[error] ui';
   item.append(head);
-  item.append(document.createTextNode(` ${String(err)}`));
+  const message = err instanceof Error && err.message !== '' ? err.message : String(err);
+  item.append(document.createTextNode(` ${message}`));
+
+  const reason = responseMetadata(err, REASON_METADATA);
+  const action = responseMetadata(err, ACTION_METADATA);
+  if (reason !== '' || action !== '') {
+    const details = document.createElement('span');
+    details.className = 'error-meta';
+    details.textContent = [
+      reason === '' ? '' : `原因：${reason}`,
+      action === '' ? '' : `下一步：${action}`,
+    ].filter((part) => part !== '').join('；');
+    item.append(details);
+  }
   faultList.prepend(item);
+
+  let invalidated = false;
+  if (INVALID_CREDENTIAL_REASONS.has(reason) && leaseToken !== '') {
+    leaseToken = '';
+    leaseNote.textContent = '当前页面的写权凭据已失效，请重新申请或确认接管。';
+    invalidated = true;
+  }
+  return invalidated;
+}
+
+function responseMetadata(err: unknown, name: string): string {
+  if (typeof err !== 'object' || err === null || !('meta' in err)) {
+    return '';
+  }
+  const meta = (err as { meta?: unknown }).meta;
+  if (typeof meta !== 'object' || meta === null) {
+    return '';
+  }
+  const entry = Object.entries(meta as Record<string, unknown>)
+    .find(([key]) => key.toLowerCase() === name);
+  if (entry === undefined) {
+    return '';
+  }
+  const value = entry[1];
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (Array.isArray(value) && typeof value[0] === 'string') {
+    return value[0];
+  }
+  return '';
+}
+
+function wireLeaseControls(): void {
+  requireElement<HTMLButtonElement>('#lease-refresh').addEventListener('click', () => {
+    void refreshLeaseHolder();
+  });
+  requireElement<HTMLButtonElement>('#lease-acquire').addEventListener('click', () => {
+    void acquireLease();
+  });
+  requireElement<HTMLButtonElement>('#lease-takeover').addEventListener('click', () => {
+    void takeOverLease();
+  });
+  requireElement<HTMLButtonElement>('#lease-release').addEventListener('click', () => {
+    void releaseLease();
+  });
 }
 
 function wirePageControls(): void {
@@ -310,6 +560,9 @@ function wirePageControls(): void {
   });
   requireElement<HTMLButtonElement>('#page-set-1').addEventListener('click', () => {
     void setPage(1);
+  });
+  requireElement<HTMLButtonElement>('#page-unlock').addEventListener('click', () => {
+    void unlock();
   });
   requireElement<HTMLButtonElement>('#page-diff').addEventListener('click', () => {
     const reference = Number(requireElement<HTMLInputElement>('#page-reference').value);
@@ -390,13 +643,18 @@ async function pollMetrics(): Promise<void> {
 
 async function main(): Promise<void> {
   // 表格与故障面板先画：它们不依赖样本流，曲线连不上时也该看得见。
+  wireLeaseControls();
   wirePageControls();
   await renderVariables();
   await renderFaults();
+  await refreshLeaseHolder();
   await refreshPage();
   void pollMetrics();
-  // 2 s 一拍：指标是给运维扫一眼的，不是给曲线画图用的，别抢带宽。
-  window.setInterval(() => void pollMetrics(), 2_000);
+  // 2 s 一拍：指标是给运维扫一眼的；持有者同拍刷新，保证接管与超时可见。
+  window.setInterval(() => {
+    void pollMetrics();
+    void refreshLeaseHolder(true);
+  }, 2_000);
   await runCurve(dataSource, replayPath ? 'replay' : 'live');
 }
 

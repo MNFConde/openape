@@ -94,6 +94,7 @@ impl Link {
 /// daemon 的运行状态。
 #[derive(Debug)]
 pub struct AppState {
+    pub(crate) leases: tokio::sync::Mutex<openape_session::WriteLeaseBook>,
     pub(crate) link: tokio::sync::RwLock<Link>,
     pub(crate) startup: Option<crate::boot::Args>,
     pub(crate) config: tokio::sync::RwLock<crate::config::BootConfig>,
@@ -121,6 +122,7 @@ impl AppState {
         Self {
             metrics,
             backend: default_backend(),
+            leases: Default::default(),
             startup: None,
             link: tokio::sync::RwLock::new(Link {
                 idle: Arc::new(DaqStream::new(CaptureConfig::default().capacity)),
@@ -154,6 +156,7 @@ impl AppState {
         Self {
             metrics,
             backend: default_backend(),
+            leases: Default::default(),
             startup: None,
             link: tokio::sync::RwLock::new(Link {
                 idle: Arc::new(DaqStream::new(CaptureConfig::default().capacity)),
@@ -517,6 +520,7 @@ impl proto::write_server::Write for OpenApeService {
         &self,
         request: Request<proto::WriteRequest>,
     ) -> Result<Response<proto::WriteResponse>, Status> {
+        let token = crate::lease::token(&request);
         let link = self.state.link().await;
         let request = request.into_inner();
         let context = self.state.write_context().cloned().ok_or_else(|| {
@@ -524,11 +528,6 @@ impl proto::write_server::Write for OpenApeService {
                 "daemon 没有写入上下文（未加载描述文件也没给 --state-dir），无法记录快照与审计",
             )
         })?;
-        let actor = if request.actor.trim().is_empty() {
-            "daemon".to_owned()
-        } else {
-            request.actor.trim().to_owned()
-        };
         let address = parse_address(&request.address)?;
         let active = self.state.project.read().await;
         if active.as_ref().is_some_and(|p| !p.valid) {
@@ -550,6 +549,7 @@ impl proto::write_server::Write for OpenApeService {
         }
 
         let mut guard = link.exclusive().await?;
+        let (_lease, actor) = self.authorize(token?).await?;
         let written = guard
             .write_one(&target, &data, &context.with_actor(actor))
             .await
@@ -594,10 +594,12 @@ impl proto::write_server::Write for OpenApeService {
         &self,
         request: Request<proto::SetCalPageRequest>,
     ) -> Result<Response<proto::CalPageResponse>, Status> {
+        let token = crate::lease::token(&request);
         let link = self.state.link().await;
         let page = u8::try_from(request.into_inner().page)
             .map_err(|_| Status::invalid_argument("页号超出 0..=255"))?;
         let mut guard = link.exclusive().await?;
+        let (_lease, _actor) = self.authorize(token?).await?;
         guard.set_cal_page(page).await.map_err(to_status)?;
         let actual = guard.cal_page().await.map_err(to_status)?;
         drop(guard);
@@ -611,6 +613,7 @@ impl proto::write_server::Write for OpenApeService {
         &self,
         request: Request<proto::PageDiffRequest>,
     ) -> Result<Response<proto::PageDiffResponse>, Status> {
+        let token = crate::lease::token(&request);
         let link = self.state.link().await;
         let request = request.into_inner();
         let active = self.state.project.read().await;
@@ -635,6 +638,7 @@ impl proto::write_server::Write for OpenApeService {
         let mode = active.as_ref().map_or(self.state.mode, |p| p.mode);
 
         let mut guard = link.exclusive().await?;
+        let (_lease, _actor) = self.authorize(token?).await?;
         let differences = guard
             .diff_pages(tree, reference, working, mode)
             .await
@@ -669,10 +673,12 @@ impl proto::write_server::Write for OpenApeService {
 
     async fn unlock(
         &self,
-        _request: Request<proto::Empty>,
+        request: Request<proto::Empty>,
     ) -> Result<Response<proto::UnlockResponse>, Status> {
+        let token = crate::lease::token(&request);
         let link = self.state.link().await;
         let mut guard = link.exclusive().await?;
+        let (_lease, _actor) = self.authorize(token?).await?;
         guard.unlock().await.map_err(to_status)?;
         drop(guard);
         Ok(Response::new(proto::UnlockResponse {

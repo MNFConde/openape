@@ -7,6 +7,7 @@ pub mod capture;
 pub mod daq_stream;
 pub mod dbc_observer;
 pub mod engine;
+pub mod lease;
 pub mod pages;
 pub mod recorder;
 pub mod seq;
@@ -19,6 +20,10 @@ pub use capture::{CaptureConfig, DaqCapture};
 pub use daq_stream::{DaqSample, DaqStats, DaqStream, DaqStreamReader};
 pub use dbc_observer::{CanObserver, DecodedFrame, DecodedSignal};
 pub use engine::{ChannelProbe, Session, SessionConfig};
+pub use lease::{
+    Actor, ActorKind, DEFAULT_LEASE_TTL, LeaseError, LeaseErrorCode, LeaseGrant, LeaseNextAction,
+    LeaseOwner, LeaseSessionId, LeaseState, LeaseToken, LeaseView, WriteLeaseBook,
+};
 pub use pages::calibration_variables;
 pub use recorder::{
     DEFAULT_QUEUE_CAPACITY, Recorder, RecorderChannel, RecorderConfig, RecorderStats,

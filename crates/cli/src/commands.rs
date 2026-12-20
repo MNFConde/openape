@@ -11,6 +11,7 @@ use openape_proto::project_client::ProjectClient;
 use openape_proto::recording_client::RecordingClient;
 use openape_proto::session_client::SessionClient;
 use openape_proto::write_client::WriteClient;
+use openape_proto::write_lease_client::WriteLeaseClient;
 use openape_proto::{BusReport, ConnectReport};
 use openape_session::SessionConfig;
 use tonic::transport::Channel;
@@ -153,7 +154,7 @@ pub async fn probe_bus_via(url: &str, channel: Option<&str>, json: bool) -> Resu
         .session
         .list_channels(openape_proto::Empty {})
         .await
-        .map_err(daemon_fault)?
+        .map_err(daemon_status_fault)?
         .into_inner()
         .channels;
     let probed = match channel {
@@ -164,7 +165,7 @@ pub async fn probe_bus_via(url: &str, channel: Option<&str>, json: bool) -> Resu
                     channel: channel.to_owned(),
                 })
                 .await
-                .map_err(daemon_fault)?
+                .map_err(daemon_status_fault)?
                 .into_inner(),
         ),
         None => None,
@@ -186,7 +187,7 @@ pub async fn read_via(url: &str, address: u32, len: u16, json: bool) -> Result<S
             len: u32::from(len),
         })
         .await
-        .map_err(daemon_fault)?
+        .map_err(daemon_status_fault)?
         .into_inner();
     render_read(json, &report)
 }
@@ -198,7 +199,7 @@ pub async fn probe_xcp_via(url: &str, channel: &str, json: bool) -> Result<Strin
         .session
         .get_session(openape_proto::Empty {})
         .await
-        .map_err(daemon_fault)?
+        .map_err(daemon_status_fault)?
         .into_inner();
     if !status.linked {
         return Err(daemon_fault(
@@ -229,6 +230,8 @@ pub struct DaemonClients {
     pub session: SessionClient<Channel>,
     /// 标定写入、页操作与审计。
     pub write: WriteClient<Channel>,
+    /// 写入与切页前申请的独占写权。
+    pub lease: WriteLeaseClient<Channel>,
     /// 实时样本流与离线录制重开。
     pub recording: RecordingClient<Channel>,
     /// 工程变量与故障列表。
@@ -249,6 +252,7 @@ pub async fn connect_daemon(url: &str) -> Result<DaemonClients, Fault> {
         loader: openape_proto::project_loader_client::ProjectLoaderClient::new(channel.clone()),
         session: SessionClient::new(channel.clone()),
         write: WriteClient::new(channel.clone()),
+        lease: WriteLeaseClient::new(channel.clone()),
         recording: RecordingClient::new(channel.clone()),
         project: ProjectClient::new(channel.clone()),
         metrics: MetricsClient::new(channel),
@@ -262,6 +266,11 @@ pub fn daemon_fault(message: impl ToString) -> Fault {
         Severity::Error,
         message.to_string(),
     )
+}
+
+/// daemon 返回了结构化 gRPC 错误时，保留原因与下一步动作。
+pub fn daemon_status_fault(status: tonic::Status) -> Fault {
+    crate::lease::status_fault(status)
 }
 
 /// 建链报告的双模渲染，两条路径共用，输出不会漂移。

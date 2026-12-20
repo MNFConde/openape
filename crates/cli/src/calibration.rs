@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 use openape_cal_core::{
     Dataset, Difference, SourceMode, Symbol, Variable, VariableTree, diff, hex,
 };
-use openape_diag::{Domain, Fault, FaultCode, Severity};
+use openape_diag::Fault;
 use openape_session::{Session, WriteContext, read_snapshot};
 
-use crate::commands::{connect_daemon, session_config};
+use crate::commands::{connect_daemon, daemon_status_fault, session_config};
+use crate::lease::{with_cli_lease, with_lease_metadata};
 use crate::output::render;
 use crate::usage_fault;
 
@@ -289,20 +290,26 @@ pub async fn write_via_daemon(
 ) -> Result<String, Fault> {
     let (tree, _) = descriptors(options);
     let (target, data) = resolve(tree.as_ref(), options)?;
+    let request = openape_proto::WriteRequest {
+        address: target.address().to_string(),
+        len: u32::try_from(data.len()).unwrap_or(u32::MAX),
+        data_hex: hex::encode(&data),
+        symbol: options.symbol.clone().unwrap_or_default(),
+        actor: options.actor.clone(),
+        value: None,
+    };
     let mut clients = connect_daemon(url).await?;
-    let response = clients
-        .write
-        .write_memory(openape_proto::WriteRequest {
-            address: target.address().to_string(),
-            len: u32::try_from(data.len()).unwrap_or(u32::MAX),
-            data_hex: hex::encode(&data),
-            symbol: options.symbol.clone().unwrap_or_default(),
-            actor: options.actor.clone(),
-            value: None,
-        })
-        .await
-        .map_err(daemon_fault)?
-        .into_inner();
+    let lease = &mut clients.lease;
+    let write = &mut clients.write;
+    let response = with_cli_lease(lease, &options.actor, move |token| async move {
+        let request = with_lease_metadata(request, &token)?;
+        write
+            .write_memory(request)
+            .await
+            .map_err(daemon_status_fault)
+            .map(tonic::Response::into_inner)
+    })
+    .await?;
     let range = response.range;
     let report = WriteReport {
         channel: response.channel,
@@ -334,7 +341,7 @@ pub async fn page_get(
                 .write
                 .get_cal_page(openape_proto::Empty {})
                 .await
-                .map_err(daemon_fault)?
+                .map_err(daemon_status_fault)?
                 .into_inner();
             (
                 response.channel,
@@ -362,14 +369,22 @@ pub async fn page_set(
     let (channel, actual) = match url {
         Some(url) => {
             let mut clients = connect_daemon(url).await?;
-            let response = clients
-                .write
-                .set_cal_page(openape_proto::SetCalPageRequest {
-                    page: u32::from(page),
-                })
-                .await
-                .map_err(daemon_fault)?
-                .into_inner();
+            let lease = &mut clients.lease;
+            let write = &mut clients.write;
+            let response = with_cli_lease(lease, "cli", move |token| async move {
+                let request = with_lease_metadata(
+                    openape_proto::SetCalPageRequest {
+                        page: u32::from(page),
+                    },
+                    &token,
+                )?;
+                write
+                    .set_cal_page(request)
+                    .await
+                    .map_err(daemon_status_fault)
+                    .map(tonic::Response::into_inner)
+            })
+            .await?;
             (
                 response.channel,
                 u8::try_from(response.page).unwrap_or(u8::MAX),
@@ -399,15 +414,22 @@ pub async fn page_diff(
     let differences: Vec<DifferenceRow> = match url {
         Some(url) => {
             let mut clients = connect_daemon(url).await?;
-            clients
-                .write
-                .diff_pages(openape_proto::PageDiffRequest {
-                    reference_page: u32::from(reference),
-                    working_page: u32::from(working),
-                })
-                .await
-                .map_err(daemon_fault)?
-                .into_inner()
+            let request = openape_proto::PageDiffRequest {
+                reference_page: u32::from(reference),
+                working_page: u32::from(working),
+            };
+            let lease = &mut clients.lease;
+            let write = &mut clients.write;
+            let response = with_cli_lease(lease, &options.actor, move |token| async move {
+                let request = with_lease_metadata(request, &token)?;
+                write
+                    .diff_pages(request)
+                    .await
+                    .map_err(daemon_status_fault)
+                    .map(tonic::Response::into_inner)
+            })
+            .await?;
+            response
                 .differences
                 .iter()
                 .map(|difference| DifferenceRow {
@@ -601,13 +623,4 @@ fn hex_spaced(bytes: &[u8]) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// daemon 侧的失败归会话域：设备在 daemon 手里。
-fn daemon_fault(message: impl ToString) -> Fault {
-    Fault::new(
-        FaultCode::from_const(Domain::Session, 4),
-        Severity::Error,
-        message.to_string(),
-    )
 }

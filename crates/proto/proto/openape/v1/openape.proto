@@ -408,3 +408,14 @@ message CaptureList {
   uint32 prescaler = 2;
   repeated string measurement_ids = 3;
 }
+
+// 写权凭据仅在申请与接管成功时返回。命令以 x-openape-lease 元数据携带。
+service WriteLease {
+  rpc Acquire(ActorRequest) returns (LeaseGrant);
+  rpc TakeOver(ActorRequest) returns (LeaseGrant);
+  rpc Release(Empty) returns (Empty);
+  rpc GetHolder(Empty) returns (LeaseHolder);
+}
+message ActorRequest { string kind = 1; string name = 2; }
+message LeaseHolder { string actor = 1; uint64 remaining_ms = 2; }
+message LeaseGrant { string token = 1; LeaseHolder holder = 2; }

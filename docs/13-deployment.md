@@ -144,3 +144,11 @@ daq_timestamp = true
 网关按完整方法授权。只读用户可查 `/openape.v1.Configuration/GetConfig`，仅受信操作员可调用 `/openape.v1.Configuration/SetConfig`。后者接受整份 TOML 内容，沿用 CLI 覆盖，校验通过才替换内存配置，不修改启动文件、不接受新回放路径。读取返回最终配置，拒绝后保留原值。离线更新不会自动连接。连接源、帧 ID、传输头需要重连，在线采集参数调整由 M5-22 单独处理。
 
 M5-22 将 `/openape.v1.Control/` 留给连接操作员。离线时先通过 SetConfig 指定连接，再调用 ConnectEcu、SetCapture 和 Disconnect。断开后必须重新订阅样本流。
+
+## 写权与网关（M5-27）
+
+`WriteLease/GetHolder` 可供查询。仅给写入角色授权 `Acquire` 和 `Release`，单独限制 `/openape.v1.WriteLease/TakeOver` 为经认证的人工操作员。daemon 在本机信任边界内接受自报类别与名称，不能据此鉴别真实人类身份。网络部署必须由网关校验身份、限制接管路径，使用 TLS 并避免记录响应凭据及 `x-openape-lease` 请求头。
+
+- 更正 D-28 的租约草案：同名客户端能伪造署名，因此使用服务端随机签发的短期持有凭据。默认 30 秒，固定到期。WriteMemory、SetCalPage、DiffPages（会临时切页）、Unlock 需要凭据。持有者以 `类别:名称@公开会话号` 进写入审计，旧 WriteRequest.actor 不参与鉴权。
+- 设备断开、接管、释放或到期后旧凭据失效。网络客户端意外消失只能靠到期回收，CLI 每次操作后主动释放。Web 只在内存持有，接管需明确确认。拒绝由 `x-openape-reason` 和 `x-openape-action` 给出原因与下一步。
+- 写操作先取得连接与独占事务，再查租约并持锁到操作结束。已开始的写入与接管串行。网关必须允许这些元数据通过，不能把写权授予所有能查看目录的访客。

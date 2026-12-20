@@ -322,19 +322,19 @@ async fn project(cli: &Cli, reload: bool) -> Result<String, Fault> {
             .loader
             .load_project(empty)
             .await
-            .map_err(commands::daemon_fault)?;
+            .map_err(commands::daemon_status_fault)?;
     }
     let measurements = clients
         .catalog
         .list_measurements(empty)
         .await
-        .map_err(commands::daemon_fault)?
+        .map_err(commands::daemon_status_fault)?
         .into_inner();
     let characteristics = clients
         .catalog
         .list_characteristics(empty)
         .await
-        .map_err(commands::daemon_fault)?
+        .map_err(commands::daemon_status_fault)?
         .into_inner();
     #[derive(serde::Serialize)]
     struct Report {
@@ -419,7 +419,7 @@ async fn metrics(cli: &Cli, watch: bool) -> Result<String, Fault> {
             .metrics
             .get_metrics(openape_proto::Empty {})
             .await
-            .map_err(commands::daemon_fault)?
+            .map_err(commands::daemon_status_fault)?
             .into_inner();
         let human = format!(
             "采集 {} 帧 · {:.1} fps · 丢帧 {} · 延迟 p50 {} µs / p99 {} µs · 队列 {}",

@@ -38,6 +38,11 @@
         padding-left: 1.25rem;
         font-size: 0.875rem;
       }
+      .error-meta {
+        display: block;
+        color: #8a6d3b;
+        font-size: 0.8125rem;
+      }
       #variables-note {
         color: #8a6d3b;
         font-size: 0.8125rem;
@@ -48,6 +53,16 @@
     <main>
       <h1>OpenAPE</h1>
       <p id="status">连接中…</p>
+
+      <h2>写权</h2>
+      <p>
+        当前持有者：<strong id="lease-holder">查询中…</strong>
+        <button id="lease-refresh" type="button">刷新</button>
+        <button id="lease-acquire" type="button">申请 human 写权</button>
+        <button id="lease-takeover" type="button">接管写权（需确认）</button>
+        <button id="lease-release" type="button">释放写权</button>
+      </p>
+      <p id="lease-note"></p>
 
       <h2>样本曲线</h2>
       <div id="chart"></div>
@@ -78,7 +93,9 @@
         <button id="page-refresh" type="button">刷新</button>
         <button id="page-set-0" type="button">切到页 0</button>
         <button id="page-set-1" type="button">切到页 1</button>
+        <button id="page-unlock" type="button">解锁</button>
       </p>
+      <p id="page-note"></p>
       <p>
         参考页 <input id="page-reference" type="number" min="0" max="255" value="0" />
         工作页 <input id="page-working" type="number" min="0" max="255" value="1" />

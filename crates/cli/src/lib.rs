@@ -7,6 +7,7 @@
 
 pub mod calibration;
 pub mod commands;
+mod lease;
 pub mod output;
 
 use openape_diag::{Fault, FaultCode, Severity};

@@ -9,6 +9,7 @@ pub mod boot;
 pub mod config;
 mod configuration;
 mod control;
+mod lease;
 mod project;
 pub mod quirk;
 pub mod server;

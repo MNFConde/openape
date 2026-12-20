@@ -41,6 +41,7 @@ impl proto::control_server::Control for OpenApeService {
         let state = self.state.clone();
         finish(tokio::spawn(async move {
             let mut link = state.link.write().await;
+            *state.leases.lock().await = Default::default();
             link.shutdown().await?;
             Ok(Response::new(link.report()))
         }))

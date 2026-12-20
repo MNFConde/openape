@@ -184,7 +184,7 @@ page_echo = \"short\"
     let service = OpenApeService::new(state);
 
     let switched = service
-        .set_cal_page(Request::new(proto::SetCalPageRequest { page: 1 }))
+        .set_cal_page(authorized(&service, proto::SetCalPageRequest { page: 1 }).await)
         .await
         .expect("配置 short 回显后切页读回应成功")
         .into_inner();
@@ -374,14 +374,20 @@ async fn write_memory_goes_through_the_daemon_and_leaves_an_audit_record() {
         .clone();
 
     let response = service
-        .write_memory(Request::new(proto::WriteRequest {
-            address: format!("0x{:08x}", entry.address),
-            len: 2,
-            data_hex: "beef".to_owned(),
-            symbol: entry.symbol.clone(),
-            actor: "test:alice".to_owned(),
-            value: None,
-        }))
+        .write_memory(
+            authorized(
+                &service,
+                proto::WriteRequest {
+                    address: format!("0x{:08x}", entry.address),
+                    len: 2,
+                    data_hex: "beef".to_owned(),
+                    symbol: entry.symbol.clone(),
+                    actor: "test:alice".to_owned(),
+                    value: None,
+                },
+            )
+            .await,
+        )
         .await
         .expect("daemon 代写应成功")
         .into_inner();
@@ -398,7 +404,7 @@ async fn write_memory_goes_through_the_daemon_and_leaves_an_audit_record() {
         .expect("审计可查")
         .into_inner();
     assert_eq!(audit.entries.len(), 1);
-    assert_eq!(audit.entries[0].actor, "test:alice");
+    assert!(audit.entries[0].actor.starts_with("human:alice@"));
     assert_eq!(audit.entries[0].mode, "elf_only");
     assert_eq!(audit.entries[0].after_hex, "be ef");
 
@@ -567,4 +573,22 @@ ASAP2_VERSION 1 71
     );
     drop(service);
     std::fs::remove_dir_all(dir).expect("清理");
+}
+
+#[cfg(target_os = "linux")]
+async fn authorized<T>(s: &OpenApeService, message: T) -> Request<T> {
+    use proto::write_lease_server::WriteLease as _;
+    let grant = s
+        .acquire(Request::new(proto::ActorRequest {
+            kind: "human".into(),
+            name: "alice".into(),
+        }))
+        .await
+        .expect("申请写权")
+        .into_inner();
+    let mut request = Request::new(message);
+    request
+        .metadata_mut()
+        .insert("x-openape-lease", grant.token.parse().expect("凭据"));
+    request
 }

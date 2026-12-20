@@ -29,3 +29,21 @@ pub const TRIGGER: u32 = 16;
 pub const RECORDER: u32 = 17;
 /// 运行时切换采集配置失败。
 pub const DAQ_RECONFIGURE: u32 = 18;
+/// 写权仍由其他会话持有。
+pub const LEASE_HELD: u32 = 20;
+/// 写权租约已经超时。
+pub const LEASE_EXPIRED: u32 = 21;
+/// 写权令牌不是本服务签发过的令牌。
+pub const LEASE_INVALID_TOKEN: u32 = 22;
+/// 写权令牌的线格式不合法。
+pub const LEASE_TOKEN_FORMAT: u32 = 23;
+/// 写权租约已被显式接管。
+pub const LEASE_TAKEN_OVER: u32 = 24;
+/// 写权租约已经释放。
+pub const LEASE_RELEASED: u32 = 25;
+/// 驱动者署名不合法。
+pub const LEASE_ACTOR: u32 = 26;
+/// 写权租约时限不合法。
+pub const LEASE_TTL: u32 = 27;
+/// 系统随机源不可用，无法签发写权令牌。
+pub const LEASE_ENTROPY: u32 = 28;

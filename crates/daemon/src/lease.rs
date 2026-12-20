@@ -1,0 +1,148 @@
+//! 写权只验证服务端签发的凭据。署名用于审计，网关独立授权接管方法。
+use crate::service::OpenApeService;
+use openape_proto as p;
+use openape_session::{
+    Actor, ActorKind, LeaseError, LeaseErrorCode, LeaseState, LeaseToken, LeaseView, WriteLeaseBook,
+};
+use std::time::Instant;
+use tonic::{Code, Request, Response, Status};
+
+fn denied(code: Code, message: &str, reason: &'static str, action: &'static str) -> Status {
+    let mut status = Status::new(code, message);
+    status.metadata_mut().insert(
+        "x-openape-reason",
+        tonic::metadata::MetadataValue::from_static(reason),
+    );
+    status.metadata_mut().insert(
+        "x-openape-action",
+        tonic::metadata::MetadataValue::from_static(action),
+    );
+    status
+}
+
+fn error(e: LeaseError) -> Status {
+    let code = match e.code() {
+        LeaseErrorCode::Held => Code::AlreadyExists,
+        LeaseErrorCode::InvalidActor => Code::InvalidArgument,
+        LeaseErrorCode::EntropyUnavailable => Code::Unavailable,
+        _ => Code::PermissionDenied,
+    };
+    denied(
+        code,
+        e.message(),
+        e.code().as_str(),
+        e.next_action().as_str(),
+    )
+}
+
+pub(crate) fn token<T>(request: &Request<T>) -> Result<LeaseToken, Status> {
+    let raw = request
+        .metadata()
+        .get("x-openape-lease")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            denied(
+                Code::PermissionDenied,
+                "请先申请写权",
+                "lease_required",
+                "acquire_lease",
+            )
+        })?;
+    LeaseToken::parse_wire(raw).map_err(error)
+}
+
+fn holder(view: &LeaseView) -> p::LeaseHolder {
+    p::LeaseHolder {
+        actor: view.audit_label(),
+        remaining_ms: u64::try_from(
+            view.expires_at()
+                .saturating_duration_since(Instant::now())
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX),
+    }
+}
+
+impl OpenApeService {
+    pub(crate) async fn authorize(
+        &self,
+        token: LeaseToken,
+    ) -> Result<(tokio::sync::MutexGuard<'_, WriteLeaseBook>, String), Status> {
+        let mut book = self.state.leases.lock().await;
+        let owner = book
+            .authorize(&token, Instant::now())
+            .map_err(error)?
+            .audit_label();
+        Ok((book, owner))
+    }
+    async fn grant(
+        &self,
+        request: Request<p::ActorRequest>,
+        take_over: bool,
+    ) -> Result<Response<p::LeaseGrant>, Status> {
+        let req = request.into_inner();
+        let actor = Actor::parse(&req.kind, req.name).map_err(error)?;
+        if take_over && actor.kind() != ActorKind::Human {
+            return Err(denied(
+                Code::PermissionDenied,
+                "自动客户端不能强制接管",
+                "manual_takeover_only",
+                "wait_for_release",
+            ));
+        }
+        let link = self.state.link().await;
+        if link.info().is_none() {
+            return Err(denied(
+                Code::FailedPrecondition,
+                "请先连接 ECU",
+                "not_connected",
+                "connect",
+            ));
+        }
+        let mut book = self.state.leases.lock().await;
+        let now = Instant::now();
+        let grant = if take_over {
+            book.take_over(actor, now)
+        } else {
+            book.acquire(actor, now)
+        }
+        .map_err(error)?;
+        Ok(Response::new(p::LeaseGrant {
+            token: grant.token().to_wire(),
+            holder: Some(holder(grant.view())),
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl p::write_lease_server::WriteLease for OpenApeService {
+    async fn acquire(
+        &self,
+        request: Request<p::ActorRequest>,
+    ) -> Result<Response<p::LeaseGrant>, Status> {
+        self.grant(request, false).await
+    }
+    async fn take_over(
+        &self,
+        request: Request<p::ActorRequest>,
+    ) -> Result<Response<p::LeaseGrant>, Status> {
+        self.grant(request, true).await
+    }
+    async fn release(&self, request: Request<p::Empty>) -> Result<Response<p::Empty>, Status> {
+        let token = token(&request)?;
+        self.state
+            .leases
+            .lock()
+            .await
+            .release(&token, Instant::now())
+            .map_err(error)?;
+        Ok(Response::new(p::Empty {}))
+    }
+    async fn get_holder(&self, _: Request<p::Empty>) -> Result<Response<p::LeaseHolder>, Status> {
+        let book = self.state.leases.lock().await;
+        Ok(Response::new(match book.status(Instant::now()) {
+            LeaseState::Free => p::LeaseHolder::default(),
+            LeaseState::Held(view) => holder(&view),
+        }))
+    }
+}

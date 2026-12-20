@@ -945,6 +945,45 @@ export interface CaptureList {
      */
     measurementIds: string[];
 }
+/**
+ * @generated from protobuf message openape.v1.ActorRequest
+ */
+export interface ActorRequest {
+    /**
+     * @generated from protobuf field: string kind = 1
+     */
+    kind: string;
+    /**
+     * @generated from protobuf field: string name = 2
+     */
+    name: string;
+}
+/**
+ * @generated from protobuf message openape.v1.LeaseHolder
+ */
+export interface LeaseHolder {
+    /**
+     * @generated from protobuf field: string actor = 1
+     */
+    actor: string;
+    /**
+     * @generated from protobuf field: uint64 remaining_ms = 2
+     */
+    remainingMs: bigint;
+}
+/**
+ * @generated from protobuf message openape.v1.LeaseGrant
+ */
+export interface LeaseGrant {
+    /**
+     * @generated from protobuf field: string token = 1
+     */
+    token: string;
+    /**
+     * @generated from protobuf field: openape.v1.LeaseHolder holder = 2
+     */
+    holder?: LeaseHolder;
+}
 // @generated message type with reflection information, may provide speed optimized methods
 class Empty$Type extends MessageType<Empty> {
     constructor() {
@@ -4007,6 +4046,170 @@ class CaptureList$Type extends MessageType<CaptureList> {
  * @generated MessageType for protobuf message openape.v1.CaptureList
  */
 export const CaptureList = new CaptureList$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class ActorRequest$Type extends MessageType<ActorRequest> {
+    constructor() {
+        super("openape.v1.ActorRequest", [
+            { no: 1, name: "kind", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 2, name: "name", kind: "scalar", T: 9 /*ScalarType.STRING*/ }
+        ]);
+    }
+    create(value?: PartialMessage<ActorRequest>): ActorRequest {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.kind = "";
+        message.name = "";
+        if (value !== undefined)
+            reflectionMergePartial<ActorRequest>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: ActorRequest): ActorRequest {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* string kind */ 1:
+                    message.kind = reader.string();
+                    break;
+                case /* string name */ 2:
+                    message.name = reader.string();
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: ActorRequest, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* string kind = 1; */
+        if (message.kind !== "")
+            writer.tag(1, WireType.LengthDelimited).string(message.kind);
+        /* string name = 2; */
+        if (message.name !== "")
+            writer.tag(2, WireType.LengthDelimited).string(message.name);
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.ActorRequest
+ */
+export const ActorRequest = new ActorRequest$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class LeaseHolder$Type extends MessageType<LeaseHolder> {
+    constructor() {
+        super("openape.v1.LeaseHolder", [
+            { no: 1, name: "actor", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 2, name: "remaining_ms", kind: "scalar", T: 4 /*ScalarType.UINT64*/, L: 0 /*LongType.BIGINT*/ }
+        ]);
+    }
+    create(value?: PartialMessage<LeaseHolder>): LeaseHolder {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.actor = "";
+        message.remainingMs = 0n;
+        if (value !== undefined)
+            reflectionMergePartial<LeaseHolder>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: LeaseHolder): LeaseHolder {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* string actor */ 1:
+                    message.actor = reader.string();
+                    break;
+                case /* uint64 remaining_ms */ 2:
+                    message.remainingMs = reader.uint64().toBigInt();
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: LeaseHolder, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* string actor = 1; */
+        if (message.actor !== "")
+            writer.tag(1, WireType.LengthDelimited).string(message.actor);
+        /* uint64 remaining_ms = 2; */
+        if (message.remainingMs !== 0n)
+            writer.tag(2, WireType.Varint).uint64(message.remainingMs);
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.LeaseHolder
+ */
+export const LeaseHolder = new LeaseHolder$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class LeaseGrant$Type extends MessageType<LeaseGrant> {
+    constructor() {
+        super("openape.v1.LeaseGrant", [
+            { no: 1, name: "token", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 2, name: "holder", kind: "message", T: () => LeaseHolder }
+        ]);
+    }
+    create(value?: PartialMessage<LeaseGrant>): LeaseGrant {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.token = "";
+        if (value !== undefined)
+            reflectionMergePartial<LeaseGrant>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: LeaseGrant): LeaseGrant {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* string token */ 1:
+                    message.token = reader.string();
+                    break;
+                case /* openape.v1.LeaseHolder holder */ 2:
+                    message.holder = LeaseHolder.internalBinaryRead(reader, reader.uint32(), options, message.holder);
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: LeaseGrant, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* string token = 1; */
+        if (message.token !== "")
+            writer.tag(1, WireType.LengthDelimited).string(message.token);
+        /* openape.v1.LeaseHolder holder = 2; */
+        if (message.holder)
+            LeaseHolder.internalBinaryWrite(message.holder, writer.tag(2, WireType.LengthDelimited).fork(), options).join();
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.LeaseGrant
+ */
+export const LeaseGrant = new LeaseGrant$Type();
 /**
  * @generated ServiceType for protobuf service openape.v1.Session
  */
@@ -4075,4 +4278,13 @@ export const Control = new ServiceType("openape.v1.Control", [
     { name: "ConnectEcu", options: {}, I: Empty, O: SessionReport },
     { name: "Disconnect", options: {}, I: Empty, O: SessionReport },
     { name: "SetCapture", options: {}, I: CaptureRequest, O: SessionReport }
+]);
+/**
+ * @generated ServiceType for protobuf service openape.v1.WriteLease
+ */
+export const WriteLease = new ServiceType("openape.v1.WriteLease", [
+    { name: "Acquire", options: {}, I: ActorRequest, O: LeaseGrant },
+    { name: "TakeOver", options: {}, I: ActorRequest, O: LeaseGrant },
+    { name: "Release", options: {}, I: Empty, O: Empty },
+    { name: "GetHolder", options: {}, I: Empty, O: LeaseHolder }
 ]);
