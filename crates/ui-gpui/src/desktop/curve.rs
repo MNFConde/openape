@@ -19,9 +19,10 @@ pub(super) fn panel(data: &Workbench, selected: usize) -> impl IntoElement {
         .flatten()
         .copied()
         .collect::<Vec<_>>();
-    let panel = panel
-        .child(id.to_owned())
-        .child(format!("{:.4}    ·    {} µs", latest.value, latest.time_us));
+    let panel = panel.child(id.to_owned()).child(format!(
+        "原始值 {}    ·    物理值 {:.4}    ·    {} µs",
+        latest.raw, latest.value, latest.time_us
+    ));
     if points.len() < 2 {
         return panel.child("等待更多采样点");
     }
