@@ -2,7 +2,7 @@
 type: reference
 status: active
 summary: "M7-03 Windows 桌面框架复评、GPUI Kit 选型、可复跑原型、采样边界和复验条件"
-updated: 2026-12-20
+updated: 2026-12-21
 ---
 
 # Windows 桌面框架评估
@@ -155,3 +155,13 @@ GPUI Kit 使用窗口帧回调，NSH 使用 16 ms 定时器。原型分别使用
 RH-05 本机验收记录（2026-12-20）。Linux 工作区区域、函数、行覆盖率分别从 85.2653%、84.8619%、86.3429% 升至 85.3912%、84.9561%、86.4446%。Linux 统计不覆盖 Windows 渲染分支，另做 Windows GNU Clippy、链接和窗口响应与退出检查。合并桌面依赖后工作区审计 1065 项，零漏洞，chrono、paste、ttf-parser、zbus_names、zvariant、zvariant_derive 共六条警告，未添加忽略规则。
 
 补充实跑。WSL 上的真实 openaped 通过回环端口 47862 回放合成 ASC（1500 组间隔 10 ms 的 0x100 与 0x601，加一条起始记录），加载 typical.dbc 和 elf-export-golden.a2l。Windows 工作台显示四路 CAN、转速波形和递增的 DAQ 帧数，截取窗口时原始转速 5088 对应物理值 1272，拒收为 0。125% 缩放下发现长信号名与数值相邻，改为表头和可见行共享三个对齐列，复查通过。仅验证回放显示与退出，未验证真实设备或丢帧上限。
+
+## 2026-12-21 桌面实现更正
+
+M5-25 已改用 [Telemetry/StreamValues](../crates/proto/proto/openape/v1/openape.proto)。原始 Observation 接口保留。每个 DTO 随附接收时的布局，服务端按地址和宽度匹配唯一标量，按工程字节序与线性系数计算数值。无布局、短帧、重名地址、非有限值均不绘制，原始帧仍可计数。未加载 DBC 时可单独观测 DAQ。现有字节序约定仍需独立设备交叉验证。
+
+Windows 桌面使用 GPUI Kit 停靠区和虚拟表格，模型管理选择顺序与各信号历史。曲线分别缩放，横轴按样本顺序，不保证跨通道时间对齐。周期、别名与工程配置仍待接入。
+
+M5-13 已将进程监管抽到 [desktop-shell](../crates/desktop-shell/src/lib.rs)。无参数时优先复用健康回环服务，退出时保留外部服务。传入 `--demo` 时启动同目录的 openaped.exe，使用配套 demo 目录。端口冲突先顺延，再请求系统分配。自启服务重启后清空历史并重新订阅。日志位于 `%TEMP%\openape`。本机验证与隔离桌面 CI 分开记录。
+
+本机验收记录（2026-12-21）。Linux 工作区 808 项通过，区域、函数、行覆盖率升至 85.5195%、85.1518%、86.5818%。Windows GNU 另验 Clippy 与链接。Linux 便携调试包在临时目录运行版本和健康检查，Windows 调试包实际执行侧车监管检查。托管结果另见任务表。

@@ -12,6 +12,7 @@ name = "openape-desktop"
 path = "src/main.rs"
 
 [dependencies]
+openape-desktop-shell.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 tauri.workspace = true

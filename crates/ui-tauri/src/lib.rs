@@ -1,9 +1,8 @@
-//! 桌面外壳的内部件（L5，不对外承诺兼容，见 D-20 / D-21）。
+//! Tauri 桌面外壳的过渡兼容层（L5，不对外承诺兼容，见 D-20 / D-21）。
 //!
-//! 分两层：`supervisor` 只管 sidecar 的起停与健康探测，**不碰 Tauri**，所以在
-//! Linux 上也能编译和测试；`main.rs` 里 Windows 那一支才是 WebView2 与窗口。
+//! 可复用的 sidecar 生命周期、启动与路径解析已抽到 `openape-desktop-shell`。
+//! 这里重导出旧模块路径，现有 Tauri 入口与外部调用无需同步改名。
 
-pub mod launch;
+pub use openape_desktop_shell::{launch, paths, supervisor};
+
 pub mod page;
-pub mod paths;
-pub mod supervisor;

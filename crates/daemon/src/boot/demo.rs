@@ -34,6 +34,24 @@ pub const A2L_FIXTURE: &str = concat!(
     "/../../fixtures/a2l/elf-export-golden.a2l"
 );
 
+/// 打包版一对文件必须来自同一目录，不能把包内数据与开发树拼在一起。
+pub(super) fn fixtures(dir: Option<&std::path::Path>) -> (std::path::PathBuf, std::path::PathBuf) {
+    if let Some(dir) = dir.filter(|d| d.is_dir()) {
+        (dir.join("test.elf"), dir.join("elf-export-golden.a2l"))
+    } else {
+        (ELF_FIXTURE.into(), A2L_FIXTURE.into())
+    }
+}
+
+#[test]
+fn packaged_demo_uses_one_location() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (elf, a2l) = fixtures(Some(dir));
+    assert_eq!(elf, dir.join("test.elf"));
+    assert_eq!(a2l, dir.join("elf-export-golden.a2l"));
+    assert_eq!(fixtures(None), (ELF_FIXTURE.into(), A2L_FIXTURE.into()));
+}
+
 /// ELF/A2L 共用的标定量地址。值与 `fixtures/elf/calib.c` 的初始内容一致。
 const CAL_FOLDED: u32 = 0x2020;
 const CAL_MODE: u32 = 0x2024;

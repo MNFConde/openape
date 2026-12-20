@@ -444,8 +444,7 @@ fn open_replay_session_with(
     let session = Session::open_with_bus(config, bus)?.with_quirks(quirks);
     let mut layout = DaqLayout::default();
     if !specs.is_empty() || dbc.is_none() {
-        let lens: Vec<ByteLen> = signals(specs)?.iter().map(|signal| signal.len).collect();
-        layout.insert_odt(0, &lens);
+        layout.insert(0, &signals(specs)?);
     }
     let capture = session.start_capture_with(
         layout,
@@ -763,10 +762,11 @@ async fn build_state_with_config(
     };
     state.backend_explicit = args.backend.is_some();
     let (elf, a2l) = if args.demo {
-        (
-            Some(PathBuf::from(demo::ELF_FIXTURE)),
-            Some(PathBuf::from(demo::A2L_FIXTURE)),
-        )
+        let dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("demo")));
+        let (elf, a2l) = demo::fixtures(dir.as_deref());
+        (Some(elf), Some(a2l))
     } else {
         (args.elf.clone(), args.a2l.clone())
     };

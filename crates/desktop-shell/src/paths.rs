@@ -1,4 +1,4 @@
-//! 壳要在两种布局下找到两个东西：daemon 可执行文件与前端产物。
+//! 桌面壳要在两种布局下找到两个东西：daemon 可执行文件与前端产物。
 //!
 //! 打包态：安装目录里 `openape-desktop.exe` 与 `openaped.exe`、`ui/` 并排。
 //! 开发态：`target/debug/` 里只有 exe，前端在仓库根的 `ui/dist`，所以往上找。

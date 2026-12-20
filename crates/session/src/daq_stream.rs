@@ -20,6 +20,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use openape_diag::Metrics;
+use openape_xcp::DaqLayout;
+
+// 不能在消费时查询当前布局，队列内可能同时存在重配前后的同号 PID。
+type Packet = (DaqSample, Option<Arc<DaqLayout>>);
 use tokio::sync::{broadcast, watch};
 
 /// 默认容量（样本数）。20 帧/秒下约 50 秒，够 UI 断线重连一次。
@@ -58,7 +62,7 @@ pub struct DaqStats {
 /// 个写入方，由调用方套 `Arc<DaqStream>`，别在这里隐式共享发送端。
 #[derive(Debug)]
 pub struct DaqStream {
-    tx: broadcast::Sender<DaqSample>,
+    tx: broadcast::Sender<Packet>,
     pub(crate) epoch: Instant,
     counters: Arc<Counters>,
     metrics: Option<Arc<Metrics>>,
@@ -119,6 +123,16 @@ impl DaqStream {
     ///
     /// 本方法不阻塞：缓冲满时丢最旧，慢消费者只丢自己那份，不回压采集侧。
     pub fn push_at(&self, pid: u8, at: Instant, payload: Vec<u8>) -> bool {
+        self.push_packet(pid, at, payload, None)
+    }
+
+    pub(crate) fn push_packet(
+        &self,
+        pid: u8,
+        at: Instant,
+        payload: Vec<u8>,
+        layout: Option<Arc<DaqLayout>>,
+    ) -> bool {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
@@ -129,7 +143,7 @@ impl DaqStream {
             payload,
         };
         self.counters.produced.fetch_add(1, Ordering::Relaxed);
-        let taken = self.tx.send(sample).is_ok();
+        let taken = self.tx.send((sample, layout)).is_ok();
         if let Some(metrics) = self.metrics.as_ref() {
             metrics.record_daq_frames(1);
             metrics.set_queue_depth(self.tx.len() as u64);
@@ -179,7 +193,7 @@ impl DaqStream {
 /// 一个消费者的取数端。丢弃即退订。
 #[derive(Debug)]
 pub struct DaqStreamReader {
-    rx: broadcast::Receiver<DaqSample>,
+    rx: broadcast::Receiver<Packet>,
     counters: Arc<Counters>,
     closed: Arc<AtomicBool>,
     closed_rx: watch::Receiver<bool>,
@@ -191,6 +205,11 @@ impl DaqStreamReader {
     /// 落后超过缓冲容量时跳过被覆盖的最旧样本、记入丢帧，然后返回最新可取的
     /// 一条——跳过是静默的，但计数不静默。采集侧已全部关闭时返回 `None`。
     pub async fn recv(&mut self) -> Option<DaqSample> {
+        self.recv_with_layout().await.map(|(sample, _)| sample)
+    }
+
+    /// 返回样本与其采集时的不可变布局。手工推入的样本没有布局。
+    pub async fn recv_with_layout(&mut self) -> Option<Packet> {
         loop {
             // 回放 EOF 可能紧跟最后一帧。先交付队列中的尾帧，再报告结束。
             if self.closed.load(Ordering::Acquire) && self.rx.is_empty() {
@@ -223,6 +242,26 @@ impl DaqStreamReader {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn queued_samples_retain_their_layout_after_pid_reuse() {
+        let stream = DaqStream::new(4);
+        let mut reader = stream.subscribe();
+        for len in [
+            openape_cal_core::ByteLen::TWO,
+            openape_cal_core::ByteLen::FOUR,
+        ] {
+            let mut layout = DaqLayout::default();
+            layout.insert_odt(0, &[len]);
+            assert!(stream.push_packet(0, Instant::now(), vec![1; 4], Some(Arc::new(layout))));
+        }
+        for n in [2, 4] {
+            let (sample, layout) = reader.recv_with_layout().await.unwrap();
+            let map = layout.unwrap();
+            assert_eq!(map.address(0, 0), None);
+            assert_eq!(map.decode(0, &sample.payload).unwrap()[0].len(), n);
+        }
+    }
 
     #[test]
     fn rejected_frames_are_counted_apart_from_produced() {

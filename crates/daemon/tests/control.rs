@@ -3,6 +3,7 @@
 use clap::Parser;
 use openape_daemon::{boot, service::OpenApeService};
 use openape_diag::Metrics;
+use openape_proto::telemetry_server::Telemetry as _;
 use openape_proto::{
     self as p, configuration_server::Configuration as _, control_server::Control as _,
     recording_server::Recording as _, session_server::Session as _,
@@ -83,6 +84,18 @@ async fn udp_link_switches_measurements_without_restarting_the_stream() {
         .await
         .expect("订阅")
         .into_inner();
+    let mut projected = s
+        .stream_values(Request::new(p::MixedRequest::default()))
+        .await
+        .expect("无 DBC 也能订阅 DAQ")
+        .into_inner();
+    assert!(
+        s.stream_values(Request::new(p::MixedRequest {
+            can_ids: vec!["unknown".into()]
+        }))
+        .await
+        .is_err()
+    );
     let flags = "xcp:obs_flags";
     s.set_capture(capture(0, 1, &[flags])).await.expect("开始");
     let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
@@ -91,6 +104,19 @@ async fn udp_link_switches_measurements_without_restarting_the_stream() {
         .expect("流")
         .expect("样本");
     assert_eq!(first.payload, [1, 2]);
+    let batch = tokio::time::timeout(Duration::from_secs(2), projected.next())
+        .await
+        .expect("超时")
+        .expect("有帧")
+        .expect("有效");
+    assert_eq!(
+        batch.values,
+        vec![p::DaqValue {
+            id: flags.into(),
+            raw: 513.,
+            physical: 513.
+        }]
+    );
     for bad in [
         capture(65536, 1, &[flags]),
         capture(0, 256, &[flags]),
@@ -127,6 +153,22 @@ async fn udp_link_switches_measurements_without_restarting_the_stream() {
     })
     .await
     .expect("新布局");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let batch = projected.next().await.expect("有帧").expect("有效");
+            assert_eq!(batch.values.len(), 1);
+            let point = &batch.values[0];
+            if point.id == flags {
+                assert_eq!(point.raw, 513.);
+                continue;
+            }
+            assert_eq!(point.id, "xcp:obs_rpm");
+            assert_eq!(point.raw, f64::from(f32::from_le_bytes([3, 4, 5, 6])));
+            break;
+        }
+    })
+    .await
+    .expect("重配后仍沿用订阅");
     assert!(
         !s.disconnect(empty())
             .await

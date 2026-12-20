@@ -5,6 +5,8 @@
 extern crate gpui_kit as gpui;
 #[cfg(windows)]
 mod desktop;
+#[cfg(windows)]
+mod host;
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -16,7 +18,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
     let _guard = runtime.enter();
-    desktop::run(port);
+    let host = host::Host::start(port)?;
+    desktop::run(host.clone());
+    host.stop();
     Ok(())
 }
 

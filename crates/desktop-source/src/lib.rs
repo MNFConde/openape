@@ -1,8 +1,6 @@
 //! 桌面回环订阅。协议类型在此终止，窗口只消费有界队列。
-use openape_proto::{
-    MixedRequest, observation_client::ObservationClient, observation_sample::Sample,
-};
-use openape_workbench::{Event, Point};
+use openape_proto::{MixedRequest, observation_sample::Sample, telemetry_client::TelemetryClient};
+use openape_workbench::{Event, Point, Raw};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tonic::transport::Endpoint;
@@ -32,24 +30,37 @@ async fn pump(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))?
         .connect_timeout(Duration::from_secs(3));
-    let mut client = ObservationClient::new(endpoint.connect().await?);
+    let mut client = TelemetryClient::new(endpoint.connect().await?);
     let mut stream = tokio::time::timeout(
         Duration::from_secs(5),
-        client.stream_mixed(MixedRequest { can_ids }),
+        client.stream_values(MixedRequest { can_ids }),
     )
     .await??
     .into_inner();
     while let Some(message) = stream.message().await? {
-        let event = match message.sample {
+        let event = match message.frame.and_then(|frame| frame.sample) {
             Some(Sample::Can(v)) => Event::Value(
                 v.id,
                 Point {
                     time_us: v.timestamp_us,
-                    raw: v.raw,
+                    raw: Raw::Can(v.raw),
                     value: v.physical,
                 },
             ),
-            Some(Sample::Daq(_)) => Event::DaqReceived,
+            Some(Sample::Daq(frame)) => {
+                for v in message.values {
+                    tx.send(Event::Value(
+                        v.id,
+                        Point {
+                            time_us: frame.timestamp_us,
+                            raw: Raw::Daq(v.raw),
+                            value: v.physical,
+                        },
+                    ))
+                    .await?;
+                }
+                Event::DaqReceived
+            }
             None => return Err("观测流缺少样本来源".into()),
         };
         tx.send(event).await?;
@@ -61,19 +72,19 @@ async fn pump(
 mod tests {
     use super::*;
     use openape_proto::{
-        CanValue, ObservationSample,
-        observation_server::{Observation, ObservationServer},
+        CanValue, DaqValue, ObservationSample, TelemetryBatch,
+        telemetry_server::{Telemetry, TelemetryServer},
     };
     use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
     use tonic::{Request, Response, Status, transport::Server};
     struct Source(mpsc::Sender<()>);
     #[tonic::async_trait]
-    impl Observation for Source {
-        type StreamMixedStream = ReceiverStream<Result<ObservationSample, Status>>;
-        async fn stream_mixed(
+    impl Telemetry for Source {
+        type StreamValuesStream = ReceiverStream<Result<TelemetryBatch, Status>>;
+        async fn stream_values(
             &self,
             request: Request<MixedRequest>,
-        ) -> Result<Response<Self::StreamMixedStream>, Status> {
+        ) -> Result<Response<Self::StreamValuesStream>, Status> {
             let (tx, rx) = mpsc::channel(2);
             let value = ObservationSample {
                 sample: Some(Sample::Can(CanValue {
@@ -85,16 +96,33 @@ mod tests {
             };
             match request.into_inner().can_ids.first().map(String::as_str) {
                 Some("rpm") => {
-                    tx.send(Ok(value)).await.unwrap();
-                    tx.send(Ok(ObservationSample {
-                        sample: Some(Sample::Daq(Default::default())),
+                    tx.send(Ok(TelemetryBatch {
+                        frame: Some(value),
+                        values: vec![],
+                    }))
+                    .await
+                    .unwrap();
+                    tx.send(Ok(TelemetryBatch {
+                        frame: Some(ObservationSample {
+                            sample: Some(Sample::Daq(Default::default())),
+                        }),
+                        values: vec![DaqValue {
+                            id: "xcp:r".into(),
+                            raw: 1.5,
+                            physical: 3.0,
+                        }],
                     }))
                     .await
                     .unwrap();
                 }
-                Some("bad") => tx.send(Ok(ObservationSample::default())).await.unwrap(),
+                Some("bad") => tx.send(Ok(TelemetryBatch::default())).await.unwrap(),
                 None => {
-                    tx.send(Ok(value)).await.unwrap();
+                    tx.send(Ok(TelemetryBatch {
+                        frame: Some(value),
+                        values: vec![],
+                    }))
+                    .await
+                    .unwrap();
                     let done = self.0.clone();
                     tokio::spawn(async move {
                         tx.closed().await;
@@ -113,7 +141,7 @@ mod tests {
         let (tx, mut done) = mpsc::channel(1);
         let server = tokio::spawn(
             Server::builder()
-                .add_service(ObservationServer::new(Source(tx)))
+                .add_service(TelemetryServer::new(Source(tx)))
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         );
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -124,8 +152,19 @@ mod tests {
                     "rpm".into(),
                     Point {
                         time_us: 7,
-                        raw: -2,
+                        raw: Raw::Can(-2),
                         value: -0.5
+                    }
+                ))
+            );
+            assert_eq!(
+                rx.recv().await,
+                Some(Event::Value(
+                    "xcp:r".into(),
+                    Point {
+                        time_us: 0,
+                        raw: Raw::Daq(1.5),
+                        value: 3.0
                     }
                 ))
             );

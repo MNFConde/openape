@@ -4,7 +4,9 @@
 
 | 脚本 | 用途 | 门禁挂点 |
 |---|---|---|
-| [check-ui-boundary.py](check-ui-boundary.py) | 检查工作区本地依赖图，核心、CLI 和 daemon 不得依赖工作台、桌面数据源或界面，工作台只用 std。[单测](test_ui_boundary.py) 使用 `python3 -B script/test_ui_boundary.py`。 | CI lint，RH-05 |
+| [package_release.py](package_release.py) | Python ≥3.11，`--bin-dir target/debug --out tmp/openape` 打包，`--verify tmp/openape` 核验可信包并在本平台启动演示服务。跨平台指定 `--platform windows` 仅核验文件。[单测](test_package_release.py) 随 Python 单测运行。 | M8-03 双平台回归测试包 |
+| [desktop-smoke.ps1](desktop-smoke.ps1) | Windows 图形会话运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File script/desktop-smoke.ps1 -BinDir tmp/openape -OutputDirectory tmp/desktop-smoke`，验证端口占用、真侧车重启和退出。 | M5-13 本机，M7-02 待隔离 runner |
+| [check-ui-boundary.py](check-ui-boundary.py) | 检查工作区本地依赖图，核心、CLI 和 daemon 不得依赖工作台、桌面数据源、进程壳或界面，工作台与进程壳只用 std。[单测](test_ui_boundary.py) 使用 `python3 -B script/test_ui_boundary.py`。 | CI lint，RH-05 |
 | [gui_capture.rs](../crates/daemon/examples/gui_capture.rs) | 仓库根目录用 Bash 执行 `cargo run --locked -p openape-daemon --example gui_capture -- --demo --state-dir tmp/gui-state > tmp/capture.txt` 复采，固定对比使用仓库已存输入。 | M7-03 演示采集 |
 | [gui_spike.py](gui_spike.py) | Windows Python ≥3.11，`python script/gui_spike.py egui show`。候选 egui、cpui、gpui、nsh。可加 `--release`，动作 check、test、build、show、frames（300 个间隔）、bench（2 秒预热，10 秒采样）、summary（汇总仓内 Rust 1.100.1 三轮原始记录）。交叉构建附加 `--target x86_64-pc-windows-gnu`。输出位于 tmp/gui-build 和 tmp/gui-target。 | M7-03，Windows CI 对四个候选分别运行 test |
 | [Invoke-Mixed.ps1](gui_bench/Invoke-Mixed.ps1) | Windows 串行跑 egui 与 GPUI 五个混合场景，默认三轮。见下方 GUI 复测。 | D-34 补测 |

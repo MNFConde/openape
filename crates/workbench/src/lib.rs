@@ -2,13 +2,31 @@
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
 
+/// 保留 CAN 原始整数的全部精度，同时接受 DAQ 浮点量。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Raw {
+    /// DBC 解码的整数。
+    Can(i64),
+    /// 与 cal-core 数值解码一致。
+    Daq(f64),
+}
+
+impl std::fmt::Display for Raw {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Can(n) => n.fmt(f),
+            Self::Daq(n) => n.fmt(f),
+        }
+    }
+}
+
 /// 一个物理量的采集点。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Point {
     /// 相对采集起点的微秒数。
     pub time_us: u64,
-    /// 设备原始整数。
-    pub raw: i64,
+    /// 设备原始值。
+    pub raw: Raw,
     /// 已换算的物理值。
     pub value: f64,
 }
@@ -18,7 +36,7 @@ pub struct Point {
 pub enum Event {
     /// 已解码的信号和采集点。
     Value(String, Point),
-    /// 原始 DTO 只计数，等待 daemon 提供已解码的观测量。
+    /// 每个原始 DTO 计数一次，与其中的观测量个数无关。
     DaqReceived,
     /// 服务端正常结束流。
     End,
@@ -28,6 +46,7 @@ pub enum Event {
 
 /// 一次订阅内按首次出现顺序排列的信号及其有界历史。
 pub struct Workbench {
+    selection: Vec<String>,
     status: Status,
     daq: u64,
     rejected: u64,
@@ -84,6 +103,7 @@ impl Workbench {
     /// 每路至少保留一个点。
     pub fn new(capacity: NonZeroUsize) -> Self {
         Self {
+            selection: Vec::new(),
             status: Status::Waiting,
             daq: 0,
             rejected: 0,
@@ -119,6 +139,34 @@ impl Workbench {
         }
         history.push_back(point);
         true
+    }
+
+    /// 曲线按选择顺序显示，未知信号不进入列表。
+    pub fn selected(&self) -> &[String] {
+        &self.selection
+    }
+
+    /// 切换一条曲线，返回切换后的状态。
+    pub fn toggle(&mut self, id: &str) -> bool {
+        if let Some(i) = self.selection.iter().position(|current| current == id) {
+            self.selection.remove(i);
+            return false;
+        }
+        if !self.index.contains_key(id) {
+            return false;
+        }
+        self.selection.push(id.to_owned());
+        true
+    }
+
+    /// 删除一条曲线，不丢弃其历史。
+    pub fn remove(&mut self, id: &str) {
+        self.selection.retain(|current| current != id);
+    }
+
+    /// 恢复空选择，保留全部信号和历史。
+    pub fn clear(&mut self) {
+        self.selection.clear();
     }
 
     /// 表格只访问可见行。
@@ -169,12 +217,37 @@ mod tests {
         assert_eq!(w.status(), &Status::Failed("offline".into()));
     }
 
+    #[test]
+    fn raw_values_keep_integer_precision_and_fractional_samples() {
+        assert_eq!(Raw::Can(i64::MAX).to_string(), "9223372036854775807");
+        assert_eq!(Raw::Daq(-1.25).to_string(), "-1.25");
+    }
+
     fn point(time_us: u64) -> Point {
         Point {
             time_us,
-            raw: -12,
+            raw: Raw::Can(-12),
             value: 2.5,
         }
+    }
+
+    #[test]
+    fn mixing_daq_and_can_selections_preserves_history() {
+        let mut w = Workbench::new(NonZeroUsize::MIN);
+        assert!(!w.toggle("missing"));
+        for id in ["can:100:rpm", "xcp:rpm"] {
+            w.apply(Event::Value(id.into(), point(1)));
+            assert!(w.toggle(id));
+        }
+        assert_eq!(w.selected(), ["can:100:rpm", "xcp:rpm"]);
+        assert!(!w.toggle("can:100:rpm"));
+        assert_eq!(w.selected(), ["xcp:rpm"]);
+        w.remove("xcp:rpm");
+        assert!(w.selected().is_empty());
+        assert!(w.toggle("xcp:rpm"));
+        w.clear();
+        assert!(w.selected().is_empty());
+        assert_eq!(w.curve("can:100:rpm").unwrap().len(), 1);
     }
 
     #[test]

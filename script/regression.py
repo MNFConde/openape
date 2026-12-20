@@ -296,6 +296,7 @@ SCENARIOS: tuple[Scenario, ...] = (
                 "--",
                 "--nocapture",
             ),
+            _cargo_test("-p", "openape-desktop-shell", "-p", "openape-desktop-source", "-p", "openape-workbench", "--", "--nocapture"),
             _cargo_test("-p", "openape-ui-tauri", "--", "--nocapture"),
         ),
     ),

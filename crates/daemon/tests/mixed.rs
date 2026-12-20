@@ -5,11 +5,11 @@ use openape_daemon::{boot, service::OpenApeService};
 use openape_diag::Metrics;
 use openape_proto::{
     self as p, catalog_server::Catalog as _, observation_sample::Sample,
-    observation_server::Observation as _,
+    observation_server::Observation as _, telemetry_server::Telemetry as _,
 };
 use std::{sync::Arc, time::Duration};
 use tokio_stream::StreamExt;
-use tonic::Request;
+use tonic::{Code, Request};
 const ID: &str = "can:00000100:EngineSpeed";
 const DBC: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -94,6 +94,150 @@ End TriggerBlock
     drop(s);
     std::fs::remove_dir_all(dir).expect("清理");
 }
+
+#[tokio::test]
+async fn telemetry_projects_daq_with_can_filter_applied_only_to_can() {
+    let dir = std::env::temp_dir().join(format!("openape-mixed-telemetry-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("目录");
+    let path = dir.join("mixed.asc");
+    std::fs::write(
+        &path,
+        "Begin Triggerblock
+0.000000 1 Tx 111 1 00
+0.150000 1 Rx 100 8 10 27 50 00 00 00 00 00
+0.175000 1 Rx 100 1 00
+0.200000 1 Rx 601 3 00 34 12
+End TriggerBlock
+",
+    )
+    .expect("日志");
+    let args = boot::Args::parse_from([
+        "openaped",
+        "--dbc",
+        DBC,
+        "--a2l",
+        A2L,
+        "--sample",
+        "0x403c:2",
+        "--replay",
+        path.to_str().expect("路径"),
+        "--state-dir",
+        dir.to_str().expect("目录"),
+    ]);
+    let s = OpenApeService::new(
+        boot::build_state(&args, Arc::new(Metrics::new()))
+            .await
+            .expect("装载"),
+    );
+
+    let invalid = s
+        .stream_values(selected("unknown"))
+        .await
+        .expect_err("未知 CAN 信号应拒绝");
+    assert_eq!(invalid.code(), Code::InvalidArgument);
+    assert!(invalid.message().contains("未知 CAN 信号"));
+
+    let mut stream = s
+        .stream_values(selected(ID))
+        .await
+        .expect("订阅")
+        .into_inner();
+    let mut can_count = 0;
+    let mut daq_count = 0;
+    let mut times = [None, None];
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(result) = stream.next().await {
+            let batch = result.expect("批次");
+            let sample = batch.frame.and_then(|frame| frame.sample).expect("来源");
+            match sample {
+                Sample::Can(v) => {
+                    can_count += 1;
+                    assert_eq!(v.id, ID);
+                    assert_eq!(v.raw, 10000);
+                    assert_eq!(v.physical, 2500.0);
+                    assert!(batch.values.is_empty());
+                    assert!(times[0].replace(v.timestamp_us).is_none());
+                }
+                Sample::Daq(v) => {
+                    daq_count += 1;
+                    assert_eq!(v.payload, [0x34, 0x12]);
+                    assert_eq!(
+                        batch.values,
+                        vec![p::DaqValue {
+                            id: "xcp:obs_flags".to_owned(),
+                            raw: 4660.0,
+                            physical: 4660.0,
+                        }]
+                    );
+                    assert!(times[1].replace(v.timestamp_us).is_none());
+                }
+            }
+        }
+    })
+    .await
+    .expect("回放结束");
+    assert_eq!((can_count, daq_count), (1, 1));
+    assert_eq!(times[1].expect("DTO") - times[0].expect("CAN"), 50_000);
+    drop(s);
+    std::fs::remove_dir_all(dir).expect("清理");
+}
+
+#[tokio::test]
+async fn telemetry_rejects_can_filter_without_dbc_or_capture() {
+    let dir = std::env::temp_dir().join(format!(
+        "openape-mixed-telemetry-errors-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("目录");
+    let path = dir.join("mixed.asc");
+    std::fs::write(
+        &path,
+        "Begin Triggerblock
+0.200000 1 Rx 601 3 00 34 12
+End TriggerBlock
+",
+    )
+    .expect("日志");
+    let args = boot::Args::parse_from([
+        "openaped",
+        "--a2l",
+        A2L,
+        "--sample",
+        "0x403c:2",
+        "--replay",
+        path.to_str().expect("路径"),
+        "--state-dir",
+        dir.to_str().expect("目录"),
+    ]);
+    let without_dbc = OpenApeService::new(
+        boot::build_state(&args, Arc::new(Metrics::new()))
+            .await
+            .expect("装载"),
+    );
+    let no_dbc = without_dbc
+        .stream_values(selected(ID))
+        .await
+        .expect_err("没有 DBC 时不能过滤 CAN");
+    assert_eq!(no_dbc.code(), Code::FailedPrecondition);
+    assert!(no_dbc.message().contains("没有 DBC"));
+    drop(without_dbc);
+
+    let idle_args = boot::Args::parse_from(["openaped", "--dbc", DBC, "--a2l", A2L]);
+    let idle = OpenApeService::new(
+        boot::build_state(&idle_args, Arc::new(Metrics::new()))
+            .await
+            .expect("装载"),
+    );
+    let not_connected = idle
+        .stream_values(Request::new(p::MixedRequest::default()))
+        .await
+        .expect_err("未连接时不能订阅");
+    assert_eq!(not_connected.code(), Code::FailedPrecondition);
+    assert!(not_connected.message().contains("尚未连接"));
+    drop(idle);
+    std::fs::remove_dir_all(dir).expect("清理");
+}
+
 #[tokio::test]
 async fn dbc_only_does_not_invent_a_calibration_target() {
     let args = boot::Args::parse_from(["openaped", "--dbc", DBC]);

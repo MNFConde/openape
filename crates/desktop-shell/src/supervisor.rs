@@ -1,6 +1,6 @@
 //! sidecar 的生命周期：起、停、崩了重起、等它健康。
 //!
-//! 刻意不碰 Tauri：M5-13 的验收里"sidecar 生命周期与崩溃重启正确"是逻辑，
+//! 刻意不碰任何 UI 框架：M5-13 的验收里"sidecar 生命周期与崩溃重启正确"是逻辑，
 //! 放在这里就能在 Linux 上跑测试（CI 的 `cargo test --workspace` 就靠这个），
 //! Windows 那支壳只剩"把窗口指向哪个地址"。
 
@@ -34,7 +34,8 @@ impl Sidecar for std::process::Child {
     }
 
     fn kill(&mut self) -> io::Result<()> {
-        std::process::Child::kill(self)
+        std::process::Child::kill(self)?;
+        self.wait().map(|_| ())
     }
 }
 
@@ -194,7 +195,7 @@ impl<L: Launcher> Supervisor<L> {
 /// 留了个很窄的窗口——撞上了会表现成 daemon 立刻退出，走重起预算，
 /// 不会静默。
 pub fn free_port(start: u16, span: u16) -> Option<u16> {
-    (start..start.saturating_add(span)).find(|port| {
+    (start..=u16::MAX).take(usize::from(span)).find(|port| {
         TcpListener::bind(("127.0.0.1", *port))
             .map(|listener| {
                 drop(listener);
@@ -223,12 +224,19 @@ fn healthz_once(addr: &str) -> io::Result<bool> {
         stream,
         "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
     )?;
-    let mut head = String::new();
-    // 只读状态行，够判断了；body 多大都不关这里的事。
-    let mut buf = [0u8; 64];
-    let read = stream.read(&mut buf)?;
-    head.push_str(&String::from_utf8_lossy(&buf[..read]));
-    Ok(head.starts_with("HTTP/1.") && head.contains(" 2"))
+    // 固定长度读取协议和状态码，允许 TCP 分段，忽略原因短语中的数字。
+    let mut head = [0u8; 13];
+    if let Err(e) = stream.read_exact(&mut head) {
+        return if e.kind() == io::ErrorKind::UnexpectedEof {
+            Ok(false)
+        } else {
+            Err(e)
+        };
+    }
+    Ok(matches!(&head[..9], b"HTTP/1.0 " | b"HTTP/1.1 ")
+        && head[9] == b'2'
+        && head[10..12].iter().all(u8::is_ascii_digit)
+        && head[12] == b' ')
 }
 
 /// 轮询到健康为止。超时返回最后一次失败的原因，调用方原样记日志。
@@ -464,7 +472,13 @@ mod tests {
 
     #[test]
     fn healthz_needs_a_2xx() {
-        for (status, want) in [("200 OK", true), ("500 Internal Server Error", false)] {
+        for (status, want) in [
+            ("200 OK", true),
+            ("500 Internal Server Error", false),
+            ("404 200", false),
+            ("2xx invalid", false),
+            ("204 No Content", true),
+        ] {
             let daemon = StubDaemon::start(status);
             assert_eq!(healthz_once(&daemon.addr).ok(), Some(want), "{status}");
         }

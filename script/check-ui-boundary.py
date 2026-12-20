@@ -11,6 +11,7 @@ COMMAND = ("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"
 UI_FRAMEWORK_ALLOWLIST = frozenset({"openape-ui-gpui", "openape-ui-tauri"})
 WORKBENCH = "openape-workbench"
 DESKTOP_SOURCE = "openape-desktop-source"
+DESKTOP_SHELL = "openape-desktop-shell"
 FRAMEWORK_FAMILIES = (
     "cpui", "crossterm", "dioxus", "eframe", "egui", "fltk", "gpui",
     "gtk", "iced", "leptos", "nsh", "qt", "ratatui", "slint", "tauri",
@@ -47,10 +48,11 @@ def check(metadata: dict) -> list[str]:
 
     def fail(chain: tuple[str, ...], reason: str) -> None:
         violations.add(f"VIOLATION {' -> '.join(chain)}: {reason}")
-    for dependency in graph.get(WORKBENCH, ()):
-        fail((WORKBENCH, dependency), "openape-workbench must depend only on std")
+    for model in (WORKBENCH, DESKTOP_SHELL):
+        for dependency in graph.get(model, ()):
+            fail((model, dependency), f"{model} must depend only on std")
     for root in sorted(graph):
-        if root == WORKBENCH or root in UI_FRAMEWORK_ALLOWLIST:
+        if root in (WORKBENCH, DESKTOP_SHELL) or root in UI_FRAMEWORK_ALLOWLIST:
             continue
         def visit(package: str, chain: tuple[str, ...], active: set[str]) -> None:
             for dependency in graph.get(package, ()):
@@ -58,7 +60,7 @@ def check(metadata: dict) -> list[str]:
                     fail(chain + (dependency,), "UI framework dependency")
                 elif _is_ui_crate(dependency):
                     fail(chain + (dependency,), "UI crate dependency")
-                elif dependency == DESKTOP_SOURCE:
+                elif dependency in (DESKTOP_SOURCE, DESKTOP_SHELL):
                     fail(chain + (dependency,), "desktop UI crate dependency")
                 elif dependency == WORKBENCH:
                     if root != DESKTOP_SOURCE:

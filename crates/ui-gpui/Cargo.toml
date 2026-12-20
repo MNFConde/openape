@@ -13,5 +13,6 @@ workspace = true
 [target.'cfg(windows)'.dependencies]
 openape-workbench.workspace = true
 openape-desktop-source.workspace = true
+openape-desktop-shell.workspace = true
 tokio.workspace = true
 gpui-kit.workspace = true

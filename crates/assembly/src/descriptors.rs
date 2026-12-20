@@ -22,6 +22,8 @@ pub struct LoadedVariables {
     pub list: proto::VariableList,
     /// 变量树。写入按符号查长度、量程与元素类型都靠它。
     pub tree: Option<VariableTree>,
+    /// A2L 的观测量语义。双来源时 ELF 树不包含线性系数，不能用它替代。
+    pub a2l_tree: Option<VariableTree>,
     /// 输入档。只有 A2L 才算带语义。
     pub mode: SourceMode,
 }
@@ -72,6 +74,7 @@ pub fn load_variables(elf: Option<&Path>, a2l: Option<&Path>) -> Option<LoadedVa
             loaded: primary.is_some(),
         },
         tree: primary.cloned(),
+        a2l_tree,
         mode,
     })
 }

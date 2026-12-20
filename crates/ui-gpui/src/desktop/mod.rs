@@ -1,29 +1,57 @@
 mod curve;
 mod table;
 
-use gpui::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui::component::{
+    ActiveTheme as _,
+    dock::{DockArea, DockLayout, DockPlacement, DockSkin, PanelStyle, panel_handle},
+    h_flex, v_flex,
+};
 use gpui::*;
 use openape_desktop_source::subscribe;
 use openape_workbench::{Status, Workbench};
 use std::{num::NonZeroUsize, time::Duration};
 
-struct Workspace {
+const HISTORY_POINTS: usize = 1024;
+
+struct WorkspaceModel {
     data: Workbench,
-    selected: usize,
     port: u16,
     _stream: Task<()>,
 }
 
-impl Workspace {
-    fn new(port: u16, cx: &mut Context<Self>) -> Self {
+impl WorkspaceModel {
+    fn new(
+        port: u16,
+        mut restart: tokio::sync::watch::Receiver<()>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut rx = subscribe(port, Vec::new());
-        let task = cx.spawn(async move |this, cx| {
+        let stream = cx.spawn(async move |this, cx| {
             let mut events = Vec::new();
-            while rx.recv_many(&mut events, 4096).await != 0 {
+            loop {
+                if rx.recv_many(&mut events, 4096).await == 0 {
+                    if restart.changed().await.is_err() {
+                        break;
+                    }
+                    if this
+                        .update(cx, |model, cx| {
+                            model.data = Workbench::new(
+                                NonZeroUsize::new(HISTORY_POINTS).unwrap_or(NonZeroUsize::MIN),
+                            );
+                            model.clear_selected();
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    rx = subscribe(port, Vec::new());
+                    continue;
+                }
                 if this
-                    .update(cx, |view, cx| {
+                    .update(cx, |model, cx| {
                         for event in events.drain(..) {
-                            view.data.apply(event);
+                            model.data.apply(event);
                         }
                         cx.notify();
                     })
@@ -36,11 +64,68 @@ impl Workspace {
                     .await;
             }
         });
+
         Self {
-            data: Workbench::new(NonZeroUsize::new(1024).unwrap_or(NonZeroUsize::MIN)),
-            selected: 0,
+            data: Workbench::new(NonZeroUsize::new(HISTORY_POINTS).unwrap_or(NonZeroUsize::MIN)),
             port,
-            _stream: task,
+            _stream: stream,
+        }
+    }
+
+    fn selected(&self) -> &[String] {
+        self.data.selected()
+    }
+    fn is_selected(&self, id: &str) -> bool {
+        self.selected().iter().any(|s| s == id)
+    }
+    fn toggle_selected(&mut self, id: &str) {
+        self.data.toggle(id);
+    }
+    fn remove_selected(&mut self, id: &str) {
+        self.data.remove(id);
+    }
+    fn clear_selected(&mut self) {
+        self.data.clear();
+    }
+
+    fn status_text(&self) -> String {
+        match self.data.status() {
+            Status::Waiting => format!("等待数据 · 127.0.0.1:{}", self.port),
+            Status::Live => "接收中".into(),
+            Status::Ended => "订阅结束".into(),
+            Status::Failed(reason) => format!("订阅失败 · {reason}"),
+        }
+    }
+}
+
+struct Workspace {
+    model: Entity<WorkspaceModel>,
+    area: Entity<DockArea>,
+    _model_observer: Subscription,
+}
+
+impl Workspace {
+    fn new(host: crate::host::Host, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let model = cx.new(|cx| WorkspaceModel::new(host.port, host.restart, cx));
+        let selection_panel = cx.new(|cx| table::SelectionPanel::new(model.clone(), window, cx));
+        let curve_panel = cx.new(|cx| curve::CurvePanel::new(model.clone(), cx));
+
+        let (area, skin) = DockSkin::dock_area("openape-observation", Some(1), window, cx);
+        skin.set_panel_style(PanelStyle::TabBar, cx);
+
+        let center = DockLayout::tabs().panel_view(panel_handle(curve_panel), cx);
+        let left = DockLayout::tabs().panel_view(panel_handle(selection_panel), cx);
+        area.update(cx, |area, cx| {
+            area.set_center(center, window, cx);
+            area.set_dock(DockPlacement::Left, left, window, cx);
+            area.set_dock_size(DockPlacement::Left, px(520.), window, cx);
+        });
+
+        let model_observer = cx.observe(&model, |_, _, cx| cx.notify());
+        Self {
+            model,
+            area,
+            _model_observer: model_observer,
         }
     }
 }
@@ -48,45 +133,57 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (daq, rejected) = self.data.counts();
-        let status = match self.data.status() {
-            Status::Waiting => format!("等待数据 · 127.0.0.1:{}", self.port),
-            Status::Live => "接收中".into(),
-            Status::Ended => "订阅结束".into(),
-            Status::Failed(reason) => format!("订阅失败 · {reason}"),
+        let (rows, selected, daq, rejected, status) = {
+            let model = self.model.read(cx);
+            let (daq, rejected) = model.data.counts();
+            (
+                model.data.table().row_count(),
+                model.selected().len(),
+                daq,
+                rejected,
+                model.status_text(),
+            )
         };
+
         v_flex()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .p_5()
-            .gap_4()
             .child(
                 h_flex()
+                    .h(px(54.))
+                    .w_full()
+                    .px_4()
+                    .items_center()
                     .justify_between()
+                    .gap_4()
+                    .border_b_1()
+                    .border_color(theme.border)
                     .child(
                         div()
                             .text_xl()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("OpenAPE   /   观测"),
+                            .child("OpenAPE   /   观测工作台"),
                     )
-                    .child(format!(
-                        "CAN  {}     ·     DAQ 原始帧  {}     ·     拒收  {}",
-                        self.data.table().row_count(),
-                        daq,
-                        rejected
-                    )),
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "观测信号 {}   ·   已选 {}   ·   DAQ 原始帧 {}   ·   拒收 {}",
+                                rows, selected, daq, rejected
+                            )),
+                    ),
             )
+            .child(div().flex_1().min_h_0().child(self.area.clone()))
             .child(
                 h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .gap_4()
-                    .child(table::panel(cx.entity(), self.data.table().row_count()))
-                    .child(curve::panel(&self.data, self.selected)),
-            )
-            .child(
-                div()
+                    .h(px(36.))
+                    .w_full()
+                    .px_4()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(theme.border)
                     .text_sm()
                     .text_color(theme.muted_foreground)
                     .child(status),
@@ -94,12 +191,38 @@ impl Render for Workspace {
     }
 }
 
-pub(super) fn run(port: u16) {
+fn format_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "非有限值".into();
+    }
+    if value == 0.0 {
+        return "0".into();
+    }
+
+    let magnitude = value.abs();
+    if !(0.0001..1_000_000.0).contains(&magnitude) {
+        return format!("{value:.3e}");
+    }
+
+    let rendered = format!("{value:.4}");
+    rendered
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
+}
+
+pub(super) fn run(host: crate::host::Host) {
     gpui::application()
         .with_assets(gpui::assets::Assets)
         .run(move |cx| {
             gpui::init(cx);
-            let bounds = Bounds::centered(None, size(px(1200.), px(760.)), cx);
+            let owner = host.clone();
+            cx.on_app_quit(move |_| {
+                owner.stop();
+                std::future::ready(())
+            })
+            .detach();
+            let bounds = Bounds::centered(None, size(px(1320.), px(820.)), cx);
             gpui::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -107,11 +230,11 @@ pub(super) fn run(port: u16) {
                         title: Some("OpenAPE · 观测工作台".into()),
                         ..Default::default()
                     }),
-                    window_min_size: Some(size(px(840.), px(480.))),
+                    window_min_size: Some(size(px(960.), px(560.))),
                     ..Default::default()
                 },
                 cx,
-                move |_, cx| cx.new(|cx| Workspace::new(port, cx)),
+                move |window, cx| cx.new(|cx| Workspace::new(host, window, cx)),
             )
             .detach_and_log_err(cx);
             cx.activate(true);

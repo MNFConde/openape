@@ -1,70 +1,267 @@
-use super::Workspace;
+use super::{WorkspaceModel, format_number};
 use gpui::{
-    component::{ActiveTheme as _, h_flex, v_flex},
+    component::{
+        ActiveTheme as _,
+        dock::{BasePanel, Panel, PanelControl, PanelEvent},
+        h_flex,
+        table::{Column, DataTable, TableDelegate, TableState},
+        v_flex,
+    },
     *,
 };
 
-fn columns(name: String, raw: String, physical: String) -> impl IntoElement {
-    let number = |value: String| {
-        div()
-            .w(px(100.))
-            .flex_none()
-            .text_right()
-            .truncate()
-            .child(value)
-    };
-    h_flex()
-        .w_full()
-        .gap_3()
-        .px_2()
-        .text_sm()
-        .child(div().flex_1().min_w_0().truncate().child(name))
-        .child(number(raw))
-        .child(number(physical))
+pub(super) struct SelectionPanel {
+    model: Entity<WorkspaceModel>,
+    table: Entity<TableState<MeasurementTable>>,
+    _model_observer: Subscription,
 }
 
-pub(super) fn panel(view: Entity<Workspace>, rows: usize) -> impl IntoElement {
-    v_flex()
-        .w(px(460.))
-        .h_full()
-        .gap_2()
-        .child(columns("信号".into(), "原始值".into(), "物理值".into()))
-        .child(
-            uniform_list("measurements", rows, move |range, _, cx| {
-                let state = view.read(cx);
-                let table = state.data.table();
-                range
-                    .filter_map(|i| {
-                        let (id, point) = table.row(i)?;
-                        let owner = view.downgrade();
-                        Some(
-                            h_flex()
-                                .id(("signal", i))
-                                .w_full()
-                                .h(px(34.))
-                                .rounded_md()
-                                .bg(if i == state.selected {
-                                    cx.theme().accent
-                                } else {
-                                    cx.theme().background
-                                })
-                                .cursor_pointer()
-                                .on_click(move |_, _, cx| {
-                                    let _ = owner.update(cx, |state, cx| {
-                                        state.selected = i;
-                                        cx.notify();
-                                    });
-                                })
-                                .child(columns(
-                                    id.to_owned(),
-                                    point.raw.to_string(),
-                                    format!("{:.4}", point.value),
-                                )),
-                        )
-                    })
-                    .collect()
-            })
-            .flex_1()
-            .min_h_0(),
-        )
+impl SelectionPanel {
+    pub(super) fn new(
+        model: Entity<WorkspaceModel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let delegate = MeasurementTable {
+            model: model.clone(),
+        };
+        let table = cx.new(|cx| {
+            TableState::new(delegate, window, cx)
+                .row_selectable(false)
+                .col_selectable(false)
+                .cell_selectable(false)
+                .select_on_modifier_click(false)
+                .sortable(false)
+                .col_movable(false)
+                .col_resizable(false)
+        });
+        let model_observer = cx.observe(&model, |_, _, cx| cx.notify());
+
+        Self {
+            model,
+            table,
+            _model_observer: model_observer,
+        }
+    }
+}
+
+impl BasePanel for SelectionPanel {
+    fn panel_name(&self) -> &'static str {
+        "ObservationSelectionPanel"
+    }
+}
+
+impl Panel for SelectionPanel {
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        "观测信号"
+    }
+
+    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
+        Some(PanelControl::Menu)
+    }
+
+    fn inner_padding(&self, _: &App) -> bool {
+        false
+    }
+}
+
+impl EventEmitter<PanelEvent> for SelectionPanel {}
+
+impl Focusable for SelectionPanel {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.table.focus_handle(cx)
+    }
+}
+
+impl Render for SelectionPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (rows, selected) = {
+            let model = self.model.read(cx);
+            (model.data.table().row_count(), model.selected().len())
+        };
+        let theme = cx.theme();
+        let hint = if rows == 0 {
+            "等待 XCP / CAN 观测信号；收到首条样本后即可选择。"
+        } else {
+            "单击行选择或取消曲线；可同时选择多路，每路保持独立纵轴。"
+        };
+
+        v_flex()
+            .size_full()
+            .p_3()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("观测信号"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{rows} 路 · 已选 {selected}")),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(hint),
+            )
+            .child(
+                div().flex_1().min_h_0().child(
+                    DataTable::new(&self.table)
+                        .stripe(true)
+                        .bordered(false)
+                        .scrollbar_visible(true, true)
+                        .accessibility_label("XCP 与 CAN 观测信号列表"),
+                ),
+            )
+    }
+}
+
+struct MeasurementTable {
+    model: Entity<WorkspaceModel>,
+}
+
+impl TableDelegate for MeasurementTable {
+    fn columns_count(&self, _: &App) -> usize {
+        4
+    }
+
+    fn rows_count(&self, cx: &App) -> usize {
+        self.model.read(cx).data.table().row_count()
+    }
+
+    fn column(&self, col_ix: usize, _: &App) -> Column {
+        match col_ix {
+            0 => Column::new("selected", "选")
+                .width(px(40.))
+                .fixed_left()
+                .resizable(false)
+                .movable(false)
+                .selectable(false)
+                .text_center(),
+            1 => Column::new("signal", "观测信号")
+                .width(px(220.))
+                .resizable(false)
+                .movable(false),
+            2 => Column::new("raw", "原始值")
+                .width(px(96.))
+                .resizable(false)
+                .movable(false)
+                .text_right(),
+            _ => Column::new("physical", "物理值")
+                .width(px(110.))
+                .resizable(false)
+                .movable(false)
+                .text_right(),
+        }
+    }
+
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let row_id = self
+            .model
+            .read(cx)
+            .data
+            .table()
+            .row(row_ix)
+            .map(|(id, _)| id.to_owned());
+        let selected = row_id
+            .as_ref()
+            .is_some_and(|id| self.model.read(cx).is_selected(id));
+
+        let mut row = div().id(("observation-row", row_ix)).cursor_pointer();
+        if selected {
+            row = row.bg(cx.theme().accent.opacity(0.14));
+        }
+
+        let Some(id) = row_id else {
+            return row;
+        };
+        let owner = self.model.clone();
+        row.on_click(move |_, _, cx| {
+            owner.update(cx, |model, cx| {
+                model.toggle_selected(&id);
+                cx.notify();
+            });
+        })
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let model = self.model.read(cx);
+        let Some((id, point)) = model.data.table().row(row_ix) else {
+            return div().into_any_element();
+        };
+        let selected = model.is_selected(id);
+        let theme = cx.theme();
+
+        let cell = div().w_full().min_w_0();
+        let cell = match col_ix {
+            0 => cell
+                .text_color(if selected {
+                    theme.accent
+                } else {
+                    theme.muted_foreground
+                })
+                .child(if selected { "●" } else { "○" }),
+            1 => cell.truncate().child(id.to_owned()),
+            2 => cell.truncate().child(point.raw.to_string()),
+            _ => cell.truncate().child(format_number(point.value)),
+        };
+        cell.into_any_element()
+    }
+
+    fn cell_label(&self, row_ix: usize, col_ix: usize, cx: &App) -> Option<SharedString> {
+        let model = self.model.read(cx);
+        let (id, point) = model.data.table().row(row_ix)?;
+        let label = match col_ix {
+            0 => if model.is_selected(id) {
+                "已选择"
+            } else {
+                "未选择"
+            }
+            .to_owned(),
+            1 => id.to_owned(),
+            2 => point.raw.to_string(),
+            _ => format_number(point.value),
+        };
+        Some(label.into())
+    }
+
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("等待观测信号"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("daemon 收到 XCP 或 CAN 样本后会显示在这里"),
+            )
+    }
 }

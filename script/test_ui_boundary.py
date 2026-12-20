@@ -70,6 +70,16 @@ class UiBoundaryRules(unittest.TestCase):
             ["VIOLATION openape-desktop-source -> gpui-kit: UI framework dependency"],
         )
 
+    def test_shell_is_std_only_and_confined_to_desktop(self):
+        issues = checker.check(metadata(
+            package("openape-daemon", "openape-desktop-shell"),
+            package("openape-desktop-shell", "tokio"),
+        ))
+        self.assertEqual(issues, [
+            "VIOLATION openape-daemon -> openape-desktop-shell: desktop UI crate dependency",
+            "VIOLATION openape-desktop-shell -> tokio: openape-desktop-shell must depend only on std",
+        ])
+
     def test_workbench_must_only_use_std(self):
         data = metadata(
             package("openape-workbench", "openape-proto"),

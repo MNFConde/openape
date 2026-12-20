@@ -451,3 +451,17 @@ message BatchWriteResult {
   repeated string unrestored = 3;
   repeated WriteResponse written = 4;
 }
+
+// 与 Observation 并存，保留原始帧，解码结果只对应本帧实际布局。
+service Telemetry {
+  rpc StreamValues(MixedRequest) returns (stream TelemetryBatch);
+}
+message TelemetryBatch {
+  ObservationSample frame = 1;
+  repeated DaqValue values = 2;
+}
+message DaqValue {
+  string id = 1;
+  double raw = 2;
+  double physical = 3;
+}

@@ -256,13 +256,14 @@ pub(crate) fn spawn(
 async fn pump(
     bus: Arc<dyn Bus>,
     response_id: CanId,
-    mut layout: DaqLayout,
+    layout: DaqLayout,
     dto: &'static DtoProfile,
     stream: Arc<DaqStream>,
     active: Arc<AtomicBool>,
     mut cmd_rx: mpsc::Receiver<PumpCmd>,
     feed: Option<(Arc<crate::DbcBinding>, Arc<crate::CanSignalStream>)>,
 ) {
+    let mut layout = Arc::new(layout);
     let mut warned = false;
     loop {
         if layout.is_empty() && feed.is_none() {
@@ -370,7 +371,7 @@ async fn pump(
                 if layout.decode(pid, decoded.payload).is_none() {
                     continue;
                 }
-                stream.push_at(pid, at, decoded.payload.to_vec());
+                stream.push_packet(pid, at, decoded.payload.to_vec(), Some(layout.clone()));
             }
             Err(BusError::Timeout { .. }) => continue,
             // 总线没了，泵也就没有输入了。留下计数与已入队的样本供上层收尾。
@@ -389,7 +390,7 @@ enum PumpAction {
 async fn finish_exclusive(
     ack: oneshot::Sender<()>,
     mut control: mpsc::UnboundedReceiver<PumpControl>,
-    layout: &mut DaqLayout,
+    layout: &mut Arc<DaqLayout>,
     stream: &DaqStream,
     active: &AtomicBool,
 ) -> PumpAction {
@@ -398,7 +399,7 @@ async fn finish_exclusive(
     }
     match control.recv().await {
         Some(PumpControl::Replace { layout: next, done }) => {
-            *layout = next;
+            *layout = Arc::new(next);
             active.store(!layout.is_empty(), Ordering::Release);
             let _ = done.send(());
             PumpAction::Continue

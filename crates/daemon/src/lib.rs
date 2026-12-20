@@ -15,3 +15,4 @@ mod project;
 pub mod quirk;
 pub mod server;
 pub mod service;
+mod telemetry;

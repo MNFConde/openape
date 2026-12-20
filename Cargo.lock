@@ -6443,6 +6443,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "openape-desktop-shell"
+version = "0.4.0"
+
+[[package]]
 name = "openape-desktop-source"
 version = "0.4.0"
 dependencies = [
@@ -6569,6 +6573,7 @@ name = "openape-ui-gpui"
 version = "0.4.0"
 dependencies = [
  "gpui-kit",
+ "openape-desktop-shell",
  "openape-desktop-source",
  "openape-workbench",
  "tokio",
@@ -6578,6 +6583,7 @@ dependencies = [
 name = "openape-ui-tauri"
 version = "0.4.0"
 dependencies = [
+ "openape-desktop-shell",
  "tauri",
  "tauri-build",
 ]

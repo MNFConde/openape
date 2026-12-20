@@ -73,6 +73,7 @@ impl DaqListSpec {
 /// 一个 ODT 里的一段字节：属于哪个信号、从 DTO 载荷的第几字节开始。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Slice {
+    address: Option<Address>,
     offset: usize,
     len: ByteLen,
 }
@@ -99,7 +100,11 @@ impl DaqLayout {
         let slices = lens
             .iter()
             .map(|len| {
-                let slice = Slice { offset, len: *len };
+                let slice = Slice {
+                    address: None,
+                    offset,
+                    len: *len,
+                };
                 offset += usize::from(len.get());
                 slice
             })
@@ -123,10 +128,20 @@ impl DaqLayout {
         (absolute <= openape_xcp_proto::PID_DAQ_MAX).then_some(absolute)
     }
 
-    /// 从信号表登记，等价于按长度调用 [`Self::insert_odt`]。
-    pub(crate) fn insert(&mut self, pid: u8, signals: &[DaqSignal]) {
+    /// 从信号表登记，同时保留各条目的地址。
+    pub fn insert(&mut self, pid: u8, signals: &[DaqSignal]) {
         let lens: Vec<ByteLen> = signals.iter().map(|signal| signal.len).collect();
         self.insert_odt(pid, &lens);
+        if let Some(entries) = self.odts.get_mut(&pid) {
+            for (entry, signal) in entries.iter_mut().zip(signals) {
+                entry.address = Some(signal.address);
+            }
+        }
+    }
+
+    /// 返回配置时的地址。只声明长度的回放布局不推断地址。
+    pub fn address(&self, pid: u8, entry: usize) -> Option<Address> {
+        self.odts.get(&pid)?.get(entry)?.address
     }
 
     /// 按绝对 ODT 编号切一帧 DTO。编号不认识或载荷不足时返回 `None`。
@@ -273,6 +288,9 @@ mod tests {
         layout.insert(0, &signals);
         // DTO 载荷：PID 之后是 counter(2) + sine(4)
         let payload = [0xA0, 0x00, 0xC8, 0x00, 0x01, 0x02];
+        assert_eq!(layout.address(0, 0), Some(signals[0].address));
+        assert_eq!(layout.address(0, signals.len()), None);
+        assert_eq!(layout.address(2, 0), None);
         let parts = layout.decode(0, &payload).expect("编号 0 认识");
         assert_eq!(parts, vec![&payload[0..2], &payload[2..6]]);
         assert_eq!(layout.len(), 1);

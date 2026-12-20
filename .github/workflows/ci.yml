@@ -237,6 +237,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v5
@@ -295,12 +298,24 @@ jobs:
       - if: runner.os == 'Windows'
         run: cargo clippy --workspace --exclude openape-bus-socketcan --all-targets --locked -- -D warnings
       - if: runner.os == 'Windows'
-        run: cargo build --locked -p openape-daemon -p openape-ui-gpui
+        run: cargo build --locked -p openape-daemon -p openape-ui-gpui -p openape-cli
       - if: runner.os == 'Windows'
         name: 启动 Windows daemon 并检查健康端点
         run: python script/daemon-smoke.py
       - if: runner.os == 'Windows'
         run: python script/regression.py run
+      - if: runner.os == 'Linux'
+        run: cargo build --locked -p openape-daemon -p openape-cli
+      - name: 从回归构建生成可移植测试包并在临时目录启动
+        shell: bash
+        run: |
+          python script/package_release.py --bin-dir target/debug --out tmp/openape
+          tar -C tmp -czf "tmp/openape-${{ runner.os }}-$GITHUB_SHA.tar.gz" openape
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-debug-${{ runner.os }}-${{ github.sha }}
+          path: tmp/openape-*.tar.gz
+          if-no-files-found: error
       - if: always()
         uses: actions/upload-artifact@v4
         with:

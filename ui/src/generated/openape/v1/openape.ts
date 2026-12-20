@@ -1067,6 +1067,36 @@ export interface BatchWriteResult {
      */
     written: WriteResponse[];
 }
+/**
+ * @generated from protobuf message openape.v1.TelemetryBatch
+ */
+export interface TelemetryBatch {
+    /**
+     * @generated from protobuf field: openape.v1.ObservationSample frame = 1
+     */
+    frame?: ObservationSample;
+    /**
+     * @generated from protobuf field: repeated openape.v1.DaqValue values = 2
+     */
+    values: DaqValue[];
+}
+/**
+ * @generated from protobuf message openape.v1.DaqValue
+ */
+export interface DaqValue {
+    /**
+     * @generated from protobuf field: string id = 1
+     */
+    id: string;
+    /**
+     * @generated from protobuf field: double raw = 2
+     */
+    raw: number;
+    /**
+     * @generated from protobuf field: double physical = 3
+     */
+    physical: number;
+}
 // @generated message type with reflection information, may provide speed optimized methods
 class Empty$Type extends MessageType<Empty> {
     constructor() {
@@ -4589,6 +4619,123 @@ class BatchWriteResult$Type extends MessageType<BatchWriteResult> {
  * @generated MessageType for protobuf message openape.v1.BatchWriteResult
  */
 export const BatchWriteResult = new BatchWriteResult$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class TelemetryBatch$Type extends MessageType<TelemetryBatch> {
+    constructor() {
+        super("openape.v1.TelemetryBatch", [
+            { no: 1, name: "frame", kind: "message", T: () => ObservationSample },
+            { no: 2, name: "values", kind: "message", repeat: 2 /*RepeatType.UNPACKED*/, T: () => DaqValue }
+        ]);
+    }
+    create(value?: PartialMessage<TelemetryBatch>): TelemetryBatch {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.values = [];
+        if (value !== undefined)
+            reflectionMergePartial<TelemetryBatch>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: TelemetryBatch): TelemetryBatch {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* openape.v1.ObservationSample frame */ 1:
+                    message.frame = ObservationSample.internalBinaryRead(reader, reader.uint32(), options, message.frame);
+                    break;
+                case /* repeated openape.v1.DaqValue values */ 2:
+                    message.values.push(DaqValue.internalBinaryRead(reader, reader.uint32(), options));
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: TelemetryBatch, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* openape.v1.ObservationSample frame = 1; */
+        if (message.frame)
+            ObservationSample.internalBinaryWrite(message.frame, writer.tag(1, WireType.LengthDelimited).fork(), options).join();
+        /* repeated openape.v1.DaqValue values = 2; */
+        for (let i = 0; i < message.values.length; i++)
+            DaqValue.internalBinaryWrite(message.values[i], writer.tag(2, WireType.LengthDelimited).fork(), options).join();
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.TelemetryBatch
+ */
+export const TelemetryBatch = new TelemetryBatch$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class DaqValue$Type extends MessageType<DaqValue> {
+    constructor() {
+        super("openape.v1.DaqValue", [
+            { no: 1, name: "id", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 2, name: "raw", kind: "scalar", T: 1 /*ScalarType.DOUBLE*/ },
+            { no: 3, name: "physical", kind: "scalar", T: 1 /*ScalarType.DOUBLE*/ }
+        ]);
+    }
+    create(value?: PartialMessage<DaqValue>): DaqValue {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.id = "";
+        message.raw = 0;
+        message.physical = 0;
+        if (value !== undefined)
+            reflectionMergePartial<DaqValue>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: DaqValue): DaqValue {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* string id */ 1:
+                    message.id = reader.string();
+                    break;
+                case /* double raw */ 2:
+                    message.raw = reader.double();
+                    break;
+                case /* double physical */ 3:
+                    message.physical = reader.double();
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: DaqValue, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* string id = 1; */
+        if (message.id !== "")
+            writer.tag(1, WireType.LengthDelimited).string(message.id);
+        /* double raw = 2; */
+        if (message.raw !== 0)
+            writer.tag(2, WireType.Bit64).double(message.raw);
+        /* double physical = 3; */
+        if (message.physical !== 0)
+            writer.tag(3, WireType.Bit64).double(message.physical);
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.DaqValue
+ */
+export const DaqValue = new DaqValue$Type();
 /**
  * @generated ServiceType for protobuf service openape.v1.Session
  */
@@ -4678,4 +4825,10 @@ export const Observation = new ServiceType("openape.v1.Observation", [
  */
 export const Calibration = new ServiceType("openape.v1.Calibration", [
     { name: "WriteBatch", options: {}, I: BatchWriteRequest, O: BatchWriteResult }
+]);
+/**
+ * @generated ServiceType for protobuf service openape.v1.Telemetry
+ */
+export const Telemetry = new ServiceType("openape.v1.Telemetry", [
+    { name: "StreamValues", serverStreaming: true, options: {}, I: MixedRequest, O: TelemetryBatch }
 ]);

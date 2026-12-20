@@ -34,6 +34,7 @@ openape-daemon = { path = "crates/daemon" }
 
 openape-workbench = { path = "crates/workbench" }
 openape-desktop-source = { path = "crates/desktop-source" }
+openape-desktop-shell = { path = "crates/desktop-shell" }
 
 # 外部依赖：版本只在此处钉
 gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }

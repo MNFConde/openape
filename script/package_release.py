@@ -1,0 +1,202 @@
+"""Build and verify standalone OpenAPE release directories."""
+
+import argparse, hashlib, os, shutil, socket, subprocess, sys, tempfile, time, tomllib, urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+UI_SOURCE = ROOT / "ui" / "dist"
+BINARIES = {"windows": ("openape-ui-gpui.exe", "openaped.exe", "openape.exe"), "linux": ("openaped", "openape")}
+FIXTURES = {
+    "test.elf": ROOT / "fixtures" / "elf" / "test.elf",
+    "elf-export-golden.a2l": ROOT / "fixtures" / "a2l" / "elf-export-golden.a2l",
+}
+REQUIRED = {"LICENSE", "VERSION", "COMMIT", "SHA256SUMS"} | {f"demo/{name}" for name in FIXTURES}
+
+def host_platform():
+    return "windows" if os.name == "nt" else "linux"
+
+def _runs_here(platform):
+    return (platform == "windows" and os.name == "nt") or (platform == "linux" and sys.platform.startswith("linux"))
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+def _files(root):
+    found = set()
+    for path in root.rglob("*"):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ValueError(f"禁止非普通项: {path.relative_to(root)}")
+        if path.is_file():
+            found.add(path.relative_to(root).as_posix())
+    return found
+
+def _safe_path(root, raw):
+    parts, invalid = raw.split("/"), (
+        not raw or "\0" in raw or "\\" in raw or raw.startswith("/") or raw[1:2] == ":"
+    )
+    if invalid or any(part in ("", ".", "..") for part in parts): raise ValueError(f"非法清单路径: {raw!r}")
+    try:
+        target = root.joinpath(*parts).resolve(strict=True)
+    except OSError as error:
+        raise ValueError(f"清单文件不存在: {raw}") from error
+    if target == root or root not in target.parents or not target.is_file(): raise ValueError(f"清单路径越界: {raw!r}")
+    return target
+
+def _manifest(root):
+    manifest = root / "SHA256SUMS"
+    if not manifest.is_file(): raise ValueError("缺少 SHA256SUMS")
+    entries = {}
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        digest, separator, raw = line.partition("  ")
+        if not separator or len(digest) != 64 or any(char not in "0123456789abcdefABCDEF" for char in digest):
+            raise ValueError(f"无效清单行: {line!r}")
+        target = _safe_path(root, raw)
+        relative = target.relative_to(root).as_posix()
+        if relative in entries: raise ValueError(f"清单重复: {raw}")
+        entries[relative] = digest.lower()
+    return entries
+
+def verify_package(path, platform, smoke=True):
+    if platform not in BINARIES: raise ValueError(f"不支持的平台: {platform}")
+    source = Path(path)
+    if source.is_symlink(): raise ValueError("包目录不能是符号链接")
+    root = source.resolve(strict=True)
+    if not root.is_dir(): raise ValueError("包路径不是目录")
+    actual, entries = _files(root), _manifest(root)
+    if set(entries) != actual - {"SHA256SUMS"}: raise ValueError("SHA256SUMS 与实际文件集合不一致")
+    for relative, expected in entries.items():
+        if _sha256(root.joinpath(*relative.split("/"))) != expected:
+            raise ValueError(f"SHA-256 不匹配: {relative}")
+    required = REQUIRED | set(BINARIES[platform])
+    if platform == "linux":
+        required.add("ui/index.html")
+    missing = sorted(name for name in required if not (root / name).is_file())
+    if missing: raise ValueError(f"包缺少文件: {', '.join(missing)}")
+    if any(not (root / name).read_bytes().strip() for name in ("LICENSE", "VERSION", "COMMIT")): raise ValueError("LICENSE、VERSION、COMMIT 不能为空")
+    license_text = (root / "LICENSE").read_bytes()
+    if b"Permission is hereby granted" not in license_text or b"Apache License" not in license_text: raise ValueError("LICENSE 未完整包含 MIT 与 Apache 许可")
+    if platform == "linux" and any(not os.access(root / name, os.X_OK) for name in BINARIES[platform]): raise ValueError("Linux 可执行文件没有执行权限")
+    if smoke and _runs_here(platform): run_smoke(root, platform, (root / "VERSION").read_text().strip())
+    return root
+
+def run_smoke(package, platform, version):
+    suffix = ".exe" if platform == "windows" else ""
+    with tempfile.TemporaryDirectory(prefix="openape-smoke-") as temporary:
+        clean = Path(temporary) / "package"
+        shutil.copytree(package, clean)
+        result = subprocess.run(
+            [clean / f"openape{suffix}", "--version"], cwd=clean,
+            capture_output=True, text=True, check=True, timeout=15,
+        )
+        if version not in result.stdout + result.stderr:
+            raise ValueError("openape --version 与包内 VERSION 不一致")
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            address = f"127.0.0.1:{listener.getsockname()[1]}"
+        state = Path(temporary) / "state"
+        state.mkdir()
+        ui = ["--static-dir", clean / "ui"] if platform == "linux" else []
+        process = subprocess.Popen(
+            [clean / f"openaped{suffix}", "--demo", "--listen", address, "--state-dir", state, *ui],
+            cwd=clean, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 20
+            http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    raise ValueError(f"openaped 提前退出，退出码 {process.returncode}")
+                try:
+                    with http.open(f"http://{address}/healthz", timeout=1) as response:
+                        if response.status != 200 or response.read() != b"ok\n":
+                            raise ValueError("openaped 健康检查响应错误")
+                        return
+                except OSError:
+                    time.sleep(0.1)
+            raise TimeoutError("等待 openaped 健康检查超时")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+def _workspace_version():
+    return tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+
+def _commit():
+    return subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+
+def _license():
+    parts = [b"OpenAPE is licensed under MIT OR Apache-2.0.\n"]
+    for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+        parts.extend((f"\n=== {name} ===\n".encode(), (ROOT / name).read_bytes()))
+    return b"\n".join(parts) + b"\n"
+
+def _write_checksums(root):
+    lines = [f"{_sha256(root / name)}  {name}\n" for name in sorted(_files(root) - {"SHA256SUMS"})]
+    (root / "SHA256SUMS").write_text("".join(lines), encoding="utf-8")
+
+def create_package(bin_dir, out, platform, smoke=True):
+    if platform not in BINARIES: raise ValueError(f"不支持的平台: {platform}")
+    bin_dir, out = Path(bin_dir), Path(out)
+    if out.exists() or out.is_symlink(): raise FileExistsError(f"输出路径已存在: {out}")
+    missing = [str(bin_dir / name) for name in BINARIES[platform] if not (bin_dir / name).is_file()]
+    if platform == "linux" and not (UI_SOURCE / "index.html").is_file():
+        missing.append(str(UI_SOURCE / "index.html"))
+    missing.extend(str(path) for path in FIXTURES.values() if not path.is_file())
+    if missing: raise FileNotFoundError(f"缺少构建输入: {', '.join(missing)}")
+    version, commit = _workspace_version(), _commit()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{out.name or 'release'}-", dir=out.parent))
+    try:
+        for name in BINARIES[platform]:
+            shutil.copy2(bin_dir / name, staging / name)
+            if platform == "linux":
+                (staging / name).chmod(0o755)
+        if platform == "linux":
+            shutil.copytree(UI_SOURCE, staging / "ui")
+        (staging / "demo").mkdir()
+        for name, source in FIXTURES.items():
+            shutil.copy2(source, staging / "demo" / name)
+        (staging / "LICENSE").write_bytes(_license())
+        (staging / "VERSION").write_text(version + "\n", encoding="utf-8")
+        (staging / "COMMIT").write_text(commit + "\n", encoding="utf-8")
+        _write_checksums(staging)
+        verify_package(staging, platform, smoke=False)
+        if smoke and _runs_here(platform):
+            run_smoke(staging, platform, version)
+        staging.replace(out)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return out
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="打包或校验 OpenAPE 发布目录")
+    parser.add_argument("--bin-dir", type=Path, help="已构建二进制目录")
+    parser.add_argument("--out", type=Path, help="输出包目录；校验时可用作包路径")
+    parser.add_argument("--platform", choices=BINARIES, default=host_platform())
+    parser.add_argument("--verify", nargs="?", const="", metavar="DIR", help="校验已有包；省略 DIR 时使用 --out")
+    args = parser.parse_args(argv)
+    try:
+        if args.verify is not None:
+            target = Path(args.verify) if args.verify else args.out
+            if target is None:
+                parser.error("--verify 需要包目录，或同时给 --out")
+            verify_package(target, args.platform)
+        else:
+            if args.bin_dir is None or args.out is None:
+                parser.error("打包需要 --bin-dir 和 --out")
+            create_package(args.bin_dir, args.out, args.platform)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"错误: {error}\n")
+
+if __name__ == "__main__":
+    main()

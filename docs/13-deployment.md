@@ -2,7 +2,7 @@
 type: architecture
 status: active
 summary: "部署形态与网关边界：本机、独立服务、车载盒子三形态，daemon 对外四条契约、前端三条纪律与 nginx/Caddy 反代示例"
-updated: 2026-12-20
+updated: 2026-12-21
 ---
 
 # 部署形态与网关边界
@@ -168,3 +168,7 @@ M5-22 将 `/openape.v1.Control/` 留给连接操作员。离线时先通过 SetC
 ### 批量写访问控制
 
 网关默认拒绝 `/openape.v1.Calibration/WriteBatch`，只给获准写入的主体放行，并转发 `x-openape-lease`。请求体署名不能替代租约。RPC 成功返回仍须检查 `committed`。失败展示 `failure` 和所有 `unrestored` 项，逐址核对读回值、快照与审计。调用方断开后已启动的批次仍可继续，超时或断开后先核对结果，禁止盲目重放。
+
+## 2026-12-21 只读遥测补充
+
+网关需将 `/openape.v1.Telemetry/StreamValues` 纳入观测读取权限。该流含原始 DAQ 载荷与解码值，空 CAN 过滤列表会返回所有可用信号。过滤条件不能承担授权，未获全量观测权限的客户端不得直接访问。原 Observation 路由保留。
