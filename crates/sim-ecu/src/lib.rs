@@ -1020,6 +1020,62 @@ mod tests {
     }
 
     #[test]
+    fn invalid_poll_and_address_change_preserve_pending_download_and_daq() {
+        let mut ecu = ecu();
+        daily_configure(&mut ecu);
+        expect_ok(
+            send(&mut ecu, Command::StartStopSynch { mode: 1 }),
+            CommandCode::StartStopSynch,
+        );
+        ecu.poke(0x1000, &[1, 2]);
+        expect_ok(
+            send(
+                &mut ecu,
+                Command::SetMta {
+                    address_extension: 0,
+                    address: 0x1000,
+                },
+            ),
+            CommandCode::SetMta,
+        );
+        for cmd in [
+            Command::ShortUpload {
+                len: 2,
+                address_extension: 1,
+                address: 0x1000,
+            },
+            Command::SetMta {
+                address_extension: 1,
+                address: 0x2000,
+            },
+        ] {
+            assert_eq!(send(&mut ecu, cmd), err(ErrorCode::OutOfRange));
+        }
+        assert_eq!(ecu.on_tick().frames[0].data, [0, 1, 2]);
+        expect_ok(
+            send(
+                &mut ecu,
+                Command::Download {
+                    len: 2,
+                    data: vec![3, 4],
+                },
+            ),
+            CommandCode::Download,
+        );
+        let read = send(
+            &mut ecu,
+            Command::ShortUpload {
+                len: 2,
+                address_extension: 0,
+                address: 0x1000,
+            },
+        );
+        assert_eq!(expect_ok(read, CommandCode::ShortUpload), [3, 4]);
+        assert_eq!(ecu.on_tick().frames[0].data, [0, 3, 4]);
+        assert_eq!(ecu.peek(0x2000, 2), [0, 0]);
+    }
+
+    #[test]
     fn start_stop_synch_drives_every_list() {
         let mut ecu = ecu();
         daily_configure(&mut ecu);

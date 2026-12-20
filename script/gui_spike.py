@@ -44,11 +44,13 @@ def summarize(folder):
 
 
 def main():
-    configs = tomllib.loads((ROOT / "Cargo.toml").read_text("utf8"))["workspace"]["metadata"]["gui"]
+    metadata = tomllib.loads((ROOT / "Cargo.toml").read_text("utf8"))["workspace"]["metadata"]
+    configs = metadata["gui"]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("name", choices=configs)
     parser.add_argument("action", choices=["check", "test", "build", "frames", "bench", "show", "summary"])
     parser.add_argument("--target")
+    parser.add_argument("--release", action="store_true")
     parser.add_argument("--power-csv", type=Path)
     parser.add_argument("--presentmon", type=Path)
     args = parser.parse_args()
@@ -73,14 +75,22 @@ name = "{config['binary']}"
 path = "main.rs"
 [dependencies]
 {config['dependencies']}"""
+    mixed = args.name in ("egui", "gpui")
+    if mixed:
+        manifest += metadata["gui_mixed"]["dependencies"]
+    manifest += "\n[features]\nmixed = []\n"
+    if mixed:
+        manifest += 'default = ["mixed"]\n'
     (folder / "Cargo.toml").write_text(manifest, encoding="utf8")
-    for src in (GUI / "workload.rs", GUI / "gui_log.rs", GUI / "capture.txt", GUI / args.name / "main.rs"):
+    for src in (GUI / "workload.rs", GUI / "mixed.rs", GUI / "gui_log.rs", GUI / "capture.txt", GUI / args.name / "main.rs"):
         shutil.copy2(src, folder)
     command = ["cargo", args.action if args.action in ("check", "test") else "build"]
     lock = GUI / args.name / "Cargo.lock"
     if lock.exists():
         shutil.copy2(lock, folder)
         command.append("--locked")
+    if args.release:
+        command.append("--release")
     if args.target:
         command.extend(["--target", args.target])
     target = TMP / "gui-target"
@@ -90,7 +100,7 @@ path = "main.rs"
         return
     if os.name != "nt":
         parser.error("运行窗口请使用 Windows Python，交叉构建可用 build")
-    binary = target / (args.target or "") / "debug" / (config["binary"] + ".exe")
+    binary = target / (args.target or "") / ("release" if args.release else "debug") / (config["binary"] + ".exe")
     launch = [binary, "--demo", GUI / "capture.txt"]
     if args.action == "show":
         subprocess.run(launch, check=True)

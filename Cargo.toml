@@ -120,3 +120,12 @@ nsh-base = { version = "=0.10.1", default-features = false }
 nsh-platform-gpui = { version = "=0.10.1", default-features = false }
 log = "=0.4.35"
 '''
+
+[workspace.metadata.gui_mixed]
+dependencies = '''
+openape-format-dbc = { path = "../../../crates/format-dbc" }
+openape-cal-core = { path = "../../../crates/cal-core" }
+openape-xcp = { path = "../../../crates/xcp" }
+openape-xcp-proto = { path = "../../../crates/xcp-proto" }
+openape-sim-ecu = { path = "../../../crates/sim-ecu" }
+'''

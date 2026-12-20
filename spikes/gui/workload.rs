@@ -1,6 +1,12 @@
 use std::{env, fs, time::Instant};
 
+#[cfg(feature = "mixed")]
+#[path = "mixed.rs"]
+mod mixed;
+
 pub struct Workload {
+    #[cfg(feature = "mixed")]
+    live: Option<mixed::Stream>,
     pub cells: Vec<[f32; 8]>,
     samples: Vec<f32>,
     offset: usize,
@@ -26,6 +32,8 @@ impl Workload {
             .map(|r| std::array::from_fn(|c| samples[(r * 8 + c) % samples.len()]))
             .collect();
         Self {
+            #[cfg(feature = "mixed")]
+            live: None,
             cells,
             samples,
             offset: 0,
@@ -34,6 +42,16 @@ impl Workload {
         }
     }
     pub fn advance(&mut self) {
+        #[cfg(feature = "mixed")]
+        {
+            if self.live.is_none() && self.offset == 0 {
+                self.live = mixed::Stream::from_env();
+            }
+            if let Some(live) = &mut self.live {
+                live.update(&mut self.cells);
+                return;
+            }
+        }
         let now = Instant::now();
         self.offset = (self.offset + 1) % self.samples.len();
         if let Some(out) = env::var_os("OPENAPE_FRAME_LOG") {
@@ -51,8 +69,13 @@ impl Workload {
         self.last = now;
     }
     pub fn curve(&self, lane: usize) -> impl Iterator<Item = f32> + '_ {
-        (0..1024)
-            .map(move |index| self.samples[(self.offset + lane * 113 + index) % self.samples.len()])
+        (0..1024).map(move |index| {
+            #[cfg(feature = "mixed")]
+            if let Some(live) = &self.live {
+                return live.point(lane, index);
+            }
+            self.samples[(self.offset + lane * 113 + index) % self.samples.len()]
+        })
     }
 }
 

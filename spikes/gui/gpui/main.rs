@@ -602,7 +602,7 @@ impl Render for InspectorPanel {
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(
-                        "曲线与表格共享同一个 Workload。8 条曲线每帧各读取 1024 点，曲线区由固定间隔的全局调度推进。",
+                        "曲线与表格共享同一个 Workload。8 条曲线每帧各读取 1024 点，主窗口按帧刷新，混合压测由独立采集线程推进。",
                     ),
             )
             .child(

@@ -5,7 +5,9 @@
 | 脚本 | 用途 | 门禁挂点 |
 |---|---|---|
 | [gui_capture.rs](../crates/daemon/examples/gui_capture.rs) | 仓库根目录用 Bash 执行 `cargo run --locked -p openape-daemon --example gui_capture -- --demo --state-dir tmp/gui-state > tmp/capture.txt` 复采，固定对比使用仓库已存输入。 | M7-03 演示采集 |
-| [gui_spike.py](gui_spike.py) | Windows Python ≥3.11，`python script/gui_spike.py egui show`。候选 egui、cpui、gpui、nsh。动作 check、test、build、show、frames（300 个间隔）、bench（2 秒预热，10 秒采样）、summary（汇总仓内 Rust 1.100.1 三轮原始记录）。交叉构建附加 `--target x86_64-pc-windows-gnu`。输出位于 tmp/gui-build 和 tmp/gui-target。 | M7-03，Windows CI 对四个候选分别运行 test |
+| [gui_spike.py](gui_spike.py) | Windows Python ≥3.11，`python script/gui_spike.py egui show`。候选 egui、cpui、gpui、nsh。可加 `--release`，动作 check、test、build、show、frames（300 个间隔）、bench（2 秒预热，10 秒采样）、summary（汇总仓内 Rust 1.100.1 三轮原始记录）。交叉构建附加 `--target x86_64-pc-windows-gnu`。输出位于 tmp/gui-build 和 tmp/gui-target。 | M7-03，Windows CI 对四个候选分别运行 test |
+| [Invoke-Mixed.ps1](gui_bench/Invoke-Mixed.ps1) | Windows 串行跑 egui 与 GPUI 五个混合场景，默认三轮。见下方 GUI 复测。 | D-34 补测 |
+| [gui_mixed.py](gui_mixed.py) | 校验每批序号、过滤、DTO、轮询对数、读回数，输出逐轮 CSV 与中位数。 | D-34 补测 |
 | [Invoke-GuiBench.ps1](gui_bench/Invoke-GuiBench.ps1) | bench 调用的 Windows 计数器探针。可附加 `--presentmon 路径` 与 `--power-csv 路径`（外部功率计持续记录 timestamp、watts）。[自测](gui_bench/Test-GuiBench.ps1) 用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File script/gui_bench/Test-GuiBench.ps1`。 | CI 自测，M9 复测 |
 | [regression.py](regression.py) | `list --json` 列出矩阵（含两客户端事务回归），`run` 执行本机必跑项，`aggregate --platform linux --platform windows --report-dir tmp/regression` 汇总同一提交。Linux 需 vcan 和建链权限，先在 ui 执行 npm ci。 | M5-36/37 双平台 |
 | [test_regression.py](test_regression.py) | `python3 -B -m unittest discover -s script -p 'test_*.py'` 覆盖缺失、跳过、零执行、失败和提交不一致 | 回归入口自测 |
@@ -42,6 +44,10 @@
 优先在 Windows 开发环境装 Windows SDK 的 fxc.exe，分别运行 `python script/gui_spike.py gpui frames` 和 `python script/gui_spike.py gpui bench`。替换候选名可测其余三项。用 `python script/gui_spike.py gpui summary` 复核归档数据。
 
 WSL 交叉 build 两种 D3D11 后端时，分别将 GPUI_SHADERS_DIR 指向相同版本原生构建 OUT_DIR 内 16 个非空 cso 所在目录。也可在 Windows 用 D3DCompile 按对应 build.rs 的 8 组入口生成 vs_4_1 与 ps_4_1。官方 GPUI 输入为 shaders.hlsl，NSH 使用 GPUI Fast 构建脚本生成的 rounded_clip_shaders.hlsl。先用 check 生成后者。交叉 test 需要对应 target runner，测试本身不启动 D3D11 窗口。
+
+### 混合负载
+
+在 Windows 工作区根目录，依次对 egui 和 gpui 执行 `python script/gui_spike.py egui test --release`、`python script/gui_spike.py egui build --release`，将候选名替换为 gpui 即可构建另一套。交叉构建时两者都追加 `--target x86_64-pc-windows-gnu`，按上节准备着色器。原生 Windows 构建在 PowerShell 中执行 `& ./script/gui_bench/Invoke-Mixed.ps1 -Target ''`，Windows GNU 交叉产物则省略 -Target。默认输出 tmp/gui-mixed，不覆盖已有回调记录，另跑请传 -OutputDirectory。保持窗口可见、前台不操作，最后运行 `python script/gui_mixed.py tmp/gui-mixed`。短验可用 -Rounds 1 和 --rounds 1。
 
 ## 临时探针台账
 
