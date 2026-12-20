@@ -3,7 +3,7 @@ name = "a2ltool-dwarf"
 description = "从 a2ltool 裁剪出的 DWARF/PDB 变量提取层（vendored，只做可见性调整）"
 version = "3.4.2"
 edition = "2024"
-rust-version = "1.85"
+rust-version.workspace = true
 license = "MIT OR Apache-2.0"
 publish = false
 
