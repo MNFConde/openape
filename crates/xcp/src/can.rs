@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use openape_bus::{Bus, BusError, CanFrame, CanId};
-use openape_cal_core::{Address, ByteLen};
+use openape_cal_core::{
+    Address, ByteLen,
+    quirk::{PageEcho, QuirkConfig, Quirks},
+};
 use openape_diag::{Fault, Severity};
 use openape_xcp_proto::{
     Command, DecodeError, ErrorCode, MAX_CTO, OdtIds, Response, SHORT_IO_HEADER, SeedKey,
@@ -57,6 +60,8 @@ impl XcpConfig {
 pub struct CanXcpMaster {
     bus: Arc<dyn Bus>,
     config: XcpConfig,
+    /// 真机侧怪癖声明。默认是规范行为，由 daemon 从只读档案加载后换上。
+    quirks: Arc<dyn Quirks>,
     /// 建链后从站报的会话参数。存下来是因为 DAQ 的 ODT 容量要读 `max_dto`，
     /// 而它只在 CONNECT 响应里出现一次。
     session: Option<ConnectInfo>,
@@ -68,8 +73,16 @@ impl CanXcpMaster {
         Self {
             bus,
             config,
+            quirks: Arc::new(QuirkConfig::default().quirks()),
             session: None,
         }
+    }
+
+    /// 换上对端怪癖声明（D-29）。应在建链前设置，保证后续命令的响应
+    /// 解释与同一份声明一致；不设置就是规范行为。
+    pub fn with_quirks(mut self, quirks: Arc<dyn Quirks>) -> Self {
+        self.quirks = quirks;
+        self
     }
 
     /// 当前配置。
@@ -327,13 +340,29 @@ impl XcpConnection for CanXcpMaster {
                 segment: 0,
             })
             .await?;
-        payload.get(2).copied().ok_or_else(|| {
+        let echo = self.quirks.page_echo();
+        let (offset, shape, hint) = match echo {
+            PageEcho::Standard => (
+                2,
+                "标准回显 [保留, 保留, 页号]",
+                "标准回显应有 3 字节；若该 ECU 只回页号，在 --quirk-file 里设 page_echo = \"short\" 后重启 daemon",
+            ),
+            PageEcho::Short => (
+                0,
+                "短回显 [页号]",
+                "当前按短回显解析；若从站实际回标准三字节，检查 --quirk-file 的 page_echo 是否应为 standard",
+            ),
+        };
+        payload.get(offset).copied().ok_or_else(|| {
             connection::fault(
                 seq::PAGE,
                 Severity::Error,
-                format!("GET_CAL_PAGE 响应只有 {} 字节，取不到页号", payload.len()),
+                format!(
+                    "GET_CAL_PAGE 响应只有 {} 字节，按{shape}取不到页号",
+                    payload.len()
+                ),
             )
-            .with_hint("页号在响应的第 3 字节（pyXCP 也读这一字节）")
+            .with_hint(hint)
         })
     }
 

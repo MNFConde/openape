@@ -9,7 +9,7 @@ updated: 2026-12-20
 
 单文件形态（约 10 条以内）；超过 10 条拆 `adr/` 一篇一文件。需求"做什么"见 [requirements.md](requirements.md)，本文只记"为什么这么选"。
 
-> 现状（2026-12-20）：已 29 条（含 D-28 草案），超阈值。拆分需迁移全部 `#d-xx` 锚点与外部引用，风险高于收益，故并入 M1 文档工作一并处理，此处登记为技术债，不静默破例。
+> 现状（2026-12-20）：已 30 条（含 D-28 草案），超阈值。拆分需迁移全部 `#d-xx` 锚点与外部引用，风险高于收益，故并入 M1 文档工作一并处理，此处登记为技术债，不静默破例。
 
 ## D-01 协议与范围
 
@@ -353,5 +353,21 @@ updated: 2026-12-20
 - 依据：（1）混合曲线与同列列表必须用同一键关联选择项、样本与录制，临时编号会在两个特性之间产生第二套规则；（2）字节/位宽/地址语义本就不同，硬塞进 `Variable` 会让 CAN 信号携带无意义的地址与维度；（3）源内名字不等于全局身份——不同 DBC 报文可有同名信号，A2L 与 DBC 也可能同名，带来源和定位信息的身份才能既不误合并也不误拒绝；（4）确定性文本 ID 没有哈希碰撞与 JavaScript 53 位整数精度问题，重启后天然可复现，代价只是字符串略长。
 - 影响：`cal-core` 公开 `MeasurementSource` / `MeasurementKey` / `MeasurementId` / `MeasurementCatalog`；`session` 的 DBC 解码结果携带 ID；M5-21/M5-24 在 proto 中以 `string` 透传该 ID 并复用同一目录，界面只做显示别名，不重新发号。
 - 落地（2026-12-20，RH-06）：`crates/cal-core/src/ir/measurement.rs` 落地身份与目录，证据为 `same_name_from_xcp_and_can_stays_two_measurements`、`same_signal_name_in_different_messages_gets_distinct_ids`、`ids_do_not_depend_on_registration_order_or_unrelated_entries`、`duplicate_key_is_rejected_without_overwriting`、`only_measurement_role_variables_enter_the_id_space`；`session` 侧由 `can_signals_and_xcp_measurements_use_one_id_space_without_merging_names` 与 `same_signal_name_in_different_messages_gets_distinct_ids` 验证 DBC 解码直接消费同一套 ID。
+
+
+
+## D-30 真机怪癖档案的归属与只读供给
+
+- 状态：已决策
+- 日期：2026-12-20
+- 规范位置：[cal-core quirk](../crates/cal-core/src/quirk.rs)、[daemon quirk](../crates/daemon/src/quirk.rs)、[daemon boot](../crates/daemon/src/boot.rs)、[requirements.md](requirements.md)（怪癖兼容）
+- 背景：[D-06](#d-06-模拟器与怪癖机制) 把类 ECU 差异定为外部声明式配置，但 M5-06/07 只在 `sim-ecu` 消费；真机 ECU 的档案由谁写、放哪、怎么标「还是猜的」、以什么形式进 daemon 都没有裁决，daemon 也没有加载入口。没有这层边界，猜测性配置容易被当成已验证事实，或反过来把某台 ECU 的私有差异硬编码进核心。
+- 决策：
+  1. **归属**：真机 ECU 的 quirk 档案由目标 ECU 或台架的负责人（标定、集成工程师）提供并维护。OpenAPE 核心仓只维护声明形状、trait 与消费代码，不内置具体 ECU 的猜测。档案随对应工程或配置仓保存（例如 `quirks/<ecu-id>.toml`），不塞进 A2L/ELF，也不编进 daemon。
+  2. **形式与入口**：每台目标 ECU 一份独立 TOML 档案（`QuirkProfile`），沿用 `QuirkConfig` 的差异字段，只写与规范不同的项；可另带 `status` 与 `source`。daemon 通过 `--quirk-file <path>` 在启动、连接硬件之前只读加载，不写回、不自动推断、不做热更新。文件不可读、字段拼错或状态非法时启动直接失败并给操作提示；不传开关则走规范默认。
+  3. **「猜的」标记**：`status` 取值 `guessed | observed | verified`，缺省为 `guessed`。`guessed` 表示推断或试出来的，只能用于排查；`observed` 表示在目标或参考从站上看到过；`verified` 表示已在目标 ECU 上复现，且 `source` 能指回台架记录、日志或工单。状态按整份档案取保守值，混合证据不得把整份抬成 `verified`，需要时拆文件。daemon 启动日志必须原样转述状态，并对 `guessed` 单独告警。
+  4. **与配置面的边界**：本档案只承接 `cal-core::Quirks` 的行为差异，不与 [D-27](#d-27-对端私有-dto-布局的适配层次标准-描述式配置-脚本) 的 DTO 头档案合并。将来 [D-28](#d-28-运行时配置面与-guidaemon-权责边界) 的统一配置面只保存该档案的路径或引用，不复制内容、不提供写回接口。
+- 依据：（1）只有目标 ECU 负责人能观察真实差异并为证据负责，核心仓替用户「猜」会把私有知识写死；（2）独立文件可 diff、可版本化、可随工程带走，也不会因升级 daemon 被覆盖；（3）`status` 让「尚未验证」成为机器可读事实，日志与后续界面才能如实提示，避免猜测升级成默认行为；（4）启动时只读校验并一次性注入，坏配置在碰设备前失败，运行期也不会出现半套怪癖。
+- 影响：`cal-core` 新增 `QuirkStatus` 与 `QuirkProfile`；`daemon` 新增 `--quirk-file` 只读加载入口，并在连接前把 `Arc<dyn Quirks>` 经 `session` 传到 `CanXcpMaster`。当前 master 实际消费 `page_echo`（短回显从响应第 1 字节读页号），`pad_dtos` / `dto_padding` 属从站出帧行为，字段保留在同一 trait 内供从站与未来消费者使用。自动验用 `sim-ecu` 已知差异样本，真机复核仍归 M9 的 M5-08。
 
 

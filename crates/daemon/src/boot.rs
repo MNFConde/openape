@@ -13,6 +13,7 @@ use clap::Parser;
 use openape_bus::{Bus, CanId};
 use openape_bus_replay::{ReplayBus, ReplayFrame};
 use openape_bus_socketcand::SocketcandBus;
+use openape_cal_core::quirk::{QuirkConfig, QuirkStatus, Quirks};
 use openape_cal_core::{Address, ByteLen};
 use openape_diag::{Domain, Fault, FaultCode, Metrics, Severity};
 use openape_session::{CaptureConfig, Session, SessionConfig, WriteContext};
@@ -110,6 +111,10 @@ pub struct Args {
     /// 审计日志与写前快照的目录。默认临时目录下的 `openape`。
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
+    /// 真机 quirk 档案（TOML，只读）。由目标 ECU 负责人维护并随工程保存；
+    /// daemon 只读加载、不写回。坏文件在连接硬件前直接拒绝。
+    #[arg(long)]
+    pub quirk_file: Option<PathBuf>,
 }
 
 /// 描述文件装配在 `assembly` 里：daemon 与 CLI 共用同一次解析的结果。
@@ -255,6 +260,32 @@ pub fn signals(specs: &[SampleSpec]) -> Result<Vec<DaqSignal>, Fault> {
         .collect()
 }
 
+fn standard_quirks() -> Arc<dyn Quirks> {
+    Arc::new(QuirkConfig::default().quirks())
+}
+
+/// 在碰设备之前只读加载档案：坏配置当场失败，不留半启动的守护进程。
+fn configured_quirks(path: Option<&Path>) -> Result<Arc<dyn Quirks>, Fault> {
+    let Some(loaded) = crate::quirk::load_optional(path)? else {
+        return Ok(standard_quirks());
+    };
+    let profile = loaded.profile();
+    tracing::info!(
+        path = %loaded.path().display(),
+        status = profile.status().label(),
+        source = profile.source().unwrap_or(""),
+        page_echo = ?profile.config().page_echo,
+        "已只读加载 quirk 档案"
+    );
+    if loaded.status() == QuirkStatus::Guessed {
+        tracing::warn!(
+            path = %loaded.path().display(),
+            "quirk 档案标为 guessed：仅用于排查，不当作已验证兼容性"
+        );
+    }
+    Ok(loaded.quirks())
+}
+
 /// 开会话、建链、配 DAQ、起采集泵。
 ///
 /// 任一失败都直接报错：半启动的 daemon 比不启动更难排查——设备锁在手却
@@ -268,13 +299,37 @@ pub async fn open_session(
     daq: DaqOptions,
     metrics: Arc<Metrics>,
 ) -> Result<AppState, Fault> {
+    open_session_with(
+        backend,
+        channel,
+        tx_id,
+        rx_id,
+        specs,
+        daq,
+        metrics,
+        standard_quirks(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_session_with(
+    backend: openape_assembly::backend::Backend,
+    channel: &str,
+    tx_id: u32,
+    rx_id: u32,
+    specs: &[SampleSpec],
+    daq: DaqOptions,
+    metrics: Arc<Metrics>,
+    quirks: Arc<dyn Quirks>,
+) -> Result<AppState, Fault> {
     let config = session_config(channel, tx_id, rx_id)?;
     let list = daq
         .spec(signals(specs)?)
         .ok_or_else(|| usage("采样列表为空"))?;
 
     let bus = openape_assembly::backend::open(backend, channel)?;
-    let mut session = Session::open_with_bus(config, bus)?;
+    let mut session = Session::open_with_bus(config, bus)?.with_quirks(quirks);
     let info = session.connect(0).await?;
     tracing::info!(max_cto = info.max_cto, max_dto = info.max_dto, "建链成功");
     let layout = session.configure_daq(&[list]).await?;
@@ -328,11 +383,22 @@ pub fn open_replay_session(
     specs: &[SampleSpec],
     metrics: Arc<Metrics>,
 ) -> Result<AppState, Fault> {
+    open_replay_session_with(path, tx_id, rx_id, specs, metrics, standard_quirks())
+}
+
+fn open_replay_session_with(
+    path: &Path,
+    tx_id: u32,
+    rx_id: u32,
+    specs: &[SampleSpec],
+    metrics: Arc<Metrics>,
+    quirks: Arc<dyn Quirks>,
+) -> Result<AppState, Fault> {
     let config = session_config("replay", tx_id, rx_id)?;
     let frames = parse_replay(path)?;
     tracing::info!(frames = frames.len(), path = %path.display(), "回放日志装载");
     let bus: Arc<dyn Bus> = Arc::new(ReplayBus::new(frames));
-    let session = Session::open_with_bus(config, bus)?;
+    let session = Session::open_with_bus(config, bus)?.with_quirks(quirks);
     let mut layout = DaqLayout::default();
     let lens: Vec<ByteLen> = signals(specs)?.iter().map(|signal| signal.len).collect();
     layout.insert_odt(0, &lens);
@@ -372,6 +438,18 @@ pub async fn open_udp_session(
     daq: DaqOptions,
     metrics: Arc<Metrics>,
 ) -> Result<AppState, Fault> {
+    open_udp_session_with(link, tx_id, rx_id, specs, daq, metrics, standard_quirks()).await
+}
+
+async fn open_udp_session_with(
+    link: &UdpLink,
+    tx_id: u32,
+    rx_id: u32,
+    specs: &[SampleSpec],
+    daq: DaqOptions,
+    metrics: Arc<Metrics>,
+    quirks: Arc<dyn Quirks>,
+) -> Result<AppState, Fault> {
     let address: SocketAddr = link
         .peer
         .parse()
@@ -385,7 +463,7 @@ pub async fn open_udp_session(
     let bus = openape_xcp::eth::UdpXcpBus::open(address, config.response_id, mode)
         .await
         .map_err(|err| usage(format!("连 {address} 失败：{err}")))?;
-    let mut session = Session::open_with_bus(config, Arc::new(bus))?;
+    let mut session = Session::open_with_bus(config, Arc::new(bus))?.with_quirks(quirks);
     let list = daq
         .spec(signals(specs)?)
         .ok_or_else(|| usage("采样列表为空"))?;
@@ -419,6 +497,30 @@ pub async fn open_socketcand_session(
     daq: DaqOptions,
     metrics: Arc<Metrics>,
 ) -> Result<AppState, Fault> {
+    open_socketcand_session_with(
+        address,
+        channel,
+        tx_id,
+        rx_id,
+        specs,
+        daq,
+        metrics,
+        standard_quirks(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_socketcand_session_with(
+    address: &str,
+    channel: &str,
+    tx_id: u32,
+    rx_id: u32,
+    specs: &[SampleSpec],
+    daq: DaqOptions,
+    metrics: Arc<Metrics>,
+    quirks: Arc<dyn Quirks>,
+) -> Result<AppState, Fault> {
     let peer: SocketAddr = address
         .parse()
         .map_err(|_| usage(format!("{address} 形如 127.0.0.1:29536")))?;
@@ -426,7 +528,7 @@ pub async fn open_socketcand_session(
         .await
         .map_err(|err| usage(format!("连 socketcand {address} 失败：{err}")))?;
     let config = session_config(channel, tx_id, rx_id)?;
-    let mut session = Session::open_with_bus(config, Arc::new(bus))?;
+    let mut session = Session::open_with_bus(config, Arc::new(bus))?.with_quirks(quirks);
     let list = daq
         .spec(signals(specs)?)
         .ok_or_else(|| usage("采样列表为空"))?;
@@ -459,6 +561,7 @@ async fn build_state_with_config(
     config: &BootConfig,
     metrics: Arc<Metrics>,
 ) -> Result<Arc<AppState>, Fault> {
+    let quirks = configured_quirks(args.quirk_file.as_deref())?;
     let xcp = config.xcp();
     let daq = config.daq_options();
     let backend = args
@@ -474,7 +577,7 @@ async fn build_state_with_config(
     }
     let mut state = match config.connection() {
         ConnectionConfig::Channel { channel } => {
-            open_session(
+            open_session_with(
                 backend,
                 channel,
                 xcp.tx_id,
@@ -482,11 +585,12 @@ async fn build_state_with_config(
                 &args.samples,
                 daq,
                 metrics,
+                quirks,
             )
             .await?
         }
         ConnectionConfig::Replay { path } => {
-            open_replay_session(path, xcp.tx_id, xcp.rx_id, &args.samples, metrics)?
+            open_replay_session_with(path, xcp.tx_id, xcp.rx_id, &args.samples, metrics, quirks)?
         }
         ConnectionConfig::XcpUdp {
             peer,
@@ -498,10 +602,19 @@ async fn build_state_with_config(
                 headered: *headered,
                 dto_header: *dto_header,
             };
-            open_udp_session(&link, xcp.tx_id, xcp.rx_id, &args.samples, daq, metrics).await?
+            open_udp_session_with(
+                &link,
+                xcp.tx_id,
+                xcp.rx_id,
+                &args.samples,
+                daq,
+                metrics,
+                quirks,
+            )
+            .await?
         }
         ConnectionConfig::Socketcand { address, channel } => {
-            open_socketcand_session(
+            open_socketcand_session_with(
                 address,
                 channel,
                 xcp.tx_id,
@@ -509,6 +622,7 @@ async fn build_state_with_config(
                 &args.samples,
                 daq,
                 metrics,
+                quirks,
             )
             .await?
         }
@@ -731,6 +845,63 @@ mod tests {
             .await
             .expect("不接管通道不需要设备");
         assert!(state.channel().is_none());
+    }
+
+    #[test]
+    fn a_quirk_file_is_loaded_read_only_and_reaches_the_trait() {
+        let dir = tempdir("quirk-load");
+        let path = dir.join("ecu.toml");
+        let text = "\
+status = \"verified\"
+source = \"bench-log-9\"
+page_echo = \"short\"
+";
+        std::fs::write(&path, text).expect("写测试档案");
+
+        let quirks = configured_quirks(Some(&path)).expect("合法档案应加载");
+        assert_eq!(quirks.page_echo(), openape_cal_core::quirk::PageEcho::Short);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("读回原文件"),
+            text,
+            "只读加载不得改写档案"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_quirk_file_uses_standard_behavior() {
+        let quirks = configured_quirks(None).expect("未给档案是合法启动方式");
+        assert_eq!(
+            quirks.page_echo(),
+            openape_cal_core::quirk::PageEcho::Standard
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bad_quirk_file_fails_before_the_device_is_opened() {
+        let dir = tempdir("quirk-bad");
+        let path = dir.join("ecu.toml");
+        std::fs::write(&path, "page_echo = \"sideways\"\n").expect("写坏档案");
+        let args = Args::parse_from([
+            "openaped",
+            "--channel",
+            "nosuchif-q",
+            "--sample",
+            "0x1000:2",
+            "--quirk-file",
+            path.to_str().expect("路径可转"),
+        ]);
+
+        let err = build_state(&args, Arc::new(Metrics::new()))
+            .await
+            .expect_err("坏档案必须阻止启动");
+        assert_eq!(
+            err.code().domain(),
+            Domain::Internal,
+            "解析错误应先于总线打开：{err}"
+        );
+        assert!(err.message().contains("解析失败"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

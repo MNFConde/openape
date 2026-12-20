@@ -9,5 +9,6 @@ pub mod boot;
 pub mod config;
 mod configuration;
 mod project;
+pub mod quirk;
 pub mod server;
 pub mod service;

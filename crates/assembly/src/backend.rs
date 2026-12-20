@@ -208,10 +208,12 @@ mod tests {
 
     #[test]
     fn probe_on_missing_channel_releases_the_lock() {
-        let _ = probe_channel("nosuchif1").expect_err("不存在");
+        // 并行的普通测试与覆盖率进程各自验证同名通道的连续打开。
+        let missing = format!("noif{:x}", std::process::id());
+        let _ = probe_channel(&missing).expect_err("不存在");
         // 失败路径不能把锁留下，否则后续探测永远撞锁。
-        let _ = probe_channel("nosuchif1").expect_err("仍然不存在，但不能是锁冲突");
-        let err = probe_channel("nosuchif1").expect_err("再试一次");
+        let _ = probe_channel(&missing).expect_err("仍然不存在，但不能是锁冲突");
+        let err = probe_channel(&missing).expect_err("再试一次");
         assert!(
             !err.message().contains("占用"),
             "失败后不该残留锁，实际: {err}"

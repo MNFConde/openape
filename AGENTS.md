@@ -1,7 +1,7 @@
 # AGENTS.md
 
 OpenAPE —— Rust 开发的开放汽车标定工具：headless daemon 加桌面（Tauri，仅 Windows）与网页双前端，XCP-on-CAN 采集与标定写入，ELF / A2L / DBC 解析，前端代码只有一套；远程访问与认证由前置网关承担，见 [13-deployment](docs/13-deployment.md)。当前状态：M4 已完成（17/17）。原 M5 已完成 15/35，含录制回放、模拟 ECU、UDP 与 XCPlite 互通、Linux CI。RH-01 已完成，workspace 0.4.0（尚未发布，RH-04 拆为五个 gRPC 服务）。此前分层设计见 [11-architecture-layers](docs/11-architecture-layers.md)，进度以 todo.todo 为准。
-2026-12-20 排期更正：首版目标 v0.4.0，旧任务编号保留，按 todo.todo 所在阶段归属。M5 工程基础（M5-19 本机基线与性能门已落地，远端复测和夜间启用待验；RH-07 Linux 跨进程验收通过，Windows 待复验，M5-28 与 M5-31 完成，M5-29 余 ZLG 枚举，下一步 M5-20），M6 核心能力（M6-01 场景与 RH-03 独占事务已接入，RH-06 已统一 XCP 与 CAN 观测量 ID，M5-21 工程装载与 M5-32 配置读写已接入），M7 工作台与桌面，M8 候选包，M9 集中人工验收。M5～M8 采用自动化验收，优先通过 GitHub Actions 验证 Ubuntu 与 Windows。CI 已配置 Ubuntu 与 Windows。Windows GNU 目标全工作区（排除 Linux 专属 SocketCAN）交叉 Clippy 通过，openaped.exe 已交叉链接，原生 CI、ZLG 真机与真 sidecar 待验证。M7 首项 M7-03 评估 GUI 框架，Windows 桌面优先，Web 独立保留、低优先级维护。现有 UI 仅验证渲染通路。CDF 按 2.0.0 实现，2.1.0 差异未验、轴引用未支持。真机检查 M5-08 归 M9，M5-30 与 RH-02 暂缓。
+2026-12-20 排期更正：首版目标 v0.4.0，旧任务编号保留，按 todo.todo 所在阶段归属。M5 工程基础（M5-19 本机基线与性能门已落地，远端复测和夜间启用待验；RH-07 Linux 跨进程验收通过，Windows 待复验，M5-28 与 M5-31 完成，M5-29 余 ZLG 枚举，下一步 M5-20），M6 核心能力（M6-01 场景与 RH-03 独占事务已接入，RH-06 已统一 XCP 与 CAN 观测量 ID，M5-21 工程装载与 M5-32 配置读写已接入，M5-33 支持只读 ECU 差异档案），M7 工作台与桌面，M8 候选包，M9 集中人工验收。M5～M8 采用自动化验收，优先通过 GitHub Actions 验证 Ubuntu 与 Windows。CI 已配置 Ubuntu 与 Windows。Windows GNU 目标全工作区（排除 Linux 专属 SocketCAN）交叉 Clippy 通过，openaped.exe 已交叉链接，原生 CI、ZLG 真机与真 sidecar 待验证。M7 首项 M7-03 评估 GUI 框架，Windows 桌面优先，Web 独立保留、低优先级维护。现有 UI 仅验证渲染通路。CDF 按 2.0.0 实现，2.1.0 差异未验、轴引用未支持。真机检查 M5-08 归 M9，M5-30 与 RH-02 暂缓。
 开发环境：WSL2 Ubuntu-24.04（OpenBitFun WSL 工作区），Windows 侧保留 ZLG 真机验证。
 
 仓库存在 cairn/ 时先读其规则文件（cairn/RULES.md），否则跳过；知识/教训沉淀唯一走 cairn，未安装时由各规则文件的「经验与坑」节就地承担。

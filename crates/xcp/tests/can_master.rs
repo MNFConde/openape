@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use openape_bus::{Bus, BusCapabilities, BusError, CanFrame, CanId, FrameKinds};
+use openape_cal_core::quirk::QuirkProfile;
 use openape_cal_core::{Address, ByteLen};
 use openape_diag::{Domain, FaultCode};
 use openape_xcp::connection::seq;
@@ -714,6 +715,80 @@ async fn set_cal_page_verifies_the_readback() {
         payload: vec![0x00, 0x00, 0x01],
     });
     master.set_cal_page(1).await.expect("读回一致就通过");
+}
+
+#[tokio::test]
+async fn a_short_page_echo_is_read_through_the_configured_quirk() {
+    let bus = Arc::new(ScriptedBus::new());
+    bus.queue_response(Response::Ok {
+        payload: connect_ok_payload(),
+    });
+    bus.queue_response(Response::Ok { payload: vec![] }); // SET_CAL_PAGE
+    bus.queue_response(Response::Ok {
+        payload: vec![0x01],
+    }); // GET_CAL_PAGE 短回显
+
+    let profile = QuirkProfile::from_toml(
+        "status = \"guessed\"\nsource = \"M5-33 known-difference sample\"\npage_echo = \"short\"\n",
+    )
+    .expect("短回显档案合法");
+    let mut master = master_with(&bus, 0).with_quirks(Arc::new(profile.into_config().quirks()));
+    master.connect(0).await.expect("建链成功");
+
+    master
+        .set_cal_page(1)
+        .await
+        .expect("配置了 short 后应从第 1 字节读页号");
+}
+
+#[tokio::test]
+async fn a_short_page_echo_without_the_quirk_names_the_fix() {
+    let bus = Arc::new(ScriptedBus::new());
+    bus.queue_response(Response::Ok {
+        payload: connect_ok_payload(),
+    });
+    bus.queue_response(Response::Ok { payload: vec![] }); // SET_CAL_PAGE
+    bus.queue_response(Response::Ok {
+        payload: vec![0x01],
+    }); // 短回显，按标准读不到
+
+    let mut master = master_with(&bus, 0);
+    master.connect(0).await.expect("建链成功");
+    let fault = master
+        .set_cal_page(1)
+        .await
+        .expect_err("没有 short 配置时标准解析必败");
+    assert!(
+        fault.hint().is_some_and(|hint| {
+            hint.contains("--quirk-file") && hint.contains("page_echo = \"short\"")
+        }),
+        "错误提示要指向 --quirk-file：{fault}"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_page_echo_under_short_mode_points_back_to_the_profile() {
+    let bus = Arc::new(ScriptedBus::new());
+    bus.queue_response(Response::Ok {
+        payload: connect_ok_payload(),
+    });
+    bus.queue_response(Response::Ok { payload: vec![] }); // SET_CAL_PAGE
+    bus.queue_response(Response::Ok { payload: vec![] }); // GET_CAL_PAGE 空回显
+
+    let profile = QuirkProfile::from_toml("status = \"observed\"\npage_echo = \"short\"\n")
+        .expect("短回显档案合法");
+    let mut master = master_with(&bus, 0).with_quirks(Arc::new(profile.into_config().quirks()));
+    master.connect(0).await.expect("建链成功");
+    let fault = master
+        .set_cal_page(1)
+        .await
+        .expect_err("空的 GET_CAL_PAGE 回显必须报错");
+    assert!(
+        fault
+            .hint()
+            .is_some_and(|hint| hint.contains("page_echo 是否应为 standard")),
+        "错误提示要指回 page_echo 配置：{fault}"
+    );
 }
 
 #[tokio::test]

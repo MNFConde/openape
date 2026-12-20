@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openape_bus::{Bus, BusCapabilities, CanFrame, CanId};
+use openape_cal_core::quirk::Quirks;
 use openape_cal_core::{Address, ByteLen};
 use openape_diag::{Domain, Fault, FaultCode, Severity};
 use openape_xcp::{CanXcpMaster, ConnectInfo, DaqLayout, DaqListSpec, XcpConfig, XcpConnection};
@@ -65,6 +66,13 @@ impl Session {
             master,
             channel: config.channel,
         })
+    }
+
+    /// 换上真机侧怪癖声明（D-29）。应在建链前调用，使协议层按同一份
+    /// 声明解释响应；不调用就是规范行为。
+    pub fn with_quirks(mut self, quirks: Arc<dyn Quirks>) -> Self {
+        self.master = self.master.with_quirks(quirks);
+        self
     }
 
     /// 通道名。

@@ -135,6 +135,72 @@ async fn the_service_answers_over_an_attached_channel() {
     slave.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg(target_os = "linux")]
+
+async fn a_quirk_file_makes_set_cal_page_understand_a_short_echo() {
+    use clap::Parser;
+    use openape_cal_core::quirk::QuirkProfile;
+    let Some(vcan) = VcanGuard::create("q3") else {
+        eprintln!("跳过：本机没有可用的 vcan");
+        return;
+    };
+    let channel = vcan.name().to_owned();
+    let dir = std::env::temp_dir().join(format!(
+        "openape-daemon-m533-{}-{}",
+        std::process::id(),
+        channel
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("建临时目录");
+    let quirk_file = dir.join("ecu.toml");
+    let profile_text = "\
+status = \"guessed\"
+source = \"M5-33 known-difference sample\"
+page_echo = \"short\"
+";
+    std::fs::write(&quirk_file, profile_text).expect("写已知差异档案");
+    let profile = QuirkProfile::from_toml(profile_text).expect("档案合法");
+
+    let bus = Arc::new(SocketCanBus::open(&channel).expect("能打开 vcan"));
+    let ecu = SimEcu::new(SimEcuConfig::default_ids()).with_quirks(profile.into_config());
+    let slave = tokio::spawn(openape_sim_ecu::serve(ecu, bus));
+    let state_dir = dir.join("state");
+
+    let args = boot::Args::parse_from([
+        "openaped",
+        "--channel",
+        channel.as_str(),
+        "--sample",
+        "0x1000:2",
+        "--quirk-file",
+        quirk_file.to_str().expect("路径可转"),
+        "--state-dir",
+        state_dir.to_str().expect("路径可转"),
+    ]);
+    let state = boot::build_state(&args, Arc::new(Metrics::new()))
+        .await
+        .expect("只读加载 quirk 后启动应成功");
+    let service = OpenApeService::new(state);
+
+    let switched = service
+        .set_cal_page(Request::new(proto::SetCalPageRequest { page: 1 }))
+        .await
+        .expect("配置 short 回显后切页读回应成功")
+        .into_inner();
+    assert_eq!(switched.page, 1);
+    let current = service
+        .get_cal_page(Request::new(proto::Empty {}))
+        .await
+        .expect("短回显下 GET_CAL_PAGE 应成功")
+        .into_inner();
+    assert_eq!(current.page, 1);
+
+    slave.abort();
+    let _ = slave.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn an_idle_daemon_refuses_to_read_on_behalf_of_anyone() {
     let service = OpenApeService::new(Arc::new(openape_daemon::service::AppState::idle(Arc::new(

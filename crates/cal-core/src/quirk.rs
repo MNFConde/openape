@@ -6,6 +6,10 @@
 //! 配置填进 trait——master 与从站各自消费同一份差异声明，核心代码不内置
 //! 任何具体 ECU 的怪癖。
 //!
+//! 真机侧用 [`QuirkProfile`] 给同一份声明加 `status` / `source` 元数据，
+//! 让人能区分「猜的」和「在目标 ECU 上验过的」；归属与供给规则见
+//! [D-29](../../../docs/decisions.md#d-29-真机怪癖档案的归属与只读供给)。
+//!
 //! MVP 覆盖两个可从 vcan 复现的差异面（M5-07 注入验收）：
 //!
 //! - **DTO 填充**：实长帧（默认，标准允许）还是补齐到 max_cto，缺的字节
@@ -50,11 +54,116 @@ pub struct QuirkConfig {
 /// 配置加载失败。toml 的错误已带行列号与原因，这里补一句可操作的指引。
 #[derive(Debug, Error)]
 #[error(
-    "怪癖配置解析失败：{source}\n提示：字段只有 pad_dtos / dto_padding / page_echo；page_echo 取 standard 或 short；完整示例见 openape-cal-core::QuirkConfig 文档"
+    "怪癖配置解析失败：{source}\n提示：基础字段只有 pad_dtos / dto_padding / page_echo；档案另可带 status（guessed / observed / verified）与 source；page_echo 取 standard 或 short"
 )]
 pub struct QuirkError {
     #[source]
     source: toml::de::Error,
+}
+
+/// 一条怪癖档案的证据状态。
+///
+/// 缺省是 [`QuirkStatus::Guessed`]：没写证据状态时按最保守的方式处理，
+/// 不允许「忘记标」被误读成「已验证」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuirkStatus {
+    /// 推断或试出来的，尚未在目标 ECU 上确认。
+    #[default]
+    Guessed,
+    /// 在目标或参考从站上观察到，但还没有可复现的证据记录。
+    Observed,
+    /// 已在目标 ECU 上复现，`source` 可指回台架记录、日志或工单。
+    Verified,
+}
+
+impl QuirkStatus {
+    /// 机器可读的稳定标签；用于日志与诊断，不随文案变化。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Guessed => "guessed",
+            Self::Observed => "observed",
+            Self::Verified => "verified",
+        }
+    }
+}
+
+/// 真机侧的怪癖档案：行为声明加可机读的证据元数据。
+///
+/// 文件由目标 ECU 的负责人维护，daemon 只读加载，不写回、不自动推断。
+/// 字段与 [`QuirkConfig`] 相同（只写与规范不同的项），另加：
+///
+/// - `status`：`guessed`（缺省）/ `observed` / `verified`，管整份档案。
+/// - `source`：可选来源说明，如台架记录编号或日志路径。
+///
+/// 混合证据不要把整份档案抬成 `verified`；需要时拆成多份。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuirkProfile {
+    status: QuirkStatus,
+    source: Option<String>,
+    config: QuirkConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuirkProfileWire {
+    #[serde(default)]
+    status: QuirkStatus,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    pad_dtos: bool,
+    #[serde(default)]
+    dto_padding: u8,
+    #[serde(default)]
+    page_echo: PageEcho,
+}
+
+impl QuirkProfile {
+    /// 从 TOML 文本解析。与 [`QuirkConfig::from_toml`] 一样，拼错字段或
+    /// 类型不匹配当场报错；没有元数据的旧配置仍可读，状态按 `guessed`。
+    pub fn from_toml(text: &str) -> Result<Self, QuirkError> {
+        let wire: QuirkProfileWire =
+            toml::from_str(text).map_err(|source| QuirkError { source })?;
+        let source = wire
+            .source
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        Ok(Self {
+            status: wire.status,
+            source,
+            config: QuirkConfig {
+                pad_dtos: wire.pad_dtos,
+                dto_padding: wire.dto_padding,
+                page_echo: wire.page_echo,
+            },
+        })
+    }
+
+    /// 证据状态。
+    pub const fn status(&self) -> QuirkStatus {
+        self.status
+    }
+
+    /// 来源说明；空白文本按未填处理。
+    pub fn source(&self) -> Option<&str> {
+        self.source.as_deref()
+    }
+
+    /// 行为声明。
+    pub const fn config(&self) -> &QuirkConfig {
+        &self.config
+    }
+
+    /// 取出行为声明。
+    pub fn into_config(self) -> QuirkConfig {
+        self.config
+    }
+
+    /// 把档案填进扩展点。
+    pub fn quirks(self) -> ConfiguredQuirks {
+        self.config.quirks()
+    }
 }
 
 impl QuirkConfig {
@@ -175,5 +284,66 @@ mod tests {
                 ..QuirkConfig::default()
             }
         );
+    }
+
+    #[test]
+    fn profile_defaults_to_guessed_and_keeps_behavior() {
+        let profile = QuirkProfile::from_toml("page_echo = \"short\"\n").expect("旧式配置仍可读");
+        assert_eq!(profile.status(), QuirkStatus::Guessed);
+        assert_eq!(profile.source(), None);
+        assert_eq!(profile.config().page_echo, PageEcho::Short);
+        assert_eq!(profile.quirks().page_echo(), PageEcho::Short);
+    }
+
+    #[test]
+    fn profile_carries_status_and_source() {
+        let profile = QuirkProfile::from_toml(
+            "status = \"verified\"\nsource = \"  bench-log-42  \"\npad_dtos = true\n",
+        )
+        .expect("带元数据的档案合法");
+        assert_eq!(profile.status(), QuirkStatus::Verified);
+        assert_eq!(profile.source(), Some("bench-log-42"));
+        assert!(profile.config().pad_dtos);
+        assert_eq!(profile.status().label(), "verified");
+    }
+
+    #[test]
+    fn profile_status_labels_are_stable() {
+        assert_eq!(QuirkStatus::Guessed.label(), "guessed");
+        assert_eq!(QuirkStatus::Observed.label(), "observed");
+        assert_eq!(QuirkStatus::Verified.label(), "verified");
+    }
+
+    #[test]
+    fn profile_keeps_behavior_after_metadata_is_consumed() {
+        let profile = QuirkProfile::from_toml(
+            "status = \"observed\"\nsource = \"  \"\npage_echo = \"short\"\n",
+        )
+        .expect("空白来源不应破坏行为声明");
+        assert_eq!(profile.status(), QuirkStatus::Observed);
+        assert_eq!(profile.source(), None);
+
+        let config = profile.into_config();
+        assert_eq!(config.page_echo, PageEcho::Short);
+    }
+
+    #[test]
+    fn profile_rejects_unknown_fields_with_the_full_field_list() {
+        let err = QuirkProfile::from_toml("status = \"guessed\"\nconfidance = \"high\"\n")
+            .expect_err("拼错元数据字段必须报");
+        let text = err.to_string();
+        assert!(text.contains("confidance"), "{text}");
+        assert!(text.contains("status"), "{text}");
+        assert!(text.contains("source"), "{text}");
+        assert!(text.contains("dto_padding"), "{text}");
+    }
+
+    #[test]
+    fn profile_rejects_an_unknown_status() {
+        let err =
+            QuirkProfile::from_toml("status = \"looks-fine\"\n").expect_err("证据状态不能自由发挥");
+        let text = err.to_string();
+        assert!(text.contains("status"), "{text}");
+        assert!(text.contains("guessed"), "{text}");
     }
 }
