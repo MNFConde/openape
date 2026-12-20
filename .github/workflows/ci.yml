@@ -3,7 +3,7 @@ name: CI
 # 门禁口径的单一源是 .agents/rules/commit.md 的门禁流水线节：门禁 job 对应那节
 # 的命令，改门禁先改那节再改这里，顺序保持一致。`perf-smoke` 是 M5-19 L3 的
 # PR 基准冒烟，不属于提交门禁，脚本入口与口径见 script/scripts.md。
-# 不在本文件的：socketcand / XCPlite 等外部构建件的互通测试（需要手工构建，
+# 不在本文件的：XCPlite 等外部构建件的互通测试（需要手工构建，
 # 见 script/scripts.md 台账）、真机抽验（档三，M5-08）。
 
 on:
@@ -21,6 +21,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Windows 重定向输出可能默认为 cp1252，健康检查和回归报告含中文。
+  PYTHONIOENCODING: utf-8
 
 jobs:
   gui-spike:
@@ -247,6 +249,24 @@ jobs:
       - if: runner.os == 'Linux'
         uses: ./.github/actions/setup-protoc
       - if: runner.os == 'Linux'
+        name: 取固定版本的 socketcand 测试服务
+        uses: actions/checkout@v5
+        with:
+          repository: linux-can/socketcand
+          ref: 6dd5d33d4645ab221e8cd265c08607366e21ddf1
+          path: tmp/socketcand
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        name: 编译回环测试所需的 socketcand
+        run: |
+          if ! command -v meson || ! command -v ninja; then
+            sudo apt-get update
+            sudo apt-get install -y meson ninja-build
+          fi
+          meson setup --buildtype=release tmp/socketcand/build tmp/socketcand
+          meson compile -C tmp/socketcand/build socketcand
+          test -x tmp/socketcand/build/src/socketcand
+      - if: runner.os == 'Linux'
         run: |
           if ! sudo modprobe vcan; then
             sudo apt-get update
@@ -254,6 +274,12 @@ jobs:
             sudo modprobe vcan
           fi
           sudo env "PATH=$PATH" "HOME=$HOME" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" python3 script/regression.py run
+      - name: 恢复 Linux 回归构建缓存归属
+        if: always() && runner.os == 'Linux'
+        run: |
+          for path in target "$HOME/.cargo"; do
+            if [ -d "$path" ]; then sudo chown -R "$(id -u):$(id -g)" "$path"; fi
+          done
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |

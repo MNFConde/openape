@@ -181,6 +181,15 @@ SCENARIOS: tuple[Scenario, ...] = (
             ),
         ),
     ),
+    # daemon 的 vcan 集成测试会请求 ui/dist，干净检出时必须先完成生产构建。
+    Scenario(
+        id="frontend",
+        requirement="M5-37 Linux 专属 · 前端检查",
+        description="Web 前端生产构建",
+        required_on=("linux",),
+        commands=(_cmd("npm", "run", "build", cwd="ui"),),
+        case_mode="check",
+    ),
     Scenario(
         id="vcan",
         requirement="M5-37 Linux 专属 · vcan",
@@ -271,14 +280,6 @@ SCENARIOS: tuple[Scenario, ...] = (
                 "--nocapture",
             ),
         ),
-    ),
-    Scenario(
-        id="frontend",
-        requirement="M5-37 Linux 专属 · 前端检查",
-        description="Web 前端生产构建",
-        required_on=("linux",),
-        commands=(_cmd("npm", "run", "build", cwd="ui"),),
-        case_mode="check",
     ),
     Scenario(
         id="windows-adapters",

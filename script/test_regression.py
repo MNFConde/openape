@@ -112,6 +112,10 @@ def invoke_main(argv):
 
 
 class MatrixTests(unittest.TestCase):
+    def test_clean_checkout_builds_web_before_daemon_stream(self):
+        ids = [scenario.id for scenario in regression.required_scenarios("linux")]
+        self.assertLess(ids.index("frontend"), ids.index("vcan"))
+
     def test_platform_required_items_share_one_matrix(self):
         linux = [scenario.id for scenario in regression.required_scenarios("linux")]
         windows = [scenario.id for scenario in regression.required_scenarios("windows")]

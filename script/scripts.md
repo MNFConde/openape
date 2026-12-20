@@ -10,9 +10,9 @@
 | [Invoke-Mixed.ps1](gui_bench/Invoke-Mixed.ps1) | Windows 串行跑 egui 与 GPUI 五个混合场景，默认三轮。见下方 GUI 复测。 | D-34 补测 |
 | [gui_mixed.py](gui_mixed.py) | 校验每批序号、过滤、DTO、轮询对数、读回数，输出逐轮 CSV 与中位数。 | D-34 补测 |
 | [Invoke-GuiBench.ps1](gui_bench/Invoke-GuiBench.ps1) | bench 调用的 Windows 计数器探针。可附加 `--presentmon 路径` 与 `--power-csv 路径`（外部功率计持续记录 timestamp、watts）。[自测](gui_bench/Test-GuiBench.ps1) 用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File script/gui_bench/Test-GuiBench.ps1`。 | CI 自测，M9 复测 |
-| [regression.py](regression.py) | `list --json` 列出矩阵（含两客户端事务回归），`run` 执行本机必跑项，`aggregate --platform linux --platform windows --report-dir tmp/regression` 汇总同一提交。Linux 需 vcan 和建链权限，先在 ui 执行 npm ci。 | M5-36/37 双平台 |
+| [regression.py](regression.py) | `list --json` 列出矩阵（含两客户端事务回归），`run` 执行本机必跑项，`aggregate --platform linux --platform windows --report-dir tmp/regression` 汇总同一提交。Linux 需 vcan、建链权限和下表的 socketcand，先在 ui 执行 npm ci。默认矩阵先构建前端再运行 vcan；单选 vcan 时需自行先构建 ui/dist。 | M5-36/37 双平台 |
 | [test_regression.py](test_regression.py) | `python3 -B -m unittest discover -s script -p 'test_*.py'` 覆盖缺失、跳过、零执行、失败和提交不一致 | 回归入口自测 |
-| [daemon-smoke.py](daemon-smoke.py) | 构建 debug daemon 后运行，分配回环端口、检查健康响应、回收进程 | Windows 启动检查 |
+| [daemon-smoke.py](daemon-smoke.py) | 构建 debug daemon 后运行，分配回环端口、检查健康响应、回收进程。Windows 重定向输出时与 CI 一样设置 `PYTHONIOENCODING=utf-8`，回归报告同样适用 | Windows 启动检查 |
 | [check-links.py](check-links.py) | 校验 docs/（+cairn/）全部 Markdown：跨文件链接目标存在、站内/跨文件锚点与 GitHub slug 一致；递归含子域、跳过 archive_docs_v* | 提交门禁（命令单一源 `.agents/rules/commit.md` 门禁流水线节） |
 | [check-frontmatter.py](check-frontmatter.py) | 校验 docs/ 每篇 frontmatter 必填 4 项（type/status/summary/updated）与 status 枚举 | 提交门禁（同上） |
 | [check-markers.py](check-markers.py) | 校验方案状态标记两格式（行内简记=链接、块记=小标题+callout）结构 | 提交门禁（同上） |
@@ -36,7 +36,7 @@
 
 | 构件 | 构建方式 | 消费方 |
 |---|---|---|
-| socketcand 0.6.x（GPL，运行时依赖不入分发） | `tmp/socketcand`：`git clone --depth 1 github.com/linux-can/socketcand` → `apt install libconfig-dev libsocketcan-dev` → `meson setup -Dlibconfig=true --buildtype=release build` → `meson compile -C build`；产物 `build/src/socketcand` | `crates/bus-socketcand/tests/vcan.rs`（默认路径，或 `SOCKETCAND_BIN` 覆盖）；测试自带 vcan 缺席时跳过 |
+| socketcand 0.6.1（测试用，不入分发） | `git clone https://github.com/linux-can/socketcand.git tmp/socketcand` → `git -C tmp/socketcand checkout --detach 6dd5d33d4645ab221e8cd265c08607366e21ddf1` → 安装 Meson 和 Ninja → `meson setup --buildtype=release tmp/socketcand/build tmp/socketcand` → `meson compile -C tmp/socketcand/build socketcand`；产物 `build/src/socketcand` | `crates/bus-socketcand/tests/vcan.rs`（默认路径，或 `SOCKETCAND_BIN` 覆盖）；测试自带 vcan 缺席时跳过 |
 | XCPlite（MIT） | 见 [xcplite-interop.sh](xcplite-interop.sh) | 同上 |
 | ASAM CDF 2.0.0 规范 XSD（版权属 ASAM，不入分发） | 见 [fetch-cdf-xsd.sh](fetch-cdf-xsd.sh)：`--from <本地件>` 或 `--url <地址>` → `tmp/cdf/cdf_v2.0.0.sl.xsd`，按 sha256 校验 | `crates/format-cdf` 的实现依据；代码与测试不读它，缺席不影响构建 |
 
