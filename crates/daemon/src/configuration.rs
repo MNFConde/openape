@@ -75,7 +75,7 @@ impl proto::configuration_server::Configuration for OpenApeService {
         {
             return Err(Status::invalid_argument("显式后端与非硬件连接冲突"));
         }
-        if *current != next && (self.state.session().is_some() || self.state.capture().is_some()) {
+        if *current != next && self.state.link().await.session().is_some() {
             return Err(Status::failed_precondition(
                 "连接或回放期间不能替换配置，请先断开",
             ));

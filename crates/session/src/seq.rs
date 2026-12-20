@@ -27,3 +27,5 @@ pub const RANGE: u32 = 15;
 pub const TRIGGER: u32 = 16;
 /// 常时录制（MF4 + CSV）配置或落盘失败。
 pub const RECORDER: u32 = 17;
+/// 运行时切换采集配置失败。
+pub const DAQ_RECONFIGURE: u32 = 18;

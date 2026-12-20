@@ -44,6 +44,13 @@ pub struct Session {
     bus: Arc<dyn Bus>,
     master: CanXcpMaster,
     channel: String,
+    daq: Option<ActiveDaq>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveDaq {
+    lists: Vec<DaqListSpec>,
+    layout: DaqLayout,
 }
 
 impl std::fmt::Debug for Session {
@@ -65,10 +72,11 @@ impl Session {
             bus,
             master,
             channel: config.channel,
+            daq: None,
         })
     }
 
-    /// 换上真机侧怪癖声明（D-29）。应在建链前调用，使协议层按同一份
+    /// 换上真机侧怪癖声明（D-30）。应在建链前调用，使协议层按同一份
     /// 声明解释响应；不调用就是规范行为。
     pub fn with_quirks(mut self, quirks: Arc<dyn Quirks>) -> Self {
         self.master = self.master.with_quirks(quirks);
@@ -119,9 +127,39 @@ impl Session {
         self.master.unlock().await
     }
 
-    /// 配置并启动 DAQ。从站随后按事件通道周期发帧。
+    /// 初始配置并启动 DAQ。从站随后按事件通道周期发帧。
+    ///
+    /// 采集已经运行时不要直接调用本方法；它无法回滚从站上的半配置状态。
+    /// 运行时切换走 [`crate::tx::Exclusive::reconfigure_daq`]。
     pub async fn configure_daq(&mut self, lists: &[DaqListSpec]) -> Result<DaqLayout, Fault> {
-        self.master.configure_daq(lists).await
+        let layout = self.master.configure_daq(lists).await?;
+        self.daq = Some(ActiveDaq {
+            lists: lists.to_vec(),
+            layout: layout.clone(),
+        });
+        Ok(layout)
+    }
+
+    /// 最近一次成功配置的 DAQ 布局。
+    ///
+    /// 无活动配置、断链后或运行时重配无法恢复时返回 `None`。运行时改采集
+    /// 应走 [`crate::tx::Exclusive::reconfigure_daq`]，让泵和此状态一起切换。
+    pub fn active_daq(&self) -> Option<&DaqLayout> {
+        self.daq.as_ref().map(|active| &active.layout)
+    }
+
+    pub(crate) fn validate_daq_config(&self, lists: &[DaqListSpec]) -> Result<(), Fault> {
+        self.master.validate_daq(lists)
+    }
+
+    pub(crate) fn configured_daq(&self) -> Option<(Vec<DaqListSpec>, DaqLayout)> {
+        self.daq
+            .as_ref()
+            .map(|active| (active.lists.clone(), active.layout.clone()))
+    }
+
+    pub(crate) fn clear_active_daq(&mut self) {
+        self.daq = None;
     }
 
     /// 起采集泵：把总线上的 DTO 帧推进样本缓冲。
@@ -144,7 +182,9 @@ impl Session {
 
     /// 断链。
     pub async fn disconnect(&mut self) -> Result<(), Fault> {
-        self.master.disconnect().await
+        self.master.disconnect().await?;
+        self.daq = None;
+        Ok(())
     }
 
     /// 往通道发一帧裸 CAN 帧，供探针与测试注入。

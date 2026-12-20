@@ -14,16 +14,9 @@ use openape_xcp::ConnectInfo;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
-/// daemon 的运行状态。
+/// 一条会话与其唯一采集泵。读锁覆盖整条设备命令，写锁用于连接切换。
 #[derive(Debug)]
-pub struct AppState {
-    pub(crate) config: tokio::sync::RwLock<crate::config::BootConfig>,
-    pub(crate) overrides: crate::config::CliOverrides,
-    pub(crate) backend_explicit: bool,
-    pub(crate) paths: (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
-    pub(crate) project: tokio::sync::RwLock<Option<openape_assembly::LoadedVariables>>,
-    pub(crate) backend: Backend,
-    metrics: Arc<Metrics>,
+pub struct Link {
     /// 未接管硬件时的空流：客户端照常订阅，只是永远等不到样本。
     idle: Arc<DaqStream>,
     /// 采集与会话共享硬件句柄，最后一个引用释放设备锁。
@@ -32,6 +25,84 @@ pub struct AppState {
     session: Option<tokio::sync::Mutex<Session>>,
     channel: Option<String>,
     info: Option<ConnectInfo>,
+}
+impl Link {
+    /// 已接管的通道名。
+    pub fn channel(&self) -> Option<&str> {
+        self.channel.as_deref()
+    }
+
+    /// 建链时从站报告的能力，供 CLI 与 UI 显示。
+    pub fn info(&self) -> Option<&ConnectInfo> {
+        self.info.as_ref()
+    }
+
+    /// 已接管的会话。没有接管时说明 daemon 只是健康检查壳子。
+    pub fn session(&self) -> Option<&tokio::sync::Mutex<Session>> {
+        self.session.as_ref()
+    }
+
+    /// 采集泵。`None` 表示没有在采集。
+    pub fn capture(&self) -> Option<&DaqCapture> {
+        self.capture.as_ref()
+    }
+
+    /// 取会话；没接管硬件时给出可操作的拒绝。
+    fn require_session(&self) -> Result<&tokio::sync::Mutex<Session>, Status> {
+        self.session.as_ref().ok_or_else(|| {
+            Status::failed_precondition(
+                "daemon 没有接管通道，无法代做这条命令；直接连设备，或配置通道后调用 Connect",
+            )
+        })
+    }
+
+    pub(crate) async fn exclusive(&self) -> Result<openape_session::tx::Exclusive<'_>, Status> {
+        openape_session::tx::Exclusive::acquire(self.require_session()?, self.capture())
+            .await
+            .map_err(|_| Status::unavailable("采集泵未确认暂停，命令未发送"))
+    }
+
+    fn stream(&self) -> &DaqStream {
+        match self.capture.as_ref() {
+            Some(capture) => capture.stream(),
+            None => &self.idle,
+        }
+    }
+    pub(crate) fn report(&self) -> proto::SessionReport {
+        proto::SessionReport {
+            channel: self.channel().unwrap_or_default().to_owned(),
+            linked: self.info.is_some(),
+            info: self.info().map(to_connect_info),
+            capturing: self.capture().is_some_and(DaqCapture::is_active),
+        }
+    }
+    pub(crate) async fn shutdown(&mut self) -> Result<(), Status> {
+        if let Some(pump) = self.capture.take() {
+            pump.shutdown().await;
+        }
+        self.channel = None;
+        let linked = self.info.take().is_some();
+        if let Some(session) = self.session.take()
+            && linked
+        {
+            session.into_inner().disconnect().await.map_err(to_status)?;
+        }
+        Ok(())
+    }
+}
+
+/// daemon 的运行状态。
+#[derive(Debug)]
+pub struct AppState {
+    pub(crate) link: tokio::sync::RwLock<Link>,
+    pub(crate) startup: Option<crate::boot::Args>,
+    pub(crate) config: tokio::sync::RwLock<crate::config::BootConfig>,
+    pub(crate) overrides: crate::config::CliOverrides,
+    pub(crate) backend_explicit: bool,
+    pub(crate) paths: (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
+    pub(crate) project: tokio::sync::RwLock<Option<openape_assembly::LoadedVariables>>,
+    pub(crate) backend: Backend,
+    metrics: Arc<Metrics>,
     /// 已加载的变量清单。未加载描述文件时为空，界面据此说明原因。
     variables: Option<Arc<proto::VariableList>>,
     /// 变量树。写入按符号查长度、量程与元素类型靠它；界面清单是它的投影。
@@ -50,11 +121,14 @@ impl AppState {
         Self {
             metrics,
             backend: default_backend(),
-            idle: Arc::new(DaqStream::new(CaptureConfig::default().capacity)),
-            capture: None,
-            session: None,
-            channel: None,
-            info: None,
+            startup: None,
+            link: tokio::sync::RwLock::new(Link {
+                idle: Arc::new(DaqStream::new(CaptureConfig::default().capacity)),
+                capture: None,
+                session: None,
+                channel: None,
+                info: None,
+            }),
             paths: Default::default(),
             config: Default::default(),
             overrides: Default::default(),
@@ -80,11 +154,14 @@ impl AppState {
         Self {
             metrics,
             backend: default_backend(),
-            idle: Arc::new(DaqStream::new(CaptureConfig::default().capacity)),
-            capture: Some(capture),
-            session: Some(tokio::sync::Mutex::new(session)),
-            channel: Some(channel),
-            info,
+            startup: None,
+            link: tokio::sync::RwLock::new(Link {
+                idle: Arc::new(DaqStream::new(CaptureConfig::default().capacity)),
+                capture: Some(capture),
+                session: Some(tokio::sync::Mutex::new(session)),
+                channel: Some(channel),
+                info,
+            }),
             paths: Default::default(),
             config: Default::default(),
             overrides: Default::default(),
@@ -98,29 +175,14 @@ impl AppState {
         }
     }
 
+    /// 读取当前连接。持有期间不会切换到另一个设备。
+    pub async fn link(&self) -> tokio::sync::RwLockReadGuard<'_, Link> {
+        self.link.read().await
+    }
+
     /// 指标出口。
     pub fn metrics(&self) -> &Arc<Metrics> {
         &self.metrics
-    }
-
-    /// 已接管的通道名。
-    pub fn channel(&self) -> Option<&str> {
-        self.channel.as_deref()
-    }
-
-    /// 建链时从站报告的能力，供 CLI 与 UI 显示。
-    pub fn info(&self) -> Option<&ConnectInfo> {
-        self.info.as_ref()
-    }
-
-    /// 已接管的会话。没有接管时说明 daemon 只是健康检查壳子。
-    pub fn session(&self) -> Option<&tokio::sync::Mutex<Session>> {
-        self.session.as_ref()
-    }
-
-    /// 采集泵。`None` 表示没有在采集。
-    pub fn capture(&self) -> Option<&DaqCapture> {
-        self.capture.as_ref()
     }
 
     /// 已加载的变量清单。
@@ -177,21 +239,6 @@ impl AppState {
         self.write_context.as_ref()
     }
 
-    /// 取会话；没接管硬件时给出可操作的拒绝。
-    fn require_session(&self) -> Result<&tokio::sync::Mutex<Session>, Status> {
-        self.session.as_ref().ok_or_else(|| {
-            Status::failed_precondition(
-                "daemon 没有接管通道，无法代做这条命令；直接连设备，或重启 daemon 并带上 --channel",
-            )
-        })
-    }
-
-    async fn exclusive(&self) -> Result<openape_session::tx::Exclusive<'_>, Status> {
-        openape_session::tx::Exclusive::acquire(self.require_session()?, self.capture())
-            .await
-            .map_err(|_| Status::unavailable("采集泵未确认暂停，命令未发送"))
-    }
-
     /// 审计日志记录。
     fn audit_entries(&self) -> Vec<proto::AuditEntry> {
         let Some(context) = self.write_context.as_ref() else {
@@ -212,13 +259,6 @@ impl AppState {
                 mode: mode_label(record.mode).to_owned(),
             })
             .collect()
-    }
-
-    fn stream(&self) -> &DaqStream {
-        match self.capture.as_ref() {
-            Some(capture) => capture.stream(),
-            None => &self.idle,
-        }
     }
 }
 
@@ -250,10 +290,11 @@ impl proto::session_server::Session for OpenApeService {
         &self,
         request: Request<proto::ProbeChannelRequest>,
     ) -> Result<Response<proto::ChannelProbe>, Status> {
+        let link = self.state.link().await;
         let channel = request.into_inner().channel;
-        if self.state.channel() == Some(channel.as_str()) {
+        if link.channel() == Some(channel.as_str()) {
             // 已接管：答自己知道的，再去抢一次锁必然撞锁。
-            if let Some(session) = self.state.session() {
+            if let Some(session) = link.session() {
                 let guard = session.lock().await;
                 let capabilities = guard.capabilities();
                 return Ok(Response::new(proto::ChannelProbe {
@@ -283,8 +324,9 @@ impl proto::session_server::Session for OpenApeService {
         &self,
         request: Request<proto::ReadRequest>,
     ) -> Result<Response<proto::ReadResponse>, Status> {
+        let link = self.state.link().await;
         let request = request.into_inner();
-        if self.state.session().is_none() {
+        if link.session().is_none() {
             return Err(Status::failed_precondition(
                 "daemon 没有接管通道，无法代读；直接连设备或用 CLI 不带 --via-daemon",
             ));
@@ -295,9 +337,9 @@ impl proto::session_server::Session for OpenApeService {
             .and_then(ByteLen::new)
             .ok_or_else(|| Status::invalid_argument(format!("长度 {} 不合法", request.len)))?;
 
-        let read = self.state.exclusive().await?.read(address, len).await;
+        let read = link.exclusive().await?.read(address, len).await;
         let data = read.map_err(to_status)?;
-        let channel = self.state.channel().unwrap_or_default().to_owned();
+        let channel = link.channel().unwrap_or_default().to_owned();
         Ok(Response::new(proto::ReadResponse {
             channel,
             address: address.to_string(),
@@ -314,12 +356,7 @@ impl proto::session_server::Session for OpenApeService {
         &self,
         _request: Request<proto::Empty>,
     ) -> Result<Response<proto::SessionReport>, Status> {
-        Ok(Response::new(proto::SessionReport {
-            channel: self.state.channel().unwrap_or_default().to_owned(),
-            linked: self.state.session().is_some(),
-            info: self.state.info().map(to_connect_info),
-            capturing: self.state.capture().is_some(),
-        }))
+        Ok(Response::new(self.state.link().await.report()))
     }
 
     async fn health(
@@ -454,7 +491,8 @@ impl proto::recording_server::Recording for OpenApeService {
         &self,
         _request: Request<proto::StreamRequest>,
     ) -> Result<Response<Self::StreamSamplesStream>, Status> {
-        let mut reader = self.state.stream().subscribe();
+        let link = self.state.link().await;
+        let mut reader = link.stream().subscribe();
         let (tx, rx) = tokio::sync::mpsc::channel(32);
         tokio::spawn(async move {
             while let Some(sample) = reader.recv().await {
@@ -479,6 +517,7 @@ impl proto::write_server::Write for OpenApeService {
         &self,
         request: Request<proto::WriteRequest>,
     ) -> Result<Response<proto::WriteResponse>, Status> {
+        let link = self.state.link().await;
         let request = request.into_inner();
         let context = self.state.write_context().cloned().ok_or_else(|| {
             Status::failed_precondition(
@@ -510,7 +549,7 @@ impl proto::write_server::Write for OpenApeService {
             )));
         }
 
-        let mut guard = self.state.exclusive().await?;
+        let mut guard = link.exclusive().await?;
         let written = guard
             .write_one(&target, &data, &context.with_actor(actor))
             .await
@@ -524,7 +563,7 @@ impl proto::write_server::Write for OpenApeService {
             openape_session::RangeVerdict::Unchecked => (false, None),
         };
         Ok(Response::new(proto::WriteResponse {
-            channel: self.state.channel().unwrap_or_default().to_owned(),
+            channel: link.channel().unwrap_or_default().to_owned(),
             symbol: written.symbol.to_string(),
             address: written.address.to_string(),
             before_hex: spaced_hex(&written.before),
@@ -541,11 +580,12 @@ impl proto::write_server::Write for OpenApeService {
         &self,
         _request: Request<proto::Empty>,
     ) -> Result<Response<proto::CalPageResponse>, Status> {
-        let mut guard = self.state.exclusive().await?;
+        let link = self.state.link().await;
+        let mut guard = link.exclusive().await?;
         let page = guard.cal_page().await.map_err(to_status)?;
         drop(guard);
         Ok(Response::new(proto::CalPageResponse {
-            channel: self.state.channel().unwrap_or_default().to_owned(),
+            channel: link.channel().unwrap_or_default().to_owned(),
             page: u32::from(page),
         }))
     }
@@ -554,14 +594,15 @@ impl proto::write_server::Write for OpenApeService {
         &self,
         request: Request<proto::SetCalPageRequest>,
     ) -> Result<Response<proto::CalPageResponse>, Status> {
+        let link = self.state.link().await;
         let page = u8::try_from(request.into_inner().page)
             .map_err(|_| Status::invalid_argument("页号超出 0..=255"))?;
-        let mut guard = self.state.exclusive().await?;
+        let mut guard = link.exclusive().await?;
         guard.set_cal_page(page).await.map_err(to_status)?;
         let actual = guard.cal_page().await.map_err(to_status)?;
         drop(guard);
         Ok(Response::new(proto::CalPageResponse {
-            channel: self.state.channel().unwrap_or_default().to_owned(),
+            channel: link.channel().unwrap_or_default().to_owned(),
             page: u32::from(actual),
         }))
     }
@@ -570,6 +611,7 @@ impl proto::write_server::Write for OpenApeService {
         &self,
         request: Request<proto::PageDiffRequest>,
     ) -> Result<Response<proto::PageDiffResponse>, Status> {
+        let link = self.state.link().await;
         let request = request.into_inner();
         let active = self.state.project.read().await;
         if active.as_ref().is_some_and(|p| !p.valid) {
@@ -592,7 +634,7 @@ impl proto::write_server::Write for OpenApeService {
             .map_err(|_| Status::invalid_argument("工作页号超出 0..=255"))?;
         let mode = active.as_ref().map_or(self.state.mode, |p| p.mode);
 
-        let mut guard = self.state.exclusive().await?;
+        let mut guard = link.exclusive().await?;
         let differences = guard
             .diff_pages(tree, reference, working, mode)
             .await
@@ -629,11 +671,12 @@ impl proto::write_server::Write for OpenApeService {
         &self,
         _request: Request<proto::Empty>,
     ) -> Result<Response<proto::UnlockResponse>, Status> {
-        let mut guard = self.state.exclusive().await?;
+        let link = self.state.link().await;
+        let mut guard = link.exclusive().await?;
         guard.unlock().await.map_err(to_status)?;
         drop(guard);
         Ok(Response::new(proto::UnlockResponse {
-            channel: self.state.channel().unwrap_or_default().to_owned(),
+            channel: link.channel().unwrap_or_default().to_owned(),
         }))
     }
 }
@@ -780,7 +823,7 @@ fn raw_variable(address: Address, len: usize) -> Result<Variable, Status> {
 }
 
 /// 把域故障翻成 gRPC 状态。消息带上原始提示，客户端不必再查表。
-fn to_status(fault: Fault) -> Status {
+pub(crate) fn to_status(fault: Fault) -> Status {
     let mut message = fault.to_string();
     if let Some(hint) = fault.hint() {
         message.push('；');

@@ -1,6 +1,10 @@
 //! 会话独占事务。先串行化命令，再要求采集泵交出接收端。
-use crate::{DaqCapture, Session};
-use tokio::sync::{Mutex, MutexGuard, oneshot};
+use openape_diag::{Domain, Fault, FaultCode, Severity};
+use openape_xcp::{DaqLayout, DaqListSpec};
+use tokio::sync::{Mutex, MutexGuard};
+
+use crate::capture::PumpLease;
+use crate::{DaqCapture, Session, seq};
 
 /// 采集泵无法确认接收端已经让出。
 #[derive(Debug)]
@@ -8,8 +12,8 @@ pub struct Unavailable;
 
 /// 持有独占会话直到命令完成。取消、错误或正常返回都会释放泵。
 pub struct Exclusive<'a> {
-    _hold: Option<oneshot::Sender<()>>,
     session: MutexGuard<'a, Session>,
+    lease: Option<PumpLease>,
 }
 impl<'a> Exclusive<'a> {
     /// 只在接收权确认后交付会话。写入仍由 Session::write_one 统一快照、读回和审计。
@@ -23,9 +27,83 @@ impl<'a> Exclusive<'a> {
             None => None,
         };
         Ok(Self {
-            _hold: hold,
             session,
+            lease: hold,
         })
+    }
+
+    /// 在独占事务内替换活动 DAQ，并把新布局交给原采集泵。
+    ///
+    /// 新配置先做无副作用的合法性校验，校验失败不会动从站或旧采集。配置
+    /// 过程中失败时自动重放旧配置；若旧配置也无法恢复，则停泵并清空
+    /// [`Session::active_daq`] 的空状态，让状态查询与实际数据流一致。
+    ///
+    /// 成功切换不更换 [`crate::DaqStream`]，已有订阅继续读取，时间轴也不
+    /// 归零。事件通道和预分频由每条 [`DaqListSpec`] 原样下发。
+    pub async fn reconfigure_daq(&mut self, lists: &[DaqListSpec]) -> Result<DaqLayout, Fault> {
+        self.session.validate_daq_config(lists)?;
+        let previous = self.session.configured_daq();
+
+        let layout = match self.session.configure_daq(lists).await {
+            Ok(layout) => layout,
+            Err(primary) => return self.recover_failed_reconfigure(primary, previous).await,
+        };
+
+        let switched = match self.lease.as_mut() {
+            Some(lease) => lease.replace(layout.clone()).await,
+            None => Ok(()),
+        };
+        if switched.is_err() {
+            self.disarm_capture().await;
+            return Err(reconfigure_fault(
+                "新 DAQ 配置已下发，但采集泵未确认切换，采集已停止",
+            ));
+        }
+        Ok(layout)
+    }
+
+    async fn recover_failed_reconfigure(
+        &mut self,
+        primary: Fault,
+        previous: Option<(Vec<DaqListSpec>, DaqLayout)>,
+    ) -> Result<DaqLayout, Fault> {
+        let Some((old_lists, old_layout)) = previous else {
+            self.disarm_capture().await;
+            return Err(append_hint(primary, "没有可恢复的旧配置，采集已停止"));
+        };
+
+        let restored = match self.session.configure_daq(&old_lists).await {
+            Ok(layout) => layout,
+            Err(rollback) => {
+                self.disarm_capture().await;
+                let text = format!("旧配置恢复失败（{rollback}），采集已停止");
+                return Err(append_hint(primary, text)
+                    .with_context("capture", "stopped")
+                    .with_cause(rollback));
+            }
+        };
+
+        if restored == old_layout {
+            return Err(append_hint(primary, "新配置失败，已恢复旧配置，原采集继续"));
+        }
+
+        self.disarm_capture().await;
+        Err(append_hint(
+            primary,
+            format!(
+                "旧配置恢复后的布局与之前不一致（恢复 {} 个 ODT，之前 {} 个），采集已停止",
+                restored.len(),
+                old_layout.len()
+            ),
+        )
+        .with_context("capture", "stopped"))
+    }
+
+    async fn disarm_capture(&mut self) {
+        self.session.clear_active_daq();
+        if let Some(lease) = self.lease.as_mut() {
+            let _ = lease.stop().await;
+        }
     }
 }
 impl std::ops::Deref for Exclusive<'_> {
@@ -38,4 +116,22 @@ impl std::ops::DerefMut for Exclusive<'_> {
     fn deref_mut(&mut self) -> &mut Session {
         &mut self.session
     }
+}
+
+fn append_hint(fault: Fault, suffix: impl AsRef<str>) -> Fault {
+    let suffix = suffix.as_ref();
+    let hint = fault.hint().map_or_else(
+        || suffix.to_owned(),
+        |existing| format!("{existing}；{suffix}"),
+    );
+    fault.with_hint(hint)
+}
+
+fn reconfigure_fault(message: impl Into<String>) -> Fault {
+    Fault::new(
+        FaultCode::from_const(Domain::Session, seq::DAQ_RECONFIGURE),
+        Severity::Error,
+        message,
+    )
+    .with_hint("确认采集泵仍在运行；重新连接并启动采集后再试")
 }

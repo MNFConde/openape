@@ -78,7 +78,7 @@ impl CanXcpMaster {
         }
     }
 
-    /// 换上对端怪癖声明（D-29）。应在建链前设置，保证后续命令的响应
+    /// 换上对端怪癖声明（D-30）。应在建链前设置，保证后续命令的响应
     /// 解释与同一份声明一致；不设置就是规范行为。
     pub fn with_quirks(mut self, quirks: Arc<dyn Quirks>) -> Self {
         self.quirks = quirks;
@@ -88,6 +88,14 @@ impl CanXcpMaster {
     /// 当前配置。
     pub fn config(&self) -> &XcpConfig {
         &self.config
+    }
+
+    /// 校验 DAQ 配置是否能发给当前从站，不发送任何总线帧。
+    ///
+    /// 运行时重配先用它挡掉本地可以判定的错误，保证校验失败时旧采集不被
+    /// `FREE_DAQ` 破坏。空列表合法，用于清空从站上的 DAQ 配置。
+    pub fn validate_daq(&self, lists: &[DaqListSpec]) -> Result<(), Fault> {
+        self.plan_daq(lists).map(|_| ())
     }
 
     /// 已建立的会话；没有就报错。
@@ -100,6 +108,75 @@ impl CanXcpMaster {
             )
             .with_hint("先 connect 再发命令")
         })
+    }
+
+    fn plan_daq(&self, lists: &[DaqListSpec]) -> Result<Vec<Vec<Vec<daq::DaqSignal>>>, Fault> {
+        let session = self.require_session()?;
+        if session.resource & openape_xcp_proto::resource::DAQ == 0 {
+            return Err(connection::fault(
+                seq::DAQ,
+                Severity::Error,
+                "从站 CONNECT 响应里没有声明 DAQ 能力",
+            )
+            .with_hint("该 ECU 只支持标定读写；换用 resource 位含 DAQ 的从站"));
+        }
+        if lists.len() > usize::from(u16::MAX) {
+            return Err(connection::fault(
+                seq::DAQ,
+                Severity::Error,
+                format!("DAQ list 数 {} 超过协议 u16 上限", lists.len()),
+            ));
+        }
+
+        for (index, spec) in lists.iter().enumerate() {
+            if spec.signals.is_empty() {
+                return Err(connection::fault(
+                    seq::DAQ,
+                    Severity::Error,
+                    format!("DAQ list {index} 没有任何信号"),
+                )
+                .with_context("daq_list", index.to_string()));
+            }
+            if spec.prescaler == 0 {
+                return Err(connection::fault(
+                    seq::DAQ,
+                    Severity::Error,
+                    format!("DAQ list {index} 的 prescaler 为 0"),
+                )
+                .with_context("daq_list", index.to_string()));
+            }
+        }
+
+        // ODT 的载荷上限：从站报的 maxDto 减去 PID，封顶 255——ODT 条目
+        // 大小本身是单字节域（参考实现也报 255），更大的值不会兑现。
+        let limit = session.max_dto.saturating_sub(1).min(255) as u8;
+        let odts_per_list = lists
+            .iter()
+            .map(|spec| daq::plan_odts(&spec.signals, limit))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut ids = OdtIds::new();
+        for (index, groups) in odts_per_list.iter().enumerate() {
+            let count = u8::try_from(groups.len()).map_err(|_| {
+                connection::fault(
+                    seq::DAQ,
+                    Severity::Error,
+                    format!(
+                        "DAQ list {index} 需要 {} 个 ODT，超过 u8 上限",
+                        groups.len()
+                    ),
+                )
+            })?;
+            ids.allocate(count).ok_or_else(|| {
+                connection::fault(
+                    seq::DAQ,
+                    Severity::Error,
+                    "DAQ list 多到绝对 ODT 编号用尽（上限 0xFB）",
+                )
+            })?;
+        }
+
+        Ok(odts_per_list)
     }
 
     /// 发一条命令、等一条响应，返回响应参数（已剥 PID 与命令码）。
@@ -480,24 +557,8 @@ impl XcpConnection for CanXcpMaster {
     }
 
     async fn configure_daq(&mut self, lists: &[DaqListSpec]) -> Result<DaqLayout, Fault> {
-        let session = self.require_session()?;
-        if session.resource & openape_xcp_proto::resource::DAQ == 0 {
-            return Err(connection::fault(
-                seq::DAQ,
-                Severity::Error,
-                "从站 CONNECT 响应里没有声明 DAQ 能力",
-            )
-            .with_hint("该 ECU 只支持标定读写；换用 resource 位含 DAQ 的从站"));
-        }
-        // ODT 的载荷上限：从站报的 maxDto 减去 PID，封顶 255——ODT 条目
-        // 大小本身是单字节域（参考实现也报 255），更大的值不会兑现。
-        let limit = session.max_dto.saturating_sub(1).min(255) as u8;
-
         // 先把分组算完：任何一条放不下都在动从站之前报出来，不留半配置状态。
-        let odts_per_list = lists
-            .iter()
-            .map(|spec| daq::plan_odts(&spec.signals, limit))
-            .collect::<Result<Vec<_>, _>>()?;
+        let odts_per_list = self.plan_daq(lists)?;
 
         self.transact(&Command::FreeDaq).await?;
         self.transact(&Command::AllocDaq {

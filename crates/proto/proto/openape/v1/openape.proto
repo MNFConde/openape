@@ -391,3 +391,20 @@ message EffectiveConfig {
   uint32 address_extension = 13;
   bool daq_timestamp = 14;
 }
+
+// 使用当前配置建立连接，按事件及预分频整体替换采集列表。
+service Control {
+  rpc ConnectEcu(Empty) returns (SessionReport);
+  rpc Disconnect(Empty) returns (SessionReport);
+  rpc SetCapture(CaptureRequest) returns (SessionReport);
+}
+
+message CaptureRequest {
+  repeated CaptureList lists = 1;
+}
+
+message CaptureList {
+  uint32 event = 1;
+  uint32 prescaler = 2;
+  repeated string measurement_ids = 3;
+}

@@ -919,6 +919,32 @@ export interface EffectiveConfig {
      */
     daqTimestamp: boolean;
 }
+/**
+ * @generated from protobuf message openape.v1.CaptureRequest
+ */
+export interface CaptureRequest {
+    /**
+     * @generated from protobuf field: repeated openape.v1.CaptureList lists = 1
+     */
+    lists: CaptureList[];
+}
+/**
+ * @generated from protobuf message openape.v1.CaptureList
+ */
+export interface CaptureList {
+    /**
+     * @generated from protobuf field: uint32 event = 1
+     */
+    event: number;
+    /**
+     * @generated from protobuf field: uint32 prescaler = 2
+     */
+    prescaler: number;
+    /**
+     * @generated from protobuf field: repeated string measurement_ids = 3
+     */
+    measurementIds: string[];
+}
 // @generated message type with reflection information, may provide speed optimized methods
 class Empty$Type extends MessageType<Empty> {
     constructor() {
@@ -3871,6 +3897,116 @@ class EffectiveConfig$Type extends MessageType<EffectiveConfig> {
  * @generated MessageType for protobuf message openape.v1.EffectiveConfig
  */
 export const EffectiveConfig = new EffectiveConfig$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class CaptureRequest$Type extends MessageType<CaptureRequest> {
+    constructor() {
+        super("openape.v1.CaptureRequest", [
+            { no: 1, name: "lists", kind: "message", repeat: 2 /*RepeatType.UNPACKED*/, T: () => CaptureList }
+        ]);
+    }
+    create(value?: PartialMessage<CaptureRequest>): CaptureRequest {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.lists = [];
+        if (value !== undefined)
+            reflectionMergePartial<CaptureRequest>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: CaptureRequest): CaptureRequest {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* repeated openape.v1.CaptureList lists */ 1:
+                    message.lists.push(CaptureList.internalBinaryRead(reader, reader.uint32(), options));
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: CaptureRequest, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* repeated openape.v1.CaptureList lists = 1; */
+        for (let i = 0; i < message.lists.length; i++)
+            CaptureList.internalBinaryWrite(message.lists[i], writer.tag(1, WireType.LengthDelimited).fork(), options).join();
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.CaptureRequest
+ */
+export const CaptureRequest = new CaptureRequest$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class CaptureList$Type extends MessageType<CaptureList> {
+    constructor() {
+        super("openape.v1.CaptureList", [
+            { no: 1, name: "event", kind: "scalar", T: 13 /*ScalarType.UINT32*/ },
+            { no: 2, name: "prescaler", kind: "scalar", T: 13 /*ScalarType.UINT32*/ },
+            { no: 3, name: "measurement_ids", kind: "scalar", repeat: 2 /*RepeatType.UNPACKED*/, T: 9 /*ScalarType.STRING*/ }
+        ]);
+    }
+    create(value?: PartialMessage<CaptureList>): CaptureList {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.event = 0;
+        message.prescaler = 0;
+        message.measurementIds = [];
+        if (value !== undefined)
+            reflectionMergePartial<CaptureList>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: CaptureList): CaptureList {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* uint32 event */ 1:
+                    message.event = reader.uint32();
+                    break;
+                case /* uint32 prescaler */ 2:
+                    message.prescaler = reader.uint32();
+                    break;
+                case /* repeated string measurement_ids */ 3:
+                    message.measurementIds.push(reader.string());
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: CaptureList, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* uint32 event = 1; */
+        if (message.event !== 0)
+            writer.tag(1, WireType.Varint).uint32(message.event);
+        /* uint32 prescaler = 2; */
+        if (message.prescaler !== 0)
+            writer.tag(2, WireType.Varint).uint32(message.prescaler);
+        /* repeated string measurement_ids = 3; */
+        for (let i = 0; i < message.measurementIds.length; i++)
+            writer.tag(3, WireType.LengthDelimited).string(message.measurementIds[i]);
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.CaptureList
+ */
+export const CaptureList = new CaptureList$Type();
 /**
  * @generated ServiceType for protobuf service openape.v1.Session
  */
@@ -3931,4 +4067,12 @@ export const Catalog = new ServiceType("openape.v1.Catalog", [
 export const Configuration = new ServiceType("openape.v1.Configuration", [
     { name: "GetConfig", options: {}, I: Empty, O: EffectiveConfig },
     { name: "SetConfig", options: {}, I: ConfigDocument, O: EffectiveConfig }
+]);
+/**
+ * @generated ServiceType for protobuf service openape.v1.Control
+ */
+export const Control = new ServiceType("openape.v1.Control", [
+    { name: "ConnectEcu", options: {}, I: Empty, O: SessionReport },
+    { name: "Disconnect", options: {}, I: Empty, O: SessionReport },
+    { name: "SetCapture", options: {}, I: CaptureRequest, O: SessionReport }
 ]);

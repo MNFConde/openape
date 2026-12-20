@@ -348,8 +348,8 @@ async fn configure_daq_emits_the_expected_command_sequence() {
     let mut master = master_with(&bus, 0);
     master.connect(0).await.expect("建链成功");
     let list = DaqListSpec::new(
-        0,
-        1,
+        7,
+        5,
         vec![
             signal(0x1000, 2),
             signal(0x1002, 4),
@@ -401,6 +401,11 @@ async fn configure_daq_emits_the_expected_command_sequence() {
     let mode = &frames[12].data;
     assert_eq!(mode[0], 0xE0);
     assert_eq!(mode[1], 0x00, "SET_DAQ_LIST_MODE 的 mode 为 0");
+    assert_eq!(
+        (u16::from_le_bytes([mode[4], mode[5]]), mode[6]),
+        (7, 5),
+        "事件通道与预分频原样下发"
+    );
     assert_eq!(mode[7], 0x00, "priority 为 0");
 
     assert_eq!(layout.len(), 2, "8 字节切成两个 ODT");
@@ -543,6 +548,50 @@ async fn configure_daq_rejects_oversized_signal_before_touching_the_slave() {
     let fault = master.configure_daq(&[list]).await.expect_err("要提前拒绝");
     assert!(fault.message().contains("超过单个 ODT"), "{fault}");
     assert_eq!(bus.send_count(), 1, "分组算不通就不要动从站");
+}
+
+#[tokio::test]
+async fn configure_daq_rejects_zero_prescaler_before_freeing_the_old_config() {
+    let bus = Arc::new(ScriptedBus::new());
+    bus.queue_response(Response::Ok {
+        payload: connect_ok_payload(),
+    });
+
+    let mut master = master_with(&bus, 0);
+    master.connect(0).await.expect("建链成功");
+    let mut list = DaqListSpec::new(1, 1, vec![signal(0x1000, 2)]).expect("先构造一份合法配置");
+    list.prescaler = 0;
+
+    let fault = master
+        .configure_daq(&[list])
+        .await
+        .expect_err("零预分频不是可执行的采样周期");
+    assert!(fault.message().contains("prescaler"), "{fault}");
+    assert_eq!(
+        bus.send_count(),
+        1,
+        "只在 CONNECT 上发过帧，不能先 FREE_DAQ"
+    );
+}
+
+#[tokio::test]
+async fn configure_daq_rejects_an_empty_list_before_touching_the_slave() {
+    let bus = Arc::new(ScriptedBus::new());
+    bus.queue_response(Response::Ok {
+        payload: connect_ok_payload(),
+    });
+
+    let mut master = master_with(&bus, 0);
+    master.connect(0).await.expect("建链成功");
+    let mut list = DaqListSpec::new(1, 1, vec![signal(0x1000, 2)]).expect("先构造一份合法配置");
+    list.signals.clear();
+
+    let fault = master
+        .configure_daq(&[list])
+        .await
+        .expect_err("空 DAQ list 只会空转");
+    assert!(fault.message().contains("没有任何信号"), "{fault}");
+    assert_eq!(bus.send_count(), 1, "空列表也必须发生在动从站之前");
 }
 
 #[test]

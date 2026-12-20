@@ -16,11 +16,11 @@
 //! 没到总线侧就丢了，这里是帧到了但没人及时取。
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use openape_diag::Metrics;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 /// 默认容量（样本数）。20 帧/秒下约 50 秒，够 UI 断线重连一次。
 pub const DEFAULT_CAPACITY: usize = 1024;
@@ -62,6 +62,8 @@ pub struct DaqStream {
     epoch: Instant,
     counters: Arc<Counters>,
     metrics: Option<Arc<Metrics>>,
+    closed: Arc<AtomicBool>,
+    closed_tx: watch::Sender<bool>,
 }
 
 /// 三个计数。消费者也要用，所以单独成块——让读者只拿到计数，不拿到发送端，
@@ -95,11 +97,14 @@ impl DaqStream {
             capacity
         };
         let (tx, _) = broadcast::channel(capacity);
+        let (closed_tx, _) = watch::channel(false);
         Self {
             tx,
             epoch: Instant::now(),
             counters: Arc::new(Counters::default()),
             metrics,
+            closed: Arc::new(AtomicBool::new(false)),
+            closed_tx,
         }
     }
 
@@ -114,6 +119,9 @@ impl DaqStream {
     ///
     /// 本方法不阻塞：缓冲满时丢最旧，慢消费者只丢自己那份，不回压采集侧。
     pub fn push_at(&self, pid: u8, at: Instant, payload: Vec<u8>) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
         let sample = DaqSample {
             pid,
             timestamp_us: u64::try_from(at.saturating_duration_since(self.epoch).as_micros())
@@ -134,7 +142,17 @@ impl DaqStream {
         DaqStreamReader {
             rx: self.tx.subscribe(),
             counters: Arc::clone(&self.counters),
+            closed: Arc::clone(&self.closed),
+            closed_rx: self.closed_tx.subscribe(),
         }
+    }
+
+    /// 永久关闭本流；已有和后续订阅者都收到流结束。
+    pub(crate) fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.closed_tx.send_replace(true);
     }
 
     /// 记一帧被拒：到了总线，但按当前档案解不成 DTO。
@@ -163,6 +181,8 @@ impl DaqStream {
 pub struct DaqStreamReader {
     rx: broadcast::Receiver<DaqSample>,
     counters: Arc<Counters>,
+    closed: Arc<AtomicBool>,
+    closed_rx: watch::Receiver<bool>,
 }
 
 impl DaqStreamReader {
@@ -172,7 +192,20 @@ impl DaqStreamReader {
     /// 一条——跳过是静默的，但计数不静默。采集侧已全部关闭时返回 `None`。
     pub async fn recv(&mut self) -> Option<DaqSample> {
         loop {
-            match self.rx.recv().await {
+            // 回放 EOF 可能紧跟最后一帧。先交付队列中的尾帧，再报告结束。
+            if self.closed.load(Ordering::Acquire) && self.rx.is_empty() {
+                return None;
+            }
+            let result = {
+                let rx = &mut self.rx;
+                let closed_rx = &mut self.closed_rx;
+                tokio::select! {
+                    biased;
+                    result = rx.recv() => result,
+                    _ = closed_rx.changed() => continue,
+                }
+            };
+            match result {
                 Ok(sample) => {
                     self.counters.delivered.fetch_add(1, Ordering::Relaxed);
                     return Some(sample);
@@ -319,6 +352,34 @@ mod tests {
         let mut reader = stream.subscribe();
         drop(stream);
         assert!(reader.recv().await.is_none(), "采集侧没了就该结束");
+    }
+
+    #[tokio::test]
+    async fn closing_drains_already_published_samples() {
+        let stream = DaqStream::new(4);
+        let mut reader = stream.subscribe();
+        assert!(stream.push(1, vec![2]));
+        stream.close();
+        assert_eq!(reader.recv().await.expect("尾帧").payload, [2]);
+        assert!(reader.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn explicitly_closing_a_stream_wakes_existing_and_future_readers() {
+        let stream = DaqStream::new(4);
+        let mut existing = stream.subscribe();
+        stream.close();
+
+        let ended = tokio::time::timeout(Duration::from_millis(100), existing.recv())
+            .await
+            .expect("关闭必须主动唤醒订阅者");
+        assert!(ended.is_none());
+        assert!(
+            stream.subscribe().recv().await.is_none(),
+            "新订阅也立即结束"
+        );
+        assert!(!stream.push(0, vec![1]), "关闭后不能再产出样本");
+        assert_eq!(stream.stats().produced, 0);
     }
 
     #[tokio::test]

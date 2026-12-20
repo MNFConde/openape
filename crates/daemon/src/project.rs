@@ -21,8 +21,9 @@ impl proto::project_loader_server::ProjectLoader for OpenApeService {
             let message = self.state.project_fault(&loaded);
             return Err(Status::invalid_argument(message));
         }
+        let link = self.state.link().await;
         let mut active = self.state.project.write().await;
-        if self.state.session().is_some()
+        if link.session().is_some()
             && active
                 .as_ref()
                 .is_none_or(|p| p.list != loaded.list || p.project != loaded.project)

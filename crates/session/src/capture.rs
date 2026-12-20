@@ -5,6 +5,7 @@
 //! 是唯一读者，也是唯一命令发起方（M2-14 的 `--via-daemon` 复用同一会话）。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use openape_bus::{Bus, BusError, CanId};
@@ -22,7 +23,7 @@ const RECV_SLICE: Duration = Duration::from_millis(50);
 /// 等泵自己收工的宽限期。
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
-/// 命令通道容量。命令本身只有暂停/恢复/收工三种，留几个位足够。
+/// 命令通道容量。暂停、独占、恢复与收工交错时留几个位足够。
 const CMD_QUEUE: usize = 8;
 
 /// 采集泵的控制命令。
@@ -33,12 +34,60 @@ const CMD_QUEUE: usize = 8;
 enum PumpCmd {
     /// 暂停并回执：泵收到后先回 ack，再在命令通道上等下一步。
     Pause(oneshot::Sender<()>),
-    /// 事务独占，调用方销毁发送端即恢复。取消等待不会留下暂停命令。
-    Exclusive(oneshot::Sender<()>, oneshot::Receiver<()>),
+    /// 事务独占；控制端丢弃即按旧配置恢复。
+    Exclusive(oneshot::Sender<()>, mpsc::UnboundedReceiver<PumpControl>),
     /// 恢复。不需要回执：晚一个 recv 周期恢复不影响正确性。
     Resume,
     /// 正常收工：泵在两次 recv 之间自己退出。
     Shutdown,
+}
+
+/// 独占期间交给泵的最终决定。
+enum PumpControl {
+    /// 用新布局继续同一条流。
+    Replace {
+        layout: DaqLayout,
+        done: oneshot::Sender<()>,
+    },
+    /// 从站配置已经不可信时永久停泵。
+    Stop { done: oneshot::Sender<()> },
+}
+
+/// 独占事务对采集泵的最终控制权。
+///
+/// 丢弃它等于让泵按旧布局恢复；显式 [`Self::replace`] 才会切换新布局，
+/// 因而事务中的失败路径天然保留原采集。
+pub(crate) struct PumpLease {
+    control: Option<mpsc::UnboundedSender<PumpControl>>,
+}
+
+impl PumpLease {
+    pub(crate) async fn replace(
+        &mut self,
+        layout: DaqLayout,
+    ) -> Result<(), crate::tx::Unavailable> {
+        let control = self.control.take().ok_or(crate::tx::Unavailable)?;
+        let (done, ack) = oneshot::channel();
+        control
+            .send(PumpControl::Replace { layout, done })
+            .map_err(|_| crate::tx::Unavailable)?;
+        wait_for_pump(ack).await
+    }
+
+    pub(crate) async fn stop(&mut self) -> Result<(), crate::tx::Unavailable> {
+        let Some(control) = self.control.take() else {
+            return Ok(());
+        };
+        let (done, ack) = oneshot::channel();
+        if control.send(PumpControl::Stop { done }).is_err() {
+            return Ok(());
+        }
+        wait_for_pump(ack).await
+    }
+}
+
+async fn wait_for_pump(done: oneshot::Receiver<()>) -> Result<(), crate::tx::Unavailable> {
+    done.await.map_err(|_| crate::tx::Unavailable)
 }
 
 /// 一次运行中的采集。丢弃即停泵，样本流随之关闭。
@@ -47,15 +96,16 @@ pub struct DaqCapture {
     stream: Arc<DaqStream>,
     cmd: mpsc::Sender<PumpCmd>,
     task: Option<JoinHandle<()>>,
+    active: Arc<AtomicBool>,
 }
 
 impl DaqCapture {
-    pub(crate) async fn exclusive(&self) -> Result<oneshot::Sender<()>, crate::tx::Unavailable> {
+    pub(crate) async fn exclusive(&self) -> Result<PumpLease, crate::tx::Unavailable> {
         let (ack, ready) = oneshot::channel();
-        let (hold, resume) = oneshot::channel();
+        let (control, controls) = mpsc::unbounded_channel();
         let wait = async {
             self.cmd
-                .send(PumpCmd::Exclusive(ack, resume))
+                .send(PumpCmd::Exclusive(ack, controls))
                 .await
                 .map_err(|_| crate::tx::Unavailable)?;
             ready.await.map_err(|_| crate::tx::Unavailable)
@@ -63,7 +113,9 @@ impl DaqCapture {
         tokio::time::timeout(RECV_SLICE * 4, wait)
             .await
             .map_err(|_| crate::tx::Unavailable)??;
-        Ok(hold)
+        Ok(PumpLease {
+            control: Some(control),
+        })
     }
 
     /// 样本流。多个消费者各自 `subscribe`。
@@ -74,6 +126,14 @@ impl DaqCapture {
     /// 采集侧的统计。
     pub fn stats(&self) -> DaqStats {
         self.stream.stats()
+    }
+
+    /// 采集泵当前是否配置了非空 DAQ 且仍可交付样本。
+    ///
+    /// 普通独占写事务期间配置仍属有效，这里保持 `true`；重配切换到空
+    /// 布局、总线永久断开或旧配置无法恢复时会变为 `false`。
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
     }
 
     /// 暂停采集并等泵确认。
@@ -115,10 +175,14 @@ impl DaqCapture {
     /// 泵在两次 recv 之间自己退出，样本流的关闭与计数收尾都还能走到。
     pub async fn shutdown(mut self) {
         let _ = self.cmd.send(PumpCmd::Shutdown).await;
-        if let Some(task) = self.task.take()
-            && tokio::time::timeout(SHUTDOWN_GRACE, task).await.is_err()
+        if let Some(mut task) = self.task.take()
+            && tokio::time::timeout(SHUTDOWN_GRACE, &mut task)
+                .await
+                .is_err()
         {
-            tracing::warn!("采集泵没有在宽限期内退出，交给 Drop 里的 abort");
+            task.abort();
+            let _ = task.await;
+            self.stream.close();
         }
     }
 }
@@ -148,62 +212,77 @@ pub(crate) fn spawn(
     let (cmd, cmd_rx) = mpsc::channel(CMD_QUEUE);
     let worker = Arc::clone(&stream);
     let dto = config.dto;
-    let task =
-        tokio::spawn(async move { pump(bus, response_id, layout, dto, worker, cmd_rx).await });
+    let active = Arc::new(AtomicBool::new(!layout.is_empty()));
+    let worker_active = Arc::clone(&active);
+    let task = tokio::spawn(async move {
+        pump(bus, response_id, layout, dto, worker, worker_active, cmd_rx).await;
+    });
     DaqCapture {
         stream,
         cmd,
         task: Some(task),
+        active,
     }
 }
 
 async fn pump(
     bus: Arc<dyn Bus>,
     response_id: CanId,
-    layout: DaqLayout,
+    mut layout: DaqLayout,
     dto: &'static DtoProfile,
     stream: Arc<DaqStream>,
+    active: Arc<AtomicBool>,
     mut cmd_rx: mpsc::Receiver<PumpCmd>,
 ) {
-    if layout.is_empty() {
-        park_until_shutdown(cmd_rx).await;
-        return;
-    }
-
     let mut warned = false;
     loop {
+        if layout.is_empty() {
+            match cmd_rx.recv().await {
+                Some(PumpCmd::Pause(ack)) => {
+                    let _ = ack.send(());
+                    if matches!(wait_while_paused(&mut cmd_rx).await, PumpAction::Stop) {
+                        break;
+                    }
+                    continue;
+                }
+                Some(PumpCmd::Exclusive(ack, control)) => {
+                    if matches!(
+                        finish_exclusive(ack, control, &mut layout, &stream, &active).await,
+                        PumpAction::Stop
+                    ) {
+                        break;
+                    }
+                    continue;
+                }
+                Some(PumpCmd::Resume) => continue,
+                Some(PumpCmd::Shutdown) | None => break,
+            }
+        }
+
         // 命令优先于收帧：暂停必须在下一次 recv 之前生效，否则它会吃掉命令
         // 事务正在等的响应帧。
         match cmd_rx.try_recv() {
-            Ok(PumpCmd::Exclusive(ack, resume)) => {
-                if ack.send(()).is_ok() {
-                    let _ = resume.await;
+            Ok(PumpCmd::Exclusive(ack, control)) => {
+                if matches!(
+                    finish_exclusive(ack, control, &mut layout, &stream, &active).await,
+                    PumpAction::Stop
+                ) {
+                    break;
                 }
                 continue;
             }
             Ok(PumpCmd::Pause(ack)) => {
                 let _ = ack.send(());
-                // 暂停就是等：直到收到恢复或收工。等待期间不持锁、不写文件，
-                // 没有东西需要收尾。
-                loop {
-                    match cmd_rx.recv().await {
-                        Some(PumpCmd::Resume) => break,
-                        // 重复暂停直接补回执，别让第二个调用方等满窗口。
-                        Some(PumpCmd::Pause(ack)) => {
-                            let _ = ack.send(());
-                        }
-                        // 不接管外部显式暂停，事务调用方会收到不可用。
-                        Some(PumpCmd::Exclusive(..)) => {}
-                        Some(PumpCmd::Shutdown) | None => return,
-                    }
+                if matches!(wait_while_paused(&mut cmd_rx).await, PumpAction::Stop) {
+                    break;
                 }
                 continue;
             }
             Ok(PumpCmd::Resume) => continue,
-            Ok(PumpCmd::Shutdown) => return,
+            Ok(PumpCmd::Shutdown) => break,
             Err(mpsc::error::TryRecvError::Empty) => {}
             // 发送端没了说明句柄已丢弃，泵没有存在的理由。
-            Err(mpsc::error::TryRecvError::Disconnected) => return,
+            Err(mpsc::error::TryRecvError::Disconnected) => break,
         }
         match bus.recv(RECV_SLICE).await {
             Ok(frame) => {
@@ -256,23 +335,52 @@ async fn pump(
             Err(_) => break,
         }
     }
+    active.store(false, Ordering::Release);
+    stream.close();
 }
 
-/// 无 DAQ 配置时没有 DTO 可解，也不该为了空转反复碰总线；停在命令通道上，
-/// 只响应暂停、恢复与收工。
-async fn park_until_shutdown(mut cmd_rx: mpsc::Receiver<PumpCmd>) {
+enum PumpAction {
+    Continue,
+    Stop,
+}
+
+async fn finish_exclusive(
+    ack: oneshot::Sender<()>,
+    mut control: mpsc::UnboundedReceiver<PumpControl>,
+    layout: &mut DaqLayout,
+    stream: &DaqStream,
+    active: &AtomicBool,
+) -> PumpAction {
+    if ack.send(()).is_err() {
+        return PumpAction::Continue;
+    }
+    match control.recv().await {
+        Some(PumpControl::Replace { layout: next, done }) => {
+            *layout = next;
+            active.store(!layout.is_empty(), Ordering::Release);
+            let _ = done.send(());
+            PumpAction::Continue
+        }
+        Some(PumpControl::Stop { done }) => {
+            active.store(false, Ordering::Release);
+            stream.close();
+            let _ = done.send(());
+            PumpAction::Stop
+        }
+        None => PumpAction::Continue,
+    }
+}
+
+async fn wait_while_paused(cmd_rx: &mut mpsc::Receiver<PumpCmd>) -> PumpAction {
     loop {
         match cmd_rx.recv().await {
+            Some(PumpCmd::Resume) => return PumpAction::Continue,
             Some(PumpCmd::Pause(ack)) => {
                 let _ = ack.send(());
             }
-            Some(PumpCmd::Exclusive(ack, resume)) => {
-                if ack.send(()).is_ok() {
-                    let _ = resume.await;
-                }
-            }
-            Some(PumpCmd::Resume) => {}
-            Some(PumpCmd::Shutdown) | None => return,
+            // 外部显式暂停期间不接管独占事务；调用方会收到不可用。
+            Some(PumpCmd::Exclusive(..)) => {}
+            Some(PumpCmd::Shutdown) | None => return PumpAction::Stop,
         }
     }
 }

@@ -324,15 +324,21 @@ async fn open_session_with(
     quirks: Arc<dyn Quirks>,
 ) -> Result<AppState, Fault> {
     let config = session_config(channel, tx_id, rx_id)?;
-    let list = daq
-        .spec(signals(specs)?)
-        .ok_or_else(|| usage("采样列表为空"))?;
+    let list = if specs.is_empty() {
+        None
+    } else {
+        daq.spec(signals(specs)?)
+    };
 
     let bus = openape_assembly::backend::open(backend, channel)?;
     let mut session = Session::open_with_bus(config, bus)?.with_quirks(quirks);
     let info = session.connect(0).await?;
     tracing::info!(max_cto = info.max_cto, max_dto = info.max_dto, "建链成功");
-    let layout = session.configure_daq(&[list]).await?;
+    let layout = if let Some(list) = list {
+        session.configure_daq(&[list]).await?
+    } else {
+        DaqLayout::default()
+    };
     let capture = session.start_capture_with(
         layout,
         CaptureConfig::default().with_metrics(metrics.clone()),
@@ -464,12 +470,18 @@ async fn open_udp_session_with(
         .await
         .map_err(|err| usage(format!("连 {address} 失败：{err}")))?;
     let mut session = Session::open_with_bus(config, Arc::new(bus))?.with_quirks(quirks);
-    let list = daq
-        .spec(signals(specs)?)
-        .ok_or_else(|| usage("采样列表为空"))?;
+    let list = if specs.is_empty() {
+        None
+    } else {
+        daq.spec(signals(specs)?)
+    };
     let info = session.connect(0).await?;
     tracing::info!(max_cto = info.max_cto, max_dto = info.max_dto, "建链成功");
-    let layout = session.configure_daq(&[list]).await?;
+    let layout = if let Some(list) = list {
+        session.configure_daq(&[list]).await?
+    } else {
+        DaqLayout::default()
+    };
     let capture = session.start_capture_with(
         layout,
         CaptureConfig::default()
@@ -529,12 +541,18 @@ async fn open_socketcand_session_with(
         .map_err(|err| usage(format!("连 socketcand {address} 失败：{err}")))?;
     let config = session_config(channel, tx_id, rx_id)?;
     let mut session = Session::open_with_bus(config, Arc::new(bus))?.with_quirks(quirks);
-    let list = daq
-        .spec(signals(specs)?)
-        .ok_or_else(|| usage("采样列表为空"))?;
+    let list = if specs.is_empty() {
+        None
+    } else {
+        daq.spec(signals(specs)?)
+    };
     let info = session.connect(0).await?;
     tracing::info!(max_cto = info.max_cto, max_dto = info.max_dto, "建链成功");
-    let layout = session.configure_daq(&[list]).await?;
+    let layout = if let Some(list) = list {
+        session.configure_daq(&[list]).await?
+    } else {
+        DaqLayout::default()
+    };
     let capture = session.start_capture_with(
         layout,
         CaptureConfig::default().with_metrics(metrics.clone()),
@@ -548,19 +566,11 @@ async fn open_socketcand_session_with(
     ))
 }
 
-/// 按参数决定状态：给了通道就接管，给了回放日志就放日志，给了 UDP
-/// 从站就连以太网，给了 socketcand 就走远端主机，都没给就只做健康
-/// 与指标。
-pub async fn build_state(args: &Args, metrics: Arc<Metrics>) -> Result<Arc<AppState>, Fault> {
-    let config = args.boot_config()?;
-    build_state_with_config(args, &config, metrics).await
-}
-
-async fn build_state_with_config(
+pub(crate) async fn open_link(
     args: &Args,
     config: &BootConfig,
     metrics: Arc<Metrics>,
-) -> Result<Arc<AppState>, Fault> {
+) -> Result<AppState, Fault> {
     let quirks = configured_quirks(args.quirk_file.as_deref())?;
     let xcp = config.xcp();
     let daq = config.daq_options();
@@ -629,6 +639,24 @@ async fn build_state_with_config(
         ConnectionConfig::Idle => AppState::idle(metrics),
     };
     state.backend = backend;
+    Ok(state)
+}
+
+/// 按参数决定状态：给了通道就接管，给了回放日志就放日志，给了 UDP
+/// 从站就连以太网，给了 socketcand 就走远端主机，都没给就只做健康
+/// 与指标。
+pub async fn build_state(args: &Args, metrics: Arc<Metrics>) -> Result<Arc<AppState>, Fault> {
+    let config = args.boot_config()?;
+    build_state_with_config(args, &config, metrics).await
+}
+
+async fn build_state_with_config(
+    args: &Args,
+    config: &BootConfig,
+    metrics: Arc<Metrics>,
+) -> Result<Arc<AppState>, Fault> {
+    let mut state = open_link(args, config, metrics).await?;
+    state.startup = Some(args.clone());
     *state.config.get_mut() = config.clone();
     state.overrides = args.cli_overrides().map_err(|e| usage(e.to_string()))?;
     state.backend_explicit = args.backend.is_some();
@@ -844,7 +872,7 @@ mod tests {
         let state = build_state(&args, Arc::new(Metrics::new()))
             .await
             .expect("不接管通道不需要设备");
-        assert!(state.channel().is_none());
+        assert!(state.link().await.channel().is_none());
     }
 
     #[test]
@@ -1068,9 +1096,10 @@ End TriggerBlock
             Arc::new(Metrics::new()),
         )
         .expect("回放会话不碰硬件");
-        assert_eq!(state.channel(), Some("replay"));
+        assert_eq!(state.link().await.channel(), Some("replay"));
 
-        let capture = state.capture().expect("回放也接管了采集");
+        let link = state.link().await;
+        let capture = link.capture().expect("回放也接管了采集");
         let mut reader = capture.stream().subscribe();
         let first = tokio::time::timeout(Duration::from_secs(2), reader.recv())
             .await
@@ -1135,7 +1164,11 @@ End TriggerBlock
         let state = build_state(&args, Arc::new(Metrics::new()))
             .await
             .expect("回放装配不需要设备");
-        assert_eq!(state.channel(), Some("replay"), "回放也要占据通道位");
+        assert_eq!(
+            state.link().await.channel(),
+            Some("replay"),
+            "回放也要占据通道位"
+        );
     }
 
     // ---- XCP-on-Ethernet（M5-12）----
@@ -1177,11 +1210,13 @@ End TriggerBlock
         let state = build_state(&args, Arc::new(Metrics::new()))
             .await
             .expect("UDP 装配要能建链");
-        assert_eq!(state.channel(), Some("udp"));
-        let info = state.info().expect("建链信息要留在状态里");
+        assert_eq!(state.link().await.channel(), Some("udp"));
+        let link = state.link().await;
+        let info = link.info().expect("建链信息要留在状态里");
         assert_ne!(info.max_cto, 0, "从站报了包宽");
 
-        let capture = state.capture().expect("UDP 也接管了采集");
+        let link = state.link().await;
+        let capture = link.capture().expect("UDP 也接管了采集");
         let mut reader = capture.stream().subscribe();
         let sample = tokio::time::timeout(Duration::from_secs(2), reader.recv())
             .await
@@ -1212,7 +1247,8 @@ End TriggerBlock
         let state = build_state(&args, Arc::new(Metrics::new()))
             .await
             .expect("建链照样能成——错的是档案，不是链路");
-        let capture = state.capture().expect("采集已起");
+        let link = state.link().await;
+        let capture = link.capture().expect("采集已起");
         let mut reader = capture.stream().subscribe();
         assert!(
             tokio::time::timeout(Duration::from_millis(400), reader.recv())
@@ -1503,8 +1539,9 @@ address_extension = 0
         let state = build_state(&args, Arc::new(Metrics::new()))
             .await
             .expect("文件里的端点与 CLI 覆盖的档案都应生效");
-        assert_eq!(state.channel(), Some("udp"));
-        let capture = state.capture().expect("UDP 采集已起");
+        assert_eq!(state.link().await.channel(), Some("udp"));
+        let link = state.link().await;
+        let capture = link.capture().expect("UDP 采集已起");
         let mut reader = capture.stream().subscribe();
         let sample = tokio::time::timeout(Duration::from_secs(2), reader.recv())
             .await
