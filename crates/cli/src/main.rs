@@ -352,10 +352,11 @@ async fn metrics(cli: &Cli, watch: bool) -> Result<String, Fault> {
             "指标在 daemon 手里：给 --via-daemon <地址>，或用默认本地地址".to_owned(),
         ));
     };
-    let mut client = commands::connect_daemon(url).await?;
+    let mut clients = commands::connect_daemon(url).await?;
     let mut line = String::new();
     loop {
-        let snapshot = client
+        let snapshot = clients
+            .metrics
             .get_metrics(openape_proto::Empty {})
             .await
             .map_err(commands::daemon_fault)?

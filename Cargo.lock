@@ -2771,7 +2771,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "openape-assembly"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "openape-bus",
@@ -2789,7 +2789,7 @@ dependencies = [
 
 [[package]]
 name = "openape-bus"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "openape-diag",
@@ -2801,7 +2801,7 @@ dependencies = [
 
 [[package]]
 name = "openape-bus-replay"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ablf",
  "async-trait",
@@ -2812,7 +2812,7 @@ dependencies = [
 
 [[package]]
 name = "openape-bus-socketcan"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "openape-bus",
@@ -2824,7 +2824,7 @@ dependencies = [
 
 [[package]]
 name = "openape-bus-socketcand"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "openape-bus",
@@ -2838,7 +2838,7 @@ dependencies = [
 
 [[package]]
 name = "openape-bus-zlg"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "openape-bus",
@@ -2848,7 +2848,7 @@ dependencies = [
 
 [[package]]
 name = "openape-cal-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2858,7 +2858,7 @@ dependencies = [
 
 [[package]]
 name = "openape-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "clap",
@@ -2883,7 +2883,7 @@ dependencies = [
 
 [[package]]
 name = "openape-daemon"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "clap",
@@ -2916,7 +2916,7 @@ dependencies = [
 
 [[package]]
 name = "openape-diag"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2927,7 +2927,7 @@ dependencies = [
 
 [[package]]
 name = "openape-format-a2l"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "a2lfile",
  "openape-cal-core",
@@ -2940,7 +2940,7 @@ dependencies = [
 
 [[package]]
 name = "openape-format-cdf"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "openape-cal-core",
  "proptest",
@@ -2952,7 +2952,7 @@ dependencies = [
 
 [[package]]
 name = "openape-format-dbc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "can-dbc",
  "thiserror 2.0.21",
@@ -2960,7 +2960,7 @@ dependencies = [
 
 [[package]]
 name = "openape-format-elf"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "a2ltool-dwarf",
  "indexmap 2.14.2",
@@ -2970,7 +2970,7 @@ dependencies = [
 
 [[package]]
 name = "openape-format-mf4"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "criterion",
  "mf4-rs",
@@ -2979,7 +2979,7 @@ dependencies = [
 
 [[package]]
 name = "openape-proto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "prost",
  "serde",
@@ -2991,7 +2991,7 @@ dependencies = [
 
 [[package]]
 name = "openape-session"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "mf4-rs",
@@ -3011,7 +3011,7 @@ dependencies = [
 
 [[package]]
 name = "openape-sim-ecu"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "openape-bus",
@@ -3027,7 +3027,7 @@ dependencies = [
 
 [[package]]
 name = "openape-ui-tauri"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "tauri",
  "tauri-build",
@@ -3035,7 +3035,7 @@ dependencies = [
 
 [[package]]
 name = "openape-xcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "criterion",
@@ -3050,7 +3050,7 @@ dependencies = [
 
 [[package]]
 name = "openape-xcp-proto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "criterion",
  "proptest",

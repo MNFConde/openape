@@ -6,7 +6,11 @@ use openape_assembly::backend::{list_channels, probe_channel};
 use openape_bus::CanId;
 use openape_cal_core::{Address, ByteLen};
 use openape_diag::{Domain, Fault, FaultCode, Severity};
-use openape_proto::open_ape_client::OpenApeClient;
+use openape_proto::metrics_client::MetricsClient;
+use openape_proto::project_client::ProjectClient;
+use openape_proto::recording_client::RecordingClient;
+use openape_proto::session_client::SessionClient;
+use openape_proto::write_client::WriteClient;
 use openape_proto::{BusReport, ConnectReport};
 use openape_session::SessionConfig;
 use tonic::transport::Channel;
@@ -144,8 +148,9 @@ pub const DAEMON_DEFAULT: &str = "http://127.0.0.1:47711";
 
 /// 经 daemon 探测通道：daemon 已经拿着设备锁，这里只是问它要答案。
 pub async fn probe_bus_via(url: &str, channel: Option<&str>, json: bool) -> Result<String, Fault> {
-    let mut client = connect_daemon(url).await?;
-    let channels = client
+    let mut clients = connect_daemon(url).await?;
+    let channels = clients
+        .session
         .list_channels(openape_proto::Empty {})
         .await
         .map_err(daemon_fault)?
@@ -153,7 +158,8 @@ pub async fn probe_bus_via(url: &str, channel: Option<&str>, json: bool) -> Resu
         .channels;
     let probed = match channel {
         Some(channel) => Some(
-            client
+            clients
+                .session
                 .probe_channel(openape_proto::ProbeChannelRequest {
                     channel: channel.to_owned(),
                 })
@@ -172,8 +178,9 @@ pub async fn read_via(url: &str, address: u32, len: u16, json: bool) -> Result<S
     if len == 0 {
         return Err(usage_fault("--len 必须大于 0".into()));
     }
-    let mut client = connect_daemon(url).await?;
-    let report = client
+    let mut clients = connect_daemon(url).await?;
+    let report = clients
+        .session
         .read_memory(openape_proto::ReadRequest {
             address: format!("0x{address:08x}"),
             len: u32::from(len),
@@ -186,8 +193,9 @@ pub async fn read_via(url: &str, address: u32, len: u16, json: bool) -> Result<S
 
 /// 经 daemon 看会话状态：它建好链了，就不必我们再连一次。
 pub async fn probe_xcp_via(url: &str, channel: &str, json: bool) -> Result<String, Fault> {
-    let mut client = connect_daemon(url).await?;
-    let status = client
+    let mut clients = connect_daemon(url).await?;
+    let status = clients
+        .session
         .get_session(openape_proto::Empty {})
         .await
         .map_err(daemon_fault)?
@@ -210,11 +218,35 @@ pub async fn probe_xcp_via(url: &str, channel: &str, json: bool) -> Result<Strin
     render_connect(json, &report)
 }
 
+/// 与同一个 daemon 建立的按域 gRPC 客户端。
+#[derive(Debug, Clone)]
+pub struct DaemonClients {
+    /// 会话、通道探测、代读与健康检查。
+    pub session: SessionClient<Channel>,
+    /// 标定写入、页操作与审计。
+    pub write: WriteClient<Channel>,
+    /// 实时样本流与离线录制重开。
+    pub recording: RecordingClient<Channel>,
+    /// 工程变量与故障列表。
+    pub project: ProjectClient<Channel>,
+    /// 运行指标。
+    pub metrics: MetricsClient<Channel>,
+}
+
 /// 连到 daemon。`write`/`page` 那几条命令也走这里，避免两套连接逻辑。
-pub async fn connect_daemon(url: &str) -> Result<OpenApeClient<Channel>, Fault> {
-    OpenApeClient::connect(url.to_owned())
+pub async fn connect_daemon(url: &str) -> Result<DaemonClients, Fault> {
+    let channel = tonic::transport::Endpoint::new(url.to_owned())
+        .map_err(|err| daemon_fault(format!("连不上 daemon {url}：{err}")))?
+        .connect()
         .await
-        .map_err(|err| daemon_fault(format!("连不上 daemon {url}：{err}")))
+        .map_err(|err| daemon_fault(format!("连不上 daemon {url}：{err}")))?;
+    Ok(DaemonClients {
+        session: SessionClient::new(channel.clone()),
+        write: WriteClient::new(channel.clone()),
+        recording: RecordingClient::new(channel.clone()),
+        project: ProjectClient::new(channel.clone()),
+        metrics: MetricsClient::new(channel),
+    })
 }
 
 /// daemon 侧的失败。归会话域：设备在 daemon 手里，问题出在那条会话上。
@@ -444,7 +476,7 @@ pub async fn doctor(options: DoctorOptions<'_>) -> Vec<DoctorCheck> {
     // 5. daemon 连通（给了 --daemon 才查）。
     checks.push(match options.daemon {
         Some(url) => match connect_daemon(url).await {
-            Ok(mut client) => match client.get_session(openape_proto::Empty {}).await {
+            Ok(mut clients) => match clients.session.get_session(openape_proto::Empty {}).await {
                 Ok(reply) => {
                     let report = reply.into_inner();
                     pass(

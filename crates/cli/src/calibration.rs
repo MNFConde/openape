@@ -289,8 +289,9 @@ pub async fn write_via_daemon(
 ) -> Result<String, Fault> {
     let (tree, _) = descriptors(options);
     let (target, data) = resolve(tree.as_ref(), options)?;
-    let mut client = connect_daemon(url).await?;
-    let response = client
+    let mut clients = connect_daemon(url).await?;
+    let response = clients
+        .write
         .write_memory(openape_proto::WriteRequest {
             address: target.address().to_string(),
             len: u32::try_from(data.len()).unwrap_or(u32::MAX),
@@ -328,8 +329,9 @@ pub async fn page_get(
 ) -> Result<String, Fault> {
     let (channel, page) = match url {
         Some(url) => {
-            let mut client = connect_daemon(url).await?;
-            let response = client
+            let mut clients = connect_daemon(url).await?;
+            let response = clients
+                .write
                 .get_cal_page(openape_proto::Empty {})
                 .await
                 .map_err(daemon_fault)?
@@ -359,8 +361,9 @@ pub async fn page_set(
 ) -> Result<String, Fault> {
     let (channel, actual) = match url {
         Some(url) => {
-            let mut client = connect_daemon(url).await?;
-            let response = client
+            let mut clients = connect_daemon(url).await?;
+            let response = clients
+                .write
                 .set_cal_page(openape_proto::SetCalPageRequest {
                     page: u32::from(page),
                 })
@@ -395,8 +398,9 @@ pub async fn page_diff(
     let (tree, mode) = descriptors(options);
     let differences: Vec<DifferenceRow> = match url {
         Some(url) => {
-            let mut client = connect_daemon(url).await?;
-            client
+            let mut clients = connect_daemon(url).await?;
+            clients
+                .write
                 .diff_pages(openape_proto::PageDiffRequest {
                     reference_page: u32::from(reference),
                     working_page: u32::from(working),

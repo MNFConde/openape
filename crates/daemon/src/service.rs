@@ -1,4 +1,4 @@
-//! `OpenApe` 服务的实现。
+//! 按域拆分的 gRPC 服务实现。
 //!
 //! 这里是唯一知道"daemon 有没有真的接管硬件"的地方：接管了就答自己知道的，
 //! 没接管才去临时探测。探测会抢设备锁，所以不能无条件做。
@@ -221,7 +221,7 @@ impl OpenApeService {
 }
 
 #[tonic::async_trait]
-impl proto::open_ape_server::OpenApe for OpenApeService {
+impl proto::session_server::Session for OpenApeService {
     async fn list_channels(
         &self,
         _request: Request<proto::Empty>,
@@ -316,7 +316,10 @@ impl proto::open_ape_server::OpenApe for OpenApeService {
             version: env!("CARGO_PKG_VERSION").to_owned(),
         }))
     }
+}
 
+#[tonic::async_trait]
+impl proto::project_server::Project for OpenApeService {
     async fn list_variables(
         &self,
         _request: Request<proto::Empty>,
@@ -340,7 +343,10 @@ impl proto::open_ape_server::OpenApe for OpenApeService {
             faults: self.state.faults(),
         }))
     }
+}
 
+#[tonic::async_trait]
+impl proto::metrics_server::Metrics for OpenApeService {
     async fn get_metrics(
         &self,
         _request: Request<proto::Empty>,
@@ -357,7 +363,10 @@ impl proto::open_ape_server::OpenApe for OpenApeService {
             rss_bytes: snapshot.rss_bytes,
         }))
     }
+}
 
+#[tonic::async_trait]
+impl proto::recording_server::Recording for OpenApeService {
     type StreamSamplesStream = ReceiverStream<Result<proto::DaqSample, Status>>;
 
     /// 离线重开（M5-05）：把 daemon 主机侧的一份 MF4 按点推给客户端。
@@ -423,6 +432,31 @@ impl proto::open_ape_server::OpenApe for OpenApeService {
 
     type OpenRecordingStream = ReceiverStream<Result<proto::RecordingPoint, Status>>;
 
+    async fn stream_samples(
+        &self,
+        _request: Request<proto::StreamRequest>,
+    ) -> Result<Response<Self::StreamSamplesStream>, Status> {
+        let mut reader = self.state.stream().subscribe();
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        tokio::spawn(async move {
+            while let Some(sample) = reader.recv().await {
+                let message = proto::DaqSample {
+                    pid: u32::from(sample.pid),
+                    timestamp_us: sample.timestamp_us,
+                    payload: sample.payload,
+                };
+                // 客户端断开就没必要继续搬：send 失败即退出。
+                if tx.send(Ok(message)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}
+
+#[tonic::async_trait]
+impl proto::write_server::Write for OpenApeService {
     async fn write_memory(
         &self,
         request: Request<proto::WriteRequest>,
@@ -563,28 +597,6 @@ impl proto::open_ape_server::OpenApe for OpenApeService {
         Ok(Response::new(proto::UnlockResponse {
             channel: self.state.channel().unwrap_or_default().to_owned(),
         }))
-    }
-
-    async fn stream_samples(
-        &self,
-        _request: Request<proto::StreamRequest>,
-    ) -> Result<Response<Self::StreamSamplesStream>, Status> {
-        let mut reader = self.state.stream().subscribe();
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
-        tokio::spawn(async move {
-            while let Some(sample) = reader.recv().await {
-                let message = proto::DaqSample {
-                    pid: u32::from(sample.pid),
-                    timestamp_us: sample.timestamp_us,
-                    payload: sample.payload,
-                };
-                // 客户端断开就没必要继续搬：send 失败即退出。
-                if tx.send(Ok(message)).await.is_err() {
-                    break;
-                }
-            }
-        });
-        Ok(Response::new(ReceiverStream::new(rx)))
     }
 }
 

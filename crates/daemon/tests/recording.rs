@@ -13,7 +13,7 @@ use openape_daemon::service::{AppState, OpenApeService};
 use openape_diag::Metrics;
 use openape_format_mf4::{ChannelSpec, Writer};
 use openape_proto as proto;
-use openape_proto::open_ape_server::OpenApe as _;
+use openape_proto::recording_server::Recording as _;
 use tonic::Request;
 
 fn probe() -> PathBuf {

@@ -67,7 +67,7 @@ async fn grpc_web_unary_answers_over_http1() {
         .oneshot(
             axum::http::Request::builder()
                 .method("POST")
-                .uri("/openape.v1.OpenApe/ListChannels")
+                .uri("/openape.v1.Session/ListChannels")
                 .header("content-type", "application/grpc-web+proto")
                 .header("x-grpc-web", "1")
                 .body(Body::from(empty_grpc_web_body()))
@@ -93,6 +93,43 @@ async fn grpc_web_unary_answers_over_http1() {
         .to_bytes();
     assert!(body.len() >= 5, "至少要有帧头");
     assert_eq!(body[0], 0, "首帧是未压缩的数据帧");
+}
+
+#[tokio::test]
+async fn every_domain_service_is_reachable_under_its_own_prefix() {
+    let state = Arc::new(AppState::idle(Arc::new(Metrics::new())));
+    let app = build_router(state, Path::new("ui/does-not-exist"));
+    for uri in [
+        "/openape.v1.Session/ListChannels",
+        "/openape.v1.Write/ListAudit",
+        "/openape.v1.Recording/OpenRecording",
+        "/openape.v1.Project/ListVariables",
+        "/openape.v1.Metrics/GetMetrics",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/grpc-web+proto")
+                    .header("x-grpc-web", "1")
+                    .body(Body::from(empty_grpc_web_body()))
+                    .expect("请求可构造"),
+            )
+            .await
+            .expect("服务可用");
+        assert_eq!(response.status(), 200, "{uri} 应进入 grpc-web 服务");
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default(),
+            "application/grpc-web+proto",
+            "{uri} 不应落到静态页兜底"
+        );
+    }
 }
 
 #[tokio::test]
@@ -195,7 +232,7 @@ async fn twenty_samples_reach_a_grpc_client() {
         axum::serve(listener, app).await.expect("服务能跑");
     });
 
-    let mut client = proto::open_ape_client::OpenApeClient::connect(format!("http://{address}"))
+    let mut client = proto::recording_client::RecordingClient::connect(format!("http://{address}"))
         .await
         .expect("客户端能连");
     let mut stream = client

@@ -20,7 +20,11 @@ use openape_daemon::boot::SampleSpec;
 use openape_daemon::service::OpenApeService;
 use openape_diag::Metrics;
 use openape_proto as proto;
-use openape_proto::open_ape_server::OpenApe as _;
+#[cfg(target_os = "linux")]
+use openape_proto::metrics_server::Metrics as _;
+use openape_proto::project_server::Project as _;
+use openape_proto::session_server::Session as _;
+use openape_proto::write_server::Write as _;
 #[cfg(target_os = "linux")]
 use openape_sim_ecu::{SimEcu, SimEcuConfig};
 use tonic::Request;
@@ -378,4 +382,44 @@ async fn write_memory_refuses_a_symbol_that_is_not_at_that_address() {
     assert!(err.message().contains("首地址"), "{err}");
 
     slave.abort();
+}
+
+#[tokio::test]
+async fn idle_write_service_rejects_commands_without_creating_an_audit_entry() {
+    let state = openape_daemon::service::AppState::idle(Arc::new(Metrics::new()));
+    let service = OpenApeService::new(Arc::new(state));
+    let empty = || Request::new(proto::Empty {});
+    let page = |page| Request::new(proto::SetCalPageRequest { page });
+    for status in [
+        service.unlock(empty()).await.expect_err("无会话"),
+        service.get_cal_page(empty()).await.expect_err("无会话"),
+        service.set_cal_page(page(1)).await.expect_err("无会话"),
+        service
+            .diff_pages(Request::new(Default::default()))
+            .await
+            .expect_err("无变量树"),
+        service
+            .write_memory(Request::new(Default::default()))
+            .await
+            .expect_err("无写入上下文"),
+    ] {
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    }
+    assert_eq!(
+        service
+            .set_cal_page(page(256))
+            .await
+            .expect_err("页号越界")
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    assert!(
+        service
+            .list_audit(empty())
+            .await
+            .expect("审计")
+            .into_inner()
+            .entries
+            .is_empty()
+    );
 }

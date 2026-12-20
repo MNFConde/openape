@@ -3270,23 +3270,43 @@ class FaultList$Type extends MessageType<FaultList> {
  */
 export const FaultList = new FaultList$Type();
 /**
- * @generated ServiceType for protobuf service openape.v1.OpenApe
+ * @generated ServiceType for protobuf service openape.v1.Session
  */
-export const OpenApe = new ServiceType("openape.v1.OpenApe", [
+export const Session = new ServiceType("openape.v1.Session", [
     { name: "ListChannels", options: {}, I: Empty, O: ListChannelsResponse },
     { name: "ProbeChannel", options: {}, I: ProbeChannelRequest, O: ChannelProbe },
     { name: "ReadMemory", options: {}, I: ReadRequest, O: ReadResponse },
     { name: "GetSession", options: {}, I: Empty, O: SessionReport },
-    { name: "Health", options: {}, I: Empty, O: HealthStatus },
-    { name: "GetMetrics", options: {}, I: Empty, O: MetricsSnapshot },
-    { name: "StreamSamples", serverStreaming: true, options: {}, I: StreamRequest, O: DaqSample },
-    { name: "OpenRecording", serverStreaming: true, options: {}, I: RecordingRequest, O: RecordingPoint },
-    { name: "ListVariables", options: {}, I: Empty, O: VariableList },
-    { name: "ListFaults", options: {}, I: Empty, O: FaultList },
+    { name: "Health", options: {}, I: Empty, O: HealthStatus }
+]);
+/**
+ * @generated ServiceType for protobuf service openape.v1.Write
+ */
+export const Write = new ServiceType("openape.v1.Write", [
     { name: "WriteMemory", options: {}, I: WriteRequest, O: WriteResponse },
     { name: "GetCalPage", options: {}, I: Empty, O: CalPageResponse },
     { name: "SetCalPage", options: {}, I: SetCalPageRequest, O: CalPageResponse },
     { name: "DiffPages", options: {}, I: PageDiffRequest, O: PageDiffResponse },
     { name: "ListAudit", options: {}, I: Empty, O: AuditList },
     { name: "Unlock", options: {}, I: Empty, O: UnlockResponse }
+]);
+/**
+ * @generated ServiceType for protobuf service openape.v1.Recording
+ */
+export const Recording = new ServiceType("openape.v1.Recording", [
+    { name: "StreamSamples", serverStreaming: true, options: {}, I: StreamRequest, O: DaqSample },
+    { name: "OpenRecording", serverStreaming: true, options: {}, I: RecordingRequest, O: RecordingPoint }
+]);
+/**
+ * @generated ServiceType for protobuf service openape.v1.Project
+ */
+export const Project = new ServiceType("openape.v1.Project", [
+    { name: "ListVariables", options: {}, I: Empty, O: VariableList },
+    { name: "ListFaults", options: {}, I: Empty, O: FaultList }
+]);
+/**
+ * @generated ServiceType for protobuf service openape.v1.Metrics
+ */
+export const Metrics = new ServiceType("openape.v1.Metrics", [
+    { name: "GetMetrics", options: {}, I: Empty, O: MetricsSnapshot }
 ]);

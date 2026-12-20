@@ -2,7 +2,7 @@
 type: architecture
 status: active
 summary: "部署形态与网关边界：本机、独立服务、车载盒子三形态，daemon 对外四条契约、前端三条纪律与 nginx/Caddy 反代示例"
-updated: 2026-11-05
+updated: 2026-12-20
 ---
 
 # 部署形态与网关边界
@@ -111,7 +111,15 @@ daemon 一旦拿到设备锁，直接开总线的 CLI 就会撞锁。`--via-daem
 
 ## 认证与多用户不在 daemon 内实现
 
-gRPC 的方法名就在 URL 路径里（`/openape.Session/Write`、`/openape.Session/Observe`），所以**方法级 ACL 可以由网关的路径规则完成**——只读用户放行观测类路径、拒绝写入类。daemon 侧不需要预留任何认证接口。
+2026-12-20 更正（RH-04）：旧文的 Session/Write、Session/Observe 示例并非真实路由。0.4.0 将原 OpenApe 服务拆分，旧客户端须重新生成并与网关规则同步切换。网关默认拒绝未知路径，按下列完整前缀授予权限。
+
+| 权限 | gRPC 和 gRPC-Web 路径前缀 |
+|---|---|
+| 只读查询 | `/openape.v1.Session/`、`/openape.v1.Project/`、`/openape.v1.Metrics/` |
+| 标定写入与审计 | `/openape.v1.Write/` |
+| 采样流与录制回放 | `/openape.v1.Recording/` |
+
+新增改变连接或工程状态的方法时，先将相应只读规则收窄为方法白名单。认证仍由前置网关承担。
 
 ## 自研精简网关的触发条件
 

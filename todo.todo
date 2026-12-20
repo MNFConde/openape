@@ -188,7 +188,8 @@
     做法：`session` 出一个独占事务入口（名字先定，语义是"取写闸门 + 停采集泵 + 交回结果 + 恢复 + 一条带同一 actor 的审计"），形态二选一：`Session::with_write_gate(async |s| …)` 或 `session::tx::Exclusive` 守卫；daemon 侧每个 RPC 只留"解析参数 → 调入口 → 映射 proto"。写权租约（M5-27）落在这个入口上，不另套一层。
     前置：RH-01 第 1 条的暂停去轮询（`PumpCmd::Pause` + ack）先落地，否则入口里的"停泵"仍是尽力而为。可与其他项同系列提交，但单独 commit。
     位置：不阻塞工作台线前三项，但 M5-26 / M5-27 应排在它之后。
-[ ] RH-04 refactor(proto)：gRPC 按域拆 service（ACL 粒度）→ 验收：网关能按 service 前缀授"只读 / 可写 / 可录制"，且在 M5-21 加 RPC 之前拆完
+[x] RH-04 refactor(proto)：gRPC 按域拆 service（ACL 粒度）→ 验收：网关能按 service 前缀授"只读 / 可写 / 可录制"，且在 M5-21 加 RPC 之前拆完
+    2026-12-20 16 个 RPC 与 CLI、Web 已迁移，详见 docs/13-deployment.md。0.4.0 为破坏性变更，semver 工具按版本跳过兼容检查。覆盖率行 83.14%、区域 82.67%、函数 82.24%。
     来源（2026-11-10 架构复核）：16 条 RPC 全在 `OpenApe` 一个 service 下（`crates/proto/proto/openape/v1/openape.proto:289-317`），混了会话（ListChannels/ProbeChannel/ReadMemory/GetSession/Health）、指标（GetMetrics）、录制（OpenRecording/StreamSamples）、写入与页（WriteMemory/GetCalPage/SetCalPage/DiffPages/Unlock/ListAudit）、变量与故障（ListVariables/ListFaults）。D-22 把方法级权限交给前置网关，而网关能看到的粒度就是 gRPC path——同一 service 前缀下 ACL 只能全开或全关。
     做法：按 Session / Write / Recording / Project / Metrics 拆五个 service（M5-21/22/24/27 还要再加约 8 条 RPC，拆完再加）。Rust 侧一个 `impl` 可同时实现多个 service trait，`OpenApeService` 结构不动；daemon 路由与 UI 生成客户端跟着改。
     代价与门禁：动的是 L1 契约公开面，必过 `cargo semver-checks`（第七条门禁），0.x 走 minor bump；`cli --json` 与 proto 的 serde 面不受影响（拆 service 不碰消息类型）。

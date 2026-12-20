@@ -138,7 +138,7 @@ async fn grpc_web_streaming_over_http1_carries_twenty_frames() {
         .await
         .expect("能连上");
     let request = format!(
-        "POST /openape.v1.OpenApe/StreamSamples HTTP/1.1\r\n\
+        "POST /openape.v1.Recording/StreamSamples HTTP/1.1\r\n\
          Host: {address}\r\n\
          content-type: application/grpc-web+proto\r\n\
          x-grpc-web: 1\r\n\

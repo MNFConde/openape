@@ -284,8 +284,8 @@ message FaultList {
   repeated FaultEvent faults = 1;
 }
 
-// daemon 对 CLI 与 UI 提供的服务。
-service OpenApe {
+// 会话、通道探测与代读。只读权限可放行这一组。
+service Session {
   rpc ListChannels(Empty) returns (ListChannelsResponse);
   rpc ProbeChannel(ProbeChannelRequest) returns (ChannelProbe);
   // 读一段内存。daemon 接管硬件时由它代读，CLI 因此不必抢设备锁。
@@ -293,16 +293,10 @@ service OpenApe {
   // daemon 的会话状态。CLI 用它回答"现在是谁拿着设备"。
   rpc GetSession(Empty) returns (SessionReport);
   rpc Health(Empty) returns (HealthStatus);
-  rpc GetMetrics(Empty) returns (MetricsSnapshot);
-  // 采集样本流。慢消费者丢最旧，丢掉的量在指标里可查。
-  rpc StreamSamples(StreamRequest) returns (stream DaqSample);
+}
 
-  // 离线重开：按点推一份录制文件里指定通道的样本（M5-05）。
-  rpc OpenRecording(RecordingRequest) returns (stream RecordingPoint);
-  // 当前加载的变量清单。界面用它画标定量表格。
-  rpc ListVariables(Empty) returns (VariableList);
-  // 最近的故障。只读 `openape_diag::Fault`，daemon 不自造错误类型。
-  rpc ListFaults(Empty) returns (FaultList);
+// 标定写入、页操作与写入审计。可写权限按这个 service 前缀授予。
+service Write {
   // 写一个标定量。带写前读回、量程校验、快照与审计；daemon 持硬件时代写。
   rpc WriteMemory(WriteRequest) returns (WriteResponse);
   // 当前标定页。
@@ -315,4 +309,25 @@ service OpenApe {
   rpc ListAudit(Empty) returns (AuditList);
   // 解锁被保护的资源。解锁是写入的前提，单独成一条命令便于排障。
   rpc Unlock(Empty) returns (UnlockResponse);
+}
+
+// 实时样本流与录制文件重开。可录制权限按这个 service 前缀授予。
+service Recording {
+  // 采集样本流。慢消费者丢最旧，丢掉的量在指标里可查。
+  rpc StreamSamples(StreamRequest) returns (stream DaqSample);
+  // 离线重开：按点推一份录制文件里指定通道的样本（M5-05）。
+  rpc OpenRecording(RecordingRequest) returns (stream RecordingPoint);
+}
+
+// 工程描述文件投影与故障列表。只读权限可放行这一组。
+service Project {
+  // 当前加载的变量清单。界面用它画标定量表格。
+  rpc ListVariables(Empty) returns (VariableList);
+  // 最近的故障。只读 `openape_diag::Fault`，daemon 不自造错误类型。
+  rpc ListFaults(Empty) returns (FaultList);
+}
+
+// 运行指标。只读权限可放行这一组。
+service Metrics {
+  rpc GetMetrics(Empty) returns (MetricsSnapshot);
 }

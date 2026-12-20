@@ -3,7 +3,7 @@
 // 曲线组件只认 [SampleSource]，不认传输。换假源演示、换文件重开（M5-05）
 // 都只动构造那一行，取数与画图的代码零改动——这是 M5-01 的验收线。
 
-import { OpenApeClient } from './generated/openape/v1/openape.client';
+import { RecordingClient } from './generated/openape/v1/openape.client';
 import type { DaqSample } from './generated/openape/v1/openape';
 
 /** 一个采样点：自会话起点的微秒时间戳与解码后的值。 */
@@ -25,9 +25,9 @@ export interface SampleSource {
  * 也只改这一处。
  */
 export class GrpcSampleSource implements SampleSource {
-  private readonly client: OpenApeClient;
+  private readonly client: RecordingClient;
 
-  constructor(client: OpenApeClient) {
+  constructor(client: RecordingClient) {
     this.client = client;
   }
 
@@ -58,11 +58,11 @@ function decodeDto(sample: DaqSample): SamplePoint {
  * 时间轴是每份文件的 time 列，daemon 侧已经还原成微秒时间戳。
  */
 export class GrpcRecordingSource implements SampleSource {
-  private readonly client: OpenApeClient;
+  private readonly client: RecordingClient;
   private readonly path: string;
   private readonly channel: string;
 
-  constructor(client: OpenApeClient, path: string, channel: string) {
+  constructor(client: RecordingClient, path: string, channel: string) {
     this.client = client;
     this.path = path;
     this.channel = channel;

@@ -67,15 +67,35 @@ fn an_unreported_version_stays_absent_instead_of_becoming_zero() {
 }
 
 #[test]
-fn the_generated_client_and_messages_are_named_as_expected() {
-    // 服务端 trait 由 daemon 的实现证明可用，这里只锁住生成物可被命名
+fn the_generated_clients_and_messages_are_named_as_expected() {
+    // 服务端 trait 由 daemon 的实现证明可用，这里锁住五个按域客户端可被命名。
     fn named<T>() -> &'static str {
         std::any::type_name::<T>()
     }
-    assert!(
-        named::<proto::open_ape_client::OpenApeClient<tonic::transport::Channel>>()
-            .contains("OpenApeClient")
-    );
+    for (name, expected) in [
+        (
+            named::<proto::session_client::SessionClient<tonic::transport::Channel>>(),
+            "SessionClient",
+        ),
+        (
+            named::<proto::write_client::WriteClient<tonic::transport::Channel>>(),
+            "WriteClient",
+        ),
+        (
+            named::<proto::recording_client::RecordingClient<tonic::transport::Channel>>(),
+            "RecordingClient",
+        ),
+        (
+            named::<proto::project_client::ProjectClient<tonic::transport::Channel>>(),
+            "ProjectClient",
+        ),
+        (
+            named::<proto::metrics_client::MetricsClient<tonic::transport::Channel>>(),
+            "MetricsClient",
+        ),
+    ] {
+        assert!(name.contains(expected), "{name} 应包含 {expected}");
+    }
 
     let sample = proto::DaqSample {
         pid: 3,

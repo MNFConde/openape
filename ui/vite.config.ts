@@ -7,7 +7,8 @@ export default defineConfig({
   build: { outDir: 'dist' },
   server: {
     proxy: {
-      '/openape.v1.OpenApe': {
+      // 五个按域 service 共用 openape.v1 包前缀。
+      '/openape.v1': {
         target: 'http://127.0.0.1:47711',
         changeOrigin: false,
       },

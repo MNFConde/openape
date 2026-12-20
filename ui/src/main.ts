@@ -9,7 +9,12 @@ import 'uplot/dist/uPlot.min.css';
 
 import { GrpcWebFetchTransport } from '@protobuf-ts/grpcweb-transport';
 
-import { OpenApeClient } from './generated/openape/v1/openape.client';
+import {
+  MetricsClient,
+  ProjectClient,
+  RecordingClient,
+  WriteClient,
+} from './generated/openape/v1/openape.client';
 
 import { GrpcRecordingSource, GrpcSampleSource, SampleSource, type SamplePoint } from './sample-source';
 
@@ -23,7 +28,10 @@ const WINDOW_MS = 10_000;
 const ACTOR = 'ui';
 
 const transport = new GrpcWebFetchTransport({ baseUrl: location.origin });
-const client = new OpenApeClient(transport);
+const recordingClient = new RecordingClient(transport);
+const projectClient = new ProjectClient(transport);
+const writeClient = new WriteClient(transport);
+const metricsClient = new MetricsClient(transport);
 
 /**
  * 曲线的数据源。换成假源（演示、测试）或离线文件源只动 import 与这一行，
@@ -35,8 +43,8 @@ const client = new OpenApeClient(transport);
 const replayQuery = new URLSearchParams(location.search);
 const replayPath = replayQuery.get('replay');
 const dataSource: SampleSource = replayPath
-  ? new GrpcRecordingSource(client, replayPath, replayQuery.get('channel') ?? '')
-  : new GrpcSampleSource(client);
+  ? new GrpcRecordingSource(recordingClient, replayPath, replayQuery.get('channel') ?? '')
+  : new GrpcSampleSource(recordingClient);
 
 /** 实时只看最近窗口，离线要整段历史——push 的数据治理按这个分。 */
 type CurveMode = 'live' | 'replay';
@@ -108,7 +116,7 @@ function push(point: SamplePoint, mode: CurveMode): void {
  * 那几个字节，不填一个看着像单位的默认值。
  */
 async function renderVariables(): Promise<void> {
-  const { response: list } = await client.listVariables({});
+  const { response: list } = await projectClient.listVariables({});
   variableBody.replaceChildren();
   if (!list.loaded) {
     variableNote.textContent = '未加载描述文件：给 daemon 加 --elf 或 --a2l。';
@@ -198,7 +206,7 @@ async function submitWrite(symbol: string, address: number, raw: string): Promis
   try {
     // 数字按物理值送：编码留在 daemon（cal_core::value 一份换算链），界面
     // 不重复实现字节序与换算。
-    const { response } = await client.writeMemory({
+    const { response } = await writeClient.writeMemory({
       address: hexAddress(address),
       len: isNumber ? 0 : dataHex.length / 2,
       dataHex,
@@ -223,7 +231,7 @@ async function submitWrite(symbol: string, address: number, raw: string): Promis
 /** 当前页。查询失败时不猜一个默认值。 */
 async function refreshPage(): Promise<void> {
   try {
-    const { response } = await client.getCalPage({});
+    const { response } = await writeClient.getCalPage({});
     calPageLabel.textContent = String(response.page);
   } catch (err) {
     calPageLabel.textContent = '未知（daemon 未接管通道？）';
@@ -233,7 +241,7 @@ async function refreshPage(): Promise<void> {
 
 async function setPage(page: number): Promise<void> {
   try {
-    const { response } = await client.setCalPage({ page });
+    const { response } = await writeClient.setCalPage({ page });
     calPageLabel.textContent = String(response.page);
   } catch (err) {
     reportFailure(err);
@@ -249,7 +257,7 @@ async function diffPages(reference: number, working: number): Promise<void> {
   diffBody.replaceChildren();
   diffNote.textContent = '';
   try {
-    const { response } = await client.diffPages({
+    const { response } = await writeClient.diffPages({
       referencePage: reference,
       workingPage: working,
     });
@@ -321,7 +329,7 @@ function wirePageControls(): void {
  * 与分级归 diag 管，界面另说一套就跟日志对不上了。
  */
 async function renderFaults(): Promise<void> {
-  const { response: list } = await client.listFaults({});
+  const { response: list } = await projectClient.listFaults({});
   faultList.replaceChildren();
   if (list.faults.length === 0) {
     const empty = document.createElement('li');
@@ -368,7 +376,7 @@ async function runCurve(source: SampleSource, mode: CurveMode): Promise<void> {
  */
 async function pollMetrics(): Promise<void> {
   try {
-    const { response } = await client.getMetrics({});
+    const { response } = await metricsClient.getMetrics({});
     document.querySelector('#metrics')!.textContent =
       `采集 ${response.daqFramesTotal} 帧 · ${response.daqFps.toFixed(1)} fps · ` +
       `丢帧 ${response.droppedFramesTotal} · ` +
