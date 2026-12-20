@@ -11,6 +11,7 @@ pub mod pages;
 pub mod recorder;
 pub mod seq;
 pub mod trigger;
+pub mod tx;
 pub mod write;
 
 pub use audit::{AUDIT_FILE, AuditLog, AuditRecord};

@@ -171,17 +171,10 @@ impl AppState {
         })
     }
 
-    /// 让采集泵让开接收端。守卫存活期间泵是停的，丢弃即恢复——不靠调用方
-    /// 记得写恢复，那条路径出错就会永久停采。
-    ///
-    /// 是 async 的：暂停要等泵回执。置标志位的版本只能"尽力而为"，泵若卡在
-    /// 一次 recv 里仍会吃掉命令事务等的响应帧。
-    async fn pause_capture(&self) -> CapturePause<'_> {
-        let capture = self.capture.as_ref();
-        if let Some(capture) = capture {
-            capture.pause().await;
-        }
-        CapturePause { capture }
+    async fn exclusive(&self) -> Result<openape_session::tx::Exclusive<'_>, Status> {
+        openape_session::tx::Exclusive::acquire(self.require_session()?, self.capture())
+            .await
+            .map_err(|_| Status::unavailable("采集泵未确认暂停，命令未发送"))
     }
 
     /// 审计日志记录。
@@ -210,20 +203,6 @@ impl AppState {
         match self.capture.as_ref() {
             Some(capture) => capture.stream(),
             None => &self.idle,
-        }
-    }
-}
-
-/// 采集暂停守卫。丢弃即恢复。
-struct CapturePause<'a> {
-    capture: Option<&'a DaqCapture>,
-}
-
-impl Drop for CapturePause<'_> {
-    fn drop(&mut self) {
-        if let Some(capture) = self.capture {
-            // 恢复不需要回执：晚一个 recv 周期不影响正确性。
-            capture.resume();
         }
     }
 }
@@ -290,7 +269,7 @@ impl proto::open_ape_server::OpenApe for OpenApeService {
         request: Request<proto::ReadRequest>,
     ) -> Result<Response<proto::ReadResponse>, Status> {
         let request = request.into_inner();
-        let Some(session) = self.state.session() else {
+        if self.state.session().is_none() {
             return Err(Status::failed_precondition(
                 "daemon 没有接管通道，无法代读；直接连设备或用 CLI 不带 --via-daemon",
             ));
@@ -301,18 +280,7 @@ impl proto::open_ape_server::OpenApe for OpenApeService {
             .and_then(ByteLen::new)
             .ok_or_else(|| Status::invalid_argument(format!("长度 {} 不合法", request.len)))?;
 
-        // 读之前让采集泵让开接收端并等它回执，读完无论成败都要恢复。
-        let capture = self.state.capture();
-        if let Some(capture) = capture {
-            capture.pause().await;
-        }
-        let mut guard = session.lock().await;
-        let read = guard.read(address, len).await;
-        drop(guard);
-        if let Some(capture) = capture {
-            capture.resume();
-        }
-
+        let read = self.state.exclusive().await?.read(address, len).await;
         let data = read.map_err(to_status)?;
         let channel = self.state.channel().unwrap_or_default().to_owned();
         Ok(Response::new(proto::ReadResponse {
@@ -480,9 +448,7 @@ impl proto::open_ape_server::OpenApe for OpenApeService {
             )));
         }
 
-        let _pause = self.state.pause_capture().await;
-        let session = self.state.require_session()?;
-        let mut guard = session.lock().await;
+        let mut guard = self.state.exclusive().await?;
         let written = guard
             .write_one(&target, &data, &context.with_actor(actor))
             .await
@@ -513,9 +479,7 @@ impl proto::open_ape_server::OpenApe for OpenApeService {
         &self,
         _request: Request<proto::Empty>,
     ) -> Result<Response<proto::CalPageResponse>, Status> {
-        let _pause = self.state.pause_capture().await;
-        let session = self.state.require_session()?;
-        let mut guard = session.lock().await;
+        let mut guard = self.state.exclusive().await?;
         let page = guard.cal_page().await.map_err(to_status)?;
         drop(guard);
         Ok(Response::new(proto::CalPageResponse {
@@ -530,9 +494,7 @@ impl proto::open_ape_server::OpenApe for OpenApeService {
     ) -> Result<Response<proto::CalPageResponse>, Status> {
         let page = u8::try_from(request.into_inner().page)
             .map_err(|_| Status::invalid_argument("页号超出 0..=255"))?;
-        let _pause = self.state.pause_capture().await;
-        let session = self.state.require_session()?;
-        let mut guard = session.lock().await;
+        let mut guard = self.state.exclusive().await?;
         guard.set_cal_page(page).await.map_err(to_status)?;
         let actual = guard.cal_page().await.map_err(to_status)?;
         drop(guard);
@@ -558,9 +520,7 @@ impl proto::open_ape_server::OpenApe for OpenApeService {
             .map_err(|_| Status::invalid_argument("工作页号超出 0..=255"))?;
         let mode = self.state.mode;
 
-        let _pause = self.state.pause_capture().await;
-        let session = self.state.require_session()?;
-        let mut guard = session.lock().await;
+        let mut guard = self.state.exclusive().await?;
         let differences = guard
             .diff_pages(&tree, reference, working, mode)
             .await
@@ -597,9 +557,7 @@ impl proto::open_ape_server::OpenApe for OpenApeService {
         &self,
         _request: Request<proto::Empty>,
     ) -> Result<Response<proto::UnlockResponse>, Status> {
-        let _pause = self.state.pause_capture().await;
-        let session = self.state.require_session()?;
-        let mut guard = session.lock().await;
+        let mut guard = self.state.exclusive().await?;
         guard.unlock().await.map_err(to_status)?;
         drop(guard);
         Ok(Response::new(proto::UnlockResponse {

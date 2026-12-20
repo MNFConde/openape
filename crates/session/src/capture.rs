@@ -33,6 +33,8 @@ const CMD_QUEUE: usize = 8;
 enum PumpCmd {
     /// 暂停并回执：泵收到后先回 ack，再在命令通道上等下一步。
     Pause(oneshot::Sender<()>),
+    /// 事务独占，调用方销毁发送端即恢复。取消等待不会留下暂停命令。
+    Exclusive(oneshot::Sender<()>, oneshot::Receiver<()>),
     /// 恢复。不需要回执：晚一个 recv 周期恢复不影响正确性。
     Resume,
     /// 正常收工：泵在两次 recv 之间自己退出。
@@ -48,6 +50,22 @@ pub struct DaqCapture {
 }
 
 impl DaqCapture {
+    pub(crate) async fn exclusive(&self) -> Result<oneshot::Sender<()>, crate::tx::Unavailable> {
+        let (ack, ready) = oneshot::channel();
+        let (hold, resume) = oneshot::channel();
+        let wait = async {
+            self.cmd
+                .send(PumpCmd::Exclusive(ack, resume))
+                .await
+                .map_err(|_| crate::tx::Unavailable)?;
+            ready.await.map_err(|_| crate::tx::Unavailable)
+        };
+        tokio::time::timeout(RECV_SLICE * 4, wait)
+            .await
+            .map_err(|_| crate::tx::Unavailable)??;
+        Ok(hold)
+    }
+
     /// 样本流。多个消费者各自 `subscribe`。
     pub fn stream(&self) -> &DaqStream {
         &self.stream
@@ -157,6 +175,12 @@ async fn pump(
         // 命令优先于收帧：暂停必须在下一次 recv 之前生效，否则它会吃掉命令
         // 事务正在等的响应帧。
         match cmd_rx.try_recv() {
+            Ok(PumpCmd::Exclusive(ack, resume)) => {
+                if ack.send(()).is_ok() {
+                    let _ = resume.await;
+                }
+                continue;
+            }
             Ok(PumpCmd::Pause(ack)) => {
                 let _ = ack.send(());
                 // 暂停就是等：直到收到恢复或收工。等待期间不持锁、不写文件，
@@ -168,6 +192,8 @@ async fn pump(
                         Some(PumpCmd::Pause(ack)) => {
                             let _ = ack.send(());
                         }
+                        // 不接管外部显式暂停，事务调用方会收到不可用。
+                        Some(PumpCmd::Exclusive(..)) => {}
                         Some(PumpCmd::Shutdown) | None => return,
                     }
                 }
@@ -239,6 +265,11 @@ async fn park_until_shutdown(mut cmd_rx: mpsc::Receiver<PumpCmd>) {
         match cmd_rx.recv().await {
             Some(PumpCmd::Pause(ack)) => {
                 let _ = ack.send(());
+            }
+            Some(PumpCmd::Exclusive(ack, resume)) => {
+                if ack.send(()).is_ok() {
+                    let _ = resume.await;
+                }
             }
             Some(PumpCmd::Resume) => {}
             Some(PumpCmd::Shutdown) | None => return,
@@ -686,5 +717,57 @@ mod tests {
             "泵退出后流要关掉"
         );
         assert!(reader.recv().await.is_none(), "流结束应给出 None");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exclusive_blocks_frames_until_last_command_finishes() {
+        let (bus, frames) = ChannelBus::pair();
+        let bus = Arc::new(bus);
+        let session = tokio::sync::Mutex::new(
+            crate::Session::open_with_bus(crate::SessionConfig::new("test"), bus.clone()).unwrap(),
+        );
+        let capture = spawn(
+            bus,
+            response_id(),
+            layout_with(0, 1),
+            &CaptureConfig::default(),
+        );
+        let mut reader = capture.stream().subscribe();
+        let guard = crate::tx::Exclusive::acquire(&session, Some(&capture))
+            .await
+            .unwrap();
+        assert_eq!(guard.channel(), "test");
+        frames.send(dto(0, &[7])).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), reader.recv())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                crate::tx::Exclusive::acquire(&session, Some(&capture))
+            )
+            .await
+            .is_err()
+        );
+        drop(guard);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), reader.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .payload,
+            [7]
+        );
+        capture.pause().await;
+        assert!(
+            crate::tx::Exclusive::acquire(&session, Some(&capture))
+                .await
+                .is_err()
+        );
+        capture.resume();
+        let mut guard = crate::tx::Exclusive::acquire(&session, None).await.unwrap();
+        let _: &mut crate::Session = &mut guard;
     }
 }
