@@ -21,8 +21,8 @@ pub fn decode(raw: &[u8], elem: ElemType, order: ByteOrder) -> Option<f64> {
         ByteOrder::Little => bytes[..width].copy_from_slice(raw),
     }
     let value = match (elem, order) {
-        (ElemType::U8, _) => f64::from(bytes[7]),
-        (ElemType::I8, _) => f64::from(bytes[7] as i8),
+        (ElemType::U8, _) => f64::from(raw[0]),
+        (ElemType::I8, _) => f64::from(raw[0] as i8),
         (ElemType::U16, ByteOrder::Big) => f64::from(u16::from_be_bytes([bytes[6], bytes[7]])),
         (ElemType::U16, ByteOrder::Little) => f64::from(u16::from_le_bytes([bytes[0], bytes[1]])),
         (ElemType::I16, ByteOrder::Big) => f64::from(i16::from_be_bytes([bytes[6], bytes[7]])),
@@ -123,11 +123,10 @@ pub fn from_physical(
 }
 
 fn read_u32(bytes: &[u8; 8], order: ByteOrder) -> u32 {
-    let window = match order {
-        ByteOrder::Big => [bytes[4], bytes[5], bytes[6], bytes[7]],
-        ByteOrder::Little => [bytes[0], bytes[1], bytes[2], bytes[3]],
-    };
-    u32::from_be_bytes(window)
+    match order {
+        ByteOrder::Big => u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        ByteOrder::Little => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+    }
 }
 
 fn read_u64(bytes: &[u8; 8], order: ByteOrder) -> u64 {
@@ -241,5 +240,23 @@ mod tests {
         let range = Range::new(1.0, 10.0).expect("合法量程");
         assert!(range.contains(1.0) && range.contains(10.0));
         assert!(!range.contains(0.9) && !range.contains(10.1));
+    }
+
+    #[test]
+    fn endian_vectors_match_recorded_and_calibrated_values() {
+        for (elem, be, value) in [
+            (ElemType::U8, vec![0xfe], 254.0),
+            (ElemType::I8, vec![0xfe], -2.0),
+            (ElemType::U32, vec![0x12, 0x34, 0x56, 0x78], 305419896.0),
+            (ElemType::I32, vec![0xff, 0xff, 0xff, 0xfe], -2.0),
+            (ElemType::F32, vec![0x42, 0x2a, 0, 0], 42.5),
+        ] {
+            let mut le = be.clone();
+            le.reverse();
+            for (order, bytes) in [(ByteOrder::Big, be), (ByteOrder::Little, le)] {
+                assert_eq!(decode(&bytes, elem, order), Some(value));
+                assert_eq!(encode(value, elem, order), Some(bytes));
+            }
+        }
     }
 }
