@@ -24,10 +24,18 @@ use crate::service::AppState;
 /// 默认监听地址：只看本机。
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:47711";
 
+fn parse_backend(name: &str) -> Result<openape_assembly::backend::Backend, String> {
+    openape_assembly::backend::Backend::parse(name)
+        .ok_or_else(|| openape_assembly::backend::unknown_backend(name).to_string())
+}
+
 /// 命令行参数。
 #[derive(Debug, Clone, Parser)]
 #[command(name = "openaped", about = "OpenAPE daemon：会话 + gRPC + 静态页")]
 pub struct Args {
+    /// 硬件后端。显式选择后不尝试其他设备。
+    #[arg(long, conflicts_with_all=["replay","xcp_udp","socketcand"],value_parser=parse_backend)]
+    pub backend: Option<openape_assembly::backend::Backend>,
     /// 监听地址。默认仅回环，对外服务请在前面放网关。
     #[arg(long, default_value = DEFAULT_LISTEN)]
     pub listen: String,
@@ -226,6 +234,7 @@ pub fn signals(specs: &[SampleSpec]) -> Result<Vec<DaqSignal>, Fault> {
 /// 任一失败都直接报错：半启动的 daemon 比不启动更难排查——设备锁在手却
 /// 没有采集，运维只能靠猜。
 pub async fn open_session(
+    backend: openape_assembly::backend::Backend,
     channel: &str,
     tx_id: u32,
     rx_id: u32,
@@ -238,7 +247,8 @@ pub async fn open_session(
         .spec(signals(specs)?)
         .ok_or_else(|| usage("采样列表为空"))?;
 
-    let mut session = Session::open(config)?;
+    let bus = openape_assembly::backend::open(backend, channel)?;
+    let mut session = Session::open_with_bus(config, bus)?;
     let info = session.connect(0).await?;
     tracing::info!(max_cto = info.max_cto, max_dto = info.max_dto, "建链成功");
     let layout = session.configure_daq(&[list]).await?;
@@ -414,7 +424,10 @@ pub async fn open_socketcand_session(
 /// 从站就连以太网，给了 socketcand 就走远端主机，都没给就只做健康
 /// 与指标。
 pub async fn build_state(args: &Args, metrics: Arc<Metrics>) -> Result<Arc<AppState>, Fault> {
-    let state = match (
+    let backend = args
+        .backend
+        .unwrap_or_else(openape_assembly::backend::default_backend);
+    let mut state = match (
         args.channel.as_deref(),
         args.replay.as_deref(),
         args.xcp_udp.as_deref(),
@@ -422,6 +435,7 @@ pub async fn build_state(args: &Args, metrics: Arc<Metrics>) -> Result<Arc<AppSt
     ) {
         (Some(channel), _, _, _) => {
             open_session(
+                backend,
                 channel,
                 args.tx_id,
                 args.rx_id,
@@ -463,6 +477,7 @@ pub async fn build_state(args: &Args, metrics: Arc<Metrics>) -> Result<Arc<AppSt
         }
         (None, None, None, None) => AppState::idle(metrics),
     };
+    state.backend = backend;
     // 变量清单与是否接管硬件无关：可以只看描述文件不连 ECU。
     let state = match load_variables(args.elf.as_deref(), args.a2l.as_deref()) {
         Some(loaded) => {
@@ -759,6 +774,7 @@ mod tests {
     #[tokio::test]
     async fn a_missing_channel_fails_without_leaving_a_lock() {
         let err = open_session(
+            openape_assembly::backend::default_backend(),
             "nosuchif9",
             0x600,
             0x601,
@@ -1112,5 +1128,18 @@ End TriggerBlock
         .await
         .expect_err("没有守护进程要失败");
         assert!(err.message().contains("socketcand"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+    #[test]
+    fn backend_is_explicit_and_exclusive() {
+        let args =
+            Args::try_parse_from(["openaped", "--backend", "zlg", "--channel", "zlg:1"]).unwrap();
+        assert_eq!(args.backend, Some(openape_assembly::backend::Backend::Zlg));
+        assert!(Args::try_parse_from(["openaped", "--backend", "unknown"]).is_err());
+        assert!(Args::try_parse_from(["openaped", "--backend", "zlg", "--replay", "x"]).is_err());
     }
 }

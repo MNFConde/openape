@@ -36,6 +36,7 @@ async fn the_service_answers_over_an_attached_channel() {
     // 走 boot 的启动路径：这样开会话、建链、配 DAQ 也被覆盖到。
     let state = Arc::new(
         boot::open_session(
+            openape_assembly::backend::default_backend(),
             &channel,
             0x600,
             0x601,
@@ -242,6 +243,7 @@ async fn state_with_descriptors(
         len: 2,
     }];
     let state = boot::open_session(
+        openape_assembly::backend::default_backend(),
         channel,
         0x600,
         0x601,

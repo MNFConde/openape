@@ -5,10 +5,11 @@
 
 use std::sync::Arc;
 
+use openape_assembly::backend::{Backend, default_backend};
 use openape_cal_core::{Address, ByteLen, SourceMode, Symbol, Variable, VariableTree, hex};
 use openape_diag::{Fault, Metrics};
 use openape_proto as proto;
-use openape_session::{CaptureConfig, DaqCapture, DaqStream, Session, WriteContext, list_channels};
+use openape_session::{CaptureConfig, DaqCapture, DaqStream, Session, WriteContext};
 use openape_xcp::ConnectInfo;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -16,14 +17,13 @@ use tonic::{Request, Response, Status};
 /// daemon 的运行状态。
 #[derive(Debug)]
 pub struct AppState {
+    pub(crate) backend: Backend,
     metrics: Arc<Metrics>,
     /// 未接管硬件时的空流：客户端照常订阅，只是永远等不到样本。
     idle: Arc<DaqStream>,
-    /// 已接管的会话与采集。会话本身也要留着：丢出即释放设备锁，
-    /// 采集泵虽然还在读总线，但锁已经没了。
+    /// 采集与会话共享硬件句柄，最后一个引用释放设备锁。
     capture: Option<DaqCapture>,
-    /// 会话本身也要留着：丢出即释放设备锁，采集泵虽然还在读总线，但通道
-    /// 已经能被别人抢走。加锁是为了让代读命令与采集互斥。
+    /// 代读命令串行使用会话。
     session: Option<tokio::sync::Mutex<Session>>,
     channel: Option<String>,
     info: Option<ConnectInfo>,
@@ -44,6 +44,7 @@ impl AppState {
     pub fn idle(metrics: Arc<Metrics>) -> Self {
         Self {
             metrics,
+            backend: default_backend(),
             idle: Arc::new(DaqStream::new(CaptureConfig::default().capacity)),
             capture: None,
             session: None,
@@ -68,6 +69,7 @@ impl AppState {
     ) -> Self {
         Self {
             metrics,
+            backend: default_backend(),
             idle: Arc::new(DaqStream::new(CaptureConfig::default().capacity)),
             capture: Some(capture),
             session: Some(tokio::sync::Mutex::new(session)),
@@ -246,7 +248,7 @@ impl proto::open_ape_server::OpenApe for OpenApeService {
         _request: Request<proto::Empty>,
     ) -> Result<Response<proto::ListChannelsResponse>, Status> {
         Ok(Response::new(proto::ListChannelsResponse {
-            channels: list_channels(),
+            channels: self.state.backend.enumerate(),
         }))
     }
 
@@ -262,7 +264,7 @@ impl proto::open_ape_server::OpenApe for OpenApeService {
                 let capabilities = guard.capabilities();
                 return Ok(Response::new(proto::ChannelProbe {
                     channel,
-                    backend: openape_bus_socketcan::BACKEND.to_owned(),
+                    backend: guard.backend().to_owned(),
                     capabilities: Some(proto::BusCapabilities {
                         classic_can: capabilities.classic_can(),
                         can_fd: capabilities.can_fd(),
@@ -271,7 +273,7 @@ impl proto::open_ape_server::OpenApe for OpenApeService {
                 }));
             }
         }
-        let probe = openape_session::probe_channel(&channel).map_err(to_status)?;
+        let probe = self.state.backend.probe(&channel).map_err(to_status)?;
         Ok(Response::new(proto::ChannelProbe {
             channel: probe.channel,
             backend: probe.backend.to_owned(),

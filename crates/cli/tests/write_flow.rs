@@ -15,7 +15,7 @@ use openape_bus_socketcan::testing::VcanGuard;
 use openape_cal_core::{
     Address, ByteLen, ElemType, Range, Semantics, SourceMode, Symbol, Variable, VariableTree,
 };
-use openape_session::{RangeVerdict, Session, SessionConfig, WriteContext, read_snapshot};
+use openape_session::{RangeVerdict, SessionConfig, WriteContext, read_snapshot};
 use openape_sim_ecu::{SimEcu, SimEcuConfig};
 use openape_xcp_proto::{Command, ExampleSeedKey};
 
@@ -61,7 +61,8 @@ async fn write_records_snapshot_and_audit_and_can_be_rolled_back() {
     let dir = tempdir("rollback");
     let context = WriteContext::open(&dir, "test:actor", SourceMode::WithA2l).expect("上下文");
     let target = variable("cal.kp", 0x1000);
-    let mut session = Session::open(SessionConfig::new(vcan.name())).expect("打开会话");
+    let mut session =
+        openape_assembly::backend::open_session(SessionConfig::new(vcan.name())).expect("打开会话");
     session.connect(0).await.expect("建链");
 
     // 未解锁：写入被拒，ECU 里的值不变。快照在写之前就落盘了——写到一半
@@ -131,7 +132,8 @@ async fn out_of_range_write_is_refused_before_it_reaches_the_ecu() {
 
     let dir = tempdir("range");
     let context = WriteContext::open(&dir, "test:actor", SourceMode::WithA2l).expect("上下文");
-    let mut session = Session::open(SessionConfig::new(vcan.name())).expect("打开会话");
+    let mut session =
+        openape_assembly::backend::open_session(SessionConfig::new(vcan.name())).expect("打开会话");
     session.connect(0).await.expect("建链");
 
     // 带 A2L 量程：0..=10，写 100 必须被拦。
@@ -183,7 +185,8 @@ async fn page_diff_lists_only_differences_and_copy_needs_an_explicit_list() {
 
     let dir = tempdir("pages");
     let context = WriteContext::open(&dir, "test:actor", SourceMode::WithA2l).expect("上下文");
-    let mut session = Session::open(SessionConfig::new(vcan.name())).expect("打开会话");
+    let mut session =
+        openape_assembly::backend::open_session(SessionConfig::new(vcan.name())).expect("打开会话");
     session.connect(0).await.expect("建链");
 
     let tree = VariableTree::new(vec![variable("cal.kp", 0x1000), variable("cal.ki", 0x1002)])
@@ -246,7 +249,8 @@ async fn wrong_length_is_refused_before_reading_the_ecu() {
 
     let dir = tempdir("length");
     let context = WriteContext::open(&dir, "test:actor", SourceMode::ElfOnly).expect("上下文");
-    let mut session = Session::open(SessionConfig::new(vcan.name())).expect("打开会话");
+    let mut session =
+        openape_assembly::backend::open_session(SessionConfig::new(vcan.name())).expect("打开会话");
     session.connect(0).await.expect("建链");
 
     let target = variable("cal.kp", 0x1000);

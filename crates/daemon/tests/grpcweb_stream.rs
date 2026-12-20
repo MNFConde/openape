@@ -12,7 +12,7 @@ use openape_bus_socketcan::SocketCanBus;
 use openape_bus_socketcan::testing::VcanGuard;
 use openape_cal_core::{Address, ByteLen};
 use openape_diag::Metrics;
-use openape_session::{Session, SessionConfig};
+use openape_session::SessionConfig;
 use openape_sim_ecu::{SimEcu, SimEcuConfig};
 use openape_xcp::{DaqListSpec, DaqSignal};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -101,7 +101,8 @@ async fn grpc_web_streaming_over_http1_carries_twenty_frames() {
     ecu.poke(0x1000, &[0x11, 0x22]);
     let slave = tokio::spawn(openape_sim_ecu::serve(ecu, bus));
 
-    let mut session = Session::open(SessionConfig::new(vcan.name())).expect("会话可打开");
+    let mut session = openape_assembly::backend::open_session(SessionConfig::new(vcan.name()))
+        .expect("会话可打开");
     let info = session.connect(0).await.expect("建链成功");
     let list = DaqListSpec::new(
         0,

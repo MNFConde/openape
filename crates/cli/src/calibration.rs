@@ -252,7 +252,7 @@ pub async fn write_direct(options: &WriteOptions, json: bool) -> Result<String, 
         options.session.rx_id,
         options.session.timeout_ms,
     )?;
-    let mut session = Session::open(config)?;
+    let mut session = openape_assembly::backend::open_session(config)?;
     session.connect(0).await?;
     let context = WriteContext::open(&options.state_dir, &options.actor, mode)?;
     let written = session.write_one(&target, &data, &context).await?;
@@ -470,7 +470,7 @@ pub async fn dataset_restore(
         options.session.rx_id,
         options.session.timeout_ms,
     )?;
-    let mut session = Session::open(config)?;
+    let mut session = openape_assembly::backend::open_session(config)?;
     session.connect(0).await?;
     let context = WriteContext::open(&options.state_dir, &options.actor, mode)?;
     let written = session.restore_snapshot(&dataset, &context).await?;
@@ -571,7 +571,7 @@ fn open_session_from(options: &SessionOptions) -> Result<Session, Fault> {
         options.rx_id,
         options.timeout_ms,
     )?;
-    Session::open(config)
+    openape_assembly::backend::open_session(config)
 }
 
 async fn open_direct(options: &SessionOptions) -> Result<Session, Fault> {

@@ -13,7 +13,7 @@ use openape_cli::commands;
 use openape_daemon::server::build_router;
 use openape_daemon::service::AppState;
 use openape_diag::Metrics;
-use openape_session::{Session, SessionConfig};
+use openape_session::SessionConfig;
 use openape_sim_ecu::{SimEcu, SimEcuConfig};
 use openape_xcp::{DaqListSpec, DaqSignal};
 
@@ -35,7 +35,8 @@ async fn cli_reads_through_the_daemon_without_stealing_the_lock() {
     let slave = tokio::spawn(openape_sim_ecu::serve(ecu, bus));
 
     // daemon 侧：建链、配一路采集、拿住设备锁。
-    let mut session = Session::open(SessionConfig::new(&channel)).expect("会话可打开");
+    let mut session =
+        openape_assembly::backend::open_session(SessionConfig::new(&channel)).expect("会话可打开");
     let info = session.connect(0).await.expect("建链成功");
     let list = DaqListSpec::new(
         0,
@@ -66,7 +67,7 @@ async fn cli_reads_through_the_daemon_without_stealing_the_lock() {
     });
 
     // 直连必须撞锁：daemon 是真的独占，而不是"看起来独占"。
-    let stolen = Session::open(SessionConfig::new(&channel));
+    let stolen = openape_assembly::backend::open_session(SessionConfig::new(&channel));
     assert!(
         stolen.is_err(),
         "daemon 持锁期间直连应当失败，实际却拿到了会话"
@@ -116,7 +117,8 @@ async fn the_via_helpers_work_against_a_live_daemon() {
     ecu.poke(0x1000, &[0xDE, 0xAD, 0xBE, 0xEF]);
     let slave = tokio::spawn(openape_sim_ecu::serve(ecu, bus));
 
-    let mut session = Session::open(SessionConfig::new(&channel)).expect("会话可打开");
+    let mut session =
+        openape_assembly::backend::open_session(SessionConfig::new(&channel)).expect("会话可打开");
     let info = session.connect(0).await.expect("建链成功");
     let list = DaqListSpec::new(
         0,

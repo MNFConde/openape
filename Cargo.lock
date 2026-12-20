@@ -2773,6 +2773,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 name = "openape-assembly"
 version = "0.3.0"
 dependencies = [
+ "async-trait",
  "openape-bus",
  "openape-bus-socketcan",
  "openape-bus-zlg",
@@ -2781,7 +2782,9 @@ dependencies = [
  "openape-format-a2l",
  "openape-format-elf",
  "openape-proto",
+ "openape-session",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -2993,7 +2996,6 @@ dependencies = [
  "async-trait",
  "mf4-rs",
  "openape-bus",
- "openape-bus-socketcan",
  "openape-cal-core",
  "openape-diag",
  "openape-format-dbc",

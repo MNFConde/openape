@@ -52,16 +52,17 @@ xcp  ──依赖──> bus（trait）
 
 因此新增一种硬件 = 新建一个 `bus-*` crate + 装配层加一个配置分支；`xcp` 与 `session` 的 Cargo.toml 和源码均不动。
 
-**现状与归责（2026-11-10 核对）**：装配目前分四段，不是一处——
+**2026-12-20 更正（M5-28 / M5-29）**。此前硬件打开分散在会话和装配层。现在 CLI 直连、daemon 接管和探测均通过 `assembly::backend` 打开硬件。按名称查工厂，先规范化通道并拿锁，再打开指定设备，失败即返回。禁止试开其他设备。
 
-| 段 | 做什么 | 位置 |
-|---|---|---|
-| `assembly` | 按名选后端（`backend::open`）、合并描述文件（`load_variables`）、ELF 与 A2L 交叉校验 | `crates/assembly` |
-| `session` | `Session::open` 自开 socketcan、自拿设备锁；`probe_channel` / `list_channels` 同样是 socketcan 专有 | `crates/session/src/engine.rs` |
-| `daemon::boot` | 四种接管方式的组合（`--channel` / `--replay` / `--xcp-udp` / `--socketcand`）、DTO 档案选择、状态目录 | `crates/daemon/src/boot.rs` |
-| `ui-tauri::launch` | 拼 sidecar 参数（`--listen` / `--static-dir` 由壳自己管） | `crates/ui-tauri/src/launch.rs` |
+| 层 | 职责 |
+|---|---|
+| `bus` | 定义 `BackendFactory` 和 `Bus`，分开发现与收发 |
+| `assembly` | 注册工厂和别名，枚举、探测，创建持锁的 `OpenedBus`，合并描述文件 |
+| `session` | 只接收抽象总线，编排协议与采集。设备关闭后才释放锁，采集引用也计入生命周期 |
+| `daemon::boot` | 解析接管参数和 DTO 档案。回放、UDP、socketcand 仍由启动层注入，无本地硬件锁 |
+| `ui-tauri::launch` | 拼装 sidecar 参数 |
 
-只有第一段符合本节说的"唯一"。目标形态是把中间两段并进 `assembly`：打开后端时一并取设备锁，把 `(backend, channel, Arc<dyn Bus>, DeviceLock)` 打包交给 `session`，探测与枚举也随之上移（M5-28 / M5-29）。**在收口之前，本节与架构图记录的是目标，上面这张表是现状**——读代码前先看这张表。
+默认 Windows 选 ZLG，Linux 选 SocketCAN。`--backend` 可指定硬件后端，与回放、UDP、socketcand 互斥。ZLG 的 `zlgbus01`、`1` 和 `zlg:1` 共用锁。当前 ZLG 绑定没有非侵入枚举能力，列表为空，支持按已知通道探测。不能用试开硬件推断在线清单。
 
 ## crate 分档与依赖方向
 
@@ -191,7 +192,7 @@ CAN 硬件通常不允许两个进程同时打开同一通道。`session` 打开
 
 | 名字 | 范围 | 持有者 | 冲突时的表现 |
 |---|---|---|---|
-| **设备锁** `DeviceLock` | 跨进程：同一台机器上按（后端、通道）一把文件锁 | `Session` 持有，`Drop` 即释放；不碰硬件的后端（回放）不拿 | 后来者报锁冲突，而非底层 socket 错误 |
+| **设备锁** `DeviceLock` | 跨进程：同一台机器上按（后端、通道）一把文件锁 | `assembly` 开出的 `OpenedBus` 持有，最后一个引用释放；不碰硬件的后端（回放）不拿 | 后来者报锁冲突，而非底层 socket 错误 |
 | **写闸门** `Mutex<Session>` | 进程内：同一时刻只有一个写者 | `daemon` 的 `AppState` 持有 | 其余写请求排队；读不取它，因此可多订阅者并存 |
 
 两者的分工：写闸门管"同一进程内谁动 ECU"，设备锁管"同一台机器上谁占硬件"。CLI 直连与 daemon 争的是后者，不是前者。

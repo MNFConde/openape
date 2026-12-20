@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use openape_assembly::DeviceLock;
 use openape_diag::{Domain, Fault};
-use openape_session::DeviceLock;
 
 const HELPER_ENV: &str = "OPENAPE_DEVICE_LOCK_HELPER";
 const START_ENV: &str = "OPENAPE_DEVICE_LOCK_START";

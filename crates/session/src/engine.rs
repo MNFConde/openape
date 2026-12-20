@@ -1,19 +1,14 @@
-//! 最小编排引擎：装配总线、建链、读。
-//!
-//! 这是唯一指名具体后端 crate 的位置——L4 的 `assembly` 在 M1 空档，装配
-//! 暂由本 crate 兼任（见 `docs/11-architecture-layers.md` 的后置项表）。
+//! 会话与协议编排，设备由装配层打开。
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use openape_bus::{Bus, BusCapabilities, CanFrame, CanId};
-use openape_bus_socketcan::SocketCanBus;
 use openape_cal_core::{Address, ByteLen};
 use openape_diag::{Domain, Fault, FaultCode, Severity};
 use openape_xcp::{CanXcpMaster, ConnectInfo, DaqLayout, DaqListSpec, XcpConfig, XcpConnection};
 
 use crate::capture::{self, CaptureConfig, DaqCapture};
-use crate::lock::DeviceLock;
 
 /// 会话参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,49 +38,23 @@ impl SessionConfig {
     }
 }
 
-/// 一次打开的会话。丢弃即释放设备锁。
+/// 一次打开的会话。采集任务也可能持有总线引用。
 pub struct Session {
     bus: Arc<dyn Bus>,
     master: CanXcpMaster,
     channel: String,
-    /// 设备锁。回放后端不碰硬件，不拿锁（None）。
-    _lock: Option<DeviceLock>,
 }
 
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session")
             .field("channel", &self.channel)
-            .field(
-                "lock",
-                &self
-                    ._lock
-                    .as_ref()
-                    .map(|lock| lock.path().display().to_string()),
-            )
             .finish_non_exhaustive()
     }
 }
 
 impl Session {
-    /// 拿设备锁、打开总线。没有 `async` 需求：socket 打开是同步的。
-    pub fn open(config: SessionConfig) -> Result<Self, Fault> {
-        let lock = DeviceLock::acquire(openape_bus_socketcan::BACKEND, &config.channel)?;
-        let bus: Arc<dyn Bus> = Arc::new(SocketCanBus::open(config.channel.clone())?);
-        let mut xcp_config = XcpConfig::new(config.command_id, config.response_id);
-        xcp_config.timeout = config.timeout;
-        xcp_config.retries = config.retries;
-        let master = CanXcpMaster::new(bus.clone(), xcp_config);
-        Ok(Self {
-            bus,
-            master,
-            channel: config.channel,
-            _lock: Some(lock),
-        })
-    }
-
-    /// 用调用方给的总线开会话——回放后端走这里：不碰硬件、不拿设备锁，
-    /// 上层采集与实时是同一条代码路径（M5-10）。
+    /// 接收装配好的总线。硬件锁随总线的最后一个引用释放。
     pub fn open_with_bus(config: SessionConfig, bus: Arc<dyn Bus>) -> Result<Self, Fault> {
         let mut xcp_config = XcpConfig::new(config.command_id, config.response_id);
         xcp_config.timeout = config.timeout;
@@ -95,7 +64,6 @@ impl Session {
             bus,
             master,
             channel: config.channel,
-            _lock: None,
         })
     }
 
@@ -104,6 +72,10 @@ impl Session {
         &self.channel
     }
 
+    /// 已打开总线的实际后端。
+    pub fn backend(&self) -> &'static str {
+        self.bus.backend()
+    }
     /// 后端能力。上层据此降级。
     pub fn capabilities(&self) -> BusCapabilities {
         self.bus.capabilities()
@@ -190,48 +162,9 @@ pub struct ChannelProbe {
     pub capabilities: BusCapabilities,
 }
 
-/// 探测一条通道：能打开即报能力，打不开即故障。
-///
-/// 探测同样要拿设备锁——独占的硬件不该被探测临时抢走。
-pub fn probe_channel(channel: &str) -> Result<ChannelProbe, Fault> {
-    let _lock = DeviceLock::acquire(openape_bus_socketcan::BACKEND, channel)?;
-    let bus = SocketCanBus::open(channel)?;
-    Ok(ChannelProbe {
-        channel: channel.to_owned(),
-        backend: openape_bus_socketcan::BACKEND,
-        capabilities: bus.capabilities(),
-    })
-}
-
-/// 本机可用的 CAN 通道。
-pub fn list_channels() -> Vec<String> {
-    openape_bus_socketcan::available_channels()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn missing_channel_is_reported_before_anything_else() {
-        let config = SessionConfig::new("nosuchif0");
-        let err = Session::open(config).expect_err("通道不存在");
-        assert_eq!(err.code().domain(), Domain::Bus, "应归到总线域");
-        assert!(err.hint().is_some());
-    }
-
-    #[test]
-    fn probe_on_missing_channel_releases_the_lock() {
-        let _ = probe_channel("nosuchif1").expect_err("不存在");
-        // 失败路径不能把锁留下，否则后续探测永远撞锁。
-        let _ = probe_channel("nosuchif1").expect_err("仍然不存在，但不能是锁冲突");
-        let err = probe_channel("nosuchif1").expect_err("再试一次");
-        assert!(
-            !err.message().contains("占用"),
-            "失败后不该残留锁，实际: {err}"
-        );
-    }
-
     #[test]
     fn default_config_uses_spike_ids() {
         let config = SessionConfig::new("vcan0");

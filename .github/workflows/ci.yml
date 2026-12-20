@@ -49,6 +49,10 @@ jobs:
       - uses: ./.github/actions/setup-protoc
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: 验证会话层不依赖具体总线后端
+        run: |
+          tree=$(cargo tree -p openape-session --locked --prefix none)
+          if grep -E "^openape-bus-" <<< "$tree"; then exit 1; fi
 
   test:
     name: 测试（vcan 在环）

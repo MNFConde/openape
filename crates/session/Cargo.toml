@@ -1,6 +1,6 @@
 [package]
 name = "openape-session"
-description = "编排引擎：装配、会话状态与设备锁"
+description = "编排引擎：协议、采集与会话状态"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,6 @@ authors.workspace = true
 openape-format-dbc.workspace = true
 openape-format-mf4.workspace = true
 openape-bus.workspace = true
-openape-bus-socketcan.workspace = true
 openape-cal-core.workspace = true
 openape-diag.workspace = true
 openape-xcp.workspace = true

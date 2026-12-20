@@ -4,7 +4,7 @@
 //! 各自只认自己的输入格式，互相不认识；"同一台 ECU 的两份描述文件说的
 //! 是不是一回事"这个问题，只有在这里问得出来。
 //!
-//! 当前只做一件事：A2L 与 ELF 的交叉校验（[M3-07]）。两份文件描述同一批
+//! 除硬件装配外，还负责A2L 与 ELF 的交叉校验（[M3-07]）。两份文件描述同一批
 //! 变量，地址、尺寸、元素类型必须一致——不一致意味着其中一份过时了，或者
 //! 根本不是同一台 ECU 的。这种错在写入时不会报错，只会写到错的地方。
 //!
@@ -13,6 +13,8 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
+mod lock;
+pub use lock::DeviceLock;
 pub mod descriptors;
 
 pub use descriptors::{LoadedVariables, load_variables};

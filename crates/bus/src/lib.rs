@@ -39,6 +39,20 @@ pub trait Bus: Send + Sync {
     async fn recv(&self, timeout: Duration) -> Result<CanFrame, BusError>;
 }
 
+/// 设备发现与显式打开。枚举不得以试开设备代替发现。
+pub trait BackendFactory: Sync {
+    /// 用于配置与互斥键的规范名。
+    fn name(&self) -> &'static str;
+    /// 当前后端可发现的通道。
+    fn enumerate(&self) -> Vec<String>;
+    /// 将同一通道的别名映射到同一把锁。
+    fn canonical_channel(&self, channel: &str) -> Result<String, openape_diag::Fault> {
+        Ok(channel.to_owned())
+    }
+    /// 打开指定的规范通道。
+    fn open(&self, channel: &str) -> Result<std::sync::Arc<dyn Bus>, openape_diag::Fault>;
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     //! 测试用的内存总线：不碰硬件，供上层 crate 复用。

@@ -2,12 +2,13 @@
 
 use std::time::Duration;
 
+use openape_assembly::backend::{list_channels, probe_channel};
 use openape_bus::CanId;
 use openape_cal_core::{Address, ByteLen};
 use openape_diag::{Domain, Fault, FaultCode, Severity};
 use openape_proto::open_ape_client::OpenApeClient;
 use openape_proto::{BusReport, ConnectReport};
-use openape_session::{Session, SessionConfig, list_channels, probe_channel};
+use openape_session::SessionConfig;
 use tonic::transport::Channel;
 
 pub use crate::output::render;
@@ -73,7 +74,7 @@ async fn xcp_connect(
     timeout_ms: u64,
 ) -> Result<ConnectReport, Fault> {
     let config = session_config(channel, tx_id, rx_id, timeout_ms)?;
-    let mut session = Session::open(config)?;
+    let mut session = openape_assembly::backend::open_session(config)?;
     let info = session.connect(0).await?;
     let report = ConnectReport {
         channel: session.channel().to_owned(),
@@ -101,7 +102,7 @@ pub async fn read_memory(
     json: bool,
 ) -> Result<String, Fault> {
     let config = session_config(channel, tx_id, rx_id, timeout_ms)?;
-    let mut session = Session::open(config)?;
+    let mut session = openape_assembly::backend::open_session(config)?;
     session.connect(0).await?;
     let address = Address::new(address);
     let len = ByteLen::new(len).ok_or_else(|| usage_fault("--len 必须大于 0".into()))?;

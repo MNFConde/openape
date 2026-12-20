@@ -13,7 +13,7 @@ use openape_bus_socketcan::testing::VcanGuard;
 use openape_cal_core::{Address, ByteLen};
 use openape_diag::Metrics;
 use openape_proto as proto;
-use openape_session::{Session, SessionConfig};
+use openape_session::SessionConfig;
 use openape_sim_ecu::{SimEcu, SimEcuConfig};
 use openape_xcp::{DaqListSpec, DaqSignal};
 use tower::ServiceExt;
@@ -153,7 +153,8 @@ async fn twenty_samples_reach_a_grpc_client() {
     ecu.poke(0x1000, &[0x11, 0x22]);
     let slave = tokio::spawn(openape_sim_ecu::serve(ecu, bus));
 
-    let mut session = Session::open(SessionConfig::new(vcan.name())).expect("会话可打开");
+    let mut session = openape_assembly::backend::open_session(SessionConfig::new(vcan.name()))
+        .expect("会话可打开");
     let info = session.connect(0).await.expect("建链成功");
     let list = DaqListSpec::new(
         0,
@@ -228,7 +229,8 @@ async fn headless_chrome_renders_the_curve() {
     ecu.poke(0x1000, &[0x34, 0x12]);
     let slave = tokio::spawn(openape_sim_ecu::serve(ecu, bus));
 
-    let mut session = Session::open(SessionConfig::new(vcan.name())).expect("会话可打开");
+    let mut session = openape_assembly::backend::open_session(SessionConfig::new(vcan.name()))
+        .expect("会话可打开");
     let info = session.connect(0).await.expect("建链成功");
     let list = DaqListSpec::new(
         0,

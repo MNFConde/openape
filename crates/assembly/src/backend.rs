@@ -20,47 +20,144 @@ pub enum Backend {
     Zlg,
 }
 
+use crate::DeviceLock;
+use openape_bus::{BackendFactory, BusCapabilities, BusError, CanFrame};
+use openape_session::{ChannelProbe, Session, SessionConfig};
+use std::time::Duration;
+
+struct SocketCan;
+struct Zlg;
+impl BackendFactory for SocketCan {
+    fn name(&self) -> &'static str {
+        openape_bus_socketcan::BACKEND
+    }
+    fn enumerate(&self) -> Vec<String> {
+        openape_bus_socketcan::available_channels()
+    }
+    fn open(&self, channel: &str) -> Result<Arc<dyn Bus>, Fault> {
+        Ok(Arc::new(openape_bus_socketcan::SocketCanBus::open(
+            channel,
+        )?))
+    }
+}
+impl BackendFactory for Zlg {
+    fn name(&self) -> &'static str {
+        openape_bus_zlg::BACKEND
+    }
+    fn enumerate(&self) -> Vec<String> {
+        // SDK 尚无非侵入发现接口，不能将默认端口冒充在线硬件。
+        Vec::new()
+    }
+    fn canonical_channel(&self, channel: &str) -> Result<String, Fault> {
+        Ok(format!("zlg:{}", zlg_index(channel)?))
+    }
+    fn open(&self, channel: &str) -> Result<Arc<dyn Bus>, Fault> {
+        let config = openape_bus_zlg::ZlgConfig::default_for(zlg_index(channel)?);
+        Ok(Arc::new(openape_bus_zlg::ZlgBus::open(channel, config)?))
+    }
+}
+fn zlg_index(channel: &str) -> Result<u32, Fault> {
+    openape_bus_zlg::ZlgBus::parse_channel(channel)
+        .ok_or_else(|| unknown_channel(channel, "周立功通道写成 `zlg:0` 或 `zlgbus0`"))
+}
+
+const FACTORIES: &[(Backend, &dyn BackendFactory, &[&str])] = &[
+    (Backend::SocketCan, &SocketCan, &["can", "vcan"]),
+    (Backend::Zlg, &Zlg, &[]),
+];
+/// 默认硬件后端。
+pub fn default_backend() -> Backend {
+    if cfg!(windows) {
+        Backend::Zlg
+    } else {
+        Backend::SocketCan
+    }
+}
 impl Backend {
-    /// 从配置文本解析。未知名字不猜，直接拒绝——猜错会打开另一台设备。
+    /// 解析配置，未知名字拒绝打开。
     pub fn parse(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "socketcan" | "can" | "vcan" | "" => Some(Self::SocketCan),
-            "zlg" => Some(Self::Zlg),
-            _ => None,
+        let key = name.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Some(default_backend());
         }
+        FACTORIES
+            .iter()
+            .find(|(_, f, a)| f.name() == key || a.contains(&key.as_str()))
+            .map(|entry| entry.0)
     }
-
-    /// 规范名，用于日志与设备锁。
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::SocketCan => openape_bus_socketcan::BACKEND,
-            Self::Zlg => openape_bus_zlg::BACKEND,
-        }
+    #[allow(clippy::expect_used)] // 注册表由编译期常量定义，完整性由单测覆盖。
+    fn factory(self) -> &'static dyn BackendFactory {
+        FACTORIES
+            .iter()
+            .find(|entry| entry.0 == self)
+            .expect("后端须注册")
+            .1
+    }
+    /// 规范名。
+    pub fn label(self) -> &'static str {
+        self.factory().name()
+    }
+    /// 枚举指定后端。
+    pub fn enumerate(self) -> Vec<String> {
+        self.factory().enumerate()
+    }
+    /// 探测独占设备。
+    pub fn probe(self, channel: &str) -> Result<ChannelProbe, Fault> {
+        let bus = open(self, channel)?;
+        Ok(ChannelProbe {
+            channel: channel.to_owned(),
+            backend: bus.backend(),
+            capabilities: bus.capabilities(),
+        })
     }
 }
 
-/// 打开一条通道。
-///
-/// 不做"先试 socketcan 再试 zlg"这类兜底：试错会打开用户没指定的设备，
-/// 而 CAN 设备通常是独占的。
+// 字段按声明顺序释放，先关闭设备再释放锁。采集任务的 Arc 同样持锁。
+struct OpenedBus {
+    bus: Arc<dyn Bus>,
+    _lock: DeviceLock,
+}
+#[async_trait::async_trait]
+impl Bus for OpenedBus {
+    fn backend(&self) -> &'static str {
+        self.bus.backend()
+    }
+    fn channel(&self) -> &str {
+        self.bus.channel()
+    }
+    fn capabilities(&self) -> BusCapabilities {
+        self.bus.capabilities()
+    }
+    async fn send(&self, frame: CanFrame) -> Result<(), BusError> {
+        self.bus.send(frame).await
+    }
+    async fn recv(&self, timeout: Duration) -> Result<CanFrame, BusError> {
+        self.bus.recv(timeout).await
+    }
+}
+fn acquire(factory: &dyn BackendFactory, channel: &str) -> Result<Arc<dyn Bus>, Fault> {
+    let key = factory.canonical_channel(channel)?;
+    let lock = DeviceLock::acquire(factory.name(), &key)?;
+    let bus = factory.open(&key)?;
+    Ok(Arc::new(OpenedBus { bus, _lock: lock }))
+}
+/// 只打开明确选择的后端，不试开其他设备。
 pub fn open(backend: Backend, channel: &str) -> Result<Arc<dyn Bus>, Fault> {
-    match backend {
-        Backend::SocketCan => {
-            let bus = openape_bus_socketcan::SocketCanBus::open(channel)?;
-            Ok(Arc::new(bus))
-        }
-        Backend::Zlg => {
-            let index = openape_bus_zlg::ZlgBus::parse_channel(channel)
-                .ok_or_else(|| unknown_channel(channel, "周立功通道写成 `zlg:0` 或 `zlgbus0`"))?;
-            let bus = openape_bus_zlg::ZlgBus::open(
-                channel,
-                openape_bus_zlg::ZlgConfig::default_for(index),
-            )?;
-            Ok(Arc::new(bus))
-        }
-    }
+    acquire(backend.factory(), channel)
 }
-
+/// 默认硬件会话。
+pub fn open_session(config: SessionConfig) -> Result<Session, Fault> {
+    let bus = open(default_backend(), &config.channel)?;
+    Session::open_with_bus(config, bus)
+}
+/// 默认后端的通道。
+pub fn list_channels() -> Vec<String> {
+    default_backend().enumerate()
+}
+/// 默认后端的探测。
+pub fn probe_channel(channel: &str) -> Result<ChannelProbe, Fault> {
+    default_backend().probe(channel)
+}
 /// 打开失败的兜底故障。后端自己给的故障优先，这里只在参数层出错时用。
 fn unknown_channel(channel: &str, hint: &str) -> Fault {
     Fault::new(
@@ -85,6 +182,25 @@ pub fn unknown_backend(name: &str) -> Fault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_channel_is_reported_before_anything_else() {
+        let config = SessionConfig::new("nosuchif0");
+        let err = open_session(config).expect_err("通道不存在");
+        assert_eq!(err.code().domain(), Domain::Bus, "应归到总线域");
+        assert!(err.hint().is_some());
+    }
+
+    #[test]
+    fn probe_on_missing_channel_releases_the_lock() {
+        let _ = probe_channel("nosuchif1").expect_err("不存在");
+        // 失败路径不能把锁留下，否则后续探测永远撞锁。
+        let _ = probe_channel("nosuchif1").expect_err("仍然不存在，但不能是锁冲突");
+        let err = probe_channel("nosuchif1").expect_err("再试一次");
+        assert!(
+            !err.message().contains("占用"),
+            "失败后不该残留锁，实际: {err}"
+        );
+    }
 
     #[test]
     fn names_parse_to_backends() {
@@ -92,7 +208,7 @@ mod tests {
         assert_eq!(Backend::parse(" vcan "), Some(Backend::SocketCan));
         assert_eq!(
             Backend::parse(""),
-            Some(Backend::SocketCan),
+            Some(default_backend()),
             "空名是默认后端"
         );
         assert_eq!(Backend::parse("ZLG"), Some(Backend::Zlg), "名字不分大小写");
@@ -131,5 +247,77 @@ mod tests {
             fault.hint().is_some_and(|hint| hint.contains("zlg:0")),
             "{fault}"
         );
+    }
+}
+
+#[cfg(test)]
+mod lifetime {
+    use super::*;
+    use openape_bus::CanId;
+    struct Fake;
+    impl BackendFactory for Fake {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn enumerate(&self) -> Vec<String> {
+            vec!["test".to_owned()]
+        }
+        fn open(&self, key: &str) -> Result<Arc<dyn Bus>, Fault> {
+            assert!(DeviceLock::acquire("fake", key).is_err());
+            Ok(Arc::new(Fake))
+        }
+    }
+    #[async_trait::async_trait]
+    impl Bus for Fake {
+        fn backend(&self) -> &'static str {
+            "fake"
+        }
+        fn channel(&self) -> &str {
+            "test"
+        }
+        fn capabilities(&self) -> BusCapabilities {
+            BusCapabilities::CLASSIC_SOFT_TIMESTAMP
+        }
+        async fn send(&self, _: CanFrame) -> Result<(), BusError> {
+            Ok(())
+        }
+        async fn recv(&self, _: Duration) -> Result<CanFrame, BusError> {
+            Err(BusError::Closed)
+        }
+    }
+    #[tokio::test]
+    async fn last_reference_releases_hardware() {
+        let channel = format!("fake{}", std::process::id());
+        let bus = acquire(&Fake, &channel).unwrap();
+        let session = Session::open_with_bus(SessionConfig::new(&channel), bus.clone()).unwrap();
+        assert_eq!(session.backend(), "fake");
+        assert_eq!(bus.channel(), "test");
+        assert_eq!(
+            session.capabilities(),
+            BusCapabilities::CLASSIC_SOFT_TIMESTAMP
+        );
+        drop(session);
+        assert!(acquire(&Fake, &channel).is_err());
+        bus.send(CanFrame::new(CanId::standard(5).unwrap(), []).unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            bus.recv(Duration::ZERO).await,
+            Err(BusError::Closed)
+        ));
+        drop(bus);
+        assert!(acquire(&Fake, &channel).is_ok());
+    }
+    #[test]
+    fn aliases_share_the_lock() {
+        let key = Zlg.canonical_channel("zlgbus01").unwrap();
+        assert_eq!(key, "zlg:1");
+        let _guard = DeviceLock::acquire("zlg", &key).unwrap();
+        assert_eq!(
+            Backend::Zlg.probe("1").unwrap_err().code().domain(),
+            Domain::Session
+        );
+        assert_eq!(list_channels(), default_backend().enumerate());
+        assert!(Backend::Zlg.enumerate().is_empty());
     }
 }
