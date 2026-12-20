@@ -158,3 +158,9 @@ M5-22 将 `/openape.v1.Control/` 留给连接操作员。离线时先通过 SetC
 在源码工作区使用 `openaped --demo`，从另一终端执行 `openape project --json` 查看工程。演示模式自动装载示例 ELF 与 A2L，通过进程内 UDP 回环启动模拟 ECU，默认采集 obs_flags 和 obs_rpm。启动文件来自构建时工作区的 fixtures，移动二进制时仍需保留这些文件。演示模式与真机参数、外部配置、差异档案和自选工程互斥。断开后可用 ConnectEcu 重建演示会话，内存恢复示例初值。
 
 写入走正常的写权、快照和审计。示例标量 cal_kp 初值 1.5，曲线 cal_axis_x 有三个浮点数。该模式用于软件回归，真实设备差异仍由 M9 验证。
+
+## 同时观察 CAN 与 XCP（M5-24）
+
+本机通过 `--dbc fixtures/dbc/typical.dbc` 指定 DBC，可组合 CAN、socketcand 或 ASC/BLF 回放。UDP 和演示模式不携带原始 CAN 帧。DBC 启动时只读加载，改动需重启。目录 `Catalog/ListMeasurements` 将 DBC 信号与 XCP 观测量一同返回，CAN 项没有 ECU 地址，不能作为写入目标。
+
+采集权限可放行 `/openape.v1.Observation/StreamMixed`。一个接收泵按同一时钟分别输出原始 DAQ 样本和 CAN 信号的稳定 ID、原始位、物理值。请求的 can_ids 为空时返回全部绑定信号，非空时只返回选中项。XCP 仍由 SetCapture 配置，客户端沿用原始 PID 与 DTO 布局。两类样本按到达顺序交付，绘图按时间戳对齐。

@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 openape-assembly.workspace = true
 openape-format-a2l.workspace = true
+openape-format-dbc.workspace = true
 openape-format-elf.workspace = true
 openape-format-mf4.workspace = true
 openape-bus.workspace = true

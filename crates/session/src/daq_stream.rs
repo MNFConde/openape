@@ -59,7 +59,7 @@ pub struct DaqStats {
 #[derive(Debug)]
 pub struct DaqStream {
     tx: broadcast::Sender<DaqSample>,
-    epoch: Instant,
+    pub(crate) epoch: Instant,
     counters: Arc<Counters>,
     metrics: Option<Arc<Metrics>>,
     closed: Arc<AtomicBool>,

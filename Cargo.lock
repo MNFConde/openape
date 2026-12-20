@@ -2897,6 +2897,7 @@ dependencies = [
  "openape-cal-core",
  "openape-diag",
  "openape-format-a2l",
+ "openape-format-dbc",
  "openape-format-elf",
  "openape-format-mf4",
  "openape-proto",

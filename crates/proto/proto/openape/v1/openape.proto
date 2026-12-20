@@ -419,3 +419,23 @@ service WriteLease {
 message ActorRequest { string kind = 1; string name = 2; }
 message LeaseHolder { string actor = 1; uint64 remaining_ms = 2; }
 message LeaseGrant { string token = 1; LeaseHolder holder = 2; }
+
+// 单个订阅合并原始 XCP DTO 与已解码的 DBC 信号，共用采集起点。
+service Observation {
+  rpc StreamMixed(MixedRequest) returns (stream ObservationSample);
+}
+message MixedRequest {
+  repeated string can_ids = 1; // 空列表订阅全部 CAN 信号
+}
+message ObservationSample {
+  oneof sample {
+    DaqSample daq = 1;
+    CanValue can = 2;
+  }
+}
+message CanValue {
+  string id = 1;
+  uint64 timestamp_us = 2;
+  sint64 raw = 3;
+  double physical = 4;
+}

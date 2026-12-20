@@ -10,6 +10,7 @@ pub mod config;
 mod configuration;
 mod control;
 mod lease;
+mod observation;
 mod project;
 pub mod quirk;
 pub mod server;

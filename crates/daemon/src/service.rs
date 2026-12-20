@@ -94,6 +94,7 @@ impl Link {
 /// daemon 的运行状态。
 #[derive(Debug)]
 pub struct AppState {
+    pub(crate) dbc: Option<Arc<openape_session::DbcBinding>>,
     pub(crate) leases: tokio::sync::Mutex<openape_session::WriteLeaseBook>,
     pub(crate) link: tokio::sync::RwLock<Link>,
     pub(crate) startup: Option<crate::boot::Args>,
@@ -136,6 +137,7 @@ impl AppState {
             config: Default::default(),
             overrides: Default::default(),
             backend_explicit: false,
+            dbc: None,
             demo: false,
             project: Default::default(),
             variables: None,
@@ -171,6 +173,7 @@ impl AppState {
             config: Default::default(),
             overrides: Default::default(),
             backend_explicit: false,
+            dbc: None,
             demo: false,
             project: Default::default(),
             variables: None,

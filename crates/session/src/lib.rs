@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod audit;
+pub mod can_signal_stream;
 pub mod capture;
 pub mod daq_stream;
 pub mod dbc_observer;
@@ -16,9 +17,13 @@ pub mod tx;
 pub mod write;
 
 pub use audit::{AUDIT_FILE, AuditLog, AuditRecord};
+pub use can_signal_stream::{CanSignalReader, CanSignalSample, CanSignalStats, CanSignalStream};
 pub use capture::{CaptureConfig, DaqCapture};
 pub use daq_stream::{DaqSample, DaqStats, DaqStream, DaqStreamReader};
-pub use dbc_observer::{CanObserver, DecodedFrame, DecodedSignal};
+pub use dbc_observer::{
+    BindingError, BoundSignal, BoundSignalId, CanObserver, DbcBinding, DecodedFrame, DecodedSignal,
+    MappedSignal, MappingError, SignalSelector,
+};
 pub use engine::{ChannelProbe, Session, SessionConfig};
 pub use lease::{
     Actor, ActorKind, DEFAULT_LEASE_TTL, LeaseError, LeaseErrorCode, LeaseGrant, LeaseNextAction,

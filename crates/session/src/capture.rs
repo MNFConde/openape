@@ -93,6 +93,7 @@ async fn wait_for_pump(done: oneshot::Receiver<()>) -> Result<(), crate::tx::Una
 /// 一次运行中的采集。丢弃即停泵，样本流随之关闭。
 #[derive(Debug)]
 pub struct DaqCapture {
+    can: std::sync::Weak<crate::CanSignalStream>,
     stream: Arc<DaqStream>,
     cmd: mpsc::Sender<PumpCmd>,
     task: Option<JoinHandle<()>>,
@@ -100,6 +101,11 @@ pub struct DaqCapture {
 }
 
 impl DaqCapture {
+    /// 只在配置了 DBC 且接收泵仍在运行时建立订阅。
+    pub fn subscribe_can(&self) -> Option<crate::CanSignalReader> {
+        self.can.upgrade().map(|stream| stream.subscribe())
+    }
+
     pub(crate) async fn exclusive(&self) -> Result<PumpLease, crate::tx::Unavailable> {
         let (ack, ready) = oneshot::channel();
         let (control, controls) = mpsc::unbounded_channel();
@@ -133,7 +139,7 @@ impl DaqCapture {
     /// 普通独占写事务期间配置仍属有效，这里保持 `true`；重配切换到空
     /// 布局、总线永久断开或旧配置无法恢复时会变为 `false`。
     pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.active.load(Ordering::Acquire) || self.can.strong_count() > 0
     }
 
     /// 暂停采集并等泵确认。
@@ -214,10 +220,31 @@ pub(crate) fn spawn(
     let dto = config.dto;
     let active = Arc::new(AtomicBool::new(!layout.is_empty()));
     let worker_active = Arc::clone(&active);
+    let feed = config.dbc.clone().map(|binding| {
+        (
+            binding,
+            Arc::new(crate::CanSignalStream::new(capacity, stream.epoch)),
+        )
+    });
+    let can = feed
+        .as_ref()
+        .map(|(_, stream)| Arc::downgrade(stream))
+        .unwrap_or_default();
     let task = tokio::spawn(async move {
-        pump(bus, response_id, layout, dto, worker, worker_active, cmd_rx).await;
+        pump(
+            bus,
+            response_id,
+            layout,
+            dto,
+            worker,
+            worker_active,
+            cmd_rx,
+            feed,
+        )
+        .await;
     });
     DaqCapture {
+        can,
         stream,
         cmd,
         task: Some(task),
@@ -225,6 +252,7 @@ pub(crate) fn spawn(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pump(
     bus: Arc<dyn Bus>,
     response_id: CanId,
@@ -233,10 +261,11 @@ async fn pump(
     stream: Arc<DaqStream>,
     active: Arc<AtomicBool>,
     mut cmd_rx: mpsc::Receiver<PumpCmd>,
+    feed: Option<(Arc<crate::DbcBinding>, Arc<crate::CanSignalStream>)>,
 ) {
     let mut warned = false;
     loop {
-        if layout.is_empty() {
+        if layout.is_empty() && feed.is_none() {
             match cmd_rx.recv().await {
                 Some(PumpCmd::Pause(ack)) => {
                     let _ = ack.send(());
@@ -286,6 +315,23 @@ async fn pump(
         }
         match bus.recv(RECV_SLICE).await {
             Ok(frame) => {
+                let at = frame.timestamp.unwrap_or_else(Instant::now);
+                if let Some((binding, output)) = &feed {
+                    match binding.decode_frame(&frame) {
+                        Ok(Some(values)) => {
+                            for value in values {
+                                output.push_at(
+                                    value.signal_arc(),
+                                    value.raw(),
+                                    value.physical(),
+                                    at,
+                                );
+                            }
+                        }
+                        Err(_) => output.record_rejected(),
+                        Ok(None) => {}
+                    }
+                }
                 // 命令响应与 DAQ 数据共用接收端：只认响应标识符上的帧，别把
                 // CTO 当成 DTO。
                 if frame.id != response_id {
@@ -324,11 +370,7 @@ async fn pump(
                 if layout.decode(pid, decoded.payload).is_none() {
                     continue;
                 }
-                stream.push_at(
-                    pid,
-                    frame.timestamp.unwrap_or_else(Instant::now),
-                    decoded.payload.to_vec(),
-                );
+                stream.push_at(pid, at, decoded.payload.to_vec());
             }
             Err(BusError::Timeout { .. }) => continue,
             // 总线没了，泵也就没有输入了。留下计数与已入队的样本供上层收尾。
@@ -388,6 +430,8 @@ async fn wait_while_paused(cmd_rx: &mut mpsc::Receiver<PumpCmd>) -> PumpAction {
 /// 采集参数。
 #[derive(Debug, Clone)]
 pub struct CaptureConfig {
+    /// 由同一个接收泵处理的 DBC 绑定。
+    pub dbc: Option<Arc<crate::DbcBinding>>,
     /// 缓冲容量（样本数）。
     pub capacity: usize,
     /// 指标出口。给了它，`push` 才会更新 `daq_frames` 与 `queue_depth`——
@@ -401,6 +445,7 @@ pub struct CaptureConfig {
 impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
+            dbc: None,
             capacity: DEFAULT_CAPACITY,
             metrics: None,
             dto: &dto_profile::STANDARD,

@@ -72,6 +72,9 @@ pub struct Args {
         ]
     )]
     pub demo: bool,
+    /// 本机 DBC 信号定义文件，启动时加载。
+    #[arg(long, conflicts_with_all=["demo","xcp_udp"])]
+    pub dbc: Option<PathBuf>,
     /// 接管的 CAN 通道。可由配置文件 `channel` 预设，显式命令行覆盖。
     #[arg(long)]
     pub channel: Option<String>,
@@ -335,6 +338,7 @@ pub async fn open_session(
         daq,
         metrics,
         standard_quirks(),
+        None,
     )
     .await
 }
@@ -349,6 +353,7 @@ async fn open_session_with(
     daq: DaqOptions,
     metrics: Arc<Metrics>,
     quirks: Arc<dyn Quirks>,
+    dbc: Option<Arc<openape_session::DbcBinding>>,
 ) -> Result<AppState, Fault> {
     let config = session_config(channel, tx_id, rx_id)?;
     let list = if specs.is_empty() {
@@ -368,7 +373,11 @@ async fn open_session_with(
     };
     let capture = session.start_capture_with(
         layout,
-        CaptureConfig::default().with_metrics(metrics.clone()),
+        CaptureConfig {
+            dbc,
+            ..Default::default()
+        }
+        .with_metrics(metrics.clone()),
     );
     Ok(AppState::with_capture(
         metrics,
@@ -416,7 +425,7 @@ pub fn open_replay_session(
     specs: &[SampleSpec],
     metrics: Arc<Metrics>,
 ) -> Result<AppState, Fault> {
-    open_replay_session_with(path, tx_id, rx_id, specs, metrics, standard_quirks())
+    open_replay_session_with(path, tx_id, rx_id, specs, metrics, standard_quirks(), None)
 }
 
 fn open_replay_session_with(
@@ -426,6 +435,7 @@ fn open_replay_session_with(
     specs: &[SampleSpec],
     metrics: Arc<Metrics>,
     quirks: Arc<dyn Quirks>,
+    dbc: Option<Arc<openape_session::DbcBinding>>,
 ) -> Result<AppState, Fault> {
     let config = session_config("replay", tx_id, rx_id)?;
     let frames = parse_replay(path)?;
@@ -433,11 +443,17 @@ fn open_replay_session_with(
     let bus: Arc<dyn Bus> = Arc::new(ReplayBus::new(frames));
     let session = Session::open_with_bus(config, bus)?.with_quirks(quirks);
     let mut layout = DaqLayout::default();
-    let lens: Vec<ByteLen> = signals(specs)?.iter().map(|signal| signal.len).collect();
-    layout.insert_odt(0, &lens);
+    if !specs.is_empty() || dbc.is_none() {
+        let lens: Vec<ByteLen> = signals(specs)?.iter().map(|signal| signal.len).collect();
+        layout.insert_odt(0, &lens);
+    }
     let capture = session.start_capture_with(
         layout,
-        CaptureConfig::default().with_metrics(metrics.clone()),
+        CaptureConfig {
+            dbc,
+            ..Default::default()
+        }
+        .with_metrics(metrics.clone()),
     );
     Ok(AppState::with_capture(
         metrics,
@@ -471,9 +487,20 @@ pub async fn open_udp_session(
     daq: DaqOptions,
     metrics: Arc<Metrics>,
 ) -> Result<AppState, Fault> {
-    open_udp_session_with(link, tx_id, rx_id, specs, daq, metrics, standard_quirks()).await
+    open_udp_session_with(
+        link,
+        tx_id,
+        rx_id,
+        specs,
+        daq,
+        metrics,
+        standard_quirks(),
+        None,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_udp_session_with(
     link: &UdpLink,
     tx_id: u32,
@@ -482,6 +509,7 @@ async fn open_udp_session_with(
     daq: DaqOptions,
     metrics: Arc<Metrics>,
     quirks: Arc<dyn Quirks>,
+    dbc: Option<Arc<openape_session::DbcBinding>>,
 ) -> Result<AppState, Fault> {
     let address: SocketAddr = link
         .peer
@@ -511,9 +539,12 @@ async fn open_udp_session_with(
     };
     let capture = session.start_capture_with(
         layout,
-        CaptureConfig::default()
-            .with_metrics(metrics.clone())
-            .with_dto(link.dto_header.profile()),
+        CaptureConfig {
+            dbc,
+            ..Default::default()
+        }
+        .with_metrics(metrics.clone())
+        .with_dto(link.dto_header.profile()),
     );
     Ok(AppState::with_capture(
         metrics,
@@ -545,6 +576,7 @@ pub async fn open_socketcand_session(
         daq,
         metrics,
         standard_quirks(),
+        None,
     )
     .await
 }
@@ -559,6 +591,7 @@ async fn open_socketcand_session_with(
     daq: DaqOptions,
     metrics: Arc<Metrics>,
     quirks: Arc<dyn Quirks>,
+    dbc: Option<Arc<openape_session::DbcBinding>>,
 ) -> Result<AppState, Fault> {
     let peer: SocketAddr = address
         .parse()
@@ -582,7 +615,11 @@ async fn open_socketcand_session_with(
     };
     let capture = session.start_capture_with(
         layout,
-        CaptureConfig::default().with_metrics(metrics.clone()),
+        CaptureConfig {
+            dbc,
+            ..Default::default()
+        }
+        .with_metrics(metrics.clone()),
     );
     Ok(AppState::with_capture(
         metrics,
@@ -595,11 +632,15 @@ async fn open_socketcand_session_with(
 
 pub(crate) async fn open_link(
     args: &Args,
+    dbc: Option<Arc<openape_session::DbcBinding>>,
     config: &BootConfig,
     metrics: Arc<Metrics>,
 ) -> Result<AppState, Fault> {
     if args.demo {
         return demo::open(metrics).await;
+    }
+    if dbc.is_some() && matches!(config.connection(), ConnectionConfig::XcpUdp { .. }) {
+        return Err(usage("UDP 不提供 CAN 信号"));
     }
     let quirks = configured_quirks(args.quirk_file.as_deref())?;
     let xcp = config.xcp();
@@ -627,12 +668,19 @@ pub(crate) async fn open_link(
                 daq,
                 metrics,
                 quirks,
+                dbc,
             )
             .await?
         }
-        ConnectionConfig::Replay { path } => {
-            open_replay_session_with(path, xcp.tx_id, xcp.rx_id, &args.samples, metrics, quirks)?
-        }
+        ConnectionConfig::Replay { path } => open_replay_session_with(
+            path,
+            xcp.tx_id,
+            xcp.rx_id,
+            &args.samples,
+            metrics,
+            quirks,
+            dbc,
+        )?,
         ConnectionConfig::XcpUdp {
             peer,
             headered,
@@ -651,6 +699,7 @@ pub(crate) async fn open_link(
                 daq,
                 metrics,
                 quirks,
+                dbc,
             )
             .await?
         }
@@ -664,6 +713,7 @@ pub(crate) async fn open_link(
                 daq,
                 metrics,
                 quirks,
+                dbc,
             )
             .await?
         }
@@ -686,7 +736,23 @@ async fn build_state_with_config(
     config: &BootConfig,
     metrics: Arc<Metrics>,
 ) -> Result<Arc<AppState>, Fault> {
-    let mut state = open_link(args, config, metrics).await?;
+    let dbc = args
+        .dbc
+        .as_deref()
+        .map(|path| {
+            let text =
+                std::fs::read_to_string(path).map_err(|e| usage(format!("读 DBC 失败：{e}")))?;
+            let database = openape_format_dbc::load_str(&text).map_err(|e| usage(e.to_string()))?;
+            let binding =
+                openape_session::DbcBinding::all(&database).map_err(|e| usage(e.to_string()))?;
+            if binding.is_empty() {
+                return Err(usage("DBC 没有可用信号"));
+            }
+            Ok(Arc::new(binding))
+        })
+        .transpose()?;
+    let mut state = open_link(args, dbc.clone(), config, metrics).await?;
+    state.dbc = dbc;
     state.startup = Some(args.clone());
     state.demo = args.demo;
     *state.config.get_mut() = config.clone();

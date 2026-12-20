@@ -41,10 +41,32 @@ impl proto::project_loader_server::ProjectLoader for OpenApeService {
 impl OpenApeService {
     async fn items(&self, calibratable: bool) -> Result<Response<proto::ProjectItems>, Status> {
         let guard = self.state.project.read().await;
-        let loaded = guard
-            .as_ref()
-            .ok_or_else(|| Status::failed_precondition("尚未装载工程"))?;
         let mut items = Vec::new();
+        if let Some(binding) = &self.state.dbc
+            && !calibratable
+        {
+            items.extend(binding.signals().map(|signal| {
+                let def = signal.definition();
+                proto::ProjectItem {
+                    id: signal.measurement_id().to_string(),
+                    name: signal.signal_name().to_owned(),
+                    alias: format!("{}.{}", signal.message_name(), signal.signal_name()),
+                    unit: signal.unit().to_owned(),
+                    data_type: format!("{}{}", if def.is_signed() { "i" } else { "u" }, def.len()),
+                    conversion: format!("raw * {} + {}", def.factor(), def.offset()),
+                    ..Default::default()
+                }
+            }));
+        }
+        let Some(loaded) = guard.as_ref() else {
+            if self.state.dbc.is_none() {
+                return Err(Status::failed_precondition("尚未装载工程"));
+            }
+            return Ok(Response::new(proto::ProjectItems {
+                items,
+                notes: vec![],
+            }));
+        };
         for v in loaded
             .project
             .variables

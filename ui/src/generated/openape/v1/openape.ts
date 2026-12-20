@@ -984,6 +984,59 @@ export interface LeaseGrant {
      */
     holder?: LeaseHolder;
 }
+/**
+ * @generated from protobuf message openape.v1.MixedRequest
+ */
+export interface MixedRequest {
+    /**
+     * @generated from protobuf field: repeated string can_ids = 1
+     */
+    canIds: string[]; // 空列表订阅全部 CAN 信号
+}
+/**
+ * @generated from protobuf message openape.v1.ObservationSample
+ */
+export interface ObservationSample {
+    /**
+     * @generated from protobuf oneof: sample
+     */
+    sample: {
+        oneofKind: "daq";
+        /**
+         * @generated from protobuf field: openape.v1.DaqSample daq = 1
+         */
+        daq: DaqSample;
+    } | {
+        oneofKind: "can";
+        /**
+         * @generated from protobuf field: openape.v1.CanValue can = 2
+         */
+        can: CanValue;
+    } | {
+        oneofKind: undefined;
+    };
+}
+/**
+ * @generated from protobuf message openape.v1.CanValue
+ */
+export interface CanValue {
+    /**
+     * @generated from protobuf field: string id = 1
+     */
+    id: string;
+    /**
+     * @generated from protobuf field: uint64 timestamp_us = 2
+     */
+    timestampUs: bigint;
+    /**
+     * @generated from protobuf field: sint64 raw = 3
+     */
+    raw: bigint;
+    /**
+     * @generated from protobuf field: double physical = 4
+     */
+    physical: number;
+}
 // @generated message type with reflection information, may provide speed optimized methods
 class Empty$Type extends MessageType<Empty> {
     constructor() {
@@ -4210,6 +4263,184 @@ class LeaseGrant$Type extends MessageType<LeaseGrant> {
  * @generated MessageType for protobuf message openape.v1.LeaseGrant
  */
 export const LeaseGrant = new LeaseGrant$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class MixedRequest$Type extends MessageType<MixedRequest> {
+    constructor() {
+        super("openape.v1.MixedRequest", [
+            { no: 1, name: "can_ids", kind: "scalar", repeat: 2 /*RepeatType.UNPACKED*/, T: 9 /*ScalarType.STRING*/ }
+        ]);
+    }
+    create(value?: PartialMessage<MixedRequest>): MixedRequest {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.canIds = [];
+        if (value !== undefined)
+            reflectionMergePartial<MixedRequest>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: MixedRequest): MixedRequest {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* repeated string can_ids */ 1:
+                    message.canIds.push(reader.string());
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: MixedRequest, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* repeated string can_ids = 1; */
+        for (let i = 0; i < message.canIds.length; i++)
+            writer.tag(1, WireType.LengthDelimited).string(message.canIds[i]);
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.MixedRequest
+ */
+export const MixedRequest = new MixedRequest$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class ObservationSample$Type extends MessageType<ObservationSample> {
+    constructor() {
+        super("openape.v1.ObservationSample", [
+            { no: 1, name: "daq", kind: "message", oneof: "sample", T: () => DaqSample },
+            { no: 2, name: "can", kind: "message", oneof: "sample", T: () => CanValue }
+        ]);
+    }
+    create(value?: PartialMessage<ObservationSample>): ObservationSample {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.sample = { oneofKind: undefined };
+        if (value !== undefined)
+            reflectionMergePartial<ObservationSample>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: ObservationSample): ObservationSample {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* openape.v1.DaqSample daq */ 1:
+                    message.sample = {
+                        oneofKind: "daq",
+                        daq: DaqSample.internalBinaryRead(reader, reader.uint32(), options, (message.sample as any).daq)
+                    };
+                    break;
+                case /* openape.v1.CanValue can */ 2:
+                    message.sample = {
+                        oneofKind: "can",
+                        can: CanValue.internalBinaryRead(reader, reader.uint32(), options, (message.sample as any).can)
+                    };
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: ObservationSample, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* openape.v1.DaqSample daq = 1; */
+        if (message.sample.oneofKind === "daq")
+            DaqSample.internalBinaryWrite(message.sample.daq, writer.tag(1, WireType.LengthDelimited).fork(), options).join();
+        /* openape.v1.CanValue can = 2; */
+        if (message.sample.oneofKind === "can")
+            CanValue.internalBinaryWrite(message.sample.can, writer.tag(2, WireType.LengthDelimited).fork(), options).join();
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.ObservationSample
+ */
+export const ObservationSample = new ObservationSample$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class CanValue$Type extends MessageType<CanValue> {
+    constructor() {
+        super("openape.v1.CanValue", [
+            { no: 1, name: "id", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 2, name: "timestamp_us", kind: "scalar", T: 4 /*ScalarType.UINT64*/, L: 0 /*LongType.BIGINT*/ },
+            { no: 3, name: "raw", kind: "scalar", T: 18 /*ScalarType.SINT64*/, L: 0 /*LongType.BIGINT*/ },
+            { no: 4, name: "physical", kind: "scalar", T: 1 /*ScalarType.DOUBLE*/ }
+        ]);
+    }
+    create(value?: PartialMessage<CanValue>): CanValue {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.id = "";
+        message.timestampUs = 0n;
+        message.raw = 0n;
+        message.physical = 0;
+        if (value !== undefined)
+            reflectionMergePartial<CanValue>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: CanValue): CanValue {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* string id */ 1:
+                    message.id = reader.string();
+                    break;
+                case /* uint64 timestamp_us */ 2:
+                    message.timestampUs = reader.uint64().toBigInt();
+                    break;
+                case /* sint64 raw */ 3:
+                    message.raw = reader.sint64().toBigInt();
+                    break;
+                case /* double physical */ 4:
+                    message.physical = reader.double();
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: CanValue, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* string id = 1; */
+        if (message.id !== "")
+            writer.tag(1, WireType.LengthDelimited).string(message.id);
+        /* uint64 timestamp_us = 2; */
+        if (message.timestampUs !== 0n)
+            writer.tag(2, WireType.Varint).uint64(message.timestampUs);
+        /* sint64 raw = 3; */
+        if (message.raw !== 0n)
+            writer.tag(3, WireType.Varint).sint64(message.raw);
+        /* double physical = 4; */
+        if (message.physical !== 0)
+            writer.tag(4, WireType.Bit64).double(message.physical);
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.CanValue
+ */
+export const CanValue = new CanValue$Type();
 /**
  * @generated ServiceType for protobuf service openape.v1.Session
  */
@@ -4287,4 +4518,10 @@ export const WriteLease = new ServiceType("openape.v1.WriteLease", [
     { name: "TakeOver", options: {}, I: ActorRequest, O: LeaseGrant },
     { name: "Release", options: {}, I: Empty, O: Empty },
     { name: "GetHolder", options: {}, I: Empty, O: LeaseHolder }
+]);
+/**
+ * @generated ServiceType for protobuf service openape.v1.Observation
+ */
+export const Observation = new ServiceType("openape.v1.Observation", [
+    { name: "StreamMixed", serverStreaming: true, options: {}, I: MixedRequest, O: ObservationSample }
 ]);

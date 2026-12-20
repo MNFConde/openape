@@ -73,6 +73,10 @@ impl proto::configuration_server::Configuration for OpenApeService {
         let mut next = current.clone();
         next.replace_from_toml(&input, &self.state.overrides)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        if self.state.dbc.is_some() && matches!(next.connection(), ConnectionConfig::XcpUdp { .. })
+        {
+            return Err(Status::invalid_argument("UDP 不提供 CAN 信号"));
+        }
         if matches!(next.connection(), ConnectionConfig::Replay { .. })
             && next.connection() != current.connection()
         {
