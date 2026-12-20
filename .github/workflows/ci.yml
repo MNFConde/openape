@@ -23,6 +23,20 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  gui-spike:
+    name: Windows 原型功能回归
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: rustup show
+      - run: python script/gui_spike.py egui test
+      - run: python script/gui_spike.py cpui test
+      - run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File script/gui_bench/Test-GuiBench.ps1
+
   docs:
     name: 文档三检查
     runs-on: ubuntu-latest
