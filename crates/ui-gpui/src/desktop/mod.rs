@@ -1,4 +1,5 @@
 mod curve;
+mod settings;
 mod table;
 
 use gpui::component::{
@@ -6,6 +7,7 @@ use gpui::component::{
     dock::{DockArea, DockLayout, DockPlacement, DockSkin, PanelStyle, panel_handle},
     h_flex, v_flex,
 };
+use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use openape_desktop_source::subscribe;
 use openape_workbench::{Status, Workbench};
@@ -16,15 +18,29 @@ const HISTORY_POINTS: usize = 1024;
 struct WorkspaceModel {
     data: Workbench,
     port: u16,
-    _stream: Task<()>,
+    _stream: Option<Task<()>>,
+    restart: tokio::sync::watch::Receiver<()>,
+    snapshot: openape_desktop_source::settings::Snapshot,
 }
 
 impl WorkspaceModel {
-    fn new(
-        port: u16,
-        mut restart: tokio::sync::watch::Receiver<()>,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    fn new(port: u16, restart: tokio::sync::watch::Receiver<()>, cx: &mut Context<Self>) -> Self {
+        let mut model = Self {
+            data: Workbench::new(NonZeroUsize::new(HISTORY_POINTS).unwrap_or(NonZeroUsize::MIN)),
+            port,
+            restart,
+            snapshot: Default::default(),
+            _stream: None,
+        };
+        model.subscribe(cx);
+        model
+    }
+
+    fn subscribe(&mut self, cx: &mut Context<Self>) {
+        let port = self.port;
+        let mut restart = self.restart.clone();
+        restart.borrow_and_update();
+        self.data = Workbench::new(NonZeroUsize::new(HISTORY_POINTS).unwrap_or(NonZeroUsize::MIN));
         let mut rx = subscribe(port, Vec::new());
         let stream = cx.spawn(async move |this, cx| {
             let mut events = Vec::new();
@@ -38,7 +54,7 @@ impl WorkspaceModel {
                             model.data = Workbench::new(
                                 NonZeroUsize::new(HISTORY_POINTS).unwrap_or(NonZeroUsize::MIN),
                             );
-                            model.clear_selected();
+                            model.snapshot = Default::default();
                             cx.notify();
                         })
                         .is_err()
@@ -65,11 +81,7 @@ impl WorkspaceModel {
             }
         });
 
-        Self {
-            data: Workbench::new(NonZeroUsize::new(HISTORY_POINTS).unwrap_or(NonZeroUsize::MIN)),
-            port,
-            _stream: stream,
-        }
+        self._stream = Some(stream);
     }
 
     fn selected(&self) -> &[String] {
@@ -101,12 +113,15 @@ impl WorkspaceModel {
 struct Workspace {
     model: Entity<WorkspaceModel>,
     area: Entity<DockArea>,
+    settings: Entity<settings::Settings>,
+    expanded: bool,
     _model_observer: Subscription,
 }
 
 impl Workspace {
     fn new(host: crate::host::Host, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = cx.new(|cx| WorkspaceModel::new(host.port, host.restart, cx));
+        let settings = cx.new(|cx| settings::Settings::new(model.clone(), window, cx));
         let selection_panel = cx.new(|cx| table::SelectionPanel::new(model.clone(), window, cx));
         let curve_panel = cx.new(|cx| curve::CurvePanel::new(model.clone(), cx));
 
@@ -125,6 +140,8 @@ impl Workspace {
         Self {
             model,
             area,
+            settings,
+            expanded: false,
             _model_observer: model_observer,
         }
     }
@@ -173,8 +190,21 @@ impl Render for Workspace {
                                 "观测信号 {}   ·   已选 {}   ·   DAQ 原始帧 {}   ·   拒收 {}",
                                 rows, selected, daq, rejected
                             )),
+                    )
+                    .child(
+                        gpui::component::button::Button::new("settings")
+                            .label(if self.expanded {
+                                "收起配置"
+                            } else {
+                                "连接与配置"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.expanded = !this.expanded;
+                                cx.notify();
+                            })),
                     ),
             )
+            .when(self.expanded, |root| root.child(self.settings.clone()))
             .child(div().flex_1().min_h_0().child(self.area.clone()))
             .child(
                 h_flex()

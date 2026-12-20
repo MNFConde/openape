@@ -127,7 +127,7 @@ struct MeasurementTable {
 
 impl TableDelegate for MeasurementTable {
     fn columns_count(&self, _: &App) -> usize {
-        4
+        8
     }
 
     fn rows_count(&self, cx: &App) -> usize {
@@ -152,11 +152,15 @@ impl TableDelegate for MeasurementTable {
                 .resizable(false)
                 .movable(false)
                 .text_right(),
-            _ => Column::new("physical", "物理值")
+            3 => Column::new("physical", "物理值")
                 .width(px(110.))
                 .resizable(false)
                 .movable(false)
                 .text_right(),
+            4 => Column::new("alias", "别名").width(px(160.)),
+            5 => Column::new("unit", "单位").width(px(80.)),
+            6 => Column::new("meaning", "值含义").width(px(140.)),
+            _ => Column::new("period", "声明周期 μs").width(px(110.)),
         }
     }
 
@@ -202,7 +206,7 @@ impl TableDelegate for MeasurementTable {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let model = self.model.read(cx);
-        let Some((id, point)) = model.data.table().row(row_ix) else {
+        let Some((id, _)) = model.data.table().row(row_ix) else {
             return div().into_any_element();
         };
         let selected = model.is_selected(id);
@@ -217,9 +221,9 @@ impl TableDelegate for MeasurementTable {
                     theme.muted_foreground
                 })
                 .child(if selected { "●" } else { "○" }),
-            1 => cell.truncate().child(id.to_owned()),
-            2 => cell.truncate().child(point.raw.to_string()),
-            _ => cell.truncate().child(format_number(point.value)),
+            _ => cell
+                .truncate()
+                .child(self.cell_label(row_ix, col_ix, cx).unwrap_or_default()),
         };
         cell.into_any_element()
     }
@@ -236,7 +240,17 @@ impl TableDelegate for MeasurementTable {
             .to_owned(),
             1 => id.to_owned(),
             2 => point.raw.to_string(),
-            _ => format_number(point.value),
+            3 => format_number(point.value),
+            _ => {
+                let details = model.snapshot.signals.get(id)?;
+                match col_ix {
+                    4 => details.alias.clone(),
+                    5 => details.unit.clone(),
+                    6 => details.description(point.raw).to_owned(),
+                    7 if details.period_us > 0 => details.period_us.to_string(),
+                    _ => return None,
+                }
+            }
         };
         Some(label.into())
     }

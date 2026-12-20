@@ -69,17 +69,16 @@ class ReleasePackageTests(unittest.TestCase):
             release.create_package(self.base / "unused", occupied, "windows", smoke=False)
         self.assertEqual((occupied / "LICENSE").read_text(), "keep")
 
-    def test_smoke_runs_an_isolated_copy(self):
-        platform = release.host_platform()
-        package = self.base / "smoke"
-        package.mkdir()
-        for name in release.BINARIES[platform]:
-            (package / name).write_bytes(b"x")
-        process = mock.Mock(returncode=None)
-        process.poll.return_value = None
+    def test_smoke_page_and_external_state_survive_uninstall(self):
+        package = self.make_package("linux", "smoke")
+        state = self.base / "external-state"
+        state.mkdir()
+        user_data = state / "user.json"
+        user_data.write_text("keep")
+        process = mock.Mock(returncode=None, poll=mock.Mock(return_value=None))
         response = mock.MagicMock(status=200)
         response.__enter__.return_value = response
-        response.read.return_value = b"ok\n"
+        response.read.side_effect = [b"ok\n", b"ok"]
         opener = mock.Mock()
         opener.open.return_value = response
         completed = mock.Mock(stdout="openape 1.2.3", stderr="")
@@ -88,10 +87,14 @@ class ReleasePackageTests(unittest.TestCase):
             mock.patch.object(subprocess, "Popen", return_value=process) as popen,
             mock.patch("urllib.request.build_opener", return_value=opener),
         ):
-            release.run_smoke(package, platform, "1.2.3")
+            release.run_smoke(package, "linux", "1.2.3", state)
         self.assertIn("--version", run.call_args.args[0])
         self.assertNotEqual(Path(run.call_args.kwargs["cwd"]), package)
-        self.assertIn("--demo", popen.call_args.args[0])
+        self.assertTrue({"--demo", "--static-dir"}.issubset(popen.call_args.args[0]))
+        self.assertIn(str(state), [str(arg) for arg in popen.call_args.args[0]])
+        self.assertFalse(Path(run.call_args.kwargs["cwd"]).exists())
+        self.assertEqual(user_data.read_text(), "keep")
+        self.assertTrue(opener.open.call_args.args[0].endswith("/"))
         process.terminate.assert_called_once()
 
 if __name__ == "__main__":

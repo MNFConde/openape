@@ -19,19 +19,15 @@ def _runs_here(platform):
     return (platform == "windows" and os.name == "nt") or (platform == "linux" and sys.platform.startswith("linux"))
 
 def _sha256(path):
-    digest = hashlib.sha256()
     with path.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 def _files(root):
     found = set()
     for path in root.rglob("*"):
         if path.is_symlink() or not (path.is_file() or path.is_dir()):
             raise ValueError(f"禁止非普通项: {path.relative_to(root)}")
-        if path.is_file():
-            found.add(path.relative_to(root).as_posix())
+        if path.is_file(): found.add(path.relative_to(root).as_posix())
     return found
 
 def _safe_path(root, raw):
@@ -54,8 +50,7 @@ def _manifest(root):
         digest, separator, raw = line.partition("  ")
         if not separator or len(digest) != 64 or any(char not in "0123456789abcdefABCDEF" for char in digest):
             raise ValueError(f"无效清单行: {line!r}")
-        target = _safe_path(root, raw)
-        relative = target.relative_to(root).as_posix()
+        relative = _safe_path(root, raw).relative_to(root).as_posix()
         if relative in entries: raise ValueError(f"清单重复: {raw}")
         entries[relative] = digest.lower()
     return entries
@@ -83,7 +78,7 @@ def verify_package(path, platform, smoke=True):
     if smoke and _runs_here(platform): run_smoke(root, platform, (root / "VERSION").read_text().strip())
     return root
 
-def run_smoke(package, platform, version):
+def run_smoke(package, platform, version, state_dir=None):
     suffix = ".exe" if platform == "windows" else ""
     with tempfile.TemporaryDirectory(prefix="openape-smoke-") as temporary:
         clean = Path(temporary) / "package"
@@ -97,8 +92,8 @@ def run_smoke(package, platform, version):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             address = f"127.0.0.1:{listener.getsockname()[1]}"
-        state = Path(temporary) / "state"
-        state.mkdir()
+        state = Path(state_dir) if state_dir else Path(temporary) / "state"
+        state.mkdir(parents=True, exist_ok=True)
         ui = ["--static-dir", clean / "ui"] if platform == "linux" else []
         process = subprocess.Popen(
             [clean / f"openaped{suffix}", "--demo", "--listen", address, "--state-dir", state, *ui],
@@ -114,6 +109,10 @@ def run_smoke(package, platform, version):
                     with http.open(f"http://{address}/healthz", timeout=1) as response:
                         if response.status != 200 or response.read() != b"ok\n":
                             raise ValueError("openaped 健康检查响应错误")
+                        if platform == "linux":
+                            with http.open(f"http://{address}/", timeout=1) as page:
+                                expected = (clean / "ui" / "index.html").read_bytes()
+                                if page.status != 200 or page.read() != expected: raise ValueError("包内 index.html 响应错误")
                         return
                 except OSError:
                     time.sleep(0.1)
@@ -134,14 +133,12 @@ def _commit():
     return subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
 
 def _license():
-    parts = [b"OpenAPE is licensed under MIT OR Apache-2.0.\n"]
-    for name in ("LICENSE-MIT", "LICENSE-APACHE"):
-        parts.extend((f"\n=== {name} ===\n".encode(), (ROOT / name).read_bytes()))
+    parts = [b"OpenAPE is licensed under MIT OR Apache-2.0.\n", b"\n=== LICENSE-MIT ===\n", (ROOT / "LICENSE-MIT").read_bytes(),
+             b"\n=== LICENSE-APACHE ===\n", (ROOT / "LICENSE-APACHE").read_bytes()]
     return b"\n".join(parts) + b"\n"
 
 def _write_checksums(root):
-    lines = [f"{_sha256(root / name)}  {name}\n" for name in sorted(_files(root) - {"SHA256SUMS"})]
-    (root / "SHA256SUMS").write_text("".join(lines), encoding="utf-8")
+    (root / "SHA256SUMS").write_text("".join(f"{_sha256(root / name)}  {name}\n" for name in sorted(_files(root) - {"SHA256SUMS"})), encoding="utf-8")
 
 def create_package(bin_dir, out, platform, smoke=True):
     if platform not in BINARIES: raise ValueError(f"不支持的平台: {platform}")
