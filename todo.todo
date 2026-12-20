@@ -236,6 +236,7 @@
     排期更正（2026-12-20）：Windows 桌面优先，Web 独立保留、低优先级维护。M7-03 已完成，D-32 优先于旧 Web 与 Tauri 拆解；RH-05 和 M5-13 后续工作尚未启动。
 [x] D-33 第一批：统一内部裁剪包的 Rust 下限并更新兼容依赖，见 docs/decisions.md。
 [x] D-33 第二批：切换 Rust 1.100.1，复核工作区门禁和覆盖率。
+[x] D-33 第三批：迁移 7 个跨版本依赖，MF4 保留旧件读回，更新文件历史与第三方互测。
 [x] M7-03 spike(gui)：评估桌面 GUI 框架 → 验收：提交可复跑的原型、对比数据和选型决策，明确桌面架构与 Web 维护范围
     2026-12-20 D-32 选定 egui + eframe + egui_dock，保留 CPUI 备选。两者 Windows 实跑，GPUI Kit 与 NSH 的 GPUI 后端受固定工具链限制。数据见 docs/16-gui.md，远端 CI 与集显笔记本功耗未验。
     用 M5-23 的 --demo 固定负载，对比 GPUI + GPUI Kit、NSH（注明后端）、CPUI、egui，以现有 Tauri 为基线。覆盖多曲线刷新、大型标定表格编辑、多窗口与停靠。

@@ -33,12 +33,20 @@ openape-sim-ecu = { path = "crates/sim-ecu" }
 openape-daemon = { path = "crates/daemon" }
 
 # 外部依赖：版本只在此处钉
+a2lfile = "3.5"
+can-dbc = "10"
+cpp_demangle = "0.6"
+gimli = { version = "0.34", default-features = false, features = ["read"] }
+indexmap = "2.8.0"
+memmap2 = "0.9"
+object = { version = "0.41", default-features = false, features = ["read"] }
+pdb2 = "0.11"
 ablf = "0.2"
 async-trait = "0.1"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
-getrandom = "0.3"
+getrandom = "0.4"
 proptest = "1"
 prost = "0.14"
 roxmltree = "0.21"
@@ -46,7 +54,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio-stream = "0.1"
 http-body-util = "0.1"
-mf4-rs = "3.8"
+mf4-rs = "5.2"
 socketcan = { version = "4", default-features = false, features = ["netlink", "tokio"] }
 thiserror = "2"
 # 桌面外壳（L5，仅 Windows，D-21）。别的平台不解析这两个版本，但要一个地方钉住。
@@ -59,7 +67,7 @@ tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 tonic-web = "0.14"
 tower = "0.5"
-tower-http = { version = "0.6", features = ["fs", "trace"] }
+tower-http = { version = "0.7", features = ["fs", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

@@ -9,7 +9,7 @@ authors.workspace = true
 
 [dependencies]
 a2ltool-dwarf = { path = "../../vendor/a2ltool-dwarf" }
-indexmap = "2.8.0"
+indexmap.workspace = true
 openape-cal-core.workspace = true
 thiserror.workspace = true
 

@@ -20,7 +20,7 @@ mod encode;
 
 use std::path::Path;
 
-use mf4_rs::api::mdf::MDF;
+use mf4_rs::Mdf;
 use mf4_rs::blocks::common::DataType;
 use mf4_rs::error::MdfError;
 use mf4_rs::writer::mdf_writer::MdfWriter;
@@ -121,8 +121,8 @@ impl Writer {
             .ok_or_else(|| Error::BadPath(path.to_path_buf()))?;
         let mut inner = MdfWriter::new(as_str)?;
         inner.init_mdf_file()?;
-        inner.set_start_time(0, 0, 0, 0, 0)?;
-        let cg_id = inner.add_channel_group(None, |_| {})?;
+        inner.set_start_time_with(0, 0, 0, 0, 0)?;
+        let cg_id = inner.add_channel_group_with(None, |_| {})?;
 
         // 通道顺序即记录布局顺序：时间主通道占第一个槽，随后各通道按
         // 传入顺序落列，读回按 `byte_offset` 切，与行内值的顺序一致。
@@ -132,7 +132,7 @@ impl Writer {
             .chain(channels.iter())
             .enumerate()
         {
-            let cn_id = inner.add_channel(&cg_id, last_cn.as_deref(), |cn| {
+            let cn_id = inner.add_channel_with(&cg_id, last_cn.as_deref(), |cn| {
                 cn.name = Some(channel.name.clone());
                 cn.data_type = DataType::FloatLE;
                 cn.bit_count = 64;
@@ -209,7 +209,7 @@ pub struct Row {
 /// 约定就能读；不守的（时间通道另有其名、列长不齐）在取用时明确报错，
 /// 不猜。
 pub struct Reader {
-    mdf: MDF,
+    mdf: Mdf,
     names: Vec<String>,
 }
 
@@ -227,7 +227,7 @@ impl Reader {
         let as_str = path
             .to_str()
             .ok_or_else(|| Error::BadPath(path.to_path_buf()))?;
-        let mdf = MDF::from_file(as_str).map_err(|source| Error::Open {
+        let mdf = Mdf::from_file(as_str).map_err(|source| Error::Open {
             path: path.to_path_buf(),
             source,
         })?;
@@ -253,12 +253,12 @@ impl Reader {
     pub fn column(&self, name: &str) -> Result<Vec<f64>, Error> {
         let channel = self
             .mdf
-            .channel(name)
+            .find_channel(name, None)?
             .ok_or_else(|| Error::MissingChannel {
                 requested: name.to_owned(),
                 available: self.all_channel_names(),
             })?;
-        Ok(channel.values_as_f64()?)
+        Ok(channel.values()?)
     }
 
     /// 整份文件的行：时间列还原成微秒，各列按 [`Self::channel_names`]

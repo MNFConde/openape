@@ -93,3 +93,12 @@ fn missing_file_is_reported_not_panic() {
         "{err}"
     );
 }
+
+#[test]
+fn legacy_recordings_without_history_keep_both_channels_and_timestamps() {
+    let reader = Reader::open(&fixtures().join("legacy-3.8.mf4")).expect("旧版录制");
+    assert_eq!(reader.channel_names(), ["engine_speed", "throttle"]);
+    assert_eq!(reader.column("time").expect("时间"), TIMES);
+    assert_eq!(reader.column("engine_speed").expect("转速"), SPEED);
+    assert_eq!(reader.column("throttle").expect("节气门"), THROTTLE);
+}

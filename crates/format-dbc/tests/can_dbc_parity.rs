@@ -12,7 +12,7 @@
 
 use std::path::Path;
 
-use can_dbc::{ByteOrder as TheirOrder, DBC, ValueType};
+use can_dbc::{ByteOrder as TheirOrder, Dbc, NumericValue, ValueType};
 use openape_format_dbc::{ByteOrder as OurOrder, Database, load_str};
 
 fn fixture() -> String {
@@ -24,29 +24,33 @@ fn ours() -> Database {
     load_str(&fixture()).expect("我们要能读")
 }
 
-fn theirs() -> DBC {
-    DBC::from_slice(fixture().as_bytes()).expect("can-dbc 必须能读同一份夹具")
+fn as_f64(value: NumericValue) -> f64 {
+    match value {
+        NumericValue::Uint(n) => n as f64,
+        NumericValue::Int(n) => n as f64,
+        NumericValue::Double(n) => n,
+    }
+}
+
+fn theirs() -> Dbc {
+    Dbc::try_from(fixture().as_str()).expect("can-dbc 必须能读同一份夹具")
 }
 
 #[test]
 fn message_ids_names_and_lengths_agree() {
     let ours = ours();
     let theirs = theirs();
-    for message in theirs.messages() {
-        let id = message.message_id().raw();
+    for message in &theirs.messages {
+        let id = message.id.raw();
         let mine = ours
             .message(id)
             .unwrap_or_else(|| panic!("我们没有消息 {id:#X}"));
-        assert_eq!(mine.name(), message.message_name(), "消息 {id:#X} 名字不同");
-        assert_eq!(
-            mine.dlc(),
-            *message.message_size() as usize,
-            "消息 {id:#X} 长度不同"
-        );
+        assert_eq!(mine.name(), message.name, "消息 {id:#X} 名字不同");
+        assert_eq!(mine.dlc(), message.size as usize, "消息 {id:#X} 长度不同");
     }
     assert_eq!(
         ours.messages().count(),
-        theirs.messages().len(),
+        theirs.messages.len(),
         "消息条数不同：多出来的那边说明解析漏了或多吃了"
     );
 }
@@ -56,19 +60,19 @@ fn signal_geometry_agrees_signal_by_signal() {
     let ours = ours();
     let theirs = theirs();
     let mut diffs = Vec::new();
-    for message in theirs.messages() {
-        let mine = ours.message(message.message_id().raw()).expect("消息在");
-        for signal in message.signals() {
-            let name = signal.name();
+    for message in &theirs.messages {
+        let mine = ours.message(message.id.raw()).expect("消息在");
+        for signal in &message.signals {
+            let name = signal.name.as_str();
             let Some(ours_signal) = mine.signal(name) else {
                 diffs.push(format!("{name} 我们没解析出来"));
                 continue;
             };
-            let their_order = match signal.byte_order() {
+            let their_order = match signal.byte_order {
                 TheirOrder::LittleEndian => OurOrder::Intel,
                 TheirOrder::BigEndian => OurOrder::Motorola,
             };
-            let their_signed = matches!(signal.value_type(), ValueType::Signed);
+            let their_signed = matches!(signal.value_type, ValueType::Signed);
             if ours_signal.start_bit() as u64 != signal.start_bit {
                 diffs.push(format!(
                     "{name} 起始位：我们 {} / 他们 {}",
@@ -76,11 +80,11 @@ fn signal_geometry_agrees_signal_by_signal() {
                     signal.start_bit
                 ));
             }
-            if u64::from(ours_signal.len()) != signal.signal_size {
+            if u64::from(ours_signal.len()) != signal.size {
                 diffs.push(format!(
                     "{name} 位宽：我们 {} / 他们 {}",
                     ours_signal.len(),
-                    signal.signal_size
+                    signal.size
                 ));
             }
             if ours_signal.byte_order() != their_order {
@@ -92,8 +96,8 @@ fn signal_geometry_agrees_signal_by_signal() {
             for (field, mine_value, their_value) in [
                 ("因子", ours_signal.factor(), signal.factor),
                 ("偏移", ours_signal.offset(), signal.offset),
-                ("下限", ours_signal.min(), signal.min),
-                ("上限", ours_signal.max(), signal.max),
+                ("下限", ours_signal.min(), as_f64(signal.min)),
+                ("上限", ours_signal.max(), as_f64(signal.max)),
             ] {
                 if (mine_value - their_value).abs() > f64::EPSILON {
                     diffs.push(format!(
@@ -114,20 +118,20 @@ fn signal_geometry_agrees_signal_by_signal() {
 fn our_decoder_covers_every_signal_they_report() {
     let ours = ours();
     let theirs = theirs();
-    for message in theirs.messages() {
-        let mine = ours.message(message.message_id().raw()).expect("消息在");
+    for message in &theirs.messages {
+        let mine = ours.message(message.id.raw()).expect("消息在");
         assert_eq!(
             mine.signals().len(),
-            message.signals().len(),
+            message.signals.len(),
             "消息 {} 的信号条数不同",
-            message.message_name()
+            message.name
         );
-        for signal in message.signals() {
+        for signal in &message.signals {
             assert!(
-                mine.signal(signal.name()).is_some(),
+                mine.signal(signal.name.as_str()).is_some(),
                 "消息 {} 少了信号 {}",
-                message.message_name(),
-                signal.name()
+                message.name,
+                signal.name.as_str()
             );
         }
     }
@@ -138,15 +142,15 @@ fn units_agree_where_they_declare_one() {
     // 单位是展示用的，但两边读出不同的单位，说明解析在引号与转义上跑偏了。
     let ours = ours();
     let theirs = theirs();
-    for message in theirs.messages() {
-        let mine = ours.message(message.message_id().raw()).expect("消息在");
-        for signal in message.signals() {
-            let ours_signal = mine.signal(signal.name()).expect("信号在");
+    for message in &theirs.messages {
+        let mine = ours.message(message.id.raw()).expect("消息在");
+        for signal in &message.signals {
+            let ours_signal = mine.signal(signal.name.as_str()).expect("信号在");
             assert_eq!(
                 ours_signal.unit(),
-                signal.unit(),
+                signal.unit.as_str(),
                 "{} 的单位不同",
-                signal.name()
+                signal.name.as_str()
             );
         }
     }

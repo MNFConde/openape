@@ -445,12 +445,13 @@ mod tests {
             "注释头要表明这是 openape 的录制文件"
         );
 
-        let mdf = mf4_rs::api::mdf::MDF::from_file(cfg.mf4.to_str().expect("路径是 UTF-8"))
+        let mdf = mf4_rs::Mdf::from_file(cfg.mf4.to_str().expect("路径是 UTF-8"))
             .expect("MF4 必须能被读回");
         let values = mdf
-            .channel("speed")
+            .find_channel("speed", None)
+            .expect("查询通道")
             .expect("通道按名可查")
-            .values_as_f64()
+            .values()
             .expect("取值必须可读");
         let expected: Vec<f64> = (0..10u16).map(|i| f64::from(i * 100)).collect();
         assert_eq!(values, expected, "MF4 里的值要逐条等于喂入的值");

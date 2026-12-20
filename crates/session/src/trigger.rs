@@ -488,12 +488,13 @@ mod tests {
         assert!(csv.contains("timestamp_us,speed"), "{csv}");
         assert!(csv.lines().any(|line| line == "1000,99"), "{csv}");
 
-        let mdf = mf4_rs::api::mdf::MDF::from_file(export.mf4.to_str().expect("路径是 UTF-8"))
+        let mdf = mf4_rs::Mdf::from_file(export.mf4.to_str().expect("路径是 UTF-8"))
             .expect("MF4 必须能被读回");
         let values = mdf
-            .channel("speed")
+            .find_channel("speed", None)
+            .expect("查询通道")
             .expect("通道按名可查")
-            .values_as_f64()
+            .values()
             .expect("取值必须可读");
         assert_eq!(values, vec![10.0, 99.0], "窗口值按通道定义解出");
     }
@@ -663,15 +664,15 @@ mod tests {
         assert_eq!(export.stats.written, 4, "窗口 = 命中前 2 + 命中 + 命中后 1");
 
         let open = |path: &std::path::Path| {
-            mf4_rs::api::mdf::MDF::from_file(path.to_str().expect("路径是 UTF-8"))
-                .expect("MF4 必须能被读回")
+            mf4_rs::Mdf::from_file(path.to_str().expect("路径是 UTF-8")).expect("MF4 必须能被读回")
         };
         let continuous_mdf = open(&rec_dir.join("cont.mf4"));
         let window_mdf = open(&export.mf4);
-        let channel_values = |mdf: &mf4_rs::api::mdf::MDF, name: &str| {
-            mdf.channel(name)
+        let channel_values = |mdf: &mf4_rs::Mdf, name: &str| {
+            mdf.find_channel(name, None)
+                .expect("查询通道")
                 .unwrap_or_else(|| panic!("通道 {name} 必须可查"))
-                .values_as_f64()
+                .values()
                 .expect("取值必须可读")
         };
         let cont_time = channel_values(&continuous_mdf, "time");

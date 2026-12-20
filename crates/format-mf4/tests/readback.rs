@@ -26,26 +26,31 @@ fn two_channels_read_back_in_order() {
     let path = dir.join("two-channels.mf4");
     write_two_channels(&path);
 
-    let mdf = mf4_rs::api::mdf::MDF::from_file(path.to_str().expect("路径是 UTF-8"))
+    let mdf = mf4_rs::Mdf::from_file(path.to_str().expect("路径是 UTF-8"))
         .expect("写出的文件必须能被 mf4-rs 打开");
 
     let time = mdf
-        .channel("time")
+        .find_channel("time", None)
+        .expect("查询通道")
         .expect("时间主通道必须存在")
-        .values_as_f64()
+        .values()
         .expect("时间列必须可读");
     assert_eq!(time, TIMES, "时间戳必须逐条一致");
 
     let speed = mdf
-        .channel("engine_speed")
+        .find_channel("engine_speed", None)
+        .expect("查询通道")
         .expect("通道按名可查")
-        .values_as_f64()
+        .values()
         .expect("取值列必须可读");
     assert_eq!(speed, SPEED, "样本值必须逐条一致");
 
-    let throttle = mdf.channel("throttle").expect("第二通道必须存在");
+    let throttle = mdf
+        .find_channel("throttle", None)
+        .expect("查询通道")
+        .expect("第二通道必须存在");
     assert_eq!(
-        throttle.values_as_f64().expect("取值列必须可读"),
+        throttle.values().expect("取值列必须可读"),
         THROTTLE,
         "第二个通道不能串到第一个通道的数据上"
     );

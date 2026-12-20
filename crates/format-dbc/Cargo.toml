@@ -11,7 +11,7 @@ authors.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-can-dbc = "6"
+can-dbc.workspace = true
 
 [lints]
 workspace = true

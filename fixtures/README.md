@@ -9,7 +9,7 @@
 | `config/` | 轴绑定 golden 的工程配置（`axis-binding-golden.toml`）与期望 IR 快照（`.ir.json`） | M3-06 |
 | `a2l/` | 轴绑定导出的 golden A2L 片段（`axis-binding-golden.a2l`）与档二 golden（`elf-export-golden.a2l`：`test.elf` 全量导出） | M0-5 RFC 第 8 节 / M3-05 |
 | `cdf/` | CDF 档二 golden 三件套：输入样本（`minimal.cdf`）、变量名配置（`golden.names.toml`）、期望导入结果（`golden.import.json`）；另有一份 ISO-8859-1 编码样本（`latin1.cdfx`） | M4-06 / M4-07 |
-| `mf4/` | MF4 夹具：`golden.minimal.mf4`（本项目写出端 golden） | M5-02/03 |
+| `mf4/` | MF4 夹具：`golden.minimal.mf4`（5.2 写出，文件历史创建时间归零）和 `legacy-3.8.mf4`（升级前原件） | M5-02/03 |
 
 > ASAM CDF 2.0.0 规范 XSD **不在本目录**：版权属 ASAM，不入库，取法见文末「规范 XSD 不入库」节（[D-26](../docs/decisions.md#d-26-cdf-规范-xsd-随夹具入库)）。
 

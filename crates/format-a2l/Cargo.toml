@@ -8,7 +8,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-a2lfile = "3.5"
+a2lfile.workspace = true
 openape-cal-core.workspace = true
 serde.workspace = true
 thiserror.workspace = true
