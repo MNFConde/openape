@@ -19,6 +19,8 @@ use openape_session::{CaptureConfig, Session, SessionConfig, WriteContext};
 use openape_xcp::eth::HeaderMode;
 use openape_xcp::{DaqLayout, DaqListSpec, DaqSignal};
 
+use crate::config::{BootConfig, CliOverrides, ConfigError, ConnectionConfig, ConnectionOverride};
+pub use crate::config::{DaqOptions, DtoHeader};
 use crate::service::AppState;
 
 /// 默认监听地址：只看本机。
@@ -36,10 +38,13 @@ pub struct Args {
     /// 硬件后端。显式选择后不尝试其他设备。
     #[arg(long, conflicts_with_all=["replay","xcp_udp","socketcand"],value_parser=parse_backend)]
     pub backend: Option<openape_assembly::backend::Backend>,
+    /// TOML 启动配置文件。生效顺序：内置默认值 < 文件 < 显式命令行参数。
+    #[arg(long, value_name = "TOML")]
+    pub config: Option<PathBuf>,
     /// 监听地址。默认仅回环，对外服务请在前面放网关。
     #[arg(long, default_value = DEFAULT_LISTEN)]
     pub listen: String,
-    /// 接管的 CAN 通道。不给就只提供健康与指标。
+    /// 接管的 CAN 通道。可由配置文件 `channel` 预设，显式命令行覆盖。
     #[arg(long)]
     pub channel: Option<String>,
     /// 回放日志路径。给了它就不碰硬件：把日志当总线放（M5-10）。
@@ -49,42 +54,48 @@ pub struct Args {
     /// 对 XCPlite 这类默认带 CTR 头的对端再给 `--xcp-udp-headered`。
     #[arg(long, conflicts_with_all = ["channel", "replay", "socketcand"])]
     pub xcp_udp: Option<String>,
-    /// UDP 包走 CTR 头模式（XCP-on-Ethernet，XCPlite 默认）。
-    #[arg(long, requires = "xcp_udp")]
+    /// UDP 包走 CTR 头模式（XCP-on-Ethernet，XCPlite 默认）。显式给出时
+    /// 覆盖配置文件，并校验最终连接确实是 UDP。
+    #[arg(long)]
     pub xcp_udp_headered: bool,
     /// 对端的 DTO 头布局档案（D-27）。默认 `standard`（`[PID][数据]`）；
     /// XCPlite 这类带私有头的从站选 `xcplite`。选错不会报错，只会让
     /// 采集一条样本都出不来——`rejected` 计数会一直涨，daemon 日志也喊一声。
-    #[arg(long, value_enum, default_value_t = DtoHeader::Standard, requires = "xcp_udp")]
-    pub dto_header: DtoHeader,
+    /// 显式给出时覆盖配置文件，并校验最终连接确实是 UDP。
+    #[arg(long, value_enum)]
+    pub dto_header: Option<DtoHeader>,
     /// socketcand 守护进程地址（`host:端口`，TCP）。远端主机上的
     /// SocketCAN 接口经它访问（M5-11），接口名由 `--socketcand-channel`
     /// 给出。
     #[arg(long, conflicts_with_all = ["channel", "replay", "xcp_udp"])]
     pub socketcand: Option<String>,
-    /// socketcand 模式下的接口名（远端主机上的 CAN 接口）。
-    #[arg(long, default_value = "vcan0", requires = "socketcand")]
-    pub socketcand_channel: String,
-    /// 命令帧标识符。
-    #[arg(long, default_value_t = 0x600)]
-    pub tx_id: u32,
+    /// socketcand 模式下的接口名（远端主机上的 CAN 接口）。显式给出时覆盖
+    /// 配置文件，并校验最终连接确实是 socketcand。
+    #[arg(long)]
+    pub socketcand_channel: Option<String>,
+    /// 命令帧标识符。显式给出时覆盖配置文件。
+    #[arg(long)]
+    pub tx_id: Option<u32>,
     /// 响应帧标识符，DAQ 数据帧也走它。
-    #[arg(long, default_value_t = 0x601)]
-    pub rx_id: u32,
+    /// 显式给出时覆盖配置文件。
+    #[arg(long)]
+    pub rx_id: Option<u32>,
     /// 静态页目录。
     #[arg(long, default_value = "ui/dist")]
     pub static_dir: PathBuf,
     /// DAQ 事件通道号。默认 0；真实从站的事件号按 A2L 或手册取（XCPlite
     /// 的 mainloop 是 1）。配错的表现是**命令全被接受但永不出帧**，不报错。
-    #[arg(long, default_value_t = 0)]
-    pub daq_event: u16,
+    /// 显式给出时覆盖配置文件。
+    #[arg(long)]
+    pub daq_event: Option<u16>,
     /// WRITE_DAQ 条目的地址扩展字节。默认 0——多数真 ECU 上 0 是绝对寻址；
     /// XCPlite 的默认配置里 0 是标定段相对，绝对寻址要 0x01。
-    #[arg(long, value_parser = parse_u8, default_value_t = 0)]
-    pub address_extension: u8,
+    /// 显式给出时覆盖配置文件。
+    #[arg(long, value_parser = parse_u8)]
+    pub address_extension: Option<u8>,
     /// 打开 SET_DAQ_LIST_MODE 的时间戳位。有的从站（XCPlite）强制要这一位，
     /// 不带就拒配（回 0x21/0x24 这类话）。DTO 里带的时间戳目前只解析、
-    /// 不进样本时间轴（D-25 / D-27）。
+    /// 不进样本时间轴（D-25 / D-27）。显式给出时覆盖配置文件。
     #[arg(long)]
     pub daq_timestamp: bool,
     /// 采样信号，`地址:长度`（可重复），例如 `0x1000:2`。
@@ -104,16 +115,6 @@ pub struct Args {
 /// 描述文件装配在 `assembly` 里：daemon 与 CLI 共用同一次解析的结果。
 pub use openape_assembly::descriptors::{LoadedVariables, load_variables};
 
-/// DTO 头布局档案的可选项（D-27）。命令行名字与
-/// `openape_xcp_proto::dto_profile` 里的档案常量一一对应。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum DtoHeader {
-    /// 标准 `[PID][数据]`。
-    Standard,
-    /// XCPlite 的私有头：相对 ODT、0xAA 标记、DAQ list、32 位时间戳。
-    Xcplite,
-}
-
 impl DtoHeader {
     /// 对应的档案。选哪一个只在这一处决定，泵与总线都不再分支。
     pub fn profile(self) -> &'static openape_xcp_proto::dto_profile::DtoProfile {
@@ -123,18 +124,6 @@ impl DtoHeader {
             Self::Xcplite => &profiles::XCPLITE,
         }
     }
-}
-
-/// DAQ 配置里那些「随 ECU 而定」的参数。默认值就是规范默认，改它们是为了
-/// 适配具体从站——事件号按 A2L 取，地址扩展按该 ECU 的段约定取。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct DaqOptions {
-    /// 事件通道号。
-    pub event: u16,
-    /// WRITE_DAQ 条目的地址扩展字节。
-    pub address_extension: u8,
-    /// 要求 DTO 带从站时间戳（SET_DAQ_LIST_MODE 的 timestamp 位）。
-    pub timestamp: bool,
 }
 
 impl DaqOptions {
@@ -153,13 +142,50 @@ impl DaqOptions {
 }
 
 impl Args {
-    /// 从命令行取 DAQ 参数。
-    pub fn daq_options(&self) -> DaqOptions {
-        DaqOptions {
-            event: self.daq_event,
-            address_extension: self.address_extension,
-            timestamp: self.daq_timestamp,
+    /// 只把显式出现的命令行参数整理成覆盖层，不把 clap 默认值误当覆盖。
+    fn cli_overrides(&self) -> Result<CliOverrides, ConfigError> {
+        let mut connection = None;
+        let mut sources = Vec::new();
+        if let Some(channel) = &self.channel {
+            sources.push("channel");
+            connection = Some(ConnectionOverride::Channel(channel.clone()));
         }
+        if let Some(path) = &self.replay {
+            sources.push("replay");
+            connection = Some(ConnectionOverride::Replay(path.clone()));
+        }
+        if let Some(peer) = &self.xcp_udp {
+            sources.push("xcp_udp");
+            connection = Some(ConnectionOverride::XcpUdp { peer: peer.clone() });
+        }
+        if let Some(address) = &self.socketcand {
+            sources.push("socketcand");
+            connection = Some(ConnectionOverride::Socketcand {
+                address: address.clone(),
+            });
+        }
+        if sources.len() > 1 {
+            return Err(ConfigError::ConflictingSources {
+                fields: sources.join(" / "),
+            });
+        }
+        Ok(CliOverrides {
+            connection,
+            xcp_udp_headered: self.xcp_udp_headered,
+            dto_header: self.dto_header,
+            socketcand_channel: self.socketcand_channel.clone(),
+            tx_id: self.tx_id,
+            rx_id: self.rx_id,
+            daq_event: self.daq_event,
+            address_extension: self.address_extension,
+            daq_timestamp: self.daq_timestamp,
+        })
+    }
+
+    /// 解析并校验最终启动配置：默认值 < `--config` 文件 < 显式命令行参数。
+    pub fn boot_config(&self) -> Result<BootConfig, Fault> {
+        let cli = self.cli_overrides().map_err(|err| usage(err.to_string()))?;
+        BootConfig::resolve(self.config.as_deref(), &cli).map_err(|err| usage(err.to_string()))
     }
 }
 
@@ -424,60 +450,74 @@ pub async fn open_socketcand_session(
 /// 从站就连以太网，给了 socketcand 就走远端主机，都没给就只做健康
 /// 与指标。
 pub async fn build_state(args: &Args, metrics: Arc<Metrics>) -> Result<Arc<AppState>, Fault> {
+    let config = args.boot_config()?;
+    build_state_with_config(args, &config, metrics).await
+}
+
+async fn build_state_with_config(
+    args: &Args,
+    config: &BootConfig,
+    metrics: Arc<Metrics>,
+) -> Result<Arc<AppState>, Fault> {
+    let xcp = config.xcp();
+    let daq = config.daq_options();
     let backend = args
         .backend
         .unwrap_or_else(openape_assembly::backend::default_backend);
-    let mut state = match (
-        args.channel.as_deref(),
-        args.replay.as_deref(),
-        args.xcp_udp.as_deref(),
-        args.socketcand.as_deref(),
-    ) {
-        (Some(channel), _, _, _) => {
+    if args.backend.is_some()
+        && !matches!(
+            config.connection(),
+            ConnectionConfig::Idle | ConnectionConfig::Channel { .. }
+        )
+    {
+        return Err(usage("显式后端与非硬件连接冲突"));
+    }
+    let mut state = match config.connection() {
+        ConnectionConfig::Channel { channel } => {
             open_session(
                 backend,
                 channel,
-                args.tx_id,
-                args.rx_id,
+                xcp.tx_id,
+                xcp.rx_id,
                 &args.samples,
-                args.daq_options(),
+                daq,
                 metrics,
             )
             .await?
         }
-        (_, Some(path), _, _) => {
-            open_replay_session(path, args.tx_id, args.rx_id, &args.samples, metrics)?
+        ConnectionConfig::Replay { path } => {
+            open_replay_session(path, xcp.tx_id, xcp.rx_id, &args.samples, metrics)?
         }
-        (_, _, Some(peer), _) => {
-            open_udp_session(
-                &UdpLink {
-                    peer: peer.to_owned(),
-                    headered: args.xcp_udp_headered,
-                    dto_header: args.dto_header,
-                },
-                args.tx_id,
-                args.rx_id,
-                &args.samples,
-                args.daq_options(),
-                metrics,
-            )
-            .await?
+        ConnectionConfig::XcpUdp {
+            peer,
+            headered,
+            dto_header,
+        } => {
+            let link = UdpLink {
+                peer: peer.clone(),
+                headered: *headered,
+                dto_header: *dto_header,
+            };
+            open_udp_session(&link, xcp.tx_id, xcp.rx_id, &args.samples, daq, metrics).await?
         }
-        (_, _, _, Some(address)) => {
+        ConnectionConfig::Socketcand { address, channel } => {
             open_socketcand_session(
                 address,
-                &args.socketcand_channel,
-                args.tx_id,
-                args.rx_id,
+                channel,
+                xcp.tx_id,
+                xcp.rx_id,
                 &args.samples,
-                args.daq_options(),
+                daq,
                 metrics,
             )
             .await?
         }
-        (None, None, None, None) => AppState::idle(metrics),
+        ConnectionConfig::Idle => AppState::idle(metrics),
     };
     state.backend = backend;
+    *state.config.get_mut() = config.clone();
+    state.overrides = args.cli_overrides().map_err(|e| usage(e.to_string()))?;
+    state.backend_explicit = args.backend.is_some();
     state.paths = (args.elf.clone(), args.a2l.clone());
     // 变量清单与是否接管硬件无关：可以只看描述文件不连 ECU。
     let state = match load_variables(args.elf.as_deref(), args.a2l.as_deref()) {
@@ -526,7 +566,16 @@ pub struct Prepared {
 
 /// 建状态、组路由、绑定端口。三件事有分支，所以它们属于库。
 pub async fn prepare(args: &Args, metrics: Arc<Metrics>) -> Result<Prepared, Fault> {
-    let state = build_state(args, metrics).await?;
+    let config = args.boot_config()?;
+    prepare_with_config(args, &config, metrics).await
+}
+
+async fn prepare_with_config(
+    args: &Args,
+    config: &BootConfig,
+    metrics: Arc<Metrics>,
+) -> Result<Prepared, Fault> {
+    let state = build_state_with_config(args, config, metrics).await?;
     let app = crate::server::build_router(state, &args.static_dir);
     let listener = tokio::net::TcpListener::bind(&args.listen)
         .await
@@ -544,15 +593,22 @@ pub async fn prepare(args: &Args, metrics: Arc<Metrics>) -> Result<Prepared, Fau
 /// 起服务直到被关闭。二进制只调它，可测的部分都在这里。
 pub async fn run(args: Args) -> Result<(), Fault> {
     let metrics = Arc::new(Metrics::new());
-    let prepared = prepare(&args, metrics).await?;
-    match (&args.channel, &args.replay, &args.xcp_udp, &args.socketcand) {
-        (Some(channel), _, _, _) => tracing::info!(channel, "已接管通道"),
-        (None, Some(path), _, _) => tracing::info!(path = %path.display(), "回放模式"),
-        (None, _, Some(peer), _) => tracing::info!(peer, "XCP-on-Ethernet 模式"),
-        (None, _, _, Some(address)) => {
-            tracing::info!(address, channel = %args.socketcand_channel, "socketcand 模式")
+    let config = args.boot_config()?;
+    let prepared = prepare_with_config(&args, &config, metrics).await?;
+    match config.connection() {
+        ConnectionConfig::Channel { channel } => {
+            tracing::info!(channel = %channel, "已接管通道")
         }
-        (None, None, None, None) => {}
+        ConnectionConfig::Replay { path } => {
+            tracing::info!(path = %path.display(), "回放模式")
+        }
+        ConnectionConfig::XcpUdp { peer, .. } => {
+            tracing::info!(peer = %peer, "XCP-on-Ethernet 模式")
+        }
+        ConnectionConfig::Socketcand { address, channel } => {
+            tracing::info!(address = %address, channel = %channel, "socketcand 模式")
+        }
+        ConnectionConfig::Idle => {}
     }
     println!("openaped 监听 http://{}", prepared.address);
     axum::serve(prepared.listener, prepared.app)
@@ -1003,7 +1059,10 @@ End TriggerBlock
 
     #[test]
     fn daq_event_and_address_extension_default_to_zero_and_take_hex() {
-        let plain = Args::try_parse_from(["openaped"]).expect("默认参数可解析");
+        let plain = Args::try_parse_from(["openaped"])
+            .expect("默认参数可解析")
+            .boot_config()
+            .expect("默认配置可解析");
         assert_eq!(
             plain.daq_options(),
             DaqOptions::default(),
@@ -1018,7 +1077,9 @@ End TriggerBlock
             "0x01",
             "--daq-timestamp",
         ])
-        .expect("事件号、地址扩展与时间戳位可单独给");
+        .expect("事件号、地址扩展与时间戳位可单独给")
+        .boot_config()
+        .expect("命令行覆盖可解析");
         assert_eq!(
             tricky.daq_options(),
             DaqOptions {
@@ -1036,8 +1097,10 @@ End TriggerBlock
     #[test]
     fn dto_header_flag_picks_the_profile_and_requires_the_udp_endpoint() {
         let err = Args::try_parse_from(["openaped", "--dto-header", "xcplite"])
+            .expect("参数先解析，连接冲突交给配置层校验")
+            .boot_config()
             .expect_err("档案开关不能脱离 UDP 端点用");
-        assert!(err.to_string().contains("required"), "{err}");
+        assert!(err.message().contains("xcp_udp"), "{err}");
 
         let args = Args::try_parse_from([
             "openaped",
@@ -1047,17 +1110,27 @@ End TriggerBlock
             "xcplite",
         ])
         .expect("给了端点就能指定档案");
-        assert_eq!(args.dto_header.profile().name, "xcplite");
+        let config = args.boot_config().expect("UDP 配置合法");
+        let ConnectionConfig::XcpUdp { dto_header, .. } = config.connection() else {
+            panic!("应解析为 UDP 连接：{:?}", config.connection());
+        };
+        assert_eq!(*dto_header, DtoHeader::Xcplite);
+        assert_eq!(dto_header.profile().name, "xcplite");
         assert_eq!(
-            args.dto_header.profile().pid,
+            dto_header.profile().pid,
             openape_xcp_proto::dto_profile::PidKind::RelativeToDaqList,
             "私有头档案的编号是 list 内相对号"
         );
 
         let default = Args::try_parse_from(["openaped", "--xcp-udp", "127.0.0.1:5555"])
-            .expect("不写档案也能起");
+            .expect("不写档案也能起")
+            .boot_config()
+            .expect("UDP 默认档案合法");
+        let ConnectionConfig::XcpUdp { dto_header, .. } = default.connection() else {
+            panic!("应解析为 UDP 连接：{:?}", default.connection());
+        };
         assert_eq!(
-            default.dto_header.profile().name,
+            dto_header.profile().name,
             "standard",
             "默认必须是标准口径，否则标准从站全被解错"
         );
@@ -1066,8 +1139,10 @@ End TriggerBlock
     #[test]
     fn headered_flag_requires_the_udp_endpoint() {
         let err = Args::try_parse_from(["openaped", "--xcp-udp-headered"])
+            .expect("参数先解析，连接冲突交给配置层校验")
+            .boot_config()
             .expect_err("带头开关不能脱离端点用");
-        assert!(err.to_string().contains("required"), "{err}");
+        assert!(err.message().contains("xcp_udp"), "{err}");
         let args = Args::try_parse_from([
             "openaped",
             "--xcp-udp",
@@ -1075,7 +1150,11 @@ End TriggerBlock
             "--xcp-udp-headered",
         ])
         .expect("给了端点就能开");
-        assert!(args.xcp_udp_headered);
+        let config = args.boot_config().expect("UDP 带头配置合法");
+        assert!(matches!(
+            config.connection(),
+            ConnectionConfig::XcpUdp { headered: true, .. }
+        ));
     }
 
     #[test]
@@ -1095,7 +1174,15 @@ End TriggerBlock
     fn socketcand_arguments_carry_defaults_and_exclusions() {
         let args = Args::try_parse_from(["openaped", "--socketcand", "127.0.0.1:29536"])
             .expect("socketcand 地址可解析");
-        assert_eq!(args.socketcand_channel, "vcan0", "接口名默认 vcan0");
+        let config = args.boot_config().expect("socketcand 配置合法");
+        assert_eq!(
+            config.connection(),
+            &ConnectionConfig::Socketcand {
+                address: "127.0.0.1:29536".to_owned(),
+                channel: "vcan0".to_owned(),
+            },
+            "接口名默认 vcan0"
+        );
         let err = Args::try_parse_from([
             "openaped",
             "--channel",
@@ -1106,8 +1193,153 @@ End TriggerBlock
         .expect_err("CAN 与 socketcand 互斥");
         assert!(err.to_string().contains("cannot be used"), "{err}");
         let err = Args::try_parse_from(["openaped", "--socketcand-channel", "can1"])
+            .expect("参数先解析，连接冲突交给配置层校验")
+            .boot_config()
             .expect_err("接口名开关不能脱离地址用");
-        assert!(err.to_string().contains("required"), "{err}");
+        assert!(err.message().contains("socketcand"), "{err}");
+    }
+
+    #[test]
+    fn a_config_file_sets_effective_values_and_cli_overrides_them() {
+        let dir = tempdir("config-file");
+        let path = dir.join("openaped.toml");
+        std::fs::write(
+            &path,
+            r#"
+schema_version = 1
+xcp_udp = "127.0.0.1:5555"
+xcp_udp_headered = true
+dto_header = "xcplite"
+tx_id = 0x610
+rx_id = 0x611
+daq_event = 1
+address_extension = 0x01
+daq_timestamp = true
+"#,
+        )
+        .expect("写配置");
+        let args = Args::parse_from([
+            "openaped",
+            "--config",
+            path.to_str().expect("路径可转"),
+            "--daq-event",
+            "7",
+            "--address-extension",
+            "0x02",
+        ]);
+        let config = args.boot_config().expect("文件与命令行合并合法");
+        assert_eq!(
+            config.connection(),
+            &ConnectionConfig::XcpUdp {
+                peer: "127.0.0.1:5555".to_owned(),
+                headered: true,
+                dto_header: DtoHeader::Xcplite,
+            }
+        );
+        assert_eq!(
+            config.xcp(),
+            &crate::config::XcpConfig {
+                tx_id: 0x610,
+                rx_id: 0x611,
+                daq_event: 7,
+                address_extension: 0x02,
+                daq_timestamp: true,
+            }
+        );
+    }
+
+    #[test]
+    fn cli_source_replaces_the_source_from_the_config_file() {
+        let dir = tempdir("config-source-override");
+        let path = dir.join("openaped.toml");
+        std::fs::write(&path, "schema_version = 1\nchannel = \"nosuchif9\"\n").expect("写配置");
+        let args = Args::parse_from([
+            "openaped",
+            "--config",
+            path.to_str().expect("路径可转"),
+            "--xcp-udp",
+            "127.0.0.1:5555",
+        ]);
+        let config = args.boot_config().expect("命令行来源覆盖文件来源");
+        assert_eq!(
+            config.connection(),
+            &ConnectionConfig::XcpUdp {
+                peer: "127.0.0.1:5555".to_owned(),
+                headered: false,
+                dto_header: DtoHeader::Standard,
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalid_config_is_refused_before_any_session_is_opened() {
+        let dir = tempdir("config-reject");
+        let path = dir.join("openaped.toml");
+        std::fs::write(
+            &path,
+            "schema_version = 1\nchannel = \"nosuchif9\"\nxcp_udp = \"127.0.0.1:5555\"\n",
+        )
+        .expect("写冲突配置");
+        let args = Args::parse_from([
+            "openaped",
+            "--config",
+            path.to_str().expect("路径可转"),
+            "--sample",
+            "0x1000:2",
+            "--state-dir",
+            dir.join("state").to_str().expect("路径可转"),
+        ]);
+        let err = build_state(&args, Arc::new(Metrics::new()))
+            .await
+            .expect_err("冲突配置必须先拒绝");
+        assert!(err.message().contains("多个连接来源"), "{err}");
+        assert_ne!(
+            err.code().domain(),
+            Domain::Bus,
+            "配置层应早于开通道失败：{err}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_config_file_drives_a_udp_session_and_cli_overrides_the_profile() {
+        let addr = udp_slave().await;
+        let dir = tempdir("config-udp");
+        let path = dir.join("openaped.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "\
+schema_version = 1
+xcp_udp = \"{addr}\"
+dto_header = \"xcplite\"
+daq_event = 0
+address_extension = 0
+"
+            ),
+        )
+        .expect("写 UDP 配置");
+        let args = Args::parse_from([
+            "openaped",
+            "--config",
+            path.to_str().expect("路径可转"),
+            "--dto-header",
+            "standard",
+            "--sample",
+            "0x1000:2",
+            "--state-dir",
+            dir.join("state").to_str().expect("路径可转"),
+        ]);
+        let state = build_state(&args, Arc::new(Metrics::new()))
+            .await
+            .expect("文件里的端点与 CLI 覆盖的档案都应生效");
+        assert_eq!(state.channel(), Some("udp"));
+        let capture = state.capture().expect("UDP 采集已起");
+        let mut reader = capture.stream().subscribe();
+        let sample = tokio::time::timeout(Duration::from_secs(2), reader.recv())
+            .await
+            .expect("两秒内要有 DTO 样本")
+            .expect("有样本");
+        assert_eq!(sample.payload, vec![0x11, 0x22]);
     }
 
     #[tokio::test]

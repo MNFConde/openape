@@ -849,6 +849,76 @@ export interface ProjectItems {
      */
     notes: string[];
 }
+/**
+ * @generated from protobuf message openape.v1.ConfigDocument
+ */
+export interface ConfigDocument {
+    /**
+     * @generated from protobuf field: string toml = 1
+     */
+    toml: string;
+}
+/**
+ * @generated from protobuf message openape.v1.EffectiveConfig
+ */
+export interface EffectiveConfig {
+    /**
+     * @generated from protobuf field: uint32 schema_version = 1
+     */
+    schemaVersion: number;
+    /**
+     * @generated from protobuf field: string backend = 2
+     */
+    backend: string;
+    /**
+     * @generated from protobuf field: string channel = 3
+     */
+    channel: string;
+    /**
+     * @generated from protobuf field: string replay = 4
+     */
+    replay: string;
+    /**
+     * @generated from protobuf field: string xcp_udp = 5
+     */
+    xcpUdp: string;
+    /**
+     * @generated from protobuf field: bool xcp_udp_headered = 6
+     */
+    xcpUdpHeadered: boolean;
+    /**
+     * @generated from protobuf field: string dto_header = 7
+     */
+    dtoHeader: string;
+    /**
+     * @generated from protobuf field: string socketcand = 8
+     */
+    socketcand: string;
+    /**
+     * @generated from protobuf field: string socketcand_channel = 9
+     */
+    socketcandChannel: string;
+    /**
+     * @generated from protobuf field: uint32 tx_id = 10
+     */
+    txId: number;
+    /**
+     * @generated from protobuf field: uint32 rx_id = 11
+     */
+    rxId: number;
+    /**
+     * @generated from protobuf field: uint32 daq_event = 12
+     */
+    daqEvent: number;
+    /**
+     * @generated from protobuf field: uint32 address_extension = 13
+     */
+    addressExtension: number;
+    /**
+     * @generated from protobuf field: bool daq_timestamp = 14
+     */
+    daqTimestamp: boolean;
+}
 // @generated message type with reflection information, may provide speed optimized methods
 class Empty$Type extends MessageType<Empty> {
     constructor() {
@@ -3603,6 +3673,204 @@ class ProjectItems$Type extends MessageType<ProjectItems> {
  * @generated MessageType for protobuf message openape.v1.ProjectItems
  */
 export const ProjectItems = new ProjectItems$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class ConfigDocument$Type extends MessageType<ConfigDocument> {
+    constructor() {
+        super("openape.v1.ConfigDocument", [
+            { no: 1, name: "toml", kind: "scalar", T: 9 /*ScalarType.STRING*/ }
+        ]);
+    }
+    create(value?: PartialMessage<ConfigDocument>): ConfigDocument {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.toml = "";
+        if (value !== undefined)
+            reflectionMergePartial<ConfigDocument>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: ConfigDocument): ConfigDocument {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* string toml */ 1:
+                    message.toml = reader.string();
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: ConfigDocument, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* string toml = 1; */
+        if (message.toml !== "")
+            writer.tag(1, WireType.LengthDelimited).string(message.toml);
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.ConfigDocument
+ */
+export const ConfigDocument = new ConfigDocument$Type();
+// @generated message type with reflection information, may provide speed optimized methods
+class EffectiveConfig$Type extends MessageType<EffectiveConfig> {
+    constructor() {
+        super("openape.v1.EffectiveConfig", [
+            { no: 1, name: "schema_version", kind: "scalar", T: 13 /*ScalarType.UINT32*/ },
+            { no: 2, name: "backend", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 3, name: "channel", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 4, name: "replay", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 5, name: "xcp_udp", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 6, name: "xcp_udp_headered", kind: "scalar", T: 8 /*ScalarType.BOOL*/ },
+            { no: 7, name: "dto_header", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 8, name: "socketcand", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 9, name: "socketcand_channel", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 10, name: "tx_id", kind: "scalar", T: 13 /*ScalarType.UINT32*/ },
+            { no: 11, name: "rx_id", kind: "scalar", T: 13 /*ScalarType.UINT32*/ },
+            { no: 12, name: "daq_event", kind: "scalar", T: 13 /*ScalarType.UINT32*/ },
+            { no: 13, name: "address_extension", kind: "scalar", T: 13 /*ScalarType.UINT32*/ },
+            { no: 14, name: "daq_timestamp", kind: "scalar", T: 8 /*ScalarType.BOOL*/ }
+        ]);
+    }
+    create(value?: PartialMessage<EffectiveConfig>): EffectiveConfig {
+        const message = globalThis.Object.create((this.messagePrototype!));
+        message.schemaVersion = 0;
+        message.backend = "";
+        message.channel = "";
+        message.replay = "";
+        message.xcpUdp = "";
+        message.xcpUdpHeadered = false;
+        message.dtoHeader = "";
+        message.socketcand = "";
+        message.socketcandChannel = "";
+        message.txId = 0;
+        message.rxId = 0;
+        message.daqEvent = 0;
+        message.addressExtension = 0;
+        message.daqTimestamp = false;
+        if (value !== undefined)
+            reflectionMergePartial<EffectiveConfig>(this, message, value);
+        return message;
+    }
+    internalBinaryRead(reader: IBinaryReader, length: number, options: BinaryReadOptions, target?: EffectiveConfig): EffectiveConfig {
+        let message = target ?? this.create(), end = reader.pos + length;
+        while (reader.pos < end) {
+            let [fieldNo, wireType] = reader.tag();
+            switch (fieldNo) {
+                case /* uint32 schema_version */ 1:
+                    message.schemaVersion = reader.uint32();
+                    break;
+                case /* string backend */ 2:
+                    message.backend = reader.string();
+                    break;
+                case /* string channel */ 3:
+                    message.channel = reader.string();
+                    break;
+                case /* string replay */ 4:
+                    message.replay = reader.string();
+                    break;
+                case /* string xcp_udp */ 5:
+                    message.xcpUdp = reader.string();
+                    break;
+                case /* bool xcp_udp_headered */ 6:
+                    message.xcpUdpHeadered = reader.bool();
+                    break;
+                case /* string dto_header */ 7:
+                    message.dtoHeader = reader.string();
+                    break;
+                case /* string socketcand */ 8:
+                    message.socketcand = reader.string();
+                    break;
+                case /* string socketcand_channel */ 9:
+                    message.socketcandChannel = reader.string();
+                    break;
+                case /* uint32 tx_id */ 10:
+                    message.txId = reader.uint32();
+                    break;
+                case /* uint32 rx_id */ 11:
+                    message.rxId = reader.uint32();
+                    break;
+                case /* uint32 daq_event */ 12:
+                    message.daqEvent = reader.uint32();
+                    break;
+                case /* uint32 address_extension */ 13:
+                    message.addressExtension = reader.uint32();
+                    break;
+                case /* bool daq_timestamp */ 14:
+                    message.daqTimestamp = reader.bool();
+                    break;
+                default:
+                    let u = options.readUnknownField;
+                    if (u === "throw")
+                        throw new globalThis.Error(`Unknown field ${fieldNo} (wire type ${wireType}) for ${this.typeName}`);
+                    let d = reader.skip(wireType);
+                    if (u !== false)
+                        (u === true ? UnknownFieldHandler.onRead : u)(this.typeName, message, fieldNo, wireType, d);
+            }
+        }
+        return message;
+    }
+    internalBinaryWrite(message: EffectiveConfig, writer: IBinaryWriter, options: BinaryWriteOptions): IBinaryWriter {
+        /* uint32 schema_version = 1; */
+        if (message.schemaVersion !== 0)
+            writer.tag(1, WireType.Varint).uint32(message.schemaVersion);
+        /* string backend = 2; */
+        if (message.backend !== "")
+            writer.tag(2, WireType.LengthDelimited).string(message.backend);
+        /* string channel = 3; */
+        if (message.channel !== "")
+            writer.tag(3, WireType.LengthDelimited).string(message.channel);
+        /* string replay = 4; */
+        if (message.replay !== "")
+            writer.tag(4, WireType.LengthDelimited).string(message.replay);
+        /* string xcp_udp = 5; */
+        if (message.xcpUdp !== "")
+            writer.tag(5, WireType.LengthDelimited).string(message.xcpUdp);
+        /* bool xcp_udp_headered = 6; */
+        if (message.xcpUdpHeadered !== false)
+            writer.tag(6, WireType.Varint).bool(message.xcpUdpHeadered);
+        /* string dto_header = 7; */
+        if (message.dtoHeader !== "")
+            writer.tag(7, WireType.LengthDelimited).string(message.dtoHeader);
+        /* string socketcand = 8; */
+        if (message.socketcand !== "")
+            writer.tag(8, WireType.LengthDelimited).string(message.socketcand);
+        /* string socketcand_channel = 9; */
+        if (message.socketcandChannel !== "")
+            writer.tag(9, WireType.LengthDelimited).string(message.socketcandChannel);
+        /* uint32 tx_id = 10; */
+        if (message.txId !== 0)
+            writer.tag(10, WireType.Varint).uint32(message.txId);
+        /* uint32 rx_id = 11; */
+        if (message.rxId !== 0)
+            writer.tag(11, WireType.Varint).uint32(message.rxId);
+        /* uint32 daq_event = 12; */
+        if (message.daqEvent !== 0)
+            writer.tag(12, WireType.Varint).uint32(message.daqEvent);
+        /* uint32 address_extension = 13; */
+        if (message.addressExtension !== 0)
+            writer.tag(13, WireType.Varint).uint32(message.addressExtension);
+        /* bool daq_timestamp = 14; */
+        if (message.daqTimestamp !== false)
+            writer.tag(14, WireType.Varint).bool(message.daqTimestamp);
+        let u = options.writeUnknownFields;
+        if (u !== false)
+            (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
+        return writer;
+    }
+}
+/**
+ * @generated MessageType for protobuf message openape.v1.EffectiveConfig
+ */
+export const EffectiveConfig = new EffectiveConfig$Type();
 /**
  * @generated ServiceType for protobuf service openape.v1.Session
  */
@@ -3656,4 +3924,11 @@ export const ProjectLoader = new ServiceType("openape.v1.ProjectLoader", [
 export const Catalog = new ServiceType("openape.v1.Catalog", [
     { name: "ListMeasurements", options: {}, I: Empty, O: ProjectItems },
     { name: "ListCharacteristics", options: {}, I: Empty, O: ProjectItems }
+]);
+/**
+ * @generated ServiceType for protobuf service openape.v1.Configuration
+ */
+export const Configuration = new ServiceType("openape.v1.Configuration", [
+    { name: "GetConfig", options: {}, I: Empty, O: EffectiveConfig },
+    { name: "SetConfig", options: {}, I: ConfigDocument, O: EffectiveConfig }
 ]);

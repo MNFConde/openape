@@ -6,6 +6,8 @@
 #![forbid(unsafe_code)]
 
 pub mod boot;
+pub mod config;
+mod configuration;
 mod project;
 pub mod server;
 pub mod service;

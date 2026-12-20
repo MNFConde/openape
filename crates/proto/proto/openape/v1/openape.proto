@@ -366,3 +366,28 @@ service Catalog {
   rpc ListMeasurements(Empty) returns (ProjectItems);
   rpc ListCharacteristics(Empty) returns (ProjectItems);
 }
+
+// 配置文件只由本机启动参数指定，RPC 接受配置内容。
+service Configuration {
+  rpc GetConfig(Empty) returns (EffectiveConfig);
+  rpc SetConfig(ConfigDocument) returns (EffectiveConfig);
+}
+
+message ConfigDocument { string toml = 1; }
+
+message EffectiveConfig {
+  uint32 schema_version = 1;
+  string backend = 2;
+  string channel = 3;
+  string replay = 4;
+  string xcp_udp = 5;
+  bool xcp_udp_headered = 6;
+  string dto_header = 7;
+  string socketcand = 8;
+  string socketcand_channel = 9;
+  uint32 tx_id = 10;
+  uint32 rx_id = 11;
+  uint32 daq_event = 12;
+  uint32 address_extension = 13;
+  bool daq_timestamp = 14;
+}

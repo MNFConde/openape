@@ -17,6 +17,9 @@ use tonic::{Request, Response, Status};
 /// daemon 的运行状态。
 #[derive(Debug)]
 pub struct AppState {
+    pub(crate) config: tokio::sync::RwLock<crate::config::BootConfig>,
+    pub(crate) overrides: crate::config::CliOverrides,
+    pub(crate) backend_explicit: bool,
     pub(crate) paths: (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
     pub(crate) project: tokio::sync::RwLock<Option<openape_assembly::LoadedVariables>>,
     pub(crate) backend: Backend,
@@ -53,6 +56,9 @@ impl AppState {
             channel: None,
             info: None,
             paths: Default::default(),
+            config: Default::default(),
+            overrides: Default::default(),
+            backend_explicit: false,
             project: Default::default(),
             variables: None,
             tree: None,
@@ -80,6 +86,9 @@ impl AppState {
             channel: Some(channel),
             info,
             paths: Default::default(),
+            config: Default::default(),
+            overrides: Default::default(),
+            backend_explicit: false,
             project: Default::default(),
             variables: None,
             tree: None,

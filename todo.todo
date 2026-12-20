@@ -202,7 +202,8 @@
 [x] M5-21 feat(proto/daemon)：工程语义模型与装载面（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界)）→ 验收：不碰 GUI 也能"装工程 → 列观测量/标定量"，每条带单位与值含义
     2026-12-20 已验真实 CLI 重载、两类变量、损坏文件保留快照与故障登记。覆盖率行 83.50%、区域 83.07%、函数 82.45%。
     拆解（2026-11-09）：proto 长出 `LoadProject` / `ListMeasurements` / `ListCharacteristics`，语义字段按 D-28 第 2 条定（名称、别名、地址、类型、换算、单位、值含义、形状、默认周期）——**先把 schema 定下来再写实现**，因为没有形状信息就没有后面的 curve/map 编辑器。A2L 侧取 `COMPU_METHOD`/`UNIT`/枚举文本/`MATRIX_DIM`/`AXIS_DESCR`，ELF 侧取符号与类型别名；两者交叉校验冲突进故障列表（沿用现有 `load_variables` 口径）。CLI 加一条 `openape project` 作无 GUI 验收手段，也是 M5-23 演示环境的前置。
-[ ] M5-32 feat(daemon/proto)：运行时配置装载面（配置文件 + 网络通道/XCP 设置）→ 验收：一份 TOML 定下通道、XCP 事件/地址扩展/DTO 档案，命令行仍可覆盖
+[x] M5-32 feat(daemon/proto)：运行时配置装载面（配置文件 + 网络通道/XCP 设置）→ 验收：一份 TOML 定下通道、XCP 事件/地址扩展/DTO 档案，命令行仍可覆盖
+    2026-12-20 配置优先级与权限见 docs/13-deployment.md。覆盖率行 84.05%、区域 83.53%、函数 82.83%。
     更正：M5-31 已核实图上没有配置文件组件。先明确默认值、文件、显式命令行参数的覆盖顺序，区分需重连和可在线修改的字段。验证冲突输入、无效值、有效配置回读，以及拒绝后原配置不变。
     来源（灰区 4）：D-28 的"后端运行时可配置面"在 todo 里只有 M5-21（工程语义模型）与 M5-22（运行时改采集），**通道与 XCP 设置至今全是 CLI flag**（`--channel`/`--xcp-udp`/`--daq-event`/`--address-extension`/`--daq-timestamp`/`--dto-header`），而图上已有"配置文件"组件。做法：配置文件 schema（带版本字段、容忍未知字段，沿用 `cal-core/src/config.rs` 的三条约定）+ 装载成 `BootConfig`，flag 覆盖文件；配置面经 proto 让 GUI 读写。与工程语义分开：**工程 = A2L/ELF 与观测量/标定量，配置 = 连线与协议选项**。依赖 M5-21 定下 proto 风格，可与 M5-22 并行。
 [ ] M5-33 feat(cal-core/daemon)：quirk 归属与真机侧供给 → 验收：文档写明真机 ECU 的 quirk 由谁提供、以什么形式进 daemon，并有一条只读加载路径

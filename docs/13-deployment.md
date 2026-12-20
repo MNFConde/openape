@@ -126,3 +126,19 @@ M5-21 补充：只读用户还可访问 `/openape.v1.Catalog/`。将 `/openape.v
 反代是成熟领域，自研要重新解决分块流式转发、`Connection` 头、长连接超时、慢客户端背压、TLS 终结——这些 nginx 与 Caddy 已经踩平了十年，收益只是省几十 MB。
 
 **触发条件**（满足其一才做）：目标盒子放不下 40MB 静态二进制；或需要深度特化，例如 ACL 直接读取本项目工程配置、内置带 ECU 语义的健康检查。届时的做法是用 workspace 已有的 axum + tower 出一个 `gateway` crate，静态链接量级 3–5MB。
+
+## 连接配置与回读（M5-32）
+
+`openaped --config connection.toml --daq-event 2 --sample 0x1000:2` 先装载内置默认值，再读文件，最后应用显式命令行参数。此例最终事件号为 2。连接来源互斥，未知字段保留兼容性，高于支持范围的版本拒绝。
+
+```toml
+schema_version = 1
+xcp_udp = "127.0.0.1:5555"
+xcp_udp_headered = true
+dto_header = "xcplite"
+daq_event = 1
+address_extension = 0
+daq_timestamp = true
+```
+
+网关按完整方法授权。只读用户可查 `/openape.v1.Configuration/GetConfig`，仅受信操作员可调用 `/openape.v1.Configuration/SetConfig`。后者接受整份 TOML 内容，沿用 CLI 覆盖，校验通过才替换内存配置，不修改启动文件、不接受新回放路径。读取返回最终配置，拒绝后保留原值。离线更新不会自动连接。连接源、帧 ID、传输头需要重连，在线采集参数调整由 M5-22 单独处理。
