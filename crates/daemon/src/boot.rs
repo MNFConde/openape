@@ -3,6 +3,8 @@
 //! 这部分放在库里而不是 `main.rs`，因为它是唯一可测的启动逻辑——`main` 只剩
 //! 解析与 `serve`，那两件事没有分支可测，写不成测试也不该长。
 
+pub mod demo;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -45,6 +47,31 @@ pub struct Args {
     /// 监听地址。默认仅回环，对外服务请在前面放网关。
     #[arg(long, default_value = DEFAULT_LISTEN)]
     pub listen: String,
+    /// 启动演示环境：进程内 sim-ecu UDP 回环、示例工程与动态曲线，不碰硬件。
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "config",
+            "quirk_file",
+            "backend",
+            "channel",
+            "replay",
+            "xcp_udp",
+            "xcp_udp_headered",
+            "dto_header",
+            "socketcand",
+            "socketcand_channel",
+            "tx_id",
+            "rx_id",
+            "daq_event",
+            "address_extension",
+            "daq_timestamp",
+            "samples",
+            "elf",
+            "a2l"
+        ]
+    )]
+    pub demo: bool,
     /// 接管的 CAN 通道。可由配置文件 `channel` 预设，显式命令行覆盖。
     #[arg(long)]
     pub channel: Option<String>,
@@ -571,13 +598,17 @@ pub(crate) async fn open_link(
     config: &BootConfig,
     metrics: Arc<Metrics>,
 ) -> Result<AppState, Fault> {
+    if args.demo {
+        return demo::open(metrics).await;
+    }
     let quirks = configured_quirks(args.quirk_file.as_deref())?;
     let xcp = config.xcp();
     let daq = config.daq_options();
     let backend = args
         .backend
         .unwrap_or_else(openape_assembly::backend::default_backend);
-    if args.backend.is_some()
+    if !args.demo
+        && args.backend.is_some()
         && !matches!(
             config.connection(),
             ConnectionConfig::Idle | ConnectionConfig::Channel { .. }
@@ -657,12 +688,25 @@ async fn build_state_with_config(
 ) -> Result<Arc<AppState>, Fault> {
     let mut state = open_link(args, config, metrics).await?;
     state.startup = Some(args.clone());
+    state.demo = args.demo;
     *state.config.get_mut() = config.clone();
-    state.overrides = args.cli_overrides().map_err(|e| usage(e.to_string()))?;
+    state.overrides = if args.demo {
+        CliOverrides::default()
+    } else {
+        args.cli_overrides().map_err(|e| usage(e.to_string()))?
+    };
     state.backend_explicit = args.backend.is_some();
-    state.paths = (args.elf.clone(), args.a2l.clone());
+    let (elf, a2l) = if args.demo {
+        (
+            Some(PathBuf::from(demo::ELF_FIXTURE)),
+            Some(PathBuf::from(demo::A2L_FIXTURE)),
+        )
+    } else {
+        (args.elf.clone(), args.a2l.clone())
+    };
+    state.paths = (elf.clone(), a2l.clone());
     // 变量清单与是否接管硬件无关：可以只看描述文件不连 ECU。
-    let state = match load_variables(args.elf.as_deref(), args.a2l.as_deref()) {
+    let state = match load_variables(elf.as_deref(), a2l.as_deref()) {
         Some(loaded) => {
             if !loaded.valid || loaded.list.variables.is_empty() {
                 state.project_fault(&loaded);
@@ -737,20 +781,27 @@ pub async fn run(args: Args) -> Result<(), Fault> {
     let metrics = Arc::new(Metrics::new());
     let config = args.boot_config()?;
     let prepared = prepare_with_config(&args, &config, metrics).await?;
-    match config.connection() {
-        ConnectionConfig::Channel { channel } => {
-            tracing::info!(channel = %channel, "已接管通道")
+    if args.demo {
+        tracing::info!(
+            channel = demo::CHANNEL,
+            "演示模式（进程内 sim-ecu UDP 回环）"
+        );
+    } else {
+        match config.connection() {
+            ConnectionConfig::Channel { channel } => {
+                tracing::info!(channel = %channel, "已接管通道")
+            }
+            ConnectionConfig::Replay { path } => {
+                tracing::info!(path = %path.display(), "回放模式")
+            }
+            ConnectionConfig::XcpUdp { peer, .. } => {
+                tracing::info!(peer = %peer, "XCP-on-Ethernet 模式")
+            }
+            ConnectionConfig::Socketcand { address, channel } => {
+                tracing::info!(address = %address, channel = %channel, "socketcand 模式")
+            }
+            ConnectionConfig::Idle => {}
         }
-        ConnectionConfig::Replay { path } => {
-            tracing::info!(path = %path.display(), "回放模式")
-        }
-        ConnectionConfig::XcpUdp { peer, .. } => {
-            tracing::info!(peer = %peer, "XCP-on-Ethernet 模式")
-        }
-        ConnectionConfig::Socketcand { address, channel } => {
-            tracing::info!(address = %address, channel = %channel, "socketcand 模式")
-        }
-        ConnectionConfig::Idle => {}
     }
     println!("openaped 监听 http://{}", prepared.address);
     axum::serve(prepared.listener, prepared.app)
@@ -864,6 +915,28 @@ mod tests {
             ]
         );
         assert_eq!(args.listen, DEFAULT_LISTEN, "默认只看本机");
+    }
+
+    #[test]
+    fn demo_flag_excludes_configuration_hardware_and_descriptor_inputs() {
+        let args = Args::parse_from(["openaped", "--demo"]);
+        assert!(args.demo);
+        for argv in [
+            vec!["openaped", "--demo", "--config", "daemon.toml"],
+            vec!["openaped", "--demo", "--backend", "socketcan"],
+            vec!["openaped", "--demo", "--channel", "vcan0"],
+            vec!["openaped", "--demo", "--replay", "run.asc"],
+            vec!["openaped", "--demo", "--xcp-udp", "127.0.0.1:5555"],
+            vec!["openaped", "--demo", "--tx-id", "0x610"],
+            vec!["openaped", "--demo", "--daq-event", "1"],
+            vec!["openaped", "--demo", "--elf", "fixtures/elf/test.elf"],
+            vec!["openaped", "--demo", "--sample", "0x1000:2"],
+        ] {
+            assert!(
+                Args::try_parse_from(argv).is_err(),
+                "演示模式不能被外部输入覆盖"
+            );
+        }
     }
 
     #[tokio::test]

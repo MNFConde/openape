@@ -4,7 +4,7 @@ use crate::service::OpenApeService;
 use openape_proto as proto;
 use tonic::{Request, Response, Status};
 
-fn effective(config: &BootConfig, backend: &str) -> proto::EffectiveConfig {
+fn effective(config: &BootConfig, backend: &str, demo: bool) -> proto::EffectiveConfig {
     let xcp = config.xcp();
     let mut result = proto::EffectiveConfig {
         schema_version: config.schema_version(),
@@ -16,6 +16,11 @@ fn effective(config: &BootConfig, backend: &str) -> proto::EffectiveConfig {
         daq_timestamp: xcp.daq_timestamp,
         ..Default::default()
     };
+    if demo {
+        result.backend = "udp".to_owned();
+        result.channel = "demo".to_owned();
+        return result;
+    }
     match config.connection() {
         ConnectionConfig::Idle => {}
         ConnectionConfig::Channel { channel } => result.channel.clone_from(channel),
@@ -51,12 +56,18 @@ impl proto::configuration_server::Configuration for OpenApeService {
         Ok(Response::new(effective(
             &current,
             self.state.backend.label(),
+            self.state.demo,
         )))
     }
     async fn set_config(
         &self,
         request: Request<proto::ConfigDocument>,
     ) -> Result<Response<proto::EffectiveConfig>, Status> {
+        if self.state.demo {
+            return Err(Status::failed_precondition(
+                "演示模式使用固定的进程内 ECU，不能运行时替换配置",
+            ));
+        }
         let input = request.into_inner().toml;
         let mut current = self.state.config.write().await;
         let mut next = current.clone();
@@ -84,6 +95,7 @@ impl proto::configuration_server::Configuration for OpenApeService {
         Ok(Response::new(effective(
             &current,
             self.state.backend.label(),
+            false,
         )))
     }
 }

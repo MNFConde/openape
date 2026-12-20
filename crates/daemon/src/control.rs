@@ -26,7 +26,7 @@ impl proto::control_server::Control for OpenApeService {
                 .startup
                 .as_ref()
                 .ok_or_else(|| Status::failed_precondition("没有启动配置"))?;
-            if matches!(config.connection(), crate::config::ConnectionConfig::Idle) {
+            if !state.demo && matches!(config.connection(), crate::config::ConnectionConfig::Idle) {
                 return Err(Status::failed_precondition("请先配置通道"));
             }
             let opened = crate::boot::open_link(args, &config, state.metrics().clone())
