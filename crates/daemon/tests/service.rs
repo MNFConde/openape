@@ -301,6 +301,20 @@ async fn faults_are_the_diag_type_mapped_not_reinvented() {
     assert!(list.faults[0].code.contains('S') || !list.faults[0].code.is_empty());
 }
 
+#[cfg(target_os = "linux")]
+fn write_test_dir(channel: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "openape-daemon-write-{}-{channel}",
+        std::process::id()
+    ))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn equal_length_vcan_names_have_separate_snapshot_directories() {
+    assert_ne!(write_test_dir("dw12345"), write_test_dir("dx12345"));
+}
+
 /// 建一份带变量树与写入上下文的状态：`--elf` / `--a2l` 那条启动路径的等价物。
 #[cfg(target_os = "linux")]
 async fn state_with_descriptors(
@@ -308,11 +322,7 @@ async fn state_with_descriptors(
     elf: &std::path::Path,
 ) -> Arc<openape_daemon::service::AppState> {
     let loaded = boot::load_variables(Some(elf), None).expect("给了文件就该有清单");
-    let dir = std::env::temp_dir().join(format!(
-        "openape-daemon-write-{}-{:02x}",
-        std::process::id(),
-        channel.len()
-    ));
+    let dir = write_test_dir(channel);
     let _ = std::fs::remove_dir_all(&dir);
     let context = openape_session::WriteContext::open(&dir, "daemon", loaded.mode).expect("上下文");
     // 采集列表必给：daemon 接管通道时一定要有采样项，写命令不靠它。
