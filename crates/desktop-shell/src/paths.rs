@@ -84,32 +84,40 @@ mod tests {
     use std::fs;
 
     /// 每个用例一个独立目录，跑完就删。
-    struct Sandbox(PathBuf);
+    struct Sandbox {
+        root: PathBuf,
+        fixture: PathBuf,
+    }
 
     impl Sandbox {
         fn new(name: &str) -> Self {
             let dir =
                 std::env::temp_dir().join(format!("openape-shell-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).expect("建沙箱");
-            Self(dir)
+            // TMPDIR 可能就在仓库里。让向上搜索始终停在沙箱内。
+            let mut fixture = dir.clone();
+            for _ in 0..MAX_UP {
+                fixture.push("d");
+            }
+            fs::create_dir_all(&fixture).expect("建沙箱");
+            Self { root: dir, fixture }
         }
 
         fn touch(&self, relative: &str) -> PathBuf {
-            let path = self.0.join(relative);
+            let path = self.fixture.join(relative);
             fs::create_dir_all(path.parent().expect("有父目录")).expect("建父目录");
             fs::write(&path, b"").expect("写文件");
             path
         }
 
         fn path(&self) -> &Path {
-            &self.0
+            &self.fixture
         }
     }
 
     impl Drop for Sandbox {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            let _ = fs::remove_dir_all(&self.root);
         }
     }
 
@@ -259,6 +267,21 @@ mod tests {
     }
 
     #[test]
+    fn development_targets_stop_one_level_before_ui_search() {
+        let sandbox = Sandbox::new("target-depth");
+        let daemon = sandbox.touch("target/debug/test-sidecar");
+        sandbox.touch("Cargo.toml");
+        let ui = sandbox.touch("ui/dist/index.html");
+        let inside = sandbox.path().join("a/b/c");
+        let limit = inside.join("d");
+        fs::create_dir_all(&limit).expect("建边界目录");
+
+        assert_eq!(find_daemon_named(&inside, "test-sidecar"), Some(daemon));
+        assert_eq!(find_daemon_named(&limit, "test-sidecar"), None);
+        assert_eq!(find_ui_dir(&limit).as_deref(), ui.parent());
+    }
+
+    #[test]
     fn ui_walk_up_stops_at_the_depth_limit() {
         let sandbox = Sandbox::new("depth-limit");
         sandbox.touch("Cargo.toml");
@@ -270,6 +293,19 @@ mod tests {
             None,
             "超过 MAX_UP 后不能继续向盘根扫描"
         );
+    }
+
+    #[test]
+    fn sandbox_hides_an_enclosing_checkout_even_when_temp_dir_is_inside_it() {
+        let sandbox = Sandbox::new("nested-checkout");
+        let outer_ui = sandbox.root.join("ui");
+        fs::create_dir_all(&outer_ui).expect("建外层 UI");
+        fs::write(outer_ui.join("index.html"), b"").expect("写外层入口");
+        fs::write(sandbox.root.join("Cargo.toml"), b"").expect("写外层仓库标记");
+        let bin = sandbox.path().join("bin");
+        fs::create_dir_all(&bin).expect("建内层程序目录");
+        assert_eq!(find_ui_dir(sandbox.path()), Some(outer_ui));
+        assert_eq!(find_ui_dir(&bin), None);
     }
 
     #[test]
