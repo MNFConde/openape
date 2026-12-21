@@ -517,3 +517,30 @@ jobs:
           path: |
             tmp/rc/manifest.json
             tmp/rc/summary.json
+
+  web-smoke:
+    name: 独立 Web 浏览器回归
+    needs: regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/e2e/package-lock.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: portable-debug-Linux-${{ github.sha }}
+          path: tmp/download
+      - run: |
+          tar -C tmp -xzf "tmp/download/openape-Linux-$GITHUB_SHA.tar.gz"
+          test "$(cat tmp/openape/COMMIT)" = "$GITHUB_SHA"
+          npm ci --prefix ui/e2e --ignore-scripts
+          CHROME_BIN="$(command -v google-chrome)" npm --prefix ui/e2e test
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-failure
+          path: tmp/web-check-*/failure.png

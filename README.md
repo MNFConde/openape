@@ -95,3 +95,12 @@ state="$(mktemp -d)"
 - 项目规则入口：[AGENTS.md](AGENTS.md)（中文，AI 协作与质量门禁的单一起点）
 - 提交前门禁与钩子安装见 `.agents/rules/commit.md`（一次性：`git config core.hooksPath .githooks`）
 - Contributor guidelines: read `AGENTS.md` first; commit messages follow Conventional Commits and are hook-enforced.
+
+### Web 自动回归
+
+浏览器测试独立放在 [ui/e2e](ui/e2e/smoke.mjs)。Linux 下用 Node 22 和 Chrome，指定 OPENAPE_WEB_PACKAGE 为含 openaped 和 ui 的便携包目录，默认使用 tmp/openape。测试只连接自己启动的回环演示服务，核对实时曲线、写权拒绝、取消、确认后恰好一次标定审计和释放写权。失败截图保存在 tmp/web-check-* 目录。
+
+```bash
+npm ci --prefix ui/e2e --ignore-scripts
+CHROME_BIN="$(command -v google-chrome)" npm --prefix ui/e2e test
+```
