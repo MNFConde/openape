@@ -29,6 +29,9 @@ struct SocketCan;
 struct Zlg;
 #[cfg(not(target_os = "linux"))]
 impl BackendFactory for SocketCan {
+    fn supports_enumeration(&self) -> bool {
+        false
+    }
     fn name(&self) -> &'static str {
         "socketcan"
     }
@@ -57,6 +60,9 @@ impl BackendFactory for SocketCan {
     }
 }
 impl BackendFactory for Zlg {
+    fn supports_enumeration(&self) -> bool {
+        false
+    }
     fn name(&self) -> &'static str {
         openape_bus_zlg::BACKEND
     }
@@ -112,6 +118,10 @@ impl Backend {
     /// 规范名。
     pub fn label(self) -> &'static str {
         self.factory().name()
+    }
+    /// 区分无法自动发现与在线通道为空。
+    pub fn supports_enumeration(self) -> bool {
+        self.factory().supports_enumeration()
     }
     /// 枚举指定后端。
     pub fn enumerate(self) -> Vec<String> {
@@ -340,6 +350,11 @@ mod lifetime {
             Domain::Session
         );
         assert_eq!(list_channels(), default_backend().enumerate());
+        assert!(!Backend::Zlg.supports_enumeration());
+        assert_eq!(
+            Backend::SocketCan.supports_enumeration(),
+            cfg!(target_os = "linux")
+        );
         assert!(Backend::Zlg.enumerate().is_empty());
     }
 }

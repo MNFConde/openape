@@ -151,7 +151,7 @@ jobs:
       - name: 校验夹具集合和 SHA-256
         run: |
           mkdir -p tmp
-          python3 script/check_golden.py --report tmp/golden.json
+          python3 script/check_golden.py --commit "$GITHUB_SHA" --report tmp/golden.json
           python3 -m unittest discover -s script -p test_check_golden.py
       # 档二 golden：比对不通过即红灯；门禁不设 OPENAPE_WRITE_GOLDEN
       - name: 跑 golden 断言

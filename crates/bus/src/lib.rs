@@ -48,6 +48,10 @@ pub trait Bus: Send + Sync {
 pub trait BackendFactory: Sync {
     /// 用于配置与互斥键的规范名。
     fn name(&self) -> &'static str;
+    /// 是否支持无副作用的发现。返回 false 时空列表不代表没有设备。
+    fn supports_enumeration(&self) -> bool {
+        true
+    }
     /// 当前后端可发现的通道。
     fn enumerate(&self) -> Vec<String>;
     /// 将同一通道的别名映射到同一把锁。

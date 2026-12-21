@@ -343,7 +343,24 @@ async fn dynamic_udp_session_records_and_reopens_mf4() {
         .await
         .into_inner();
     let mut recorded_timestamps = Vec::with_capacity(RECORDED_SAMPLES);
-    for index in 0..RECORDED_SAMPLES {
+    // 普通回归仍验证固定样本数。长测按实际采集时长结束，收尾和离线读取不计时。
+    let seconds = std::env::var_os("OPENAPE_SOAK_SECONDS").map_or(0, |value| {
+        value
+            .to_string_lossy()
+            .parse::<u64>()
+            .expect("长测秒数应为正整数")
+    });
+    if seconds > 0 {
+        println!(
+            "SOAK_START {}",
+            daemon.child.as_ref().expect("受测进程存在").id()
+        );
+    }
+    let started = std::time::Instant::now();
+    while recorded_timestamps.len() < RECORDED_SAMPLES
+        || started.elapsed() < Duration::from_secs(seconds)
+    {
+        let index = recorded_timestamps.len();
         let sample = rpc(sample_stream.message())
             .await
             .unwrap_or_else(|| panic!("第 {} 条录制样本前流已结束", index + 1));
@@ -357,17 +374,19 @@ async fn dynamic_udp_session_records_and_reopens_mf4() {
         recorder.feed_sample(&layout, &replayable);
         recorded_timestamps.push(replayable.timestamp_us);
     }
+    let recorded_duration = started.elapsed();
+    let sample_count = recorded_timestamps.len();
     let recorder_stats = tokio::task::spawn_blocking(move || recorder.finish())
         .await
         .expect("Recorder 收尾任务异常")
         .expect("Recorder 收尾失败");
 
     assert_eq!(
-        recorder_stats.received, RECORDED_SAMPLES as u64,
+        recorder_stats.received, sample_count as u64,
         "所有录制样本都应被 Recorder 接收"
     );
     assert_eq!(
-        recorder_stats.written, RECORDED_SAMPLES as u64,
+        recorder_stats.written, sample_count as u64,
         "落盘行数应等于接收数"
     );
     assert_eq!(
@@ -397,8 +416,8 @@ async fn dynamic_udp_session_records_and_reopens_mf4() {
         .to_owned();
     let flags_points = collect_recording(&mut recording, &mf4_path_text, "obs_flags").await;
     let rpm_points = collect_recording(&mut recording, &mf4_path_text, "obs_rpm").await;
-    assert_eq!(flags_points.len(), RECORDED_SAMPLES);
-    assert_eq!(rpm_points.len(), RECORDED_SAMPLES);
+    assert_eq!(flags_points.len(), sample_count);
+    assert_eq!(rpm_points.len(), sample_count);
     assert_eq!(
         flags_points
             .iter()
@@ -437,7 +456,7 @@ async fn dynamic_udp_session_records_and_reopens_mf4() {
         "daemon 在回环端到端流程中不应记录丢帧"
     );
     assert!(
-        metrics.daq_frames_total >= RECORDED_SAMPLES as u64,
+        metrics.daq_frames_total >= sample_count as u64,
         "daemon 应记录到本次采集帧：{metrics:?}"
     );
     let simulator_snapshot = simulator_metrics.snapshot();
@@ -454,6 +473,9 @@ async fn dynamic_udp_session_records_and_reopens_mf4() {
     simulator.abort();
     let _ = simulator.await;
     test_dir.cleanup().expect("应清理临时目录");
+    if seconds > 0 {
+        println!("SOAK_DONE {sample_count} {}", recorded_duration.as_millis());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

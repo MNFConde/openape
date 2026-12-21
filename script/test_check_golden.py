@@ -91,6 +91,14 @@ class GoldenCheckTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue()), json.loads(report_path.read_text()))
         self.assertTrue(json.loads(report_path.read_text())["ok"])
 
+    def test_ci_commit_is_preserved_and_short_ids_fail(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(golden.main(["--commit", "a" * 40]), 0)
+        self.assertEqual(json.loads(output.getvalue())["commit"], "a" * 40)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            golden.main(["--commit", "abcdef0"])
+
     def test_cli_returns_nonzero_and_still_saves_difference_report(self):
         (self.base / "fixtures").mkdir()
         report_path = self.base / "failed-report.json"

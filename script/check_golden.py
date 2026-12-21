@@ -164,9 +164,14 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="另将 JSON 差异报告保存到此文件",
     )
+    parser.add_argument("--commit", help="CI 检出的完整提交号")
     args = parser.parse_args(argv)
 
     report = check(args.root)
+    if args.commit is not None:
+        if len(args.commit) != 40 or any(c not in "0123456789abcdef" for c in args.commit):
+            parser.error("--commit 必须为完整的 40 位小写提交号")
+        report["commit"] = args.commit
     rendered = render(report)
     sys.stdout.write(rendered)
     if args.report is not None:

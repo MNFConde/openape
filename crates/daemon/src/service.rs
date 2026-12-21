@@ -290,9 +290,19 @@ impl proto::session_server::Session for OpenApeService {
         &self,
         _request: Request<proto::Empty>,
     ) -> Result<Response<proto::ListChannelsResponse>, Status> {
-        Ok(Response::new(proto::ListChannelsResponse {
+        let mut response = Response::new(proto::ListChannelsResponse {
             channels: self.state.backend.enumerate(),
-        }))
+        });
+        let capability = if self.state.backend.supports_enumeration() {
+            "supported"
+        } else {
+            "unsupported"
+        };
+        response.metadata_mut().insert(
+            "openape-enumeration",
+            tonic::metadata::MetadataValue::from_static(capability),
+        );
+        Ok(response)
     }
 
     async fn probe_channel(
@@ -945,5 +955,29 @@ impl proto::calibration_server::Calibration for OpenApeService {
         })
         .await
         .map_err(|_| Status::internal("批次任务异常，请核对 ECU 与审计记录"))?
+    }
+}
+
+#[cfg(test)]
+mod channel_discovery_tests {
+    use super::*;
+    use proto::session_server::Session as _;
+
+    #[tokio::test]
+    async fn zlg_reports_unavailable_discovery_without_opening_hardware() -> Result<(), Status> {
+        let mut state = AppState::idle(Arc::new(Metrics::new()));
+        state.backend = Backend::Zlg;
+        let response = OpenApeService::new(Arc::new(state))
+            .list_channels(Request::new(proto::Empty {}))
+            .await?;
+        assert_eq!(
+            response
+                .metadata()
+                .get("openape-enumeration")
+                .and_then(|v| v.to_str().ok()),
+            Some("unsupported")
+        );
+        assert!(response.get_ref().channels.is_empty());
+        Ok(())
     }
 }

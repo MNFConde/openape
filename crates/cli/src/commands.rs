@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use openape_assembly::backend::{list_channels, probe_channel};
+use openape_assembly::backend::{default_backend, list_channels, probe_channel};
 use openape_bus::CanId;
 use openape_cal_core::{Address, ByteLen};
 use openape_diag::{Domain, Fault, FaultCode, Severity};
@@ -30,14 +30,33 @@ pub async fn probe_bus(config_channel: Option<&str>, json: bool) -> Result<Strin
         None => None,
     };
     let report = BusReport { channels, probed };
-    render_bus(json, &report)
+    render_discovery(json, &report, default_backend().supports_enumeration())
 }
 
 /// 通道报告的双模渲染，直连与经 daemon 共用。
 pub fn render_bus(json: bool, report: &BusReport) -> Result<String, Fault> {
-    render(json, report, || {
-        let mut out = format!("通道 {} 条", report.channels.len());
-        if report.channels.is_empty() {
+    render_discovery(json, report, true)
+}
+
+fn render_discovery(json: bool, report: &BusReport, supported: bool) -> Result<String, Fault> {
+    #[derive(serde::Serialize)]
+    struct Discovery<'a> {
+        #[serde(flatten)]
+        report: &'a BusReport,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        enumeration: Option<&'static str>,
+    }
+    let value = Discovery {
+        report,
+        enumeration: (!supported).then_some("unsupported"),
+    };
+    render(json, &value, || {
+        let mut out = if supported {
+            format!("通道 {} 条", report.channels.len())
+        } else {
+            "后端不支持自动枚举，请用 --channel 显式指定通道".to_owned()
+        };
+        if supported && report.channels.is_empty() {
             out.push_str("\n  无 CAN 通道；vcan 可用 `ip link add dev vcan0 type vcan` 建一个");
         }
         for channel in &report.channels {
@@ -154,9 +173,12 @@ pub async fn probe_bus_via(url: &str, channel: Option<&str>, json: bool) -> Resu
         .session
         .list_channels(openape_proto::Empty {})
         .await
-        .map_err(daemon_status_fault)?
-        .into_inner()
-        .channels;
+        .map_err(daemon_status_fault)?;
+    let supported = channels
+        .metadata()
+        .get("openape-enumeration")
+        .is_none_or(|v| v != "unsupported");
+    let channels = channels.into_inner().channels;
     let probed = match channel {
         Some(channel) => Some(
             clients
@@ -171,7 +193,7 @@ pub async fn probe_bus_via(url: &str, channel: Option<&str>, json: bool) -> Resu
         None => None,
     };
     let report = BusReport { channels, probed };
-    render_bus(json, &report)
+    render_discovery(json, &report, supported)
 }
 
 /// 经 daemon 读内存。读之前 daemon 会让采集泵让开接收端。
@@ -429,7 +451,12 @@ pub async fn doctor(options: DoctorOptions<'_>) -> Vec<DoctorCheck> {
 
     // 1. 通道枚举。
     let channels = list_channels();
-    checks.push(if channels.is_empty() {
+    checks.push(if !default_backend().supports_enumeration() {
+        skip(
+            "channels",
+            "后端不支持自动枚举，请用 --channel 显式指定通道",
+        )
+    } else if channels.is_empty() {
         pass(
             "channels",
             "0 条（本机没有可见 CAN 通道；vcan 用 ip link 建）".to_owned(),
@@ -570,5 +597,22 @@ mod tests {
     fn zero_length_is_refused_before_touching_the_bus() {
         // read_memory 会先开会话，所以这里只验长度校验本身。
         assert!(ByteLen::new(0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_enumeration_is_distinct_from_an_empty_scan() -> Result<(), Fault> {
+        let report = BusReport::default();
+        let human = render_discovery(false, &report, false)?;
+        assert!(human.contains("--channel"));
+        assert!(!human.contains("vcan"));
+        assert!(render_discovery(true, &report, false)?.contains("unsupported"));
+        assert!(render_bus(false, &report)?.contains("通道 0 条"));
+        assert!(!render_bus(true, &report)?.contains("enumeration"));
+        Ok(())
     }
 }
