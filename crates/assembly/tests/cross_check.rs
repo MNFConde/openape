@@ -129,3 +129,36 @@ fn element_type_mismatch_is_its_own_field() {
         report.conflicts()
     );
 }
+
+#[test]
+fn descriptor_validity_requires_every_requested_source_and_consistent_addresses() {
+    use openape_assembly::load_variables;
+    let elf = fixture("elf/test.elf");
+    let a2l = fixture("a2l/elf-export-golden.a2l");
+    let missing = fixture("missing-descriptor");
+    assert!(load_variables(None, None).is_none());
+    for (e, a) in [
+        (Some(&elf), None),
+        (None, Some(&a2l)),
+        (Some(&elf), Some(&a2l)),
+    ] {
+        let loaded =
+            load_variables(e.map(|p| p.as_path()), a.map(|p| p.as_path())).expect("有描述文件");
+        assert!(loaded.valid && loaded.list.loaded);
+        assert_eq!(loaded.a2l_tree.is_some(), a.is_some());
+    }
+    for (e, a) in [(&missing, &a2l), (&elf, &missing)] {
+        let partial = load_variables(Some(e), Some(a)).expect("保留诊断");
+        assert!(!partial.valid);
+        assert!(partial.list.loaded && !partial.list.notes.is_empty());
+    }
+    let text = std::fs::read_to_string(a2l).expect("读取 A2L");
+    let moved = text.replace("ECU_ADDRESS 0x00002020", "ECU_ADDRESS 0x00002024");
+    assert_ne!(text, moved);
+    let path = std::env::temp_dir().join(format!("openape-conflict-{}.a2l", std::process::id()));
+    std::fs::write(&path, moved).expect("写入冲突夹具");
+    let conflict = load_variables(Some(&elf), Some(&path)).expect("来源存在");
+    std::fs::remove_file(path).expect("清理");
+    assert!(conflict.tree.is_some() && conflict.a2l_tree.is_some());
+    assert!(!conflict.valid);
+}

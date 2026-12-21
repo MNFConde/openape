@@ -116,6 +116,10 @@ mod tests {
         fs::write(&path, u32::MAX.to_string()).expect("写陈旧锁");
         let lock = DeviceLock::acquire("socketcan", &channel).expect("应接管陈旧锁");
         assert_eq!(lock.path(), path);
+        assert_eq!(
+            fs::read_to_string(&path).expect("旧内容应保留"),
+            u32::MAX.to_string()
+        );
     }
 
     #[test]

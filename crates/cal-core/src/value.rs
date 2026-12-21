@@ -156,6 +156,28 @@ mod tests {
     use crate::ir::{Range, Scale};
 
     #[test]
+    fn exact_integer_endpoints_and_little_endian_sign_are_preserved() {
+        for (elem, min, max) in [
+            (ElemType::U8, 0., 255.),
+            (ElemType::I8, -128., 127.),
+            (ElemType::I16, -32768., 32767.),
+        ] {
+            for x in [min, max] {
+                let bytes = encode(x, elem, ByteOrder::Little).expect("包含端点");
+                assert_eq!(decode(&bytes, elem, ByteOrder::Little), Some(x));
+            }
+        }
+        assert_eq!(
+            decode(&[0x34, 0xff], ElemType::I16, ByteOrder::Little),
+            Some(-204.)
+        );
+        for factor in [0., f64::INFINITY, f64::NAN] {
+            let invalid = Semantics::none().with_scale(crate::Scale::Linear { factor, offset: 0. });
+            assert!(from_physical(2., ElemType::F32, ByteOrder::Big, &invalid).is_none());
+        }
+    }
+
+    #[test]
     fn u16_round_trips_in_both_byte_orders() {
         let bytes = encode(0x1234 as f64, ElemType::U16, ByteOrder::Big).expect("编得出");
         assert_eq!(bytes, vec![0x12, 0x34]);
@@ -196,6 +218,10 @@ mod tests {
         assert!(encode(70_000.0, ElemType::U16, ByteOrder::Big).is_none());
         assert!(encode(-1.0, ElemType::U8, ByteOrder::Big).is_none());
         assert!(encode(200.0, ElemType::I8, ByteOrder::Big).is_none());
+        for elem in [ElemType::F32, ElemType::F64] {
+            let bytes = encode(f64::INFINITY, elem, ByteOrder::Big).expect("浮点保留无穷值");
+            assert_eq!(decode(&bytes, elem, ByteOrder::Big), Some(f64::INFINITY));
+        }
         assert!(encode(f64::NAN, ElemType::U16, ByteOrder::Big).is_none());
     }
 

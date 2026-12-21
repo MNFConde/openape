@@ -33,6 +33,8 @@ class ReleasePackageTests(unittest.TestCase):
         for platform in ("windows", "linux"):
             with self.subTest(platform=platform):
                 package = self.make_package(platform, f"out-{platform}")
+                for name, source in release.FIXTURES.items():
+                    self.assertEqual((package / "demo" / name).read_bytes(), source.read_bytes())
                 for name in release.BINARIES[platform]:
                     self.assertTrue((package / name).is_file())
                 self.assertEqual((package / "ui" / "index.html").exists(), platform == "linux")
@@ -69,33 +71,69 @@ class ReleasePackageTests(unittest.TestCase):
             release.create_package(self.base / "unused", occupied, "windows", smoke=False)
         self.assertEqual((occupied / "LICENSE").read_text(), "keep")
 
-    def test_smoke_page_and_external_state_survive_uninstall(self):
-        package = self.make_package("linux", "smoke")
-        state = self.base / "external-state"
+    def smoke(self, name, version="openape 1.2.3", pages=None, boot=True, projects=None, metrics=None):
+        package = self.make_package("linux", name)
+        state = self.base / f"state-{name}"
         state.mkdir()
-        user_data = state / "user.json"
-        user_data.write_text("keep")
-        process = mock.Mock(returncode=None, poll=mock.Mock(return_value=None))
+        user = state / "user.json"
+        user.write_text("keep")
+        process = mock.Mock(returncode=None, poll=mock.Mock(return_value=None if boot else 1))
         response = mock.MagicMock(status=200)
         response.__enter__.return_value = response
-        response.read.side_effect = [b"ok\n", b"ok"]
+        response.read.side_effect = pages or [b"ok\n", b"ok"] * 2
         opener = mock.Mock()
         opener.open.return_value = response
-        completed = mock.Mock(stdout="openape 1.2.3", stderr="")
-        with (
-            mock.patch.object(subprocess, "run", return_value=completed) as run,
-            mock.patch.object(subprocess, "Popen", return_value=process) as popen,
-            mock.patch("urllib.request.build_opener", return_value=opener),
-        ):
+        completed = mock.Mock(stdout=version, stderr="")
+        projects = projects or [("xcp:obs_rpm", "xcp:obs_flags"), ("can:00000100:EngineSpeed", "xcp:obs_flags")]
+        metrics = metrics or [(5, 0), (3, 0)]
+        calls = []
+        for ids, (frames, drops) in zip(projects, metrics):
+            calls.extend(({"measurements": {"items": [{"id": item} for item in ids]}},
+                          {"daq_frames_total": frames, "dropped_frames_total": drops}))
+        with (mock.patch.object(subprocess, "run", return_value=completed) as run,
+              mock.patch.object(release, "_cli", side_effect=calls) as cli,
+              mock.patch.object(subprocess, "Popen", return_value=process) as popen,
+              mock.patch("urllib.request.build_opener", return_value=opener)):
             release.run_smoke(package, "linux", "1.2.3", state)
+        return package, state, user, process, run, popen, opener, cli
+
+    def test_smoke_metrics_and_external_state(self):
+        package, state, user, process, run, popen, opener, cli = self.smoke("accepted")
         self.assertIn("--version", run.call_args.args[0])
-        self.assertNotEqual(Path(run.call_args.kwargs["cwd"]), package)
-        self.assertTrue({"--demo", "--static-dir"}.issubset(popen.call_args.args[0]))
-        self.assertIn(str(state), [str(arg) for arg in popen.call_args.args[0]])
         self.assertFalse(Path(run.call_args.kwargs["cwd"]).exists())
-        self.assertEqual(user_data.read_text(), "keep")
-        self.assertTrue(opener.open.call_args.args[0].endswith("/"))
-        process.terminate.assert_called_once()
+        self.assertNotEqual(Path(run.call_args.kwargs["cwd"]), package)
+        first, second = (call.args[0] for call in popen.call_args_list)
+        self.assertIn("--demo", first)
+        self.assertIn("--static-dir", first)
+        self.assertIn("--replay", second)
+        self.assertIn("demo/desktop-demo.asc", second)
+        self.assertIn("demo/typical.dbc", second)
+        self.assertIn("demo/elf-export-golden.a2l", second)
+        self.assertTrue(all(str(state) in map(str, call) for call in (first, second)))
+        urls = []
+        for command in (first, second):
+            address = command[command.index("--listen") + 1]
+            urls.extend((f"http://{address}/healthz", f"http://{address}/"))
+        self.assertEqual([call.args[0] for call in opener.open.call_args_list], urls)
+        self.assertEqual([call.args[3] for call in cli.call_args_list], ["project", "metrics"] * 2)
+        self.assertEqual(user.read_text(), "keep")
+        self.assertEqual(process.terminate.call_count, 2)
+
+    def test_smoke_rejections(self):
+        good = [b"ok\n", b"ok", b"ok\n", b"ok"]
+        cases = [
+            ("version", {"version": "openape 9.9.9"}, "VERSION"),
+            ("early-exit", {"boot": False}, "提前退出"),
+            ("health", {"pages": [b"bad", *good[1:]]}, "健康检查"),
+            ("index", {"pages": [good[0], b"bad", *good[2:]]}, "index.html"),
+            ("project", {"projects": [("xcp:obs_rpm",)]}, "工程观测量"),
+            ("dropped", {"metrics": [(3, 1), (3, 0)]}, "丢帧或回放计数越界"),
+            ("replay-count", {"metrics": [(3, 0), (4, 0)]}, "丢帧或回放计数越界"),
+        ]
+        for name, options, error in cases:
+            with self.subTest(case=name):
+                with self.assertRaisesRegex(ValueError, error):
+                    self.smoke(f"reject-{name}", **options)
 
 if __name__ == "__main__":
     unittest.main()

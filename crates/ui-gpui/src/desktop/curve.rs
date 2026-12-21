@@ -186,7 +186,7 @@ fn curve_lane(model: Entity<WorkspaceModel>, id: String, index: usize, cx: &mut 
                 .size_2()
                 .flex_none()
                 .rounded_md()
-                .bg(curve_color(index)),
+                .bg(curve_color(index, theme.is_dark())),
         )
         .child(
             div()
@@ -238,7 +238,7 @@ fn curve_lane(model: Entity<WorkspaceModel>, id: String, index: usize, cx: &mut 
             .x(|sample: &(u64, f64)| sample.0.to_string())
             .y(|sample: &(u64, f64)| sample.1)
             .linear()
-            .stroke(curve_color(index))
+            .stroke(curve_color(index, theme.is_dark()))
             .y_domain(domain.0, domain.1)
             .y_axis(true)
             .y_tick_count(5)
@@ -304,15 +304,13 @@ fn padded_domain(minimum: f64, maximum: f64) -> (f64, f64) {
     (minimum - padding, maximum + padding)
 }
 
-fn curve_color(index: usize) -> Rgba {
-    match index % 8 {
-        0 => rgb(0x2563EB),
-        1 => rgb(0xDC2626),
-        2 => rgb(0x16A34A),
-        3 => rgb(0xD97706),
-        4 => rgb(0x7C3AED),
-        5 => rgb(0x0891B2),
-        6 => rgb(0xDB2777),
-        _ => rgb(0x4B5563),
-    }
+fn curve_color(index: usize, dark: bool) -> Rgba {
+    const DARK: [u32; 8] = [
+        0x60A5FA, 0xFB7185, 0x4ADE80, 0xFBBF24, 0xC4B5FD, 0x22D3EE, 0xF472B6, 0xCBD5E1,
+    ];
+    const LIGHT: [u32; 8] = [
+        0x2563EB, 0xDC2626, 0x16A34A, 0xD97706, 0x7C3AED, 0x0891B2, 0xDB2777, 0x4B5563,
+    ];
+    let palette = if dark { DARK } else { LIGHT };
+    rgb(palette[index % palette.len()])
 }

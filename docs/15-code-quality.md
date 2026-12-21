@@ -1,8 +1,8 @@
 ---
 type: reference
 status: active
-summary: "M5-18 代码质量台账：历史 mutator 存活点、CRAP 高值函数和 dryer 已确认边界"
-updated: 2026-12-20
+summary: "M5-18 代码质量台账：历史 mutator、当前 CRAP 104 项分流和 dryer 边界"
+updated: 2026-12-21
 ---
 
 # 代码质量台账
@@ -302,3 +302,141 @@ updated: 2026-12-20
 3. 在相同树上重建 mutator，先核对历史 104 项及局部 I1～I13 的现存与归因，再复扫本轮涉及的 6 个站点；`blf` 扩展 ID 分支继续按静态不可达结论核对，不把没有触发路径写成已杀。
 4. 将实际 killed 结果回填为“真缺口已杀”。没有执行证据的条目继续保留“待拆”。
 5. 按新基线同步 `todo.todo` 的 M5-18 汇总和状态；任何无法在 0.4.0 复现的旧站点都要注明失效或因由，不静默删除历史统计。
+
+## 2026-12-21 当前 CRAP 104 项分流
+
+本节追加于 2026-12-21，此前 81 项历史 CRAP 与 mutator 104 项均保留。输入为 `tmp/cont-crap.log` 与 `tmp/current-crap.md`：日志可解析 1426 条函数结果，按严格 `CRAP > 10.0` 命中 104 条，另有 5 条恰好为 10.0；104 项的函数、命名空间、CC、覆盖和 CRAP 与日志逐项一致。这里的 104 项是当前 CRAP 高值函数，与 2026-11-08 的 104 个 mutator 存活点无关。
+
+扫描边界为 Linux 工作树。只有具有明确系统专属证据的条目在本轮登记为平台限制：
+
+- **E1**：`crates/ui-gpui` 的 `desktop`、`host` 及运行依赖受 Windows 配置约束，Linux 扫描无法编译覆盖；涉及 20 项。
+- **E2**：`crates/ui-tauri` 的桌面壳及 Tauri 依赖受 Windows 配置约束，Linux 扫描无法编译覆盖；涉及 6 项。
+- **E3**：`crates/bus-zlg/src/win.rs` 直接绑定 Win32 API 与 `zlgcan.dll`，Linux 扫描无法编译覆盖；涉及 1 项。
+
+合计 **27 项平台限制豁免、77 项待拆**。平台豁免不等于覆盖率达标，仍须在 Windows 环境复扫。上方历史台账中的协议与 schema 豁免证据及其重审条件继续保留；本轮日志没有自动沿用这些豁免，当前表仍按清单记为待拆，待按当前结构复核后再改判。
+
+| # | 函数 | 命名空间 | CC | 覆盖 | CRAP | 结论 |
+|---:|---|---|---:|---:|---:|---|
+| 1 | `start` | `openape_ui_gpui::host::Host` | 23 | 0.0% | 552.0 | 豁免：平台限制（E1，Windows 专属） |
+| 2 | `cell_label` | `openape_ui_gpui::desktop::table::MeasurementTable` | 14 | 0.0% | 210.0 | 豁免：平台限制（E1，Windows 专属） |
+| 3 | `supervise` | `openape_ui_tauri::desktop` | 14 | 0.0% | 210.0 | 豁免：平台限制（E2，Windows 专属） |
+| 4 | `resolve` | `openape_cli::calibration` | 20 | 25.8% | 183.7 | 待拆 |
+| 5 | `to_fault` | `openape_session::lease::LeaseError` | 11 | 0.0% | 132.0 | 待拆 |
+| 6 | `curve_color` | `openape_ui_gpui::desktop::curve` | 9 | 0.0% | 90.0 | 豁免：平台限制（E1，Windows 专属） |
+| 7 | `run` | `openape_ui_gpui::desktop::editor::Form` | 9 | 0.0% | 90.0 | 豁免：平台限制（E1，Windows 专属） |
+| 8 | `submit` | `openape_ui_gpui::desktop::editor::Form` | 9 | 0.0% | 90.0 | 豁免：平台限制（E1，Windows 专属） |
+| 9 | `from_read` | `openape_ui_gpui::desktop::grid::Grid` | 9 | 0.0% | 90.0 | 豁免：平台限制（E1，Windows 专属） |
+| 10 | `column` | `openape_ui_gpui::desktop::table::MeasurementTable` | 9 | 0.0% | 90.0 | 豁免：平台限制（E1，Windows 专属） |
+| 11 | `daq_events` | `openape_xcp::can::CanXcpMaster` | 9 | 0.0% | 90.0 | 待拆 |
+| 12 | `unlock` | `openape_xcp::can::CanXcpMaster` | 10 | 10.0% | 82.9 | 待拆 |
+| 13 | `dataset_restore` | `openape_cli::calibration` | 8 | 0.0% | 72.0 | 待拆 |
+| 14 | `page_get` | `openape_cli::calibration` | 7 | 0.0% | 56.0 | 待拆 |
+| 15 | `subscribe` | `openape_ui_gpui::desktop::WorkspaceModel` | 7 | 0.0% | 56.0 | 豁免：平台限制（E1，Windows 专属） |
+| 16 | `resolve` | `openape_ui_tauri::desktop` | 7 | 0.0% | 56.0 | 豁免：平台限制（E2，Windows 专属） |
+| 17 | `dispatch` | `openape_sim_ecu::SimEcu` | 46 | 88.1% | 49.6 | 待拆 |
+| 18 | `decode_command` | `openape_xcp_proto::command::Command` | 49 | 100.0% | 49.0 | 待拆 |
+| 19 | `from_table` | `openape_daemon::config::BootConfig` | 47 | 100.0% | 47.0 | 待拆 |
+| 20 | `encode` | `openape_cal_core::value` | 26 | 70.6% | 43.2 | 待拆 |
+| 21 | `main` | `openape_daemon::examples::gui_capture` | 6 | 0.0% | 42.0 | 待拆 |
+| 22 | `main` | `openape_xcp_proto::examples::craft-a-cro` | 6 | 0.0% | 42.0 | 待拆 |
+| 23 | `open_socketcand_session_with` | `openape_daemon::boot` | 10 | 39.5% | 32.1 | 待拆 |
+| 24 | `encode_max` | `openape_xcp_proto::command::Command` | 32 | 100.0% | 32.0 | 待拆 |
+| 25 | `pump` | `openape_session::capture` | 31 | 90.6% | 31.8 | 待拆 |
+| 26 | `main` | `openape_cal_core::examples::read-calibration-config` | 5 | 0.0% | 30.0 | 待拆 |
+| 27 | `metrics` | `openape_cli` | 5 | 0.0% | 30.0 | 待拆 |
+| 28 | `main` | `openape_proto::examples::report-to-json` | 5 | 0.0% | 30.0 | 待拆 |
+| 29 | `hint` | `openape_session::lease::LeaseNextAction` | 5 | 0.0% | 30.0 | 待拆 |
+| 30 | `main` | `openape_sim_ecu::examples::perf_udp` | 5 | 0.0% | 30.0 | 待拆 |
+| 31 | `status_text` | `openape_ui_gpui::desktop::WorkspaceModel` | 5 | 0.0% | 30.0 | 豁免：平台限制（E1，Windows 专属） |
+| 32 | `send` | `openape_ui_gpui::desktop::settings::Settings` | 5 | 0.0% | 30.0 | 豁免：平台限制（E1，Windows 专属） |
+| 33 | `render_td` | `openape_ui_gpui::desktop::table::MeasurementTable` | 5 | 0.0% | 30.0 | 豁免：平台限制（E1，Windows 专属） |
+| 34 | `navigate` | `openape_ui_tauri::desktop` | 5 | 0.0% | 30.0 | 豁免：平台限制（E2，Windows 专属） |
+| 35 | `run` | `openape_ui_tauri::desktop` | 5 | 0.0% | 30.0 | 豁免：平台限制（E2，Windows 专属） |
+| 36 | `upload_event_name` | `openape_xcp::can::CanXcpMaster` | 5 | 0.0% | 30.0 | 待拆 |
+| 37 | `fmt` | `openape_xcp_proto::dto_profile::ProfileError` | 5 | 0.0% | 30.0 | 待拆 |
+| 38 | `from_u8` | `openape_xcp_proto::command::CommandCode` | 29 | 100.0% | 29.0 | 待拆 |
+| 39 | `code` | `openape_xcp_proto::command::Command` | 28 | 100.0% | 28.0 | 待拆 |
+| 40 | `doctor` | `openape_cli::commands` | 23 | 80.0% | 27.2 | 待拆 |
+| 41 | `diff_pages` | `openape_daemon::service::OpenApeService` | 9 | 40.0% | 26.5 | 待拆 |
+| 42 | `with_overrides` | `openape_daemon::config::BootConfig` | 26 | 98.4% | 26.0 | 待拆 |
+| 43 | `write_batch` | `openape_daemon::service::OpenApeService` | 23 | 88.9% | 23.7 | 待拆 |
+| 44 | `write_batch` | `openape_session::write::Session` | 23 | 98.6% | 23.0 | 待拆 |
+| 45 | `run` | `openape_desktop_source::settings` | 22 | 100.0% | 22.0 | 待拆 |
+| 46 | `value_kind` | `openape_daemon::config` | 8 | 40.0% | 21.8 | 待拆 |
+| 47 | `from_u8` | `openape_xcp_proto::ErrorCode` | 21 | 100.0% | 21.0 | 待拆 |
+| 48 | `instance` | `openape_format_cdf::parse::Walker` | 19 | 84.6% | 20.3 | 待拆 |
+| 49 | `open_link` | `openape_daemon::boot` | 17 | 77.5% | 20.3 | 待拆 |
+| 50 | `frames` | `openape_bus_replay::blf` | 4 | 0.0% | 20.0 | 待拆 |
+| 51 | `link_exists` | `openape_bus_socketcan::testing` | 4 | 0.0% | 20.0 | 待拆 |
+| 52 | `init_channel` | `openape_bus_zlg::win::DllApi` | 4 | 0.0% | 20.0 | 豁免：平台限制（E3，Win32 专属） |
+| 53 | `main` | `openape_ui_gpui` | 4 | 0.0% | 20.0 | 豁免：平台限制（E1，Windows 专属） |
+| 54 | `format_number` | `openape_ui_gpui::desktop` | 4 | 0.0% | 20.0 | 豁免：平台限制（E1，Windows 专属） |
+| 55 | `render` | `openape_ui_gpui::desktop::curve::CurvePanel` | 4 | 0.0% | 20.0 | 豁免：平台限制（E1，Windows 专属） |
+| 56 | `render` | `openape_ui_gpui::desktop::editor::Form` | 4 | 0.0% | 20.0 | 豁免：平台限制（E1，Windows 专属） |
+| 57 | `text` | `openape_ui_gpui::desktop::grid::Grid` | 4 | 0.0% | 20.0 | 豁免：平台限制（E1，Windows 专属） |
+| 58 | `view` | `openape_ui_gpui::desktop::grid::Grid` | 4 | 0.0% | 20.0 | 豁免：平台限制（E1，Windows 专属） |
+| 59 | `start_and_map` | `openape_xcp::can::CanXcpMaster` | 11 | 58.3% | 19.8 | 待拆 |
+| 60 | `resolve_target` | `openape_daemon::service` | 13 | 66.7% | 19.3 | 待拆 |
+| 61 | `parse` | `openape_format_cdf::Category` | 18 | 100.0% | 18.0 | 待拆 |
+| 62 | `run` | `openape_daemon::boot` | 9 | 52.6% | 17.6 | 待拆 |
+| 63 | `recv` | `openape_bus_socketcan::SocketCanBus` | 7 | 40.0% | 17.6 | 待拆 |
+| 64 | `partial_write` | `openape_sim_ecu::SimEcu` | 8 | 47.4% | 17.3 | 待拆 |
+| 65 | `as_str` | `openape_session::lease::LeaseErrorCode` | 10 | 58.3% | 17.2 | 待拆 |
+| 66 | `build_state_with_config` | `openape_daemon::boot` | 17 | 92.0% | 17.1 | 待拆 |
+| 67 | `parse_frame_message` | `openape_bus_socketcand` | 17 | 95.8% | 17.0 | 待拆 |
+| 68 | `as_str` | `openape_format_cdf::Category` | 17 | 100.0% | 17.0 | 待拆 |
+| 69 | `label` | `openape_format_cdf::Category` | 17 | 100.0% | 17.0 | 待拆 |
+| 70 | `decode` | `openape_cal_core::value` | 16 | 87.5% | 16.5 | 待拆 |
+| 71 | `plan_daq` | `openape_xcp::can::CanXcpMaster` | 11 | 66.7% | 15.5 | 待拆 |
+| 72 | `parse` | `openape_bus_replay::asc` | 15 | 91.3% | 15.1 | 待拆 |
+| 73 | `set_capture` | `openape_daemon::control::OpenApeService` | 15 | 94.6% | 15.0 | 待拆 |
+| 74 | `parse_commit` | `openape_desktop_source::editor` | 15 | 96.7% | 15.0 | 待拆 |
+| 75 | `create_with_mtu` | `openape_bus_socketcan::testing::VcanGuard` | 10 | 66.7% | 13.7 | 待拆 |
+| 76 | `recv` | `openape_xcp::eth::UdpXcpBus` | 7 | 50.0% | 13.1 | 待拆 |
+| 77 | `values` | `openape_format_cdf::parse::Walker` | 12 | 80.6% | 13.1 | 待拆 |
+| 78 | `write_checked` | `openape_session::write::Session` | 13 | 94.3% | 13.0 | 待拆 |
+| 79 | `split` | `openape_xcp_proto::dto_profile` | 13 | 97.6% | 13.0 | 待拆 |
+| 80 | `pump` | `openape_desktop_source` | 13 | 100.0% | 13.0 | 待拆 |
+| 81 | `value_cont` | `openape_format_cdf::parse::Walker` | 11 | 79.2% | 12.1 | 待拆 |
+| 82 | `datatype` | `openape_format_a2l::writer` | 12 | 92.9% | 12.1 | 待拆 |
+| 83 | `open` | `openape_bus_socketcand::SocketcandBus` | 12 | 93.3% | 12.0 | 待拆 |
+| 84 | `create` | `openape_format_mf4::Writer` | 12 | 97.0% | 12.0 | 待拆 |
+| 85 | `display_name` | `openape_cal_core::ir::measurement::MeasurementKey` | 3 | 0.0% | 12.0 | 待拆 |
+| 86 | `doctor` | `openape_cli` | 3 | 0.0% | 12.0 | 待拆 |
+| 87 | `target` | `openape_daemon::editor` | 12 | 100.0% | 12.0 | 待拆 |
+| 88 | `elem_of_datatype` | `openape_format_a2l::layout` | 12 | 100.0% | 12.0 | 待拆 |
+| 89 | `new` | `openape_ui_gpui::desktop::Workspace` | 3 | 0.0% | 12.0 | 豁免：平台限制（E1，Windows 专属） |
+| 90 | `curve_lane` | `openape_ui_gpui::desktop::curve` | 3 | 0.0% | 12.0 | 豁免：平台限制（E1，Windows 专属） |
+| 91 | `value_range` | `openape_ui_gpui::desktop::curve` | 3 | 0.0% | 12.0 | 豁免：平台限制（E1，Windows 专属） |
+| 92 | `log` | `openape_ui_tauri::desktop` | 3 | 0.0% | 12.0 | 豁免：平台限制（E2，Windows 专属） |
+| 93 | `cancel` | `openape_ui_tauri::desktop::Handshake` | 3 | 0.0% | 12.0 | 豁免：平台限制（E2，Windows 专属） |
+| 94 | `healthz_once` | `openape_desktop_shell::supervisor` | 11 | 81.8% | 11.7 | 待拆 |
+| 95 | `system` | `openape_format_cdf::parse::Walker` | 9 | 70.6% | 11.1 | 待拆 |
+| 96 | `open_udp_session_with` | `openape_daemon::boot` | 11 | 93.6% | 11.0 | 待拆 |
+| 97 | `assemble_sources` | `openape_assembly::project` | 11 | 95.9% | 11.0 | 待拆 |
+| 98 | `set_config` | `openape_daemon::configuration::OpenApeService` | 11 | 100.0% | 11.0 | 待拆 |
+| 99 | `prepare` | `openape_daemon::editor` | 11 | 100.0% | 11.0 | 待拆 |
+| 100 | `semantics_of` | `openape_format_a2l::convert` | 9 | 71.4% | 10.9 | 待拆 |
+| 101 | `open_recording` | `openape_daemon::service::OpenApeService` | 10 | 82.9% | 10.5 | 待拆 |
+| 102 | `start` | `openape_session::recorder::Recorder` | 10 | 85.7% | 10.3 | 待拆 |
+| 103 | `read_values` | `openape_daemon::editor::OpenApeService` | 9 | 75.0% | 10.3 | 待拆 |
+| 104 | `read` | `openape_desktop_source::editor::Editor` | 10 | 87.9% | 10.2 | 待拆 |
+
+## 2026-12-21 dryer 当前核对结论
+
+`tmp/quality-dry/report.md` 记录的是 `4b58946` 的一份 dirty 工作树快照，包含 156 个可分析文件；参数为默认阈值 0.82、最少 4 行、最少 20 节点。直接解析 `dryer-report.txt` 可核对出 2770 个候选对，其中 871 个相似度为 1.00：
+
+- 2709 个候选来自 `ui/src/generated/openape/v1/openape.ts` 与 `openape.client.ts` 两个生成的 TypeScript 文件，其中 829 个相似度为 1.00。这些重复属于生成产物，不计为手写代码的结构缺口。
+- 其余 61 个候选均来自 Rust，分布于 38 个文件，其中 42 个相似度为 1.00；Python 为 0。候选项只表示达到阈值，不能仅凭相似度断定应重构或可以豁免。除既有 `xcp-proto` 协议分派保留口径及各自重审条件外，其余仍按待审查项处理。
+- 该结果只能代表捕获时快照。复核时将清单中 156 个文件与 `4b58946` 对应 Git 对象逐字节比对，全部一致。后续工作树已有改动，启用 dryer 门禁前须在目标树重跑。
+
+历史 1174 个候选、289 个相似度为 1.00 的记录来自旧 0.3.0 基线。本次 2770/871 是当前快照按语言拆分后的结果，不覆盖或删除历史数字，也不能据此直接比较手写代码重复趋势。
+
+
+## 2026-12-21 定向变异复验
+
+隔离副本保留 4b58946 的全仓复扫口径。另在含新测试的副本定向复验，以下结果只在所列站点有效。
+
+- assembly 交叉核对、单一来源工程与锁文件内容保护测试杀死 8 个原存活变异，涉及 descriptors.rs 第 34、58、59、60 行，lock.rs 第 31 行和 project.rs 第 69 行。锁文件第 28 行读权限仍待拆。
+- cal-core 的 value.rs 第 29、43、115、145、150 行共 16 个变异全部杀死。对整数非有限值拒绝和浮点无穷值保留分别断言，防止误拒浮点输入。该轮使用指定行且跳过覆盖率筛选，不累加到全仓分母。
+- Linux 工作区区域、函数、行覆盖率由 85.7047%、85.3991%、86.8008% 升至 85.9587%、85.5617%、87.0398%。比较使用未舍入比例。

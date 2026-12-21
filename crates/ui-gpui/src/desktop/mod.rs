@@ -5,7 +5,7 @@ mod settings;
 mod table;
 
 use gpui::component::{
-    ActiveTheme as _,
+    ActiveTheme as _, Theme, ThemeMode,
     dock::{DockArea, DockLayout, DockPlacement, DockSkin, PanelStyle, panel_handle},
     h_flex, v_flex,
 };
@@ -236,7 +236,25 @@ impl Render for Workspace {
                     .border_color(theme.border)
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(status),
+                    .justify_between()
+                    .child(div().flex_1().truncate().child(status))
+                    .child(
+                        gpui::component::button::Button::new("swap-theme")
+                            .label(if theme.is_dark() {
+                                "浅色模式"
+                            } else {
+                                "深色模式"
+                            })
+                            .on_click(cx.listener(|_, _, window, cx| {
+                                let mode = if cx.theme().is_dark() {
+                                    ThemeMode::Light
+                                } else {
+                                    ThemeMode::Dark
+                                };
+                                Theme::change(mode, Some(window), cx);
+                                cx.notify();
+                            })),
+                    ),
             )
     }
 }
@@ -266,6 +284,7 @@ pub(super) fn run(host: crate::host::Host) {
         .with_assets(gpui::assets::Assets)
         .run(move |cx| {
             gpui::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
             let owner = host.clone();
             cx.on_app_quit(move |_| {
                 owner.stop();

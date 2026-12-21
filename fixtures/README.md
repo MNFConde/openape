@@ -2,6 +2,8 @@
 
 入库的测试输入与期望输出，供 M1 起的单元测试与 M3 的档二 golden 使用。命名与目录划分随实现推进扩展，当前是 M0 spike 期沉淀的两组。
 
+> 后续更正（2026-12-21）。上句保留为 M0 期的目录快照，当前夹具已覆盖下表各层，并新增 M8-05 便携包使用的回放夹具。
+
 | 目录 | 内容 | 来源 |
 |---|---|---|
 | `elf/` | 覆盖标定/观测典型形态的 C 源码（常量、二维 Map、双轴、结构体、位域、枚举、指针、函数指针、跨 CU 同名 static、被优化折叠的 static const），以及编好的 `test.elf` 与 `stripped.elf` | M0-4 spike |
@@ -10,6 +12,7 @@
 | `a2l/` | 轴绑定导出的 golden A2L 片段（`axis-binding-golden.a2l`）与档二 golden（`elf-export-golden.a2l`：`test.elf` 全量导出） | M0-5 RFC 第 8 节 / M3-05 |
 | `cdf/` | CDF 档二 golden 三件套：输入样本（`minimal.cdf`）、变量名配置（`golden.names.toml`）、期望导入结果（`golden.import.json`）；另有一份 ISO-8859-1 编码样本（`latin1.cdfx`） | M4-06 / M4-07 |
 | `mf4/` | MF4 夹具：`golden.minimal.mf4`（5.2 写出，文件历史创建时间归零）和 `legacy-3.8.mf4`（升级前原件） | M5-02/03 |
+| `replay/` | ASC 总线回放夹具，包含 `sample.asc`（解析与时间戳 golden）和 `desktop-demo.asc`（供 M8-05 便携包做 CAN 与 XCP 混合回放冒烟） | M5-10 / M8-05 |
 
 > ASAM CDF 2.0.0 规范 XSD **不在本目录**：版权属 ASAM，不入库，取法见文末「规范 XSD 不入库」节（[D-26](../docs/decisions.md#d-26-cdf-规范-xsd-随夹具入库)）。
 
@@ -42,6 +45,16 @@ rm -f *.o
 `a2l/axis-binding-golden.a2l` 是 [10-axis-binding-rfc](../docs/10-axis-binding-rfc.md) 第 8 节的期望导出结果，用 `a2lfile` 严格模式校验（`load(path, None, true)`）应为零警告。
 
 `a2l/elf-export-golden.a2l` 是 `elf/test.elf` 走完"抽 DWARF → 进 IR → 指定角色 → 空轴绑定导出"后的完整输出，由 `crates/format-a2l/tests/elf_to_a2l.rs` 做字节级比对。改了导出格式或换了夹具，这条 golden 必须一起更新，并在提交里说明是哪一种。
+
+## 回放夹具与便携包示例
+
+`replay/sample.asc` 是 `bus-replay` 的解析 golden，用少量不同 ID、长度、Tx/Rx 方向与时间戳的帧固定 ASC 的最小可解析形态和相对时间偏移。
+
+`replay/desktop-demo.asc` 是 M8-05 便携包的回放样本，包含一帧 `0x111` 噪声、三帧 `0x100` CAN 数据与三帧 `0x601` XCP DTO。`0x100` 使用 DBC 的 `EngineSpeed` 小端定义，`0x601` 使用默认 XCP 响应 ID，PID 0 后接两字节数据 `0x1234`、`0x1235`、`0x1236`。便携包通过 `--sample 0x403c:2` 把这两字节映射到 A2L 的 `obs_flags`，工程中同时出现 `can:00000100:EngineSpeed` 与 `xcp:obs_flags`。
+
+[package_release.py](../script/package_release.py) 会把本文件与 [typical.dbc](dbc/typical.dbc)、[elf-export-golden.a2l](a2l/elf-export-golden.a2l)、[test.elf](elf/test.elf) 一并复制到包内 `demo/`。回放冒烟读取前三者，演示模式使用示例 ELF 与 A2L。完整命令见 [便携包说明](../README.md#便携包)。
+
+修改 `desktop-demo.asc` 时必须保持三帧 XCP DTO、`0x100` 的 `EngineSpeed` 载荷以及 `0x601` 的 PID 0 布局。包脚本要求回放计数最终为 3 且丢帧为零，少帧会超时，多帧会越界，DBC 或 A2L 地址变化也必须同步复核。
 
 ## CDF 夹具：样本自造，期望结果逐年可重生成
 

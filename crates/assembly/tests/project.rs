@@ -193,3 +193,17 @@ fn load_project_reads_files_and_keeps_errors_as_notes() {
         project.notes
     );
 }
+
+#[test]
+fn a_single_project_source_is_not_the_same_as_no_project() {
+    let elf = fixture("elf/test.elf");
+    let a2l = fixture("a2l/elf-export-golden.a2l");
+    assert!(load_project(None, None).is_none());
+    for project in [
+        load_project(Some(&elf), None),
+        load_project(None, Some(&a2l)),
+    ] {
+        let project = project.expect("单一描述源可装载");
+        assert!(project.variables.iter().any(|v| v.name == "cal_kp"));
+    }
+}

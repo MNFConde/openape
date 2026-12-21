@@ -270,7 +270,7 @@ fn run(
     mut rx: mpsc::Receiver<RecordRow>,
     mf4_path: PathBuf,
     specs: Vec<openape_format_mf4::ChannelSpec>,
-    mut csv: BufWriter<std::fs::File>,
+    mut csv: BufWriter<impl Write>,
     csv_path: PathBuf,
     counters: Arc<Counters>,
 ) -> Result<(), Fault> {
@@ -401,6 +401,56 @@ mod tests {
         RecordRow {
             timestamp_us: u64::from(value),
             values: vec![f64::from(value)],
+        }
+    }
+
+    #[test]
+    fn full_csv_reports_the_path_and_preserves_a_finalized_mf4() {
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::StorageFull.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // 容量为 1 时直接写出，容量为 256 时延迟到收尾才发现空间不足。
+        for (capacity, phase) in [(1, "写失败"), (256, "收尾失败")] {
+            let cfg = config(&format!("full-{capacity}"), 1);
+            let (tx, rx) = mpsc::channel(1);
+            tx.blocking_send(queued_row(42)).expect("队列有空间");
+            drop(tx);
+            let counters = Arc::new(Counters::default());
+            let err = run(
+                rx,
+                cfg.mf4.clone(),
+                channels_to_specs(&cfg.channels),
+                BufWriter::with_capacity(capacity, Full),
+                cfg.csv.clone(),
+                Arc::clone(&counters),
+            )
+            .expect_err("空间不足不能报告录制成功");
+            let message = err.to_string();
+            assert!(
+                message.contains(&cfg.csv.display().to_string()),
+                "{message}"
+            );
+            assert!(message.contains(phase), "{message}");
+            if capacity == 1 {
+                assert_eq!(counters.snapshot().written, 0);
+            } else {
+                let mdf = mf4_rs::Mdf::from_file(cfg.mf4.to_str().expect("路径"))
+                    .expect("已收尾的 MF4 仍可打开");
+                let values = mdf
+                    .find_channel("speed", None)
+                    .expect("查通道")
+                    .expect("speed 存在")
+                    .values()
+                    .expect("可读");
+                assert_eq!(values, [42.0]);
+            }
         }
     }
 

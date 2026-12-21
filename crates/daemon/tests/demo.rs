@@ -451,3 +451,151 @@ async fn editor_prepares_scalars_curves_and_maps_before_one_verified_batch() {
     drop(s);
     std::fs::remove_dir_all(dir).expect("清理");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_keeps_past_audit_without_replaying_its_write() {
+    let (args, dir) = demo_args("recovery-restart");
+    let address = "0x00002090".to_owned();
+    let state = boot::build_state(&args, Arc::new(Metrics::new()))
+        .await
+        .expect("首次启动演示 daemon");
+    let service = OpenApeService::new(state.clone());
+
+    let written = service
+        .write_memory(
+            signed(
+                &service,
+                proto::WriteRequest {
+                    address: address.clone(),
+                    len: 0,
+                    data_hex: String::new(),
+                    symbol: "cal_kp".to_owned(),
+                    actor: "recovery-test".to_owned(),
+                    value: Some(2.5),
+                },
+            )
+            .await,
+        )
+        .await
+        .expect("写入模拟 ECU")
+        .into_inner();
+    assert_eq!(written.after_hex, "00 00 20 40");
+    let audit_before = service
+        .list_audit(Request::new(proto::Empty {}))
+        .await
+        .expect("读取首次审计")
+        .into_inner()
+        .entries;
+    assert_eq!(audit_before.len(), 1, "首次写入应留下一份审计");
+
+    // 不释放写权、不断开设备，直接丢弃全部状态，等价于进程异常退出后的重启。
+    drop(service);
+    drop(state);
+    let restarted_state = boot::build_state(&args, Arc::new(Metrics::new()))
+        .await
+        .expect("以同一状态目录重新启动演示 daemon");
+    let restarted = OpenApeService::new(restarted_state.clone());
+
+    let value = restarted
+        .read_memory(Request::new(proto::ReadRequest { address, len: 4 }))
+        .await
+        .expect("重启后读取模拟 ECU")
+        .into_inner();
+    assert_eq!(
+        value.data_hex, "00 00 c0 3f",
+        "重启后的 ECU 应保持初始值，不能重放历史写"
+    );
+    let audit_after = restarted
+        .list_audit(Request::new(proto::Empty {}))
+        .await
+        .expect("重启后读取审计")
+        .into_inner()
+        .entries;
+    assert_eq!(
+        audit_after, audit_before,
+        "历史审计应原样保留，重启不能为此再执行或追加写记录"
+    );
+
+    drop(restarted);
+    drop(restarted_state);
+    std::fs::remove_dir_all(dir).expect("清理");
+}
+
+#[test]
+fn corrupt_startup_config_is_rejected_instead_of_falling_back_to_defaults() {
+    let dir = std::env::temp_dir().join(format!(
+        "openape-daemon-m8-02-{}-config",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("建临时目录");
+    let path = dir.join("broken.toml");
+    std::fs::write(&path, "schema_version = 1\nchannel = [").expect("写损坏配置");
+    let path_text = path.to_str().expect("路径可转");
+    let args = Args::parse_from(["openaped", "--config", path_text]);
+
+    let fault = match args.boot_config() {
+        Ok(config) => panic!("损坏配置不得静默回退默认值：{config:?}"),
+        Err(fault) => fault,
+    };
+    assert!(fault.message().contains("第 2 行"), "{fault}");
+    assert!(fault.message().contains("语法错误"), "{fault}");
+
+    std::fs::remove_dir_all(dir).expect("清理");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_hundred_demo_reconnects_close_the_previous_stream() {
+    use proto::control_server::Control as _;
+    let (args, dir) = demo_args("reconnect-100");
+    let state = boot::build_state(&args, Arc::new(Metrics::new()))
+        .await
+        .expect("演示");
+    let service = OpenApeService::new(state.clone());
+    let empty = || Request::new(proto::Empty {});
+    for round in 1..=100 {
+        let step = async {
+            let mut old = state
+                .link()
+                .await
+                .capture()
+                .expect("已采集")
+                .stream()
+                .subscribe();
+            old.recv().await.expect("断开前出样");
+            let stopped = service
+                .disconnect(empty())
+                .await
+                .expect("断开")
+                .into_inner();
+            assert!(!stopped.linked && !stopped.capturing);
+            while old.recv().await.is_some() {}
+            let next = service
+                .connect_ecu(empty())
+                .await
+                .expect("重连")
+                .into_inner();
+            assert!(next.linked && next.capturing);
+            assert_eq!(next.channel, "demo");
+            let mut fresh = state
+                .link()
+                .await
+                .capture()
+                .expect("新采集")
+                .stream()
+                .subscribe();
+            fresh.recv().await.expect("重连后出样");
+            assert!(old.recv().await.is_none(), "旧会话不得复活");
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), step)
+                .await
+                .is_ok(),
+            "第 {round} 轮重连超时"
+        );
+    }
+    service.disconnect(empty()).await.expect("最终断开");
+    drop(service);
+    drop(state);
+    std::fs::remove_dir_all(dir).expect("回收演示目录");
+}
