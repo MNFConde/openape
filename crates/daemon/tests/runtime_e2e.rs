@@ -9,7 +9,7 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use openape_cal_core::{ByteLen, ByteOrder, ElemType};
 use openape_diag::Metrics;
@@ -35,31 +35,49 @@ struct TestDir(PathBuf);
 
 impl TestDir {
     fn create() -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("系统时间应晚于 Unix epoch")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "openape-runtime-e2e-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).expect("临时目录应可创建");
-        Self(path)
+        // Windows 并发启动时可能读到相同墙钟值。只有原子创建成功才能拥有目录。
+        for index in 0..1024 {
+            let path = std::env::temp_dir().join(format!(
+                "openape-runtime-e2e-{}-{index}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("创建临时目录失败：{err}"),
+            }
+        }
+        panic!("临时目录候选均已被占用")
     }
 
     fn path(&self) -> &Path {
         &self.0
     }
 
-    fn cleanup(self) -> std::io::Result<()> {
-        std::fs::remove_dir_all(&self.0)
+    fn cleanup(mut self) -> std::io::Result<()> {
+        // 删除成功后其他测试可以立刻复用这个名字，Drop 不能再删一次。
+        std::fs::remove_dir_all(&self.0)?;
+        self.0.clear();
+        Ok(())
     }
 }
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
+}
+
+#[test]
+fn runtime_directories_are_exclusive_and_cleaned_independently() {
+    let first = TestDir::create();
+    let second = TestDir::create();
+    assert_ne!(first.path(), second.path());
+    first.cleanup().expect("清理首个目录");
+    assert!(second.path().is_dir());
+    second.cleanup().expect("清理第二个目录");
 }
 
 struct Daemon {

@@ -137,6 +137,7 @@
 [x] M5-36 test：统一回归入口与需求矩阵 → 本地与 GitHub Actions 共用场景清单，按平台列必跑项。报告含提交号、平台、用例数、失败日志与跳过原因；注入失败、缺报告、必跑项零执行或跳过均使汇总失败
     2026-12-20 Linux 九场景 449 项通过，无跳过。脚本单测 30 项通过。入口见 script/scripts.md。
 [ ] M5-37 ci：扩展 GitHub Actions 平台矩阵 → Ubuntu 保留 vcan、CAN-FD、socketcand 与前端检查；Windows 原生任务随 M5-20/34 接入。两端共跑协议、文件格式、UDP 回环、设备锁和 CLI/daemon 集成，平台专属项显式列出，单端失败仍收集另一端报告
+    2026-12-21 a8eecdf 的回放断言通过。Windows 并行 runtime_e2e 发生录制目录丢失，改为原子创建并避免重复清理，三线程连跑 8 轮共 24 项通过。
     2026-12-21 fe9ee95 的 Windows GNU 回归暴露独占锁内另开文件读取失败。将内容断言移到释放锁之后，定向复验通过。
     2026-12-21 4b58946 本机 Linux 与 Windows GNU 共有 1180 项通过，零跳过。托管 MSVC 单列。
     2026-12-21 CI 50653603829 的 Ubuntu 全绿，Windows MSVC 通过健康检查并执行回归，A2L JSON golden 因 autocrlf 引入 CRLF 失败。固定 fixtures 检出换行，保留原始严格比较。已验证 autocrlf=true 检出与工作树逐字节相同，托管复跑待验。
@@ -187,6 +188,7 @@
     2026-12-20 假驱动、编解码、壳路径与平台分支已补测。Windows 原生缺 DLL、跨进程锁与生命周期待验。
     来源（2026-11-09）：契约/不变量测试只覆盖 Linux 侧，Windows 适配层（`bus-zlg` 的 FFI 与句柄生命周期、daemon 的 `--channel` 平台分流、壳的打包态路径查找）没有任何断言。做法：① 纯逻辑抽成跨平台单测——帧编解码、能力位映射、平台分流决策、DLL 缺失时的错误口径；② `cfg(windows)` 面写无硬件可跑的测试——DLL 缺失路径、句柄成对释放、同一通道的并发锁冲突；③ 真机收发仍归 M9 的 M5-08。依赖 M5-20（`bus-zlg` 先能在 Windows 编过）。
 [ ] M5-18 test：mutator/crapper 全仓台账分类——前置条件是先补行为测试钉住，再拆 → 验收：台账每项有「豁免（三类之一）/真缺口已杀/待拆」三态结论
+    2026-12-21 历史六项复验均为真缺口已杀。I1、I3、I4、I5 来自 4b58946 的全仓扫描已输出部分，42 和 I13 在 a8eecdf 干净归档定向复验。详见 15-code-quality。
     2026-12-21 行为测试已在定向复扫中杀死 assembly 原有 8 个存活变异。cal-core/value.rs 选定五行共 16 个变异全部杀死。全仓复扫基于隔离的 4b58946，分开计数。
     台账（2026-11-08 全仓首扫）：mutator 104 存活（sim-ecu 29、cal-core 21、diag 15、format-dbc 11、xcp 9、format-cdf 6、session 4、mf4/a2l 各 3、daemon 2、socketcan 1）；本轮新增面已处理（xcp 事件查询拆纯函数+断言补齐即杀、upload_name_cap 不可达分支收紧、WRITE_DAQ bit_offset 进帧断言、synch_fallback 属外部依赖环境限制豁免）。crapper 高 CRAP：cli doctor CC23/cov0、format-cdf label CC17/cov0、cli resolve CC20/cov29.9、session write_one CC10/cov0、unlock CC10——cov 0 的拆分前置是先补行为测试（Refactoring 第一步 pin 行为），不能裸拆。dryer 0.82 的 xcp-proto decode_* 群已登记协议分派例外（command.rs 注释）。
     已做（2026-12-20，归档 `ed93549`）：迁入 `tmp/m518` 的质量台账，并明确其 2026-11-08 全仓 mutator、0.3.0 隔离树 CRAP/dryer 数据属于历史证据，不能冒充当前归档基线。补入 12 条行为测试，其中 5 条测试源码对应隔离树新增的可达变异点，另 2 条补旧全仓条目 `is_complete` 的行为钉子；4 条 session 写入测试和 1 条 CDF 显示名测试用于后续 CRAP 重建。归档阶段未运行，合入后随 M6-03 执行，变异状态仍待复扫。
