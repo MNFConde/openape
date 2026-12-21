@@ -211,10 +211,15 @@ pub(crate) fn spawn(
 ) -> DaqCapture {
     let capacity = config.capacity;
     let metrics = config.metrics.clone();
-    let stream = Arc::new(match metrics {
+    let mut stream = match metrics {
         Some(metrics) => DaqStream::with_metrics(capacity, metrics),
         None => DaqStream::new(capacity),
-    });
+    };
+    // 回放构造与采集启动之间可能发生调度停顿。CAN 与 DAQ 必须共享日志零点。
+    if let Some(origin) = bus.timestamp_origin() {
+        stream.epoch = origin;
+    }
+    let stream = Arc::new(stream);
     let (cmd, cmd_rx) = mpsc::channel(CMD_QUEUE);
     let worker = Arc::clone(&stream);
     let dto = config.dto;

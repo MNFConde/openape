@@ -90,6 +90,7 @@ End TriggerBlock
     })
     .await
     .expect("回放结束");
+    assert_eq!(times, [Some(150_000), Some(200_000)]);
     assert_eq!(times[1].expect("DTO") - times[0].expect("CAN"), 50000);
     drop(s);
     std::fs::remove_dir_all(dir).expect("清理");
@@ -177,6 +178,7 @@ End TriggerBlock
     .await
     .expect("回放结束");
     assert_eq!((can_count, daq_count), (1, 1));
+    assert_eq!(times, [Some(150_000), Some(200_000)]);
     assert_eq!(times[1].expect("DTO") - times[0].expect("CAN"), 50_000);
     drop(s);
     std::fs::remove_dir_all(dir).expect("清理");

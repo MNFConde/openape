@@ -1251,11 +1251,8 @@ End TriggerBlock
             .expect("次帧要在 300 ms 后出")
             .expect("有样本");
         assert_eq!(second.payload, vec![0x78, 0x56]);
-        assert!(
-            (280_000..=360_000).contains(&second.timestamp_us),
-            "样本时间戳要对齐日志 300 ms 偏移（D-25 保留日志时间）：{}",
-            second.timestamp_us
-        );
+        assert_eq!(first.timestamp_us, 100_000);
+        assert_eq!(second.timestamp_us, 300_000);
     }
 
     #[tokio::test]

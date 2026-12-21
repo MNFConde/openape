@@ -37,7 +37,7 @@ pub struct ReplayBus {
 }
 
 impl ReplayBus {
-    /// 用一份帧序列建回放总线。时间基准在第一次 `recv` 时起表。
+    /// 用一份帧序列建回放总线。构造时起表，帧调度和采集流共享此原点。
     pub fn new(frames: Vec<ReplayFrame>) -> Self {
         Self {
             frames: Mutex::new(frames),
@@ -54,6 +54,10 @@ impl Bus for ReplayBus {
 
     fn channel(&self) -> &str {
         "replay0"
+    }
+
+    fn timestamp_origin(&self) -> Option<std::time::Instant> {
+        Some(self.started.into_std())
     }
 
     fn capabilities(&self) -> BusCapabilities {

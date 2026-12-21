@@ -85,7 +85,9 @@ async fn frames_carry_the_log_timestamp_not_the_receive_moment() {
             frame: frame(0x101, 2),
         },
     ]);
-    let started = std::time::Instant::now();
+    // 刻意延后首次消费，验证等待时间不会从日志偏移中扣除。
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let started = bus.timestamp_origin().expect("回放时间原点");
     let (first, _) = pump_until(&bus, started).await;
     let (second, _) = pump_until(&bus, started).await;
 
@@ -94,14 +96,33 @@ async fn frames_carry_the_log_timestamp_not_the_receive_moment() {
             .map(|t| t.duration_since(started).as_micros())
             .unwrap_or_else(|| panic!("回放帧必须带日志时间戳"))
     };
-    let first_at = at(&first);
-    assert!(
-        (90_000..=140_000).contains(&first_at),
-        "首帧时间戳要对齐日志 100 ms 偏移：{first_at} µs"
+    assert_eq!(at(&first), 100_000);
+    assert_eq!(at(&second), 300_000);
+}
+
+#[tokio::test]
+async fn rejected_writes_leave_the_log_and_its_origin_unchanged() {
+    let bus = ReplayBus::new(vec![ReplayFrame {
+        offset_us: 0,
+        frame: frame(0x100, 42),
+    }]);
+    let origin = bus.timestamp_origin().expect("日志有固定原点");
+    assert_eq!(bus.backend(), "replay");
+    assert_eq!(bus.channel(), "replay0");
+    assert_eq!(
+        bus.capabilities(),
+        openape_bus::BusCapabilities::CLASSIC_SOFT_TIMESTAMP_UNPADDED
     );
-    let second_at = at(&second);
-    assert!(
-        (290_000..=350_000).contains(&second_at),
-        "次帧时间戳要对齐日志 300 ms 偏移：{second_at} µs"
-    );
+    assert!(matches!(
+        bus.send(frame(0x200, 99)).await,
+        Err(BusError::Unsupported { .. })
+    ));
+    let original = bus.recv(Duration::ZERO).await.expect("仍可读首帧");
+    assert_eq!(original.timestamp, Some(origin));
+    assert_eq!(original.data[0], 42);
+    assert!(matches!(
+        bus.recv(Duration::ZERO).await,
+        Err(BusError::Closed)
+    ));
+    assert_eq!(bus.timestamp_origin(), Some(origin));
 }

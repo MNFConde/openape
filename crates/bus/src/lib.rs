@@ -32,6 +32,11 @@ pub trait Bus: Send + Sync {
     /// 能力描述。上层据此降级，不靠 `cfg!` 或类型判断。
     fn capabilities(&self) -> BusCapabilities;
 
+    /// 帧时间戳的固定原点。实时通道默认由采集流起表，日志源使用日志零点。
+    fn timestamp_origin(&self) -> Option<std::time::Instant> {
+        None
+    }
+
     /// 发送一帧。
     async fn send(&self, frame: CanFrame) -> Result<(), BusError>;
 

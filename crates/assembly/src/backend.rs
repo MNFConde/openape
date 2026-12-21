@@ -144,6 +144,9 @@ impl Bus for OpenedBus {
     fn capabilities(&self) -> BusCapabilities {
         self.bus.capabilities()
     }
+    fn timestamp_origin(&self) -> Option<std::time::Instant> {
+        self.bus.timestamp_origin()
+    }
     async fn send(&self, frame: CanFrame) -> Result<(), BusError> {
         self.bus.send(frame).await
     }
@@ -310,6 +313,7 @@ mod lifetime {
         let session = Session::open_with_bus(SessionConfig::new(&channel), bus.clone()).unwrap();
         assert_eq!(session.backend(), "fake");
         assert_eq!(bus.channel(), "test");
+        assert_eq!(bus.timestamp_origin(), None);
         assert_eq!(
             session.capabilities(),
             BusCapabilities::CLASSIC_SOFT_TIMESTAMP
