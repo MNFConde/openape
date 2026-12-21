@@ -41,6 +41,12 @@ def regression_reports(commit: str) -> list[dict[str, object]]:
     return reports
 
 
+def resource_rows():
+    return [{"elapsed_seconds": i * 30, "phase": "periodic",
+             "test": {"rss_bytes": 123456, "handles": 8},
+             "daemon": {"rss_bytes": 123456, "handles": 8}} for i in range(961)]
+
+
 def evidence(name: str) -> list[dict[str, object]]:
     return [{"report": f"{name}.json", "sha256": "0" * 64}]
 
@@ -135,6 +141,29 @@ class CandidateGateTests(unittest.TestCase):
             )
             for platform in gate.PLATFORMS
         ]
+        def proof(name, data):
+            path = self.base / name
+            path.write_bytes(data)
+            return {"report": name, "sha256": self.sha256(path)}
+
+        for item in long_test:
+            item["evidence"] = [
+                proof(kind + item["platform"] + ".json",
+                      json.dumps(dict(item, kind=kind, mode="threshold",
+                                     manifest_sha256=self.manifest_hashes[item["platform"]],
+                                     daemon_child_verified=True, daemon_identity_consistent=True,
+                                     daemon_leftover=False, resource_samples=resource_rows(),
+                                     thresholds={"max_rss_growth_bytes": 134217728, "max_handle_growth": 8},
+                                     test="one_hundred_demo_reconnects_close_the_previous_stream",
+                                     output="1 passed; 0 failed")).encode())
+                for kind in ("stability-soak", "reconnect")
+            ]
+        for item in installation:
+            item["evidence"] = [
+                dict(kind="local-smoke", commit=self.commit, platform=item["platform"],
+                     demo="passed", replay="passed", isolated_uninstall_preserved_data=True),
+                dict(kind="package-manifest", sha256=item["manifest_sha256"]),
+            ]
         return {
             "schema_version": 1,
             "kind": "candidate-manifest",
@@ -157,6 +186,9 @@ class CandidateGateTests(unittest.TestCase):
                     "windows",
                     "M7-02 Windows 桌面自动化",
                     automation="desktop-smoke.ps1",
+                    manifest_sha256=self.manifest_hashes["windows"],
+                    evidence=[proof("smoke.log", b"Result=PASS"),
+                              proof("smoke.workspace-offline.png", b"\x89PNG\r\n\x1a\n")],
                 ),
             },
             "packages": {
@@ -188,6 +220,21 @@ class CandidateGateTests(unittest.TestCase):
         self.assertTrue(all(len(item["sha256"]) == 64 for item in report["artifacts"]))
         self.assertEqual(report["known_limitations"], manifest["known_limitations"])
         self.assertEqual(report["m9_checklist"], manifest["m9_checklist"])
+
+    def test_recomputes_resource_growth_even_when_status_is_green(self):
+        rows = resource_rows()
+        self.assertTrue(gate._resource_series_passes(rows))
+        rows[300]["daemon"]["handles"] += 9
+        self.assertFalse(gate._resource_series_passes(rows))
+        self.assertFalse(gate._resource_series_passes([{}] * 961))
+
+    def test_corrupt_or_missing_raw_evidence_blocks_release(self):
+        for name in ("smoke.log", "stability-soaklinux.json", "reconnectwindows.json"):
+            manifest = self.manifest()
+            (self.base / name).write_bytes(b"tampered")
+            report, code = gate.evaluate(manifest, base_dir=self.base)
+            self.assertEqual(code, 1)
+            self.assertIn("missing_evidence", failure_codes(report))
 
     def test_missing_desktop_and_platform_reports_fail(self):
         manifest = self.manifest()
@@ -314,6 +361,9 @@ class CandidateGateTests(unittest.TestCase):
                 json.dumps(report), encoding="utf-8"
             )
         manifest = self.manifest()
+        for record in [*manifest["checks"]["long-test"], manifest["checks"]["desktop"]]:
+            for item in record["evidence"]:
+                (manifest_dir / item["report"]).write_bytes((self.base / item["report"]).read_bytes())
         manifest["regression_reports"] = ["regression"]
         golden = manifest["golden_report"]
         manifest["golden_report"] = "golden.json"

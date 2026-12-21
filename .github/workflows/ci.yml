@@ -12,6 +12,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      candidate:
+        description: 构建正式候选包并验证双端长测、桌面与准入证据
+        type: boolean
+        default: false
       desktop:
         description: 在隔离的 Windows 交互会话中验证本次构建
         type: boolean
@@ -323,6 +327,16 @@ jobs:
         run: python script/regression.py run
       - if: runner.os == 'Linux'
         run: cargo build --locked -p openape-daemon -p openape-cli
+      - name: 录制重开、资源短测和百次重连
+        shell: bash
+        run: |
+          python script/qualify.py prepare --root tmp/short --commit "$GITHUB_SHA"
+          python script/qualify.py soak --seconds 30 --root tmp/short --commit "$GITHUB_SHA"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: short-${{ runner.os }}
+          path: tmp/short/*.json
       - name: 从回归构建生成可移植测试包并在临时目录启动
         shell: bash
         run: |
@@ -338,6 +352,27 @@ jobs:
         with:
           name: regression-${{ runner.os }}
           path: tmp/regression/
+          if-no-files-found: error
+
+      - if: inputs.candidate && github.ref == 'refs/heads/main'
+        name: 构建并验收本机 release 包
+        shell: bash
+        run: |
+          platform=linux
+          extra=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            platform=windows
+            extra=(-p openape-ui-gpui)
+          fi
+          cargo build --release --locked -p openape-daemon -p openape-cli "${extra[@]}"
+          python script/qualify.py prepare --release --root tmp/rc --commit "$GITHUB_SHA"
+          python script/package_release.py --bin-dir target/release --out "tmp/rc/$platform" --installation-report "tmp/rc/installation-$platform.json"
+          tar -C tmp/rc -czf "tmp/rc-$platform.tar.gz" "$platform" "tests-$platform" "installation-$platform.json"
+      - if: inputs.candidate && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-${{ runner.os }}
+          path: tmp/rc-*.tar.gz
           if-no-files-found: error
 
   regression-summary:
@@ -388,3 +423,97 @@ jobs:
           name: desktop-evidence-${{ github.sha }}
           path: tmp/desktop-smoke/
           if-no-files-found: error
+
+  endurance:
+    needs: regression
+    if: inputs.candidate && github.ref == 'refs/heads/main' && vars.OPENAPE_LONG_RUNNERS == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [Linux, Windows]
+    runs-on: [self-hosted, "${{ matrix.os }}", x64, openape-long]
+    timeout-minutes: 540
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-${{ matrix.os }}
+          path: tmp/rc
+      - shell: bash
+        run: |
+          tar -C tmp/rc -xzf tmp/rc/rc-*.tar.gz
+          python script/qualify.py soak --root tmp/rc --commit "$GITHUB_SHA"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: endurance-${{ matrix.os }}
+          path: |
+            tmp/rc/recording-*.json
+            tmp/rc/reconnect-*.json
+            tmp/rc/long-test-*.json
+          if-no-files-found: error
+
+  candidate-desktop:
+    needs: regression
+    if: inputs.candidate && github.ref == 'refs/heads/main' && vars.OPENAPE_LONG_RUNNERS == 'true'
+    runs-on: [self-hosted, windows, x64, openape-desktop]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-Windows
+          path: tmp/rc
+      - shell: powershell
+        run: |
+          tar -C tmp/rc -xzf tmp/rc/rc-windows.tar.gz
+          if ($LASTEXITCODE -ne 0) { throw 'Extraction failed' }
+          python script/package_release.py --verify tmp/rc/windows
+          if ($LASTEXITCODE -ne 0) { throw 'Package verification failed' }
+          python script/qualify.py desktop --root tmp/rc --commit $env:GITHUB_SHA
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-ui
+          path: |
+            tmp/rc/desktop.json
+            tmp/rc/desktop/*.png
+            tmp/rc/desktop/*.log
+
+  candidate-gate:
+    if: always() && inputs.candidate && github.ref == 'refs/heads/main'
+    needs: [docs, lint, test, golden, frontend, audit, gui-spike, regression, regression-summary, endurance, candidate-desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: regression-*
+          path: tmp/rc
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "{candidate-*,endurance-*,golden-*}"
+          path: tmp/rc
+          merge-multiple: true
+      - name: 汇总同提交证据，拒绝缺失或失败
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          for archive in tmp/rc/rc-*.tar.gz; do
+            if [ -f "$archive" ]; then tar -C tmp/rc -xzf "$archive"; fi
+          done
+          python script/qualify.py gate --root tmp/rc --commit "$GITHUB_SHA"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-summary
+          path: |
+            tmp/rc/manifest.json
+            tmp/rc/summary.json

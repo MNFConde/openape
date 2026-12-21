@@ -77,6 +77,25 @@ class _ProcessMemoryCounters(ctypes.Structure):
     ]
 
 
+class _FileTime(ctypes.Structure):
+    _fields_ = [("low", ctypes.c_uint32), ("high", ctypes.c_uint32)]
+
+
+class _ProcessEntry32W(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("usage", ctypes.c_uint32),
+        ("pid", ctypes.c_uint32),
+        ("default_heap_id", ctypes.c_size_t),
+        ("module_id", ctypes.c_uint32),
+        ("threads", ctypes.c_uint32),
+        ("parent_pid", ctypes.c_uint32),
+        ("priority_class", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("executable", ctypes.c_wchar * 260),
+    ]
+
+
 def _windows_apis():
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     psapi = ctypes.WinDLL("psapi", use_last_error=True)
@@ -89,6 +108,28 @@ def _windows_apis():
         ctypes.POINTER(ctypes.c_uint32),
     ]
     kernel32.GetProcessHandleCount.restype = ctypes.c_int
+    kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    kernel32.Process32FirstW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_ProcessEntry32W),
+    ]
+    kernel32.Process32FirstW.restype = ctypes.c_int
+    kernel32.Process32NextW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_ProcessEntry32W),
+    ]
+    kernel32.Process32NextW.restype = ctypes.c_int
+    kernel32.GetProcessTimes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+    ]
+    kernel32.GetProcessTimes.restype = ctypes.c_int
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
     psapi.GetProcessMemoryInfo.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(_ProcessMemoryCounters),
@@ -127,6 +168,96 @@ def read_windows_metrics(
     return {"rss_bytes": rss_bytes, "handles": handles}
 
 
+def read_linux_process_info(
+    pid: int,
+    proc_root: Path = Path("/proc"),
+) -> dict[str, object] | None:
+    """读取 Linux 进程的父 PID、启动时刻与存活状态。"""
+    try:
+        stat = (proc_root / str(pid) / "stat").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    end = stat.rfind(")")
+    fields = stat[end + 2 :].split() if end >= 0 else []
+    if len(fields) < 20:
+        raise ValueError(f"无法解析 /proc/{pid}/stat")
+    return {
+        "pid": pid,
+        "ppid": int(fields[1]),
+        "start_token": int(fields[19]),
+        "alive": fields[0] not in {"Z", "X", "x"},
+    }
+
+
+def read_windows_process_info(
+    pid: int,
+    kernel32=None,
+) -> dict[str, object] | None:
+    """用 Toolhelp 父 PID 与创建时间识别 Windows 进程生命周期。"""
+    if kernel32 is None:
+        if os.name != "nt":
+            raise OSError("Windows 进程检查只能在 Windows 运行")
+        kernel32, _ = _windows_apis()
+
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x2, 0)
+    invalid = ctypes.c_void_p(-1).value
+    if not snapshot or snapshot == invalid:
+        raise OSError("无法创建 Windows 进程快照")
+    try:
+        entry = _ProcessEntry32W()
+        entry.size = ctypes.sizeof(entry)
+        found = False
+        present = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while present:
+            if entry.pid == pid:
+                found = True
+                break
+            present = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+        if not found:
+            return None
+        parent_pid = int(entry.parent_pid)
+    finally:
+        kernel32.CloseHandle(snapshot)
+
+    # QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+    handle = kernel32.OpenProcess(0x00101000, False, pid)
+    if not handle:
+        raise OSError(f"无法打开 Windows 进程 {pid}")
+    try:
+        created = _FileTime()
+        exited = _FileTime()
+        kernel_time = _FileTime()
+        user_time = _FileTime()
+        if not kernel32.GetProcessTimes(
+            handle,
+            ctypes.byref(created),
+            ctypes.byref(exited),
+            ctypes.byref(kernel_time),
+            ctypes.byref(user_time),
+        ):
+            raise OSError(f"无法读取 Windows 进程 {pid} 创建时间")
+        wait_result = kernel32.WaitForSingleObject(handle, 0)
+        if wait_result not in (0, 0x102):
+            raise OSError(f"无法确认 Windows 进程 {pid} 生命周期")
+        start_token = (int(created.high) << 32) | int(created.low)
+        return {
+            "pid": pid,
+            "ppid": parent_pid,
+            "start_token": start_token,
+            "alive": wait_result == 0x102,
+        }
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def read_process_info(pid: int, platform: str) -> dict[str, object] | None:
+    if platform == "linux":
+        return read_linux_process_info(pid)
+    if platform == "windows":
+        return read_windows_process_info(pid)
+    raise ValueError(f"不支持的平台: {platform}")
+
+
 def read_process_metrics(pid: int, platform: str) -> dict[str, int | None]:
     if platform == "linux":
         return read_linux_metrics(pid)
@@ -151,6 +282,42 @@ def _snapshot_probe(
         }
     except Exception as error:  # 监控失败必须进入报告，不能打断被测进程。
         return {"pid": pid, "rss_bytes": None, "handles": None, "error": str(error)}
+
+
+def _unavailable_probe(pid: int, reason: str) -> dict[str, object]:
+    return {"pid": pid, "rss_bytes": None, "handles": None, "error": reason}
+
+
+def _child_process_problem(
+    info: dict[str, object] | None,
+    pid: int,
+    parent_pid: int,
+) -> str | None:
+    if info is None:
+        return "进程不存在或已经退出"
+    if not isinstance(info, dict):
+        return "进程检查结果无效"
+    if info.get("pid") != pid:
+        return "检查结果的 PID 不一致"
+    if info.get("ppid") != parent_pid:
+        return f"不是测试进程 {parent_pid} 的子进程"
+    token = info.get("start_token")
+    if isinstance(token, bool) or not isinstance(token, int):
+        return "缺少有效的启动身份"
+    if info.get("alive") is not True:
+        return "进程不在运行"
+    return None
+
+
+def _same_process_identity(
+    info: dict[str, object] | None,
+    expected: dict[str, object],
+) -> bool:
+    return (
+        isinstance(info, dict)
+        and info.get("pid") == expected.get("pid")
+        and info.get("start_token") == expected.get("start_token")
+    )
 
 
 def _metric_summary(
@@ -332,6 +499,7 @@ def run_soak(
     max_handle_growth: int | None = None,
     platform: str | None = None,
     metric_reader: Callable[[int, str], dict[str, int | None]] | None = None,
+    process_info_reader: Callable[[int, str], dict[str, object] | None] | None = None,
     popen: Callable[..., subprocess.Popen] | None = None,
 ) -> dict[str, object]:
     if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds <= 0:
@@ -349,6 +517,7 @@ def run_soak(
 
     platform = platform or current_platform()
     reader = metric_reader or read_process_metrics
+    info_reader = process_info_reader or read_process_info
     launcher = popen or subprocess.Popen
     stream = output_stream or sys.stderr
     hard_timeout = timeout if timeout is not None else seconds + 60.0
@@ -386,6 +555,9 @@ def run_soak(
         "timed_out": False,
         "test_pid": None,
         "daemon_pid": None,
+        "daemon_child_verified": False,
+        "daemon_identity_consistent": None,
+        "daemon_leftover": None,
         "test_exit_code": None,
         "resource_samples": [],
         "resources": _summarize_resources([]),
@@ -449,17 +621,108 @@ def run_soak(
     final_sampled = False
     timed_out = False
     deadline = launched_at + hard_timeout
+    daemon_identity: dict[str, object] | None = None
+    daemon_child_verified = False
+    daemon_rejected = False
+    daemon_identity_consistent: bool | None = None
+    monitor_error_keys: set[str] = set()
+
+    def add_monitor_error(key: str, message: str) -> None:
+        if key in monitor_error_keys:
+            return
+        monitor_error_keys.add(key)
+        with lock:
+            marker_state["errors"].append(message)
+
+    def probe_daemon(pid: int, phase: str) -> dict[str, object]:
+        nonlocal daemon_identity, daemon_child_verified
+        nonlocal daemon_rejected, daemon_identity_consistent
+        if daemon_rejected:
+            return _unavailable_probe(pid, "进程身份未通过校验")
+        try:
+            info = info_reader(pid, platform)
+        except Exception as error:
+            daemon_identity_consistent = False
+            daemon_rejected = True
+            add_monitor_error(
+                "process-info",
+                f"无法核验 daemon PID {pid} 的身份: {error}",
+            )
+            return _unavailable_probe(pid, "无法核验进程身份")
+
+        if not daemon_child_verified:
+            problem = _child_process_problem(info, pid, process.pid)
+            if problem is not None:
+                daemon_identity_consistent = False
+                daemon_rejected = True
+                add_monitor_error(
+                    "daemon-child",
+                    f"采样前 daemon PID {pid} 校验失败: {problem}",
+                )
+                return _unavailable_probe(pid, problem)
+            daemon_identity = {
+                "pid": info["pid"],
+                "start_token": info["start_token"],
+            }
+            daemon_child_verified = True
+            if daemon_identity_consistent is not False:
+                daemon_identity_consistent = True
+            return _snapshot_probe(reader, pid, platform)
+
+        if info is None:
+            if phase != "done":
+                daemon_identity_consistent = False
+                daemon_rejected = True
+                add_monitor_error(
+                    "daemon-exited",
+                    f"采样前 daemon PID {pid} 已退出",
+                )
+            return _unavailable_probe(pid, "进程已经退出")
+        if (
+            not isinstance(info, dict)
+            or "start_token" not in info
+            or "pid" not in info
+        ):
+            daemon_identity_consistent = False
+            daemon_rejected = True
+            add_monitor_error(
+                "process-info-invalid",
+                f"无法核验 daemon PID {pid} 的生命周期身份",
+            )
+            return _unavailable_probe(pid, "进程身份数据无效")
+        if not _same_process_identity(info, daemon_identity):
+            if phase != "done":
+                daemon_identity_consistent = False
+                daemon_rejected = True
+                add_monitor_error(
+                    "daemon-reused",
+                    f"采样前 daemon PID {pid} 已不再对应最初的子进程",
+                )
+            return _unavailable_probe(pid, "PID 生命周期不一致")
+
+        problem = _child_process_problem(info, pid, process.pid)
+        if problem is not None:
+            if phase != "done":
+                daemon_identity_consistent = False
+                daemon_rejected = True
+                add_monitor_error(
+                    "daemon-lifecycle",
+                    f"采样前 daemon PID {pid} 生命周期异常: {problem}",
+                )
+            return _unavailable_probe(pid, problem)
+        return _snapshot_probe(reader, pid, platform)
 
     def sample(phase: str) -> None:
         with lock:
             daemon_pid = marker_state["daemon_pid"]
         if daemon_pid is None or started_monitoring is None:
             return
+        daemon_probe = probe_daemon(int(daemon_pid), phase)
         resource_samples.append({
             "elapsed_seconds": round(time.monotonic() - started_monitoring, 6),
             "phase": phase,
             "test": _snapshot_probe(reader, process.pid, platform),
-            "daemon": _snapshot_probe(reader, int(daemon_pid), platform),
+            "daemon": daemon_probe,
         })
 
     try:
@@ -517,11 +780,44 @@ def run_soak(
             f"SOAK_DONE duration_ms={markers['duration_ms']} 短于要求的 {seconds * 1000}"
         )
 
+    daemon_leftover = None
+    daemon_pid_value = markers["daemon_pid"]
+    if (
+        daemon_pid_value is not None
+        and daemon_child_verified
+        and daemon_identity is not None
+    ):
+        daemon_pid = int(daemon_pid_value)
+        try:
+            final_info = info_reader(daemon_pid, platform)
+        except Exception as error:
+            daemon_identity_consistent = False
+            marker_errors.append(f"结束时无法核验 daemon PID {daemon_pid}: {error}")
+        else:
+            if final_info is None:
+                daemon_leftover = False
+            elif (
+                not isinstance(final_info, dict)
+                or "pid" not in final_info
+                or "start_token" not in final_info
+            ):
+                daemon_identity_consistent = False
+                marker_errors.append(f"结束时无法核验 daemon PID {daemon_pid} 的身份")
+            else:
+                daemon_leftover = _same_process_identity(final_info, daemon_identity)
+                if daemon_leftover:
+                    marker_errors.append(
+                        f"结束时仍存在最初的 daemon 子进程 {daemon_pid}"
+                    )
+
     elapsed = time.monotonic() - launched_at
     exit_code = process.poll()
     report["timed_out"] = timed_out
     report["test_exit_code"] = exit_code
     report["daemon_pid"] = markers["daemon_pid"]
+    report["daemon_child_verified"] = daemon_child_verified
+    report["daemon_identity_consistent"] = daemon_identity_consistent
+    report["daemon_leftover"] = daemon_leftover
     report["samples"] = markers["samples"]
     report["errors"].extend(marker_errors)
     report["output_tail"] = list(tail)

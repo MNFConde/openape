@@ -1,8 +1,10 @@
 """Standard-library tests for package_release.py."""
 
-import subprocess, tempfile, unittest
+import hashlib, io, json, subprocess, tempfile, unittest
 from pathlib import Path
 from unittest import mock
+
+import candidate_gate as gate
 import package_release as release
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,6 +19,15 @@ class ReleasePackageTests(unittest.TestCase):
         self.ui.mkdir()
         (self.ui / "index.html").write_text("ok")
 
+    def make_binaries(self, platform, profile="debug", parent=None):
+        binaries = self.base / (parent or f"bin-{platform}") / profile
+        binaries.mkdir(parents=True)
+        for item in release.BINARIES[platform]:
+            path = binaries / item
+            path.write_bytes(item.encode())
+            path.chmod(0o755)
+        return binaries
+
     def make_package(self, platform, name):
         binaries = self.base / f"bin-{platform}"
         binaries.mkdir(exist_ok=True)
@@ -28,6 +39,189 @@ class ReleasePackageTests(unittest.TestCase):
         with mock.patch.object(release, "UI_SOURCE", self.ui):
             release.create_package(binaries, out, platform, smoke=False)
         return out
+
+    def test_installation_report_is_candidate_gate_compatible(self):
+        for platform in ("linux", "windows"):
+            with self.subTest(platform=platform):
+                binaries = self.make_binaries(platform, "release", f"release-{platform}")
+                package = self.base / f"installation-package-{platform}"
+                report = self.base / f"installation-{platform}.json"
+                seen = []
+
+                def smoke(candidate, target, version):
+                    seen.append((candidate, target, version))
+                    self.assertFalse(report.exists())
+                    release.verify_package(candidate, target, smoke=False)
+
+                with (
+                    mock.patch.object(release, "UI_SOURCE", self.ui),
+                    mock.patch.object(release, "_workspace_version", return_value="0.4.0"),
+                    mock.patch.object(release, "_commit", return_value="abc1234"),
+                    mock.patch.object(release, "_runs_here", return_value=True),
+                    mock.patch.object(release, "run_smoke", side_effect=smoke),
+                ):
+                    release.create_package(
+                        binaries,
+                        package,
+                        platform,
+                        smoke=True,
+                        installation_report=report,
+                    )
+
+                self.assertEqual(len(seen), 1)
+                payload = json.loads(report.read_text(encoding="utf-8"))
+                digest = hashlib.sha256((package / "SHA256SUMS").read_bytes()).hexdigest()
+                self.assertEqual(payload["manifest_sha256"], digest)
+                self.assertEqual(payload["release_type"], "release")
+                self.assertIs(payload["installed"], True)
+                self.assertIs(payload["uninstall_preserved_data"], True)
+                normalized, failures = gate._check_report(
+                    "installation",
+                    payload,
+                    self.base,
+                    "abc1234",
+                    {platform: digest},
+                )
+                self.assertEqual(failures, [])
+                self.assertEqual(normalized["status"], "passed")
+                release.verify_package(package, platform, smoke=False)
+
+    def test_cli_flag_requests_installation_report_after_new_package(self):
+        binaries = self.base / "release"
+        package = self.base / "new-package"
+        report = self.base / "installation.json"
+        with mock.patch.object(release, "create_package") as create:
+            release.main(
+                [
+                    "--bin-dir",
+                    str(binaries),
+                    "--out",
+                    str(package),
+                    "--platform",
+                    "linux",
+                    "--installation-report",
+                    str(report),
+                ]
+            )
+        create.assert_called_once_with(
+            binaries,
+            package,
+            "linux",
+            installation_report=report,
+        )
+
+    def test_installation_report_rejects_debug_nonlocal_and_unsmoked(self):
+        cases = [
+            ("debug", "linux", True, "release"),
+            ("release", "linux", False, "smoke"),
+            ("release", "windows", True, "本机 smoke"),
+        ]
+        for profile, platform, smoke, expected in cases:
+            with self.subTest(profile=profile, platform=platform, smoke=smoke):
+                binaries = self.make_binaries(
+                    platform,
+                    profile,
+                    f"reject-{profile}-{platform}-{smoke}",
+                )
+                package = self.base / f"reject-package-{profile}-{platform}-{smoke}"
+                report = self.base / f"reject-report-{profile}-{platform}-{smoke}.json"
+                runs_here = mock.Mock(return_value=False if platform == "windows" else True)
+                with (
+                    mock.patch.object(release, "UI_SOURCE", self.ui),
+                    mock.patch.object(release, "_workspace_version", return_value="0.4.0"),
+                    mock.patch.object(release, "_commit", return_value="abc1234"),
+                    mock.patch.object(release, "_runs_here", runs_here),
+                ):
+                    with self.assertRaisesRegex(ValueError, expected):
+                        release.create_package(
+                            binaries,
+                            package,
+                            platform,
+                            smoke=smoke,
+                            installation_report=report,
+                        )
+                self.assertFalse(package.exists())
+                self.assertFalse(report.exists())
+
+    def test_installation_report_verifies_commit_before_package_publish(self):
+        binaries = self.make_binaries("linux", "release", "bad-commit")
+        package = self.base / "bad-commit-package"
+        report = self.base / "bad-commit.json"
+
+        def corrupt(candidate, _platform, _version):
+            (candidate / "COMMIT").write_text("wrong-commit\n", encoding="utf-8")
+
+        with (
+            mock.patch.object(release, "UI_SOURCE", self.ui),
+            mock.patch.object(release, "_workspace_version", return_value="0.4.0"),
+            mock.patch.object(release, "_commit", return_value="abc1234"),
+            mock.patch.object(release, "_runs_here", return_value=True),
+            mock.patch.object(release, "run_smoke", side_effect=corrupt),
+        ):
+            with self.assertRaisesRegex(ValueError, "COMMIT"):
+                release.create_package(
+                    binaries,
+                    package,
+                    "linux",
+                    smoke=True,
+                    installation_report=report,
+                )
+        self.assertFalse(package.exists())
+        self.assertFalse(report.exists())
+
+    def test_installation_report_cannot_reuse_or_pollute_package(self):
+        package = self.make_package("linux", "existing")
+        existing_report = self.base / "confirmed.json"
+        output = self.base / "unused"
+        binaries = self.base / "unused" / "release"
+        with self.assertRaisesRegex(ValueError, "重叠"):
+            release.create_package(
+                binaries,
+                output,
+                "linux",
+                smoke=True,
+                installation_report=output / "installation.json",
+            )
+        self.assertFalse(output.exists())
+
+        existing_report.write_text("keep", encoding="utf-8")
+        with self.assertRaises(FileExistsError):
+            release.create_package(
+                binaries,
+                output,
+                "linux",
+                smoke=True,
+                installation_report=existing_report,
+            )
+        self.assertEqual(existing_report.read_text(encoding="utf-8"), "keep")
+        self.assertFalse(output.exists())
+
+        reused = self.base / "should-not-exist.json"
+        with self.assertRaises(FileExistsError):
+            release.create_package(
+                binaries,
+                package,
+                "linux",
+                smoke=True,
+                installation_report=reused,
+            )
+        self.assertFalse(reused.exists())
+        release.verify_package(package, "linux", smoke=False)
+
+        reused = self.base / "reused.json"
+        with mock.patch("sys.stderr", new=io.StringIO()):
+            with self.assertRaises(SystemExit) as failure:
+                release.main(
+                    [
+                        "--verify",
+                        str(package),
+                        "--installation-report",
+                        str(reused),
+                    ]
+                )
+        self.assertEqual(failure.exception.code, 1)
+        self.assertFalse(reused.exists())
+        release.verify_package(package, "linux", smoke=False)
 
     def test_layout_metadata_and_hashes(self):
         for platform in ("windows", "linux"):

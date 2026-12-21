@@ -188,10 +188,70 @@ def _license():
 def _write_checksums(root):
     (root / "SHA256SUMS").write_text("".join(f"{_sha256(root / name)}  {name}\n" for name in sorted(_files(root) - {"SHA256SUMS"})), encoding="utf-8")
 
-def create_package(bin_dir, out, platform, smoke=True):
+def _check_installation_target(out, report):
+    report = Path(report)
+    if report.exists() or report.is_symlink(): raise FileExistsError(f"安装报告路径已存在: {report}")
+    out, report = out.resolve(strict=False), report.resolve(strict=False)
+    if report == out or out in report.parents or report in out.parents:
+        raise ValueError("安装报告不得与候选包目录重叠")
+
+def _require_release_bin_dir(bin_dir):
+    resolved = bin_dir.resolve(strict=False)
+    if bin_dir.is_symlink() or bin_dir.name.lower() != "release" or resolved.name.lower() != "release":
+        raise ValueError("安装报告要求 --bin-dir 指向 release 构建目录")
+
+def _verify_package_commit(root, commit):
+    actual = (root / "COMMIT").read_text(encoding="utf-8").strip()
+    if actual != commit: raise ValueError(f"包内 COMMIT {actual!r} 与当前提交 {commit!r} 不一致")
+
+def _write_installation_report(package, report, platform, version, commit):
+    verify_package(package, platform, smoke=False)
+    _verify_package_commit(package, commit)
+    manifest_sha256 = _sha256(package / "SHA256SUMS")
+    payload = {
+        "schema_version": 1,
+        "kind": "candidate-check",
+        "check": "installation",
+        "commit": commit,
+        "platform": platform,
+        "status": "passed",
+        "requirement": "M8-03 双平台候选包安装验收",
+        "manifest_sha256": manifest_sha256,
+        "release_type": "release",
+        "installed": True,
+        "uninstall_preserved_data": True,
+        "evidence": [
+            {
+                "kind": "local-smoke",
+                "platform": platform,
+                "version": version,
+                "commit": commit,
+                "demo": "passed",
+                "replay": "passed",
+                "isolated_uninstall_preserved_data": True,
+            },
+            {
+                "kind": "package-manifest",
+                "file": "SHA256SUMS",
+                "sha256": manifest_sha256,
+            },
+        ],
+    }
+    report = Path(report)
+    report.parent.mkdir(parents=True, exist_ok=True)
+    with report.open("x", encoding="utf-8") as output:
+        json.dump(payload, output, ensure_ascii=False, indent=2)
+        output.write("\n")
+
+def create_package(bin_dir, out, platform, smoke=True, installation_report=None):
     if platform not in BINARIES: raise ValueError(f"不支持的平台: {platform}")
     bin_dir, out = Path(bin_dir), Path(out)
     if out.exists() or out.is_symlink(): raise FileExistsError(f"输出路径已存在: {out}")
+    if installation_report is not None:
+        _check_installation_target(out, installation_report)
+        _require_release_bin_dir(bin_dir)
+        if not smoke or not _runs_here(platform):
+            raise ValueError("安装报告要求当前平台完成本机 smoke")
     missing = [str(bin_dir / name) for name in BINARIES[platform] if not (bin_dir / name).is_file()]
     if platform == "linux" and not (UI_SOURCE / "index.html").is_file():
         missing.append(str(UI_SOURCE / "index.html"))
@@ -215,12 +275,20 @@ def create_package(bin_dir, out, platform, smoke=True):
         (staging / "COMMIT").write_text(commit + "\n", encoding="utf-8")
         _write_checksums(staging)
         verify_package(staging, platform, smoke=False)
+        smoke_completed = False
         if smoke and _runs_here(platform):
             run_smoke(staging, platform, version)
+            smoke_completed = True
+        if installation_report is not None:
+            if not smoke_completed:
+                raise ValueError("安装报告要求当前平台完成本机 smoke")
+            _verify_package_commit(staging, commit)
         staging.replace(out)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
+    if installation_report is not None:
+        _write_installation_report(out, installation_report, platform, version, commit)
     return out
 
 def main(argv=None):
@@ -229,9 +297,12 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, help="输出包目录；校验时可用作包路径")
     parser.add_argument("--platform", choices=BINARIES, default=host_platform())
     parser.add_argument("--verify", nargs="?", const="", metavar="DIR", help="校验已有包；省略 DIR 时使用 --out")
+    parser.add_argument("--installation-report", type=Path, help="新 release 包本机 smoke 成功后生成的安装报告")
     args = parser.parse_args(argv)
     try:
         if args.verify is not None:
+            if args.installation_report is not None:
+                raise ValueError("--installation-report 只能随新建候选包生成，不能复用已有包")
             target = Path(args.verify) if args.verify else args.out
             if target is None:
                 parser.error("--verify 需要包目录，或同时给 --out")
@@ -239,7 +310,12 @@ def main(argv=None):
         else:
             if args.bin_dir is None or args.out is None:
                 parser.error("打包需要 --bin-dir 和 --out")
-            create_package(args.bin_dir, args.out, args.platform)
+            create_package(
+                args.bin_dir,
+                args.out,
+                args.platform,
+                installation_report=args.installation_report,
+            )
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"错误: {error}\n")
 

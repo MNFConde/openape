@@ -191,7 +191,8 @@ function Get-CurvePaletteHits([string]$ImagePath) {
     try {
         $width = [int]$bitmap.Width; $height = [int]$bitmap.Height
         $scale = $width / 1320.0
-        $left = [int][Math]::Floor(520.0 * $scale)
+        # 570 是标题色点与绘图区之间的保守分界；按同一逻辑坐标缩放。
+        $left = [int][Math]::Floor(570.0 * $scale)
         $top = [int][Math]::Floor(113.0 * $scale)
         $colors = @{}
         $colors[0x60A5FA] = 0; $colors[0xFB7185] = 1; $colors[0x4ADE80] = 2; $colors[0xFBBF24] = 3
@@ -199,16 +200,45 @@ function Get-CurvePaletteHits([string]$ImagePath) {
         $colors[0x2563EB] = 0; $colors[0xDC2626] = 1; $colors[0x16A34A] = 2; $colors[0xD97706] = 3
         $colors[0x7C3AED] = 4; $colors[0x0891B2] = 5; $colors[0xDB2777] = 6; $colors[0x4B5563] = 7
         $hits = @(0, 0, 0, 0, 0, 0, 0, 0)
+        $columns = @(0, 0, 0, 0, 0, 0, 0, 0)
+        $minX = @([int]::MaxValue, [int]::MaxValue, [int]::MaxValue, [int]::MaxValue,
+            [int]::MaxValue, [int]::MaxValue, [int]::MaxValue, [int]::MaxValue)
+        $maxX = @(-1, -1, -1, -1, -1, -1, -1, -1)
+        $seen = New-Object 'object[]' 8
+        for ($index = 0; $index -lt 8; $index++) { $seen[$index] = New-Object 'bool[]' ($width - $left) }
         for ($y = $top; $y -lt $height; $y += 2) {
-            for ($x = $left; $x -lt $width; $x += 2) {
+            for ($x = $left; $x -lt $width; $x++) {
                 $pixel = $bitmap.GetPixel($x, $y)
                 $rgb = ([int]$pixel.R -shl 16) -bor ([int]$pixel.G -shl 8) -bor [int]$pixel.B
-                if ($colors.ContainsKey($rgb)) { $hits[$colors[$rgb]] += 1 }
+                if ($colors.ContainsKey($rgb)) {
+                    $colorIndex = $colors[$rgb]
+                    $hits[$colorIndex] += 1
+                    if ($x -lt $minX[$colorIndex]) { $minX[$colorIndex] = $x }
+                    if ($x -gt $maxX[$colorIndex]) { $maxX[$colorIndex] = $x }
+                    $column = $x - $left
+                    if (-not $seen[$colorIndex][$column]) {
+                        $seen[$colorIndex][$column] = $true
+                        $columns[$colorIndex] += 1
+                    }
+                }
             }
         }
+        $plotWidth = $width - $left
+        $minColumns = [int][Math]::Ceiling($plotWidth * 0.20)
+        $minSpan = [int][Math]::Ceiling($plotWidth * 0.20)
+        $spans = @(0, 0, 0, 0, 0, 0, 0, 0)
+        $plotted = @($false, $false, $false, $false, $false, $false, $false, $false)
         $total = 0; $covered = 0
-        foreach ($count in $hits) { $total += $count; if ($count -gt 0) { $covered += 1 } }
-        return [pscustomobject]@{ Hits = $hits; Total = $total; Covered = $covered }
+        for ($colorIndex = 0; $colorIndex -lt 8; $colorIndex++) {
+            if ($columns[$colorIndex] -gt 0) { $spans[$colorIndex] = $maxX[$colorIndex] - $minX[$colorIndex] }
+            $plotted[$colorIndex] = $hits[$colorIndex] -ge 8 -and $columns[$colorIndex] -ge $minColumns -and $spans[$colorIndex] -ge $minSpan
+            $total += $hits[$colorIndex]
+            if ($plotted[$colorIndex]) { $covered += 1 }
+        }
+        return [pscustomobject]@{
+            Hits = $hits; Columns = $columns; Spans = $spans
+            Plotted = $plotted; Total = $total; Covered = $covered
+        }
     } finally {
         $bitmap.Dispose()
     }
@@ -356,10 +386,11 @@ function Verify-Workspace([string]$UiPath, [string]$CliPath, [string]$Prefix, [s
         $mixedImage = "$Prefix.workspace-mixed.png"
         [void](FrameColors $mixed.Window $mixedImage)
         $palette = Get-CurvePaletteHits $mixedImage
-        if ($palette.Hits[0] -lt 4 -or $palette.Hits[1] -lt 4) {
-            throw "Workspace mixed expected two selected curves, palette hits are $($palette.Hits[0])/$($palette.Hits[1])"
+        $otherMixed = @(2..7 | Where-Object { $palette.Plotted[$_] })
+        if (-not $palette.Plotted[0] -or -not $palette.Plotted[1] -or $otherMixed.Count -ne 0) {
+            throw "Workspace mixed expected exactly two plotted curves, columns are $($palette.Columns -join '/') and spans are $($palette.Spans -join '/')"
         }
-        Log -Level PASS -Message "Workspace mixed verified: CAN+DAQ replay 3/0, two curves at rows y=$canY/$daqY, palette $($palette.Hits[0])/$($palette.Hits[1]); screenshot $mixedImage"
+        Log -Level PASS -Message "Workspace mixed verified: CAN+DAQ replay 3/0, two curves at rows y=$canY/$daqY, columns $($palette.Columns[0])/$($palette.Columns[1]); screenshot $mixedImage"
         Click-VerifiedWindow $mixed.Ui $mixed.Daemon $mixed.Window $x $canY
         Key-EditorWindow $mixed.Ui $mixed.Daemon $mixed.Window 0x75
         $limit = [DateTime]::UtcNow.AddSeconds(8)
@@ -373,11 +404,19 @@ function Verify-Workspace([string]$UiPath, [string]$CliPath, [string]$Prefix, [s
         $offline = "$Prefix.workspace-offline.png"
         [void](FrameColors $mixed.Window $offline)
         $reopened = Get-CurvePaletteHits $offline
-        if ($reopened.Hits[0] -lt 4 -or $reopened.Hits[1] -ne 0) { throw 'Expected one reopened curve' }
+        $otherReopened = @(1..7 | Where-Object { $reopened.Plotted[$_] })
+        if (-not $reopened.Plotted[0] -or $otherReopened.Count -ne 0) {
+            throw "Expected one reopened plotted curve, columns are $($reopened.Columns -join '/')"
+        }
         Key-EditorWindow $mixed.Ui $mixed.Daemon $mixed.Window 0x75
         Start-Sleep -Milliseconds 500
         $live = "$Prefix.workspace-live.png"
         [void](FrameColors $mixed.Window $live)
+        $livePalette = Get-CurvePaletteHits $live
+        $otherLive = @(1..7 | Where-Object { $livePalette.Plotted[$_] })
+        if (-not $livePalette.Plotted[0] -or $otherLive.Count -ne 0) {
+            throw "Expected one plotted live curve, columns are $($livePalette.Columns -join '/')"
+        }
         if ((Get-FileHash $offline).Hash -eq (Get-FileHash $live).Hash) { throw 'Returning to live view had no effect' }
         Log -Level PASS -Message "MF4 window saved, reopened and returned to live view: $offline"
     } finally {

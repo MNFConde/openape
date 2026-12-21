@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 from typing import Any, Sequence
 
+import check_golden
 import package_release
 import regression
 
@@ -64,26 +65,86 @@ def _load_json(value: object, base: Path, label: str) -> tuple[object | None, di
         return None, _failure("invalid_report", f"无法读取 {label} {path}：{error}", report=label)
 
 
-def _evidence_present(value: object) -> bool:
-    if not isinstance(value, list) or not value:
+def _resource_series_passes(rows):
+    if not isinstance(rows, list) or len(rows) < MIN_DURATION_SECONDS // 30:
         return False
-    for item in value:
-        if isinstance(item, str) and item.strip():
+    previous = -1
+    baseline = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            return False
+        elapsed = row.get("elapsed_seconds")
+        if not _number(elapsed) or elapsed <= previous or elapsed - previous > 60:
+            return False
+        previous = elapsed
+        if row.get("phase") == "done":
             continue
-        if isinstance(item, dict) and item:
-            continue
-        return False
-    return True
+        for role in ("daemon", "test"):
+            values = row.get(role)
+            if not isinstance(values, dict):
+                return False
+            for key, limit in (("rss_bytes", 128 * 1024**2), ("handles", 8)):
+                value = values.get(key)
+                if not _non_negative_int(value) or not value:
+                    return False
+                if value - baseline.setdefault((role, key), value) > limit:
+                    return False
+    return bool(baseline) and previous >= MIN_DURATION_SECONDS - 30
 
 
-def _report_evidence_present(name: str, report: dict[str, object]) -> bool:
-    if _evidence_present(report.get("evidence")):
-        return True
-    return (
-        name == "installation"
-        and _evidence_present(report.get("install_evidence"))
-        and _evidence_present(report.get("uninstall_evidence"))
-    )
+def _verified_evidence(name, report, base, manifest_hashes):
+    items = report.get("evidence")
+    if not isinstance(items, list) or not items or not all(isinstance(x, dict) for x in items):
+        return False
+    if name == "installation":
+        return any(
+            x.get("kind") == "local-smoke" and x.get("commit") == report.get("commit")
+            and x.get("platform") == report.get("platform")
+            and x.get("demo") == x.get("replay") == "passed"
+            and x.get("isolated_uninstall_preserved_data") is True for x in items
+        ) and any(x.get("kind") == "package-manifest"
+                  and x.get("sha256") == report.get("manifest_sha256") for x in items)
+    seen = set()
+    try:
+        for entry in items:
+            path = (base / entry["report"]).resolve()
+            if not path.is_relative_to(base.resolve()) or not path.is_file() or not path.stat().st_size:
+                return False
+            if entry["sha256"] != _sha256(path):
+                return False
+            if name == "desktop":
+                if report.get("manifest_sha256") != manifest_hashes.get("windows"):
+                    return False
+                if path.suffix == ".log" and "Result=PASS" in path.read_text(encoding="utf-8"):
+                    seen.add("log")
+                if path.name.endswith(".workspace-offline.png") and path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
+                    seen.add("offline")
+            else:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or data.get("status") != "passed":
+                    return False
+                if any(data.get(k) != report.get(k) for k in ("commit", "platform")):
+                    return False
+                if data.get("kind") == "stability-soak" and data.get("mode") == "threshold":
+                    if not all(data.get(k) == report.get(k) for k in
+                               ("duration_seconds", "resource_passed", "reopened", "dropped")):
+                        return False
+                    if (data.get("manifest_sha256") != manifest_hashes.get(report.get("platform"))
+                            or data.get("daemon_child_verified") is not True
+                            or data.get("daemon_identity_consistent") is not True
+                            or data.get("daemon_leftover") is not False
+                            or data.get("thresholds") != {"max_rss_growth_bytes": 128 * 1024**2, "max_handle_growth": 8}
+                            or not _resource_series_passes(data.get("resource_samples"))):
+                        return False
+                    seen.add("soak")
+                if data.get("kind") == "reconnect" and data.get("reconnects") == report.get("reconnects"):
+                    if (data.get("test") != "one_hundred_demo_reconnects_close_the_previous_stream"
+                            or "1 passed; 0 failed" not in str(data.get("output", ""))):
+                        return False
+                    seen.add("reconnect")
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        return False
+    return seen == ({"log", "offline"} if name == "desktop" else {"soak", "reconnect"})
 
 
 def _number(value: object) -> bool:
@@ -154,7 +215,7 @@ def _golden(
     if (
         not _non_negative_int(expected)
         or not _non_negative_int(actual)
-        or expected == 0
+        or expected != len(check_golden.LOCKED_SHA256)
         or actual != expected
     ):
         failures.append(_failure("invalid_report", "golden 数量缺失或不一致", report="golden"))
@@ -445,7 +506,7 @@ def _check_report(
     else:
         requirement = requirement.strip()
     evidence = report.get("evidence")
-    if not _report_evidence_present(expected_name, report):
+    if not _verified_evidence(expected_name, report, base, manifest_hashes):
         failures.append(
             _failure(
                 "missing_evidence",

@@ -33,10 +33,10 @@ class PacedLines:
 
 
 class FakeProcess:
-    def __init__(self, lines, returncode=0, pid=4242):
+    def __init__(self, lines, returncode=0, pid=4242, delay=0.025):
         self.pid = pid
         self.state = {"returncode": None, "expected_returncode": returncode}
-        self.stdout = PacedLines(lines, self.state)
+        self.stdout = PacedLines(lines, self.state, delay)
         self.returncode = None
 
     def poll(self):
@@ -54,6 +54,15 @@ class FakeProcess:
         self.state["returncode"] = self.state["expected_returncode"] = -15
 
 
+def child_info(pid, parent_pid, token=71, alive=True):
+    return {
+        "pid": pid,
+        "ppid": parent_pid,
+        "start_token": token,
+        "alive": alive,
+    }
+
+
 class StabilityTests(unittest.TestCase):
     def setUp(self):
         (ROOT / "tmp").mkdir(exist_ok=True)
@@ -62,6 +71,14 @@ class StabilityTests(unittest.TestCase):
         self.base = Path(self.temp.name)
         self.binary = self.base / "runtime_e2e"
         self.binary.write_bytes(b"test fixture")
+
+    def process_reader_for(self, process, token=71):
+        def read(pid, _platform):
+            if process.poll() is not None:
+                return None
+            return child_info(pid, process.pid, token)
+
+        return read
 
     def test_linux_proc_reads_rss_and_fd_count(self):
         proc = self.base / "proc"
@@ -101,6 +118,68 @@ class StabilityTests(unittest.TestCase):
         kernel.OpenProcess.assert_called_once_with(0x0410, False, 123)
         kernel.CloseHandle.assert_called_once_with(99)
 
+    def test_linux_process_info_checks_parent_start_and_lifecycle(self):
+        proc = self.base / "proc"
+        pid_dir = proc / "123"
+        pid_dir.mkdir(parents=True)
+        tail = ["S", "4242"] + ["0"] * 17 + ["987654"]
+        (pid_dir / "stat").write_text(
+            "123 (odd ) process name) " + " ".join(tail) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            stability.read_linux_process_info(123, proc),
+            {
+                "pid": 123,
+                "ppid": 4242,
+                "start_token": 987654,
+                "alive": True,
+            },
+        )
+        tail[0] = "Z"
+        (pid_dir / "stat").write_text(
+            "123 (odd ) process name) " + " ".join(tail) + "\n",
+            encoding="utf-8",
+        )
+        self.assertFalse(stability.read_linux_process_info(123, proc)["alive"])
+        self.assertIsNone(stability.read_linux_process_info(999, proc))
+
+    def test_windows_process_info_checks_parent_creation_and_liveness(self):
+        kernel = mock.Mock()
+        kernel.CreateToolhelp32Snapshot.return_value = 99
+
+        def first(_snapshot, pointer):
+            pointer._obj.pid = 123
+            pointer._obj.parent_pid = 4242
+            return 1
+
+        def times(_handle, created, *_rest):
+            created._obj.high = 7
+            created._obj.low = 0x1234
+            return 1
+
+        kernel.Process32FirstW.side_effect = first
+        kernel.OpenProcess.return_value = 88
+        kernel.GetProcessTimes.side_effect = times
+        kernel.WaitForSingleObject.return_value = 0x102
+        self.assertEqual(
+            stability.read_windows_process_info(123, kernel32=kernel),
+            {
+                "pid": 123,
+                "ppid": 4242,
+                "start_token": (7 << 32) | 0x1234,
+                "alive": True,
+            },
+        )
+        self.assertEqual(
+            kernel.CloseHandle.call_args_list,
+            [mock.call(99), mock.call(88)],
+        )
+        kernel.WaitForSingleObject.return_value = 0
+        self.assertFalse(
+            stability.read_windows_process_info(123, kernel32=kernel)["alive"]
+        )
+
     def test_run_soak_uses_fixed_command_env_and_pilot_report(self):
         captured = {}
         counts = {"test": 0, "daemon": 0}
@@ -131,6 +210,7 @@ class StabilityTests(unittest.TestCase):
             commit="abc123",
             platform="linux",
             metric_reader=reader,
+            process_info_reader=self.process_reader_for(process),
             popen=launch,
             output_stream=emitted,
             timeout=2,
@@ -145,6 +225,9 @@ class StabilityTests(unittest.TestCase):
         self.assertEqual(report["mode"], "pilot")
         self.assertIsNone(report["resource_passed"])
         self.assertFalse(report["resource_evaluated"])
+        self.assertTrue(report["daemon_child_verified"])
+        self.assertIs(report["daemon_identity_consistent"], True)
+        self.assertIs(report["daemon_leftover"], False)
         self.assertEqual(report["duration_seconds"], 2.345)
         self.assertEqual(report["samples"], 17)
         self.assertEqual(report["dropped"], 0)
@@ -161,8 +244,21 @@ class StabilityTests(unittest.TestCase):
             count += 1
             return {"rss_bytes": 1000 + count * 100, "handles": 10 + count}
 
+        active_process = {}
+
         def launch(_argv, **_kwargs):
-            return FakeProcess(["SOAK_START 9001\n", "SOAK_DONE 3 1000\n"])
+            process = FakeProcess(
+                ["SOAK_START 9001\n", "SOAK_DONE 3 1000\n"],
+                delay=0.1,
+            )
+            active_process["value"] = process
+            return process
+
+        def process_info(pid, _platform):
+            process = active_process["value"]
+            if process.poll() is not None:
+                return None
+            return child_info(pid, process.pid)
 
         common = dict(
             test_bin=self.binary,
@@ -171,13 +267,14 @@ class StabilityTests(unittest.TestCase):
             commit="abc123",
             platform="linux",
             metric_reader=reader,
+            process_info_reader=process_info,
             popen=launch,
             output_stream=io.StringIO(),
             timeout=2,
         )
         passed = stability.run_soak(
             **common,
-            max_rss_growth_bytes=1000,
+            max_rss_growth_bytes=2000,
             max_handle_growth=100,
         )
         self.assertTrue(passed["resource_evaluated"])
@@ -209,6 +306,7 @@ class StabilityTests(unittest.TestCase):
             commit="abc123",
             platform="linux",
             metric_reader=lambda _pid, _platform: {"rss_bytes": 1, "handles": 1},
+            process_info_reader=self.process_reader_for(process),
             popen=lambda _argv, **_kwargs: process,
             output_stream=io.StringIO(),
             timeout=2,
@@ -216,6 +314,210 @@ class StabilityTests(unittest.TestCase):
         self.assertEqual(report["status"], "failed")
         self.assertIsNone(report["dropped"])
         self.assertIsNone(report["reopened"])
+
+    def test_foreign_daemon_pid_is_not_sampled_or_cleaned_up(self):
+        process = FakeProcess(["SOAK_START 9001\n", "SOAK_DONE 3 1000\n"])
+        daemon_reads = 0
+
+        def reader(pid, _platform):
+            nonlocal daemon_reads
+            if pid == 9001:
+                daemon_reads += 1
+            return {"rss_bytes": 1000, "handles": 10}
+
+        with mock.patch.object(stability, "_cleanup_processes") as cleanup:
+            report = stability.run_soak(
+                self.binary,
+                seconds=1,
+                interval=1,
+                commit="abc123",
+                platform="windows",
+                metric_reader=reader,
+                process_info_reader=lambda pid, _platform: child_info(pid, 777),
+                popen=lambda _argv, **_kwargs: process,
+                output_stream=io.StringIO(),
+                timeout=2,
+            )
+        self.assertEqual(report["status"], "failed")
+        self.assertFalse(report["daemon_child_verified"])
+        self.assertIs(report["daemon_identity_consistent"], False)
+        self.assertIsNone(report["daemon_leftover"])
+        self.assertEqual(daemon_reads, 0)
+        self.assertTrue(any("不是测试进程" in error for error in report["errors"]))
+        cleanup.assert_not_called()
+        self.assertEqual(process.returncode, 0)
+
+    def test_windows_child_lifecycle_passes_and_finishes_without_leftovers(self):
+        captured = {}
+        process = FakeProcess(["SOAK_START 9001\n", "SOAK_DONE 3 1000\n"])
+
+        def launch(_argv, **kwargs):
+            captured.update(kwargs)
+            return process
+
+        report = stability.run_soak(
+            self.binary,
+            seconds=1,
+            interval=1,
+            commit="abc123",
+            platform="windows",
+            metric_reader=lambda _pid, _platform: {"rss_bytes": 1000, "handles": 10},
+            process_info_reader=self.process_reader_for(process),
+            popen=launch,
+            output_stream=io.StringIO(),
+            timeout=2,
+        )
+        self.assertEqual(report["status"], "passed")
+        self.assertTrue(report["daemon_child_verified"])
+        self.assertIs(report["daemon_identity_consistent"], True)
+        self.assertIs(report["daemon_leftover"], False)
+        self.assertIn("creationflags", captured)
+
+    def test_linux_parent_mismatch_is_rejected_without_sampling_daemon(self):
+        process = FakeProcess(["SOAK_START 9001\n", "SOAK_DONE 3 1000\n"])
+        daemon_reads = 0
+
+        def reader(pid, _platform):
+            nonlocal daemon_reads
+            if pid == 9001:
+                daemon_reads += 1
+            return {"rss_bytes": 1000, "handles": 10}
+
+        report = stability.run_soak(
+            self.binary,
+            seconds=1,
+            interval=1,
+            commit="abc123",
+            platform="linux",
+            metric_reader=reader,
+            process_info_reader=lambda pid, _platform: child_info(pid, 9999),
+            popen=lambda _argv, **_kwargs: process,
+            output_stream=io.StringIO(),
+            timeout=2,
+        )
+        self.assertEqual(report["status"], "failed")
+        self.assertFalse(report["daemon_child_verified"])
+        self.assertEqual(daemon_reads, 0)
+        self.assertTrue(any("不是测试进程" in error for error in report["errors"]))
+
+    def test_process_info_error_does_not_kill_healthy_execution(self):
+        process = FakeProcess(["SOAK_START 9001\n", "SOAK_DONE 3 1000\n"])
+
+        def broken_info(_pid, _platform):
+            raise RuntimeError("proc unavailable")
+
+        with mock.patch.object(stability, "_cleanup_processes") as cleanup:
+            report = stability.run_soak(
+                self.binary,
+                seconds=1,
+                interval=1,
+                commit="abc123",
+                platform="linux",
+                metric_reader=lambda _pid, _platform: {"rss_bytes": 1000, "handles": 10},
+                process_info_reader=broken_info,
+                popen=lambda _argv, **_kwargs: process,
+                output_stream=io.StringIO(),
+                timeout=2,
+            )
+        self.assertEqual(report["status"], "failed")
+        self.assertFalse(report["daemon_child_verified"])
+        self.assertEqual(process.returncode, 0)
+        self.assertTrue(any("无法核验" in error for error in report["errors"]))
+        cleanup.assert_not_called()
+
+    def test_reused_pid_is_not_sampled_during_active_monitoring(self):
+        process = FakeProcess(
+            ["SOAK_START 9001\n", "SOAK_DONE 3 1000\n"],
+            delay=0.1,
+        )
+        info_calls = 0
+        daemon_reads = 0
+
+        def process_info(pid, _platform):
+            nonlocal info_calls
+            info_calls += 1
+            if info_calls == 1:
+                return child_info(pid, process.pid, token=71)
+            if info_calls == 2:
+                return child_info(pid, process.pid, token=72)
+            return None
+
+        def reader(pid, _platform):
+            nonlocal daemon_reads
+            if pid == 9001:
+                daemon_reads += 1
+            return {"rss_bytes": 1000, "handles": 10}
+
+        report = stability.run_soak(
+            self.binary,
+            seconds=1,
+            interval=0.01,
+            commit="abc123",
+            platform="linux",
+            metric_reader=reader,
+            process_info_reader=process_info,
+            popen=lambda _argv, **_kwargs: process,
+            output_stream=io.StringIO(),
+            timeout=2,
+        )
+        self.assertEqual(report["status"], "failed")
+        self.assertTrue(report["daemon_child_verified"])
+        self.assertIs(report["daemon_identity_consistent"], False)
+        self.assertIs(report["daemon_leftover"], False)
+        self.assertEqual(daemon_reads, 1)
+        self.assertTrue(any("不再对应最初的子进程" in error for error in report["errors"]))
+
+    def test_final_check_reports_leftover_without_killing_reused_risk(self):
+        process = FakeProcess(["SOAK_START 9001\n", "SOAK_DONE 3 1000\n"])
+        identity = child_info(9001, process.pid, token=71)
+        with mock.patch.object(stability, "_cleanup_processes") as cleanup:
+            report = stability.run_soak(
+                self.binary,
+                seconds=1,
+                interval=1,
+                commit="abc123",
+                platform="windows",
+                metric_reader=lambda _pid, _platform: {"rss_bytes": 1000, "handles": 10},
+                process_info_reader=lambda _pid, _platform: identity,
+                popen=lambda _argv, **_kwargs: process,
+                output_stream=io.StringIO(),
+                timeout=2,
+            )
+        self.assertEqual(report["status"], "failed")
+        self.assertTrue(report["daemon_child_verified"])
+        self.assertIs(report["daemon_identity_consistent"], True)
+        self.assertIs(report["daemon_leftover"], True)
+        self.assertIsNone(report["dropped"])
+        self.assertIsNone(report["reopened"])
+        self.assertTrue(any("结束时仍存在" in error for error in report["errors"]))
+        cleanup.assert_not_called()
+        self.assertEqual(process.returncode, 0)
+
+    def test_reused_pid_at_finish_is_not_reported_as_leftover(self):
+        process = FakeProcess(["SOAK_START 9001\n", "SOAK_DONE 3 1000\n"])
+
+        def process_info(pid, _platform):
+            if process.poll() is not None:
+                return child_info(pid, 9999, token=72)
+            return child_info(pid, process.pid, token=71)
+
+        report = stability.run_soak(
+            self.binary,
+            seconds=1,
+            interval=1,
+            commit="abc123",
+            platform="linux",
+            metric_reader=lambda _pid, _platform: {"rss_bytes": 1000, "handles": 10},
+            process_info_reader=process_info,
+            popen=lambda _argv, **_kwargs: process,
+            output_stream=io.StringIO(),
+            timeout=2,
+        )
+        self.assertEqual(report["status"], "passed")
+        self.assertTrue(report["daemon_child_verified"])
+        self.assertIs(report["daemon_identity_consistent"], True)
+        self.assertIs(report["daemon_leftover"], False)
+        self.assertFalse(report["errors"])
 
     def test_windows_cleanup_only_targets_owned_test_process_tree(self):
         process = mock.Mock(pid=101)
@@ -273,6 +575,9 @@ class StabilityTests(unittest.TestCase):
         )
         self.assertEqual(report["status"], "timeout")
         self.assertTrue(report["timed_out"])
+        self.assertTrue(report["daemon_child_verified"])
+        self.assertIs(report["daemon_identity_consistent"], True)
+        self.assertIs(report["daemon_leftover"], False)
         daemon_pid = int(daemon_pid_file.read_text(encoding="utf-8"))
         deadline = time.monotonic() + 2
         while Path(f"/proc/{daemon_pid}").exists() and time.monotonic() < deadline:
@@ -288,6 +593,7 @@ class StabilityTests(unittest.TestCase):
             commit="abc123",
             platform="linux",
             metric_reader=lambda _pid, _platform: {"rss_bytes": 1000, "handles": 10},
+            process_info_reader=self.process_reader_for(process),
             popen=lambda _argv, **_kwargs: process,
             output_stream=io.StringIO(),
             timeout=2,
@@ -320,6 +626,7 @@ class StabilityTests(unittest.TestCase):
             commit="abc123",
             platform="linux",
             metric_reader=reader,
+            process_info_reader=self.process_reader_for(process),
             popen=lambda _argv, **_kwargs: process,
             output_stream=io.StringIO(),
             timeout=2,
