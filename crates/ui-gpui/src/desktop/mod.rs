@@ -19,6 +19,9 @@ const HISTORY_POINTS: usize = 1024;
 
 struct WorkspaceModel {
     data: Workbench,
+    playback: Option<openape_desktop_source::recording::Playback>,
+    saving: bool,
+    notice: String,
     port: u16,
     _stream: Option<Task<()>>,
     restart: tokio::sync::watch::Receiver<()>,
@@ -30,6 +33,9 @@ impl WorkspaceModel {
         let mut model = Self {
             data: Workbench::new(NonZeroUsize::new(HISTORY_POINTS).unwrap_or(NonZeroUsize::MIN)),
             port,
+            playback: None,
+            saving: false,
+            notice: String::new(),
             restart,
             snapshot: Default::default(),
             _stream: None,
@@ -102,7 +108,65 @@ impl WorkspaceModel {
         self.data.clear();
     }
 
+    fn capture_window(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        if self.playback.take().is_some() {
+            self.notice.clear();
+            cx.notify();
+            return;
+        }
+        let [id] = self.selected() else {
+            self.notice = "录制窗口请只选一路信号".into();
+            cx.notify();
+            return;
+        };
+        let id = id.clone();
+        let Some(history) = self.data.curve(&id) else {
+            return;
+        };
+        let points: Vec<_> = history.iter().map(|v| (v.time_us, v.value)).collect();
+        self.saving = true;
+        self.notice = "正在保存并重开 MF4…".into();
+        cx.notify();
+        let task = tokio::task::spawn_blocking(move || {
+            let root = std::env::var_os("OPENAPE_RECORDINGS")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("LOCALAPPDATA")
+                        .map(|v| std::path::PathBuf::from(v).join("OpenAPE/recordings"))
+                })
+                .ok_or("无法定位录制目录")?;
+            openape_desktop_source::recording::save_window(&root, &id, &points)
+                .map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = this.update(cx, |model, cx| {
+                model.saving = false;
+                match result {
+                    Ok(playback) => {
+                        model.notice = format!(
+                            "已重开 {} 点 · {}",
+                            playback.points.len(),
+                            playback.path.display()
+                        );
+                        model.playback = Some(playback);
+                    }
+                    Err(e) => model.notice = format!("录制重开失败 · {e}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn status_text(&self) -> String {
+        if !self.notice.is_empty() {
+            return self.notice.clone();
+        }
+
         match self.data.status() {
             Status::Waiting => format!("等待数据 · 127.0.0.1:{}", self.port),
             Status::Live => "接收中".into(),
@@ -128,7 +192,11 @@ impl Workspace {
         let settings = cx.new(|cx| settings::Settings::new(model.clone(), window, cx));
         let form = cx.new(|cx| editor::Form::new(host.port, window, cx));
         let shortcut_form = form.clone();
+        let recording = model.clone();
         let shortcut = cx.observe_keystrokes(move |_, event, window, cx| {
+            if event.keystroke.key == "f6" && event.keystroke.modifiers == Modifiers::default() {
+                recording.update(cx, |model, cx| model.capture_window(cx));
+            }
             if event.keystroke.key == "f4" && event.keystroke.modifiers == Modifiers::default() {
                 editor::Form::show(shortcut_form.clone(), window, cx);
             }
@@ -238,6 +306,17 @@ impl Render for Workspace {
                     .text_color(theme.muted_foreground)
                     .justify_between()
                     .child(div().flex_1().truncate().child(status))
+                    .child(
+                        gpui::component::button::Button::new("capture-window")
+                            .label(if self.model.read(cx).playback.is_some() {
+                                "返回实时  F6"
+                            } else {
+                                "录制窗口  F6"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.model.update(cx, |model, cx| model.capture_window(cx))
+                            })),
+                    )
                     .child(
                         gpui::component::button::Button::new("swap-theme")
                             .label(if theme.is_dark() {

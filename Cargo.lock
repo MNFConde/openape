@@ -6450,6 +6450,7 @@ version = "0.4.0"
 name = "openape-desktop-source"
 version = "0.4.0"
 dependencies = [
+ "openape-format-mf4",
  "openape-proto",
  "openape-workbench",
  "tokio",

@@ -1,4 +1,4 @@
-use super::{HISTORY_POINTS, WorkspaceModel, format_number};
+use super::{WorkspaceModel, format_number};
 use gpui::{
     component::{
         ActiveTheme as _, Sizable as _,
@@ -59,6 +59,28 @@ impl Focusable for CurvePanel {
 impl Render for CurvePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        if let Some(playback) = self.model.read(cx).playback.as_ref() {
+            let points = playback.points.clone();
+            let name = format!("MF4 回放 · {} · {} 点", playback.id, points.len());
+            return v_flex()
+                .size_full()
+                .p_3()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .size_2()
+                                .rounded_md()
+                                .bg(curve_color(0, theme.is_dark())),
+                        )
+                        .child(name),
+                )
+                .child(plot(points, playback.id.clone(), 0, cx))
+                .into_any_element();
+        }
         let selected_count = self.model.read(cx).selected().len();
 
         let mut header_tail = h_flex().items_center().gap_2().child(
@@ -137,6 +159,7 @@ impl Render for CurvePanel {
             .gap_3()
             .child(header)
             .child(div().flex_1().min_h_0().child(content))
+            .into_any_element()
     }
 }
 
@@ -171,10 +194,6 @@ fn curve_lane(model: Entity<WorkspaceModel>, id: String, index: usize, cx: &mut 
         )
     });
     let range = value_range(&points);
-    let domain = range
-        .map(|(minimum, maximum)| padded_domain(minimum, maximum))
-        .unwrap_or((-1.0, 1.0));
-
     let remove_model = model.clone();
     let remove_id = id.clone();
     let mut heading = h_flex()
@@ -223,37 +242,7 @@ fn curve_lane(model: Entity<WorkspaceModel>, id: String, index: usize, cx: &mut 
             }),
     );
 
-    let chart: AnyElement = if points.len() < 2 {
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .text_sm()
-            .text_color(theme.muted_foreground)
-            .child("等待更多采样点")
-            .into_any_element()
-    } else {
-        let chart = LineChart::new(points)
-            .id(SharedString::from(format!("curve-chart:{id}")))
-            .x(|sample: &(u64, f64)| sample.0.to_string())
-            .y(|sample: &(u64, f64)| sample.1)
-            .linear()
-            .stroke(curve_color(index, theme.is_dark()))
-            .y_domain(domain.0, domain.1)
-            .y_axis(true)
-            .y_tick_count(5)
-            .y_tick_format(format_number)
-            .grid(true)
-            .x_axis(false)
-            .point_count(HISTORY_POINTS)
-            .name(id.clone())
-            .tooltip_title(|sample: &(u64, f64)| format!("{} µs", sample.0).into())
-            .tooltip_value(|_, value| format_number(value).into())
-            .interactive(true)
-            .appear(false)
-            .accessibility_label(format!("{id} 物理值曲线"));
-        div().size_full().child(chart).into_any_element()
-    };
+    let chart = plot(points, id, index, cx);
 
     v_flex()
         .w_full()
@@ -313,4 +302,45 @@ fn curve_color(index: usize, dark: bool) -> Rgba {
     ];
     let palette = if dark { DARK } else { LIGHT };
     rgb(palette[index % palette.len()])
+}
+
+fn plot(points: Vec<(u64, f64)>, id: String, index: usize, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let range = value_range(&points);
+    let domain = range
+        .map(|(minimum, maximum)| padded_domain(minimum, maximum))
+        .unwrap_or((-1.0, 1.0));
+
+    if points.len() < 2 {
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .child("等待更多采样点")
+            .into_any_element()
+    } else {
+        let count = points.len();
+        let chart = LineChart::new(points)
+            .id(SharedString::from(format!("curve-chart:{id}")))
+            .x(|sample: &(u64, f64)| sample.0.to_string())
+            .y(|sample: &(u64, f64)| sample.1)
+            .linear()
+            .stroke(curve_color(index, theme.is_dark()))
+            .y_domain(domain.0, domain.1)
+            .y_axis(true)
+            .y_tick_count(5)
+            .y_tick_format(format_number)
+            .grid(true)
+            .x_axis(false)
+            .point_count(count)
+            .name(id.clone())
+            .tooltip_title(|sample: &(u64, f64)| format!("{} µs", sample.0).into())
+            .tooltip_value(|_, value| format_number(value).into())
+            .interactive(true)
+            .appear(false)
+            .accessibility_label(format!("{id} 物理值曲线"));
+        div().size_full().child(chart).into_any_element()
+    }
 }

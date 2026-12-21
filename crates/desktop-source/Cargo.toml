@@ -11,6 +11,7 @@ publish = false
 workspace = true
 
 [dependencies]
+openape-format-mf4.workspace = true
 openape-workbench.workspace = true
 openape-proto.workspace = true
 tonic.workspace = true

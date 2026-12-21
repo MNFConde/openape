@@ -4,9 +4,11 @@
 
 | 脚本 | 用途 | 门禁挂点 |
 |---|---|---|
+| [stability.py](stability.py) | 给定 --test-bin 指向 runtime_e2e 和 --seconds、--interval、--output，默认仅试测。--max-rss-growth-mb 与 --max-handle-growth 同时给出才执行资源门。[单测](test_stability.py) | M8-01 |
+| [candidate_gate.py](candidate_gate.py) | --manifest 读取候选清单，--expected-commit 及 --output 绑定提交并保存结果。[单测](test_candidate_gate.py) 检查跨提交、缺项、指标和包校验。 | M8-06 |
 | [check_golden.py](check_golden.py) | CI 用 --commit 绑定完整提交号。固定 10 个 golden、MF4 和 ELF 文件的路径与 SHA-256。可用 `--report tmp/golden.json` 新建差异报告，目录须已存在，拒绝覆盖和向夹具目录写入。[单测](test_check_golden.py) 覆盖缺失、变更、额外文件和输出保护。 | M8-04，CI golden 保存按提交区分的报告 |
 | [package_release.py](package_release.py) | Python ≥3.11，`--bin-dir target/debug --out tmp/openape` 打包，`--verify tmp/openape` 核验可信包并在本平台分别启动演示与 ASC 回放，通过包内 CLI 校验工程、DAQ 帧数和丢帧计数。删除隔离副本后核对外部 v1 配置和用户文件。Linux 另比对首页与包内文件。跨平台指定 `--platform windows` 仅核验文件。[单测](test_package_release.py) 随 Python 单测运行。 | M8-03 双平台回归测试包 |
-| [desktop-smoke.ps1](desktop-smoke.ps1) | Windows 图形会话运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File script/desktop-smoke.ps1 -BinDir tmp/openape -OutputDirectory tmp/desktop-smoke`，验证端口占用、真侧车重启和退出。可加 `-VerifyEditor`，仅对自起演示进程做 F4 标量编辑，需隔离的 1650×1025 客户区。CI main 手动勾选 desktop，使用标签 openape-desktop 的 Windows x64 交互 runner 和 Python ≥3.11。 | M5-13 本机，M7-02 待隔离 runner |
+| [desktop-smoke.ps1](desktop-smoke.ps1) | Windows 图形会话运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File script/desktop-smoke.ps1 -BinDir tmp/openape -OutputDirectory tmp/desktop-smoke -VerifyEditor -VerifyWorkspace`，验证端口占用、真侧车重启和退出。可加 `-VerifyEditor`，仅对自起演示进程做 F4 标量编辑，需隔离的 1650×1025 客户区。CI main 手动勾选 desktop，使用标签 openape-desktop 的 Windows x64 交互 runner 和 Python ≥3.11。 | M5-13 本机，M7-02 待隔离 runner |
 | [check-ui-boundary.py](check-ui-boundary.py) | 检查工作区本地依赖图，核心、CLI 和 daemon 不得依赖工作台、桌面数据源、进程壳或界面，工作台与进程壳只用 std。[单测](test_ui_boundary.py) 使用 `python3 -B script/test_ui_boundary.py`。 | CI lint，RH-05 |
 | [gui_capture.rs](../crates/daemon/examples/gui_capture.rs) | 仓库根目录用 Bash 执行 `cargo run --locked -p openape-daemon --example gui_capture -- --demo --state-dir tmp/gui-state > tmp/capture.txt` 复采，固定对比使用仓库已存输入。 | M7-03 演示采集 |
 | [gui_spike.py](gui_spike.py) | Windows Python ≥3.11，`python script/gui_spike.py egui show`。候选 egui、cpui、gpui、nsh。可加 `--release`，动作 check、test、build、show、frames（300 个间隔）、bench（2 秒预热，10 秒采样）、summary（汇总仓内 Rust 1.100.1 三轮原始记录）。交叉构建附加 `--target x86_64-pc-windows-gnu`。输出位于 tmp/gui-build 和 tmp/gui-target。 | M7-03，Windows CI 对四个候选分别运行 test |

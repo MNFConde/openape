@@ -1,0 +1,351 @@
+"""candidate_gate.py 的纯标准库测试。"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+import candidate_gate as gate
+import package_release as release
+import regression
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def regression_reports(commit: str) -> list[dict[str, object]]:
+    reports = []
+    for platform in gate.PLATFORMS:
+        for scenario in regression.required_scenarios(platform):
+            reports.append(
+                {
+                    "schema_version": 1,
+                    "kind": "regression-scenario",
+                    "scenario": scenario.id,
+                    "requirement": scenario.requirement,
+                    "commit": commit,
+                    "platform": platform,
+                    "status": "passed",
+                    "case_count": 1,
+                    "counts": {"passed": 1, "failed": 0, "skipped": 0},
+                    "exit_code": 0,
+                    "failure_log": "",
+                    "skip_reason": None,
+                }
+            )
+    return reports
+
+
+def evidence(name: str) -> list[dict[str, object]]:
+    return [{"report": f"{name}.json", "sha256": "0" * 64}]
+
+
+def check_report(
+    name: str,
+    commit: str,
+    platform: str,
+    requirement: str,
+    **fields: object,
+) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "kind": "candidate-check",
+        "check": name,
+        "commit": commit,
+        "platform": platform,
+        "status": "passed",
+        "requirement": requirement,
+        "evidence": evidence(f"{name}-{platform}"),
+        **fields,
+    }
+
+
+def failure_codes(report: dict[str, object]) -> set[object]:
+    failures = report["failures"]
+    assert isinstance(failures, list)
+    return {item["code"] for item in failures}
+
+
+class CandidateGateTests(unittest.TestCase):
+    def setUp(self):
+        (ROOT / "tmp").mkdir(exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(dir=ROOT / "tmp", prefix="candidate-gate-")
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.commit = "abc1234"
+        self.packages = {platform: self.make_package(platform) for platform in gate.PLATFORMS}
+        self.manifest_hashes = {
+            platform: self.sha256(path / "SHA256SUMS")
+            for platform, path in self.packages.items()
+        }
+
+    @staticmethod
+    def sha256(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def make_package(self, platform: str) -> Path:
+        binaries = self.base / f"bin-{platform}"
+        binaries.mkdir()
+        for name in release.BINARIES[platform]:
+            path = binaries / name
+            path.write_bytes(name.encode())
+            path.chmod(0o755)
+        ui = self.base / "ui"
+        ui.mkdir(exist_ok=True)
+        (ui / "index.html").write_text("ok", encoding="utf-8")
+        output = self.base / f"openape-{platform}"
+        with (
+            mock.patch.object(release, "UI_SOURCE", ui),
+            mock.patch.object(release, "_workspace_version", return_value="0.4.0"),
+            mock.patch.object(release, "_commit", return_value=self.commit),
+        ):
+            release.create_package(binaries, output, platform, smoke=False)
+        return output
+
+    def manifest(self) -> dict[str, object]:
+        long_test = [
+            check_report(
+                "long-test",
+                self.commit,
+                platform,
+                "M8-01 双平台夜间稳定性",
+                duration_seconds=28800,
+                reconnects=100,
+                dropped=0,
+                resource_passed=True,
+                reopened=True,
+            )
+            for platform in gate.PLATFORMS
+        ]
+        installation = [
+            check_report(
+                "installation",
+                self.commit,
+                platform,
+                "M8-03 双平台安装验收",
+                manifest_sha256=self.manifest_hashes[platform],
+                release_type="release",
+                installed=True,
+                uninstall_preserved_data=True,
+            )
+            for platform in gate.PLATFORMS
+        ]
+        return {
+            "schema_version": 1,
+            "kind": "candidate-manifest",
+            "commit": self.commit,
+            "regression_reports": regression_reports(self.commit),
+            "golden_report": {
+                "schema_version": 1,
+                "commit": self.commit,
+                "ok": True,
+                "expected_count": 10,
+                "actual_count": 10,
+                "differences": [],
+            },
+            "checks": {
+                "long-test": long_test,
+                "installation": installation,
+                "desktop": check_report(
+                    "desktop",
+                    self.commit,
+                    "windows",
+                    "M7-02 Windows 桌面自动化",
+                    automation="desktop-smoke.ps1",
+                ),
+            },
+            "packages": {
+                platform: str(path) for platform, path in self.packages.items()
+            },
+            "known_limitations": [
+                {"id": "hardware", "summary": "真机验收移至 M9"}
+            ],
+            "m9_checklist": [
+                {"id": "M9-01", "item": "真机通信与格式"},
+                {"id": "M9-04", "item": "交付确认"},
+            ],
+        }
+
+    def test_aggregates_evidence_requirements_checksums_and_facts(self):
+        manifest = self.manifest()
+        report, code = gate.evaluate(manifest, base_dir=self.base)
+        self.assertEqual(code, 0, report["failures"])
+        self.assertTrue(report["eligible_for_m9"])
+        self.assertEqual(report["checks"]["desktop"]["platforms"], ["windows"])
+        self.assertEqual(
+            [item["platform"] for item in report["checks"]["long-test"]["reports"]],
+            ["linux", "windows"],
+        )
+        requirements = {item["requirement"]: item for item in report["requirements"]}
+        for name in ("M7-02 Windows 桌面自动化", "M8-01 双平台夜间稳定性", "M8-04"):
+            self.assertEqual(requirements[name]["status"], "covered")
+        self.assertEqual({item["platform"] for item in report["packages"]}, {"linux", "windows"})
+        self.assertTrue(all(len(item["sha256"]) == 64 for item in report["artifacts"]))
+        self.assertEqual(report["known_limitations"], manifest["known_limitations"])
+        self.assertEqual(report["m9_checklist"], manifest["m9_checklist"])
+
+    def test_missing_desktop_and_platform_reports_fail(self):
+        manifest = self.manifest()
+        del manifest["checks"]["desktop"]  # type: ignore[attr-defined]
+        manifest["checks"]["long-test"] = manifest["checks"]["long-test"][:1]  # type: ignore[index]
+        report, code = gate.evaluate(manifest, base_dir=self.base)
+        self.assertEqual(code, 1)
+        codes = failure_codes(report)
+        self.assertIn("missing_check", codes)
+        self.assertIn("missing_platform", codes)
+
+    def test_passed_without_evidence_and_wrong_check_name_fail(self):
+        for check, index in (("long-test", 0), ("installation", 1), ("desktop", None)):
+            with self.subTest(check=check):
+                manifest = self.manifest()
+                value = manifest["checks"][check]
+                if index is None:
+                    value["evidence"] = []
+                else:
+                    value[index]["evidence"] = []
+                report, code = gate.evaluate(manifest, base_dir=self.base)
+                self.assertEqual(code, 1)
+                self.assertIn("missing_evidence", failure_codes(report))
+        manifest = self.manifest()
+        manifest["checks"]["desktop"]["check"] = "installation"  # type: ignore[index]
+        report, code = gate.evaluate(manifest, base_dir=self.base)
+        self.assertEqual(code, 1)
+        self.assertIn("check_mismatch", failure_codes(report))
+
+    def test_golden_must_carry_matching_commit(self):
+        for value, expected in ((None, "missing_commit"), ("deadbee", "commit_mismatch")):
+            with self.subTest(value=value):
+                manifest = self.manifest()
+                if value is None:
+                    del manifest["golden_report"]["commit"]  # type: ignore[index]
+                else:
+                    manifest["golden_report"]["commit"] = value  # type: ignore[index]
+                report, code = gate.evaluate(manifest, base_dir=self.base)
+                self.assertEqual(code, 1)
+                self.assertIn(expected, failure_codes(report))
+
+    def test_each_long_test_report_enforces_all_measurements(self):
+        cases = (
+            ("duration_seconds", 28799, "long_test_duration"),
+            ("reconnects", 99, "long_test_reconnects"),
+            ("dropped", 1, "long_test_dropped"),
+            ("resource_passed", False, "long_test_resource"),
+            ("reopened", False, "long_test_reopened"),
+            ("commit", "deadbee", "commit_mismatch"),
+        )
+        for index in range(2):
+            for field, value, expected in cases:
+                with self.subTest(platform=index, field=field):
+                    manifest = self.manifest()
+                    manifest["checks"]["long-test"][index][field] = value  # type: ignore[index]
+                    report, code = gate.evaluate(manifest, base_dir=self.base)
+                    self.assertEqual(code, 1)
+                    self.assertIn(expected, failure_codes(report))
+
+    def test_each_installation_report_requires_actual_checksums_and_evidence(self):
+        cases = (
+            ("manifest_sha256", "0" * 64, "manifest_sha256_mismatch"),
+            ("release_type", "debug", "invalid_release_type"),
+            ("installed", False, "missing_installation_evidence"),
+            ("uninstall_preserved_data", False, "missing_installation_evidence"),
+            ("evidence", [], "missing_evidence"),
+        )
+        for index in range(2):
+            for field, value, expected in cases:
+                with self.subTest(platform=index, field=field):
+                    manifest = self.manifest()
+                    manifest["checks"]["installation"][index][field] = value  # type: ignore[index]
+                    report, code = gate.evaluate(manifest, base_dir=self.base)
+                    self.assertEqual(code, 1)
+                    self.assertIn(expected, failure_codes(report))
+
+    def test_package_tampering_and_missing_platform_fail(self):
+        manifest = self.manifest()
+        (self.packages["linux"] / "openape").write_bytes(b"tampered")
+        del manifest["packages"]["windows"]  # type: ignore[index]
+        report, code = gate.evaluate(manifest, base_dir=self.base)
+        self.assertEqual(code, 1)
+        codes = failure_codes(report)
+        self.assertIn("invalid_artifact", codes)
+        self.assertIn("missing_artifact", codes)
+
+    def test_failed_golden_regression_and_requirement_coverage_fail(self):
+        manifest = self.manifest()
+        manifest["golden_report"]["differences"] = [{"kind": "changed"}]  # type: ignore[index]
+        manifest["regression_reports"][0]["status"] = "failed"  # type: ignore[index]
+        manifest["regression_reports"][0]["exit_code"] = 1  # type: ignore[index]
+        manifest["regression_reports"][0]["counts"] = {  # type: ignore[index]
+            "passed": 0,
+            "failed": 1,
+            "skipped": 0,
+        }
+        manifest["regression_reports"][0]["failure_log"] = "boom"  # type: ignore[index]
+        report, code = gate.evaluate(manifest, base_dir=self.base)
+        self.assertEqual(code, 1)
+        codes = failure_codes(report)
+        self.assertIn("golden_failed", codes)
+        self.assertIn("scenario_failed", codes)
+        self.assertIn("incomplete_requirement_coverage", codes)
+        requirements = {item["requirement"]: item for item in report["requirements"]}
+        self.assertEqual(requirements["M8-04"]["status"], "incomplete")
+
+    def test_missing_known_limitations_and_empty_m9_checklist_fail(self):
+        manifest = self.manifest()
+        del manifest["known_limitations"]
+        manifest["m9_checklist"] = []
+        report, code = gate.evaluate(manifest, base_dir=self.base)
+        self.assertEqual(code, 1)
+        codes = failure_codes(report)
+        self.assertIn("missing_known_limitations", codes)
+        self.assertIn("missing_m9_checklist", codes)
+
+    def test_paths_are_relative_to_manifest_and_cli_writes_summary(self):
+        manifest_dir = self.base / "candidate"
+        manifest_dir.mkdir()
+        regression_dir = manifest_dir / "regression"
+        regression_dir.mkdir()
+        for index, report in enumerate(regression_reports(self.commit)):
+            (regression_dir / f"{index}.json").write_text(
+                json.dumps(report), encoding="utf-8"
+            )
+        manifest = self.manifest()
+        manifest["regression_reports"] = ["regression"]
+        golden = manifest["golden_report"]
+        manifest["golden_report"] = "golden.json"
+        manifest_dir.joinpath("golden.json").write_text(
+            json.dumps(golden), encoding="utf-8"
+        )
+        raw_checks = manifest["checks"]
+        assert isinstance(raw_checks, dict)
+        for name, value in raw_checks.items():
+            records = value if isinstance(value, list) else [value]
+            paths = []
+            for index, record in enumerate(records):
+                path = manifest_dir / f"{name}-{index}.json"
+                path.write_text(json.dumps(record), encoding="utf-8")
+                paths.append(path.name)
+            raw_checks[name] = paths if isinstance(value, list) else paths[0]
+        manifest["known_limitations"] = "limitations.json"
+        manifest_dir.joinpath("limitations.json").write_text(
+            json.dumps({"known_limitations": [{"id": "hardware"}]}),
+            encoding="utf-8",
+        )
+        manifest_path = manifest_dir / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        output = manifest_dir / "summary.json"
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = gate.main(["--manifest", str(manifest_path), "--output", str(output)])
+        self.assertEqual(code, 0)
+        saved = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(saved, json.loads(stdout.getvalue()))
+        self.assertEqual(saved["known_limitations"], [{"id": "hardware"}])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -381,7 +381,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Package verification failed" }
       - name: 验证首帧、端口避让、重启、模拟写入和关闭
         shell: powershell
-        run: ./script/desktop-smoke.ps1 -BinDir tmp/openape -OutputDirectory tmp/desktop-smoke -VerifyEditor
+        run: ./script/desktop-smoke.ps1 -BinDir tmp/openape -OutputDirectory tmp/desktop-smoke -VerifyEditor -VerifyWorkspace
       - if: always()
         uses: actions/upload-artifact@v4
         with:

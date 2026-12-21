@@ -2,10 +2,12 @@
 param(
     [Parameter(Mandatory = $true)][ValidateNotNullOrEmpty()][string]$BinDir,
     [string]$OutputDirectory = '',
-    [switch]$VerifyEditor
+    [switch]$VerifyEditor,
+    [switch]$VerifyWorkspace
 )
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+if ($VerifyEditor) { $VerifyWorkspace = $true }
 $script:utf8 = New-Object System.Text.UTF8Encoding($false)
 $script:log = $null; $script:listener = $null; $script:ui = $null; $script:win = [IntPtr]::Zero
 $script:daemonPath = $null; $script:occupied = $null; $script:tracked = @(); $script:saved = @{}
@@ -110,6 +112,278 @@ function JsonField($Entry, [string]$Name) {
     $property = $Entry.PSObject.Properties[$Name]
     if ($property) { return [string]$property.Value }
     return ''
+}
+function JsonProperty($Entry, [string]$Name) {
+    if ($null -eq $Entry) { return $null }
+    $property = $Entry.PSObject.Properties[$Name]
+    if ($property) { return $property.Value }
+    return $null
+}
+function JsonItems($Container) {
+    $items = JsonProperty $Container 'items'
+    if ($null -eq $items) { return @() }
+    return @($items)
+}
+function Invoke-OpenApeCommand([string]$Executable, [int]$Port, [string]$CommandName) {
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = $Executable
+    $info.Arguments = '--json --via-daemon=http://127.0.0.1:{0} {1}' -f $Port, $CommandName
+    $info.WorkingDirectory = Split-Path -Parent $Executable
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    $info.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)
+    $process = New-Object Diagnostics.Process
+    $process.StartInfo = $info
+    try {
+        [void]$process.Start()
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        return [pscustomobject]@{
+            ExitCode = [int]$process.ExitCode
+            Stdout = $stdout.Result
+            Stderr = $stderr.Result
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+function Convert-OpenApeJson([string]$Text, [string]$CommandName) {
+    try {
+        return ($Text | ConvertFrom-Json -ErrorAction Stop)
+    } catch {
+        throw "openape $CommandName did not return JSON: $($_.Exception.Message)"
+    }
+}
+function Invoke-OpenApeJson([string]$Executable, [int]$Port, [string]$CommandName) {
+    $result = Invoke-OpenApeCommand $Executable $Port $CommandName
+    if ($result.ExitCode -ne 0) {
+        $detail = @($result.Stdout, $result.Stderr) -join ' '
+        throw "openape $CommandName failed with exit code $($result.ExitCode): $detail"
+    }
+    return Convert-OpenApeJson $result.Stdout $CommandName
+}
+function Resolve-SmokeInput([string]$BinRoot, [string]$Name, [string]$RepositoryRelativePath) {
+    $root = Split-Path -Parent $PSScriptRoot
+    $packaged = Join-Path (Join-Path $BinRoot 'demo') $Name
+    $source = Join-Path $root $RepositoryRelativePath
+    foreach ($candidate in @($packaged, $source)) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return [IO.Path]::GetFullPath($candidate) }
+    }
+    throw "Missing $Name in both $packaged and $source"
+}
+function Assert-VerifiedWindow($UiRecord, $DaemonRecord, [IntPtr]$Window) {
+    if (-not (Alive $UiRecord)) { throw "UI PID $($UiRecord.Id) failed PID/creation/path verification" }
+    if (-not (Alive $DaemonRecord)) { throw "Daemon PID $($DaemonRecord.Id) failed PID/creation/path verification" }
+    if (-not [SmokeWindow]::Owned($Window, [int]$UiRecord.Id)) { throw "Window is not owned by verified UI PID $($UiRecord.Id)" }
+    if (-not [SmokeWindow]::Responsive($Window)) { throw "Window did not respond for verified UI PID $($UiRecord.Id)" }
+}
+function Click-VerifiedWindow($UiRecord, $DaemonRecord, [IntPtr]$Window, [int]$X, [int]$Y) {
+    Assert-VerifiedWindow $UiRecord $DaemonRecord $Window
+    if (-not [SmokeWindow]::Click($Window, $X, $Y)) { throw "Click ($X,$Y) failed for verified UI PID $($UiRecord.Id)" }
+    Start-Sleep -Milliseconds 400
+}
+function Get-CurvePaletteHits([string]$ImagePath) {
+    $bitmap = [Drawing.Bitmap]::FromFile($ImagePath)
+    try {
+        $width = [int]$bitmap.Width; $height = [int]$bitmap.Height
+        $scale = $width / 1320.0
+        $left = [int][Math]::Floor(520.0 * $scale)
+        $top = [int][Math]::Floor(113.0 * $scale)
+        $colors = @{}
+        $colors[0x60A5FA] = 0; $colors[0xFB7185] = 1; $colors[0x4ADE80] = 2; $colors[0xFBBF24] = 3
+        $colors[0xC4B5FD] = 4; $colors[0x22D3EE] = 5; $colors[0xF472B6] = 6; $colors[0xCBD5E1] = 7
+        $colors[0x2563EB] = 0; $colors[0xDC2626] = 1; $colors[0x16A34A] = 2; $colors[0xD97706] = 3
+        $colors[0x7C3AED] = 4; $colors[0x0891B2] = 5; $colors[0xDB2777] = 6; $colors[0x4B5563] = 7
+        $hits = @(0, 0, 0, 0, 0, 0, 0, 0)
+        for ($y = $top; $y -lt $height; $y += 2) {
+            for ($x = $left; $x -lt $width; $x += 2) {
+                $pixel = $bitmap.GetPixel($x, $y)
+                $rgb = ([int]$pixel.R -shl 16) -bor ([int]$pixel.G -shl 8) -bor [int]$pixel.B
+                if ($colors.ContainsKey($rgb)) { $hits[$colors[$rgb]] += 1 }
+            }
+        }
+        $total = 0; $covered = 0
+        foreach ($count in $hits) { $total += $count; if ($count -gt 0) { $covered += 1 } }
+        return [pscustomobject]@{ Hits = $hits; Total = $total; Covered = $covered }
+    } finally {
+        $bitmap.Dispose()
+    }
+}
+function Start-VerifiedUi([string]$Name, [string]$UiPath, [string]$UiArgs, [string]$Prefix) {
+    $saved = @{}
+    foreach ($variable in @('OPENAPE_PORT', 'OPENAPE_DAEMON', 'OPENAPE_UI_DIR')) {
+        $saved[$variable] = [Environment]::GetEnvironmentVariable($variable, 'Process')
+    }
+    try {
+        [Environment]::SetEnvironmentVariable('OPENAPE_PORT', [string]$script:occupied, 'Process')
+        [Environment]::SetEnvironmentVariable('OPENAPE_DAEMON', $null, 'Process')
+        [Environment]::SetEnvironmentVariable('OPENAPE_UI_DIR', $null, 'Process')
+        $process = Start-Process -FilePath $UiPath -ArgumentList $UiArgs -WorkingDirectory (Split-Path -Parent $UiPath) `
+            -RedirectStandardOutput "$Prefix.ui.stdout.log" -RedirectStandardError "$Prefix.ui.stderr.log" -PassThru
+    } finally {
+        foreach ($variable in @('OPENAPE_PORT', 'OPENAPE_DAEMON', 'OPENAPE_UI_DIR')) {
+            [Environment]::SetEnvironmentVariable($variable, $saved[$variable], 'Process')
+        }
+    }
+    $script:ui = $process; $script:win = [IntPtr]::Zero
+    Log -Level PASS -Message "Started $Name UI PID $($process.Id) with $UiArgs"
+    $deadline = [DateTime]::UtcNow.AddSeconds(5); $record = $null
+    do {
+        $owned = Proc $process.Id $UiPath
+        if ($owned) { $record = Record $owned; break }
+        $process.Refresh(); if ($process.HasExited) { throw "$Name UI PID $($process.Id) exited before ownership verification" }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if (-not $record) { throw "$Name unable to verify UI PID $($process.Id) creation time and path" }
+    $frame = WaitWindow $process.Id "$Prefix.first-frame.png"; $window = $frame.Window; $script:win = $window
+    Log -Level PASS -Message "$Name rendered first frame ($($frame.Width)x$($frame.Height), $($frame.Colors) color buckets)"
+    $healthy = WaitHealthy $process.Id
+    Log -Level PASS -Message "$Name sidecar PID $($healthy.Record.Id), healthy port $($healthy.Port)"
+    return [pscustomobject]@{
+        Name = $Name; Process = $process; Ui = $record; Daemon = $healthy.Record
+        Window = $window; Port = $healthy.Port
+    }
+}
+function Stop-VerifiedUi($Phase) {
+    Assert-VerifiedWindow $Phase.Ui $Phase.Daemon $Phase.Window
+    if (-not [SmokeWindow]::Close($Phase.Window)) { throw "$($Phase.Name) PostMessage(WM_CLOSE) failed" }
+    if (-not $Phase.Process.WaitForExit(10000)) { throw "$($Phase.Name) UI did not exit after WM_CLOSE" }
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    do {
+        $children = @(Children $Phase.Process.Id $script:daemonPath)
+        $alive = @($script:tracked | Where-Object { Alive $_ })
+        if (-not $children.Count -and -not $alive.Count) { break }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if ($children.Count -or $alive.Count) { throw "$($Phase.Name) left a sidecar after its UI exited" }
+    $Phase.Process.Dispose()
+    $script:ui = $null; $script:win = [IntPtr]::Zero
+    Log -Level PASS -Message "$($Phase.Name) exited without residual sidecar"
+}
+function Verify-Workspace([string]$UiPath, [string]$CliPath, [string]$Prefix, [string]$Replay, [string]$Dbc, [string]$A2l) {
+    $emptyState = "$Prefix.workspace-empty-state"
+    $mixedState = "$Prefix.workspace-mixed-state"
+    foreach ($state in @($emptyState, $mixedState)) {
+        if (Test-Path -LiteralPath $state) { throw "Workspace state directory already exists: $state" }
+        [void](New-Item -ItemType Directory -Path $state)
+    }
+
+    $emptyArgs = '--state-dir "{0}"' -f $emptyState
+    $empty = Start-VerifiedUi 'Workspace empty' $UiPath $emptyArgs "$Prefix.workspace-empty"
+    try {
+        $metrics = Invoke-OpenApeJson $CliPath $empty.Port 'metrics'
+        $frames = [int64](JsonField $metrics 'daq_frames_total')
+        $dropped = [int64](JsonField $metrics 'dropped_frames_total')
+        if ($frames -ne 0 -or $dropped -ne 0) {
+            throw "Workspace empty expected idle metrics, got frames=$frames dropped=$dropped"
+        }
+        $projectResult = Invoke-OpenApeCommand $CliPath $empty.Port 'project'
+        if ($projectResult.ExitCode -eq 0) {
+            $project = Convert-OpenApeJson $projectResult.Stdout 'project'
+            $measurements = @(JsonItems (JsonProperty $project 'measurements'))
+            $characteristics = @(JsonItems (JsonProperty $project 'characteristics'))
+            if ($measurements.Count -ne 0 -or $characteristics.Count -ne 0) {
+                throw "Workspace empty expected no project items, got $($measurements.Count) measurements and $($characteristics.Count) characteristics"
+            }
+        } else {
+            $fault = Convert-OpenApeJson $projectResult.Stderr 'project error'
+            $code = JsonField $fault 'code'
+            $message = JsonField $fault 'message'
+            if ([string]::IsNullOrWhiteSpace($code) -or [string]::IsNullOrWhiteSpace($message)) {
+                throw "Workspace empty project failure is not a structured CLI fault: code=$code message=$message"
+            }
+        }
+        Start-Sleep -Milliseconds 500
+        $emptyImage = "$Prefix.workspace-empty.png"
+        [void](FrameColors $empty.Window $emptyImage)
+        $palette = Get-CurvePaletteHits $emptyImage
+        if ($palette.Total -ne 0) { throw "Workspace empty rendered curve palette pixels ($($palette.Total))" }
+        Log -Level PASS -Message "Workspace empty verified: no project, idle metrics, no curve; screenshot $emptyImage"
+    } finally {
+        Stop-VerifiedUi $empty
+    }
+
+    $mixedArgs = '--replay "{0}" --dbc "{1}" --a2l "{2}" --sample 0x403c:2 --state-dir "{3}"' -f $Replay, $Dbc, $A2l, $mixedState
+    $previous = $env:OPENAPE_RECORDINGS
+    $env:OPENAPE_RECORDINGS = $mixedState
+    try {
+        $mixed = Start-VerifiedUi 'Workspace mixed' $UiPath $mixedArgs "$Prefix.workspace-mixed"
+    } finally {
+        $env:OPENAPE_RECORDINGS = $previous
+    }
+    try {
+        $project = Invoke-OpenApeJson $CliPath $mixed.Port 'project'
+        $ids = @(JsonItems (JsonProperty $project 'measurements') | ForEach-Object { [string]$_.id })
+        foreach ($expected in @('can:00000100:EngineSpeed', 'xcp:obs_flags')) {
+            if ($ids -notcontains $expected) { throw "Workspace mixed project is missing $expected" }
+        }
+        $deadline = [DateTime]::UtcNow.AddSeconds(15); $frames = 0
+        do {
+            $metrics = Invoke-OpenApeJson $CliPath $mixed.Port 'metrics'
+            $frames = [int64](JsonField $metrics 'daq_frames_total')
+            $dropped = [int64](JsonField $metrics 'dropped_frames_total')
+            if ($dropped -ne 0) { throw "Workspace mixed replay dropped $dropped DAQ frames" }
+            if ($frames -ge 3) { break }
+            Assert-VerifiedWindow $mixed.Ui $mixed.Daemon $mixed.Window
+            Start-Sleep -Milliseconds 150
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if ($frames -lt 3) { throw "Workspace mixed replay produced only $frames DAQ frames" }
+        Start-Sleep -Milliseconds 300
+        $metrics = Invoke-OpenApeJson $CliPath $mixed.Port 'metrics'
+        $frames = [int64](JsonField $metrics 'daq_frames_total')
+        $dropped = [int64](JsonField $metrics 'dropped_frames_total')
+        if ($frames -ne 3 -or $dropped -ne 0) {
+            throw "Workspace mixed replay accounting mismatch: DAQ=$frames dropped=$dropped expected 3/0"
+        }
+        Start-Sleep -Milliseconds 700
+        $beforeImage = "$Prefix.workspace-mixed-before.png"
+        [void](FrameColors $mixed.Window $beforeImage)
+        $beforePalette = Get-CurvePaletteHits $beforeImage
+        if ($beforePalette.Total -ne 0) { throw "Workspace mixed had curves before selecting rows ($($beforePalette.Total) palette pixels)" }
+
+        $size = [SmokeWindow]::ClientSize($mixed.Window); if ($size.Length -ne 2) { throw 'Workspace mixed GetClientRect failed' }
+        $scale = ([int]$size[0]) / 1320.0
+        $x = [int][Math]::Round(160.0 * $scale)
+        $canY = [int][Math]::Round(210.0 * $scale)
+        $daqY = [int][Math]::Round(338.0 * $scale)
+        Click-VerifiedWindow $mixed.Ui $mixed.Daemon $mixed.Window $x $canY
+        Click-VerifiedWindow $mixed.Ui $mixed.Daemon $mixed.Window $x $daqY
+        Start-Sleep -Milliseconds 800
+        $mixedImage = "$Prefix.workspace-mixed.png"
+        [void](FrameColors $mixed.Window $mixedImage)
+        $palette = Get-CurvePaletteHits $mixedImage
+        if ($palette.Hits[0] -lt 4 -or $palette.Hits[1] -lt 4) {
+            throw "Workspace mixed expected two selected curves, palette hits are $($palette.Hits[0])/$($palette.Hits[1])"
+        }
+        Log -Level PASS -Message "Workspace mixed verified: CAN+DAQ replay 3/0, two curves at rows y=$canY/$daqY, palette $($palette.Hits[0])/$($palette.Hits[1]); screenshot $mixedImage"
+        Click-VerifiedWindow $mixed.Ui $mixed.Daemon $mixed.Window $x $canY
+        Key-EditorWindow $mixed.Ui $mixed.Daemon $mixed.Window 0x75
+        $limit = [DateTime]::UtcNow.AddSeconds(8)
+        do {
+            $files = @(Get-ChildItem -LiteralPath $mixedState -Recurse -Filter window.mf4)
+            if ($files.Count -eq 1 -and $files[0].Length -gt 64) { break }
+            Start-Sleep -Milliseconds 150
+        } while ([DateTime]::UtcNow -lt $limit)
+        if ($files.Count -ne 1 -or $files[0].Length -le 64) { throw 'F6 did not save one MF4' }
+        Start-Sleep -Milliseconds 800
+        $offline = "$Prefix.workspace-offline.png"
+        [void](FrameColors $mixed.Window $offline)
+        $reopened = Get-CurvePaletteHits $offline
+        if ($reopened.Hits[0] -lt 4 -or $reopened.Hits[1] -ne 0) { throw 'Expected one reopened curve' }
+        Key-EditorWindow $mixed.Ui $mixed.Daemon $mixed.Window 0x75
+        Start-Sleep -Milliseconds 500
+        $live = "$Prefix.workspace-live.png"
+        [void](FrameColors $mixed.Window $live)
+        if ((Get-FileHash $offline).Hash -eq (Get-FileHash $live).Hash) { throw 'Returning to live view had no effect' }
+        Log -Level PASS -Message "MF4 window saved, reopened and returned to live view: $offline"
+    } finally {
+        Stop-VerifiedUi $mixed
+    }
+
 }
 function Assert-EditorWindow($UiRecord, $DaemonRecord, [IntPtr]$Window) {
     if (-not (Alive $UiRecord)) { throw "VerifyEditor UI PID $($UiRecord.Id) failed PID/creation/path verification" }
@@ -231,6 +505,14 @@ try {
     $script:log = "$prefix.log"; [IO.File]::WriteAllText($script:log, '', $script:utf8)
     $uiPath = Join-Path $resolvedBin 'openape-ui-gpui.exe'; $script:daemonPath = Join-Path $resolvedBin 'openaped.exe'
     foreach ($path in @($uiPath, $script:daemonPath)) { if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing executable: $path" } }
+    $cliPath = $null; $replayPath = $null; $dbcPath = $null; $a2lPath = $null
+    if ($VerifyWorkspace) {
+        $cliPath = Join-Path $resolvedBin 'openape.exe'
+        if (-not (Test-Path -LiteralPath $cliPath -PathType Leaf)) { throw "Missing executable: $cliPath" }
+        $replayPath = Resolve-SmokeInput $resolvedBin 'desktop-demo.asc' 'fixtures\replay\desktop-demo.asc'
+        $dbcPath = Resolve-SmokeInput $resolvedBin 'typical.dbc' 'fixtures\dbc\typical.dbc'
+        $a2lPath = Resolve-SmokeInput $resolvedBin 'elf-export-golden.a2l' 'fixtures\a2l\elf-export-golden.a2l'
+    }
     $editorState = $null; $uiRecord = $null
     if ($VerifyEditor) {
         $editorState = "$prefix.editor-state"
@@ -284,6 +566,8 @@ try {
         Start-Sleep -Milliseconds 150
     } while ([DateTime]::UtcNow -lt $deadline)
     if ($children.Count -or $alive.Count) { throw 'Sidecar remained after the UI window closed' }
+    $script:ui.Dispose(); $script:ui = $null; $script:win = [IntPtr]::Zero
+    if ($VerifyWorkspace) { Verify-Workspace $uiPath $cliPath $prefix $replayPath $dbcPath $a2lPath }
     if (-not $script:listener.Server.IsBound -or ([Net.IPEndPoint]$script:listener.LocalEndpoint).Port -ne $script:occupied) { throw 'Occupied-port listener was affected' }
     $client = New-Object Net.Sockets.TcpClient
     try { $client.Connect('127.0.0.1', $script:occupied) } catch { throw 'Occupied port no longer accepts connections' } finally { $client.Close() }
