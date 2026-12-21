@@ -93,8 +93,18 @@ def run_smoke(package, platform, version, state_dir=None):
             raise ValueError("openape --version 与包内 VERSION 不一致")
         state = Path(state_dir).resolve() if state_dir else Path(temporary) / "state"
         state.mkdir(parents=True, exist_ok=True)
-        for replay in (False, True):
-            _check_session(clean, platform, state, replay)
+        # 只在隔离副本上模拟卸载。配置和用户数据都在包目录之外。
+        config = Path(temporary) / "daemon.toml"
+        original = b"schema_version = 1\ntx_id = 0x600\nrx_id = 0x601\n"
+        config.write_bytes(original)
+        with tempfile.TemporaryDirectory(dir=state) as profile:
+            marker = Path(profile) / "user-data"
+            marker.write_bytes(b"preserve")
+            _check_session(clean, platform, state)
+            _check_session(clean, platform, state, config)
+            shutil.rmtree(clean)
+            if config.read_bytes() != original or marker.read_bytes() != b"preserve":
+                raise ValueError("便携包卸载后外部配置或用户数据发生变化")
 
 
 def _cli(clean, suffix, address, command):
@@ -105,14 +115,15 @@ def _cli(clean, suffix, address, command):
     return json.loads(output)
 
 
-def _check_session(clean, platform, state, replay):
+def _check_session(clean, platform, state, config=None):
+    replay = config is not None
     suffix = ".exe" if platform == "windows" else ""
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         address = f"127.0.0.1:{listener.getsockname()[1]}"
     ui = ["--static-dir", clean / "ui"] if platform == "linux" else []
     mode = [
-        "--replay", "demo/desktop-demo.asc", "--dbc", "demo/typical.dbc",
+        "--config", config, "--replay", "demo/desktop-demo.asc", "--dbc", "demo/typical.dbc",
         "--a2l", "demo/elf-export-golden.a2l", "--sample", "0x403c:2",
     ] if replay else ["--demo"]
     process = subprocess.Popen(

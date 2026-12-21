@@ -488,7 +488,7 @@ async fn restart_keeps_past_audit_without_replaying_its_write() {
         .entries;
     assert_eq!(audit_before.len(), 1, "首次写入应留下一份审计");
 
-    // 不释放写权、不断开设备，直接丢弃全部状态，等价于进程异常退出后的重启。
+    // 不释放写权、不断开设备，仅丢弃内存状态。真实进程强杀另见 runtime_e2e。
     drop(service);
     drop(state);
     let restarted_state = boot::build_state(&args, Arc::new(Metrics::new()))

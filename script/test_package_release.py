@@ -105,6 +105,8 @@ class ReleasePackageTests(unittest.TestCase):
         first, second = (call.args[0] for call in popen.call_args_list)
         self.assertIn("--demo", first)
         self.assertIn("--static-dir", first)
+        self.assertNotIn("--config", first)
+        self.assertIn("--config", second)
         self.assertIn("--replay", second)
         self.assertIn("demo/desktop-demo.asc", second)
         self.assertIn("demo/typical.dbc", second)
@@ -118,6 +120,17 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertEqual([call.args[3] for call in cli.call_args_list], ["project", "metrics"] * 2)
         self.assertEqual(user.read_text(), "keep")
         self.assertEqual(process.terminate.call_count, 2)
+
+    def test_smoke_detects_damage_to_user_files(self):
+        for target in ("config", "marker"):
+            def corrupt(_clean, _platform, state, config=None):
+                if config is not None:
+                    path = config if target == "config" else next(state.glob("*/user-data"))
+                    path.write_bytes(b"unexpected change")
+
+            with self.subTest(target=target), mock.patch.object(release, "_check_session", corrupt):
+                with self.assertRaisesRegex(ValueError, "外部配置或用户数据"):
+                    self.smoke(f"damage-{target}")
 
     def test_smoke_rejections(self):
         good = [b"ok\n", b"ok", b"ok\n", b"ok"]

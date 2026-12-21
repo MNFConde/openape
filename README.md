@@ -64,7 +64,7 @@ state="$(mktemp -d)"
 
 ### 回放示例
 
-先停止占用同一端口的演示服务，再启动回放。脚本使用的回放命令把随包 ASC、DBC 和 A2L 接回同一条采集通路。`desktop-demo.asc` 含三帧 `0x100` CAN 数据与三帧 `0x601` XCP DTO 数据，`--sample 0x403c:2` 把 PID 0 的两个数据字节声明为 `obs_flags`。
+先停止占用同一端口的演示服务，再启动回放。自动验收还会用包外的版本 1 配置显式指定默认收发 ID，删除测试副本后核对配置和用户文件未变。以下回放命令把随包 ASC、DBC 和 A2L 接回同一条采集通路。`desktop-demo.asc` 含三帧 `0x100` CAN 数据与三帧 `0x601` XCP DTO 数据，`--sample 0x403c:2` 把 PID 0 的两个数据字节声明为 `obs_flags`。
 
 Windows 在一个终端启动回放 daemon，在另一个终端连接 GPUI 工作台或查询 CLI。工作台无参数启动时会探测并复用 `OPENAPE_PORT` 指向的健康 daemon，默认端口为 `47711`。
 

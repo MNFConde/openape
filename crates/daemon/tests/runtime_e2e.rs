@@ -67,12 +67,11 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn spawn(state_dir: &Path, a2l: &Path) -> Self {
+    fn spawn(state_dir: &Path, args: &[&std::ffi::OsStr]) -> Self {
         let executable = std::env::var_os("OPENAPE_TEST_DAEMON")
             .unwrap_or_else(|| env!("CARGO_BIN_EXE_openaped").into());
         let child = Command::new(executable)
-            .arg("--a2l")
-            .arg(a2l)
+            .args(args)
             .arg("--state-dir")
             .arg(state_dir)
             .args(["--listen", "127.0.0.1:0", "--static-dir"])
@@ -116,6 +115,22 @@ impl Daemon {
         let address = address.trim();
         assert!(!address.is_empty(), "openaped 报告的监听地址为空：{line:?}");
         format!("http://{address}")
+    }
+
+    async fn connect(&mut self) -> Channel {
+        Endpoint::new(self.endpoint().await)
+            .expect("监听地址应能构造成 tonic 端点")
+            .connect_timeout(RPC_TIMEOUT)
+            .connect()
+            .await
+            .expect("连接 openaped 失败")
+    }
+
+    fn crash(mut self) {
+        let mut child = self.child.take().expect("受测进程存在");
+        assert!(child.try_wait().expect("查询进程").is_none());
+        child.kill().expect("强制结束受测进程");
+        assert!(!child.wait().expect("回收进程").success());
     }
 
     fn stop(mut self) {
@@ -214,17 +229,8 @@ async fn dynamic_udp_session_records_and_reopens_mf4() {
         include_bytes!("../../../fixtures/a2l/elf-export-golden.a2l"),
     )
     .expect("示例工程");
-    let mut daemon = Daemon::spawn(&state_dir, &fixture);
-    let endpoint_url = daemon.endpoint().await;
-    let transport = tokio::time::timeout(
-        RPC_TIMEOUT,
-        Endpoint::new(endpoint_url)
-            .expect("监听地址应能构造成 tonic 端点")
-            .connect(),
-    )
-    .await
-    .expect("连接 openaped 超时")
-    .expect("连接 openaped 失败");
+    let mut daemon = Daemon::spawn(&state_dir, &["--a2l".as_ref(), fixture.as_os_str()]);
+    let transport = daemon.connect().await;
 
     let mut configuration =
         proto::configuration_client::ConfigurationClient::new(transport.clone());
@@ -430,4 +436,87 @@ async fn dynamic_udp_session_records_and_reopens_mf4() {
     simulator.abort();
     let _ = simulator.await;
     test_dir.cleanup().expect("应清理临时目录");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_preserves_completed_recording_and_audit_without_replaying_writes() {
+    let dir = TestDir::create();
+    let state = dir.path().join("state");
+    let path = dir.path().join("completed.mf4");
+    let mut daemon = Daemon::spawn(&state, &["--demo".as_ref()]);
+    let channel = daemon.connect().await;
+    let mut recording = proto::recording_client::RecordingClient::new(channel.clone());
+    let mut samples = rpc(recording.stream_samples(proto::StreamRequest {}))
+        .await
+        .into_inner();
+    let mut file = openape_format_mf4::Writer::create(
+        &path,
+        &[openape_format_mf4::ChannelSpec::new("obs_flags")],
+    )
+    .expect("创建录制");
+    let mut expected = Vec::new();
+    for _ in 0..3 {
+        let sample = rpc(samples.message()).await.expect("演示流应出样");
+        let value = f64::from(u16::from_le_bytes([sample.payload[0], sample.payload[1]]));
+        file.write_row(sample.timestamp_us as f64 / 1e6, &[value])
+            .expect("写样本");
+        expected.push(value);
+    }
+    file.finish().expect("录制已收尾");
+
+    let mut lease = proto::write_lease_client::WriteLeaseClient::new(channel.clone());
+    let grant = rpc(lease.acquire(proto::ActorRequest {
+        kind: "human".into(),
+        name: "recovery".into(),
+    }))
+    .await
+    .into_inner();
+    let mut request = tonic::Request::new(proto::WriteRequest {
+        symbol: "cal_kp".into(),
+        address: "0x00002090".into(),
+        value: Some(2.5),
+        actor: "recovery".into(),
+        ..Default::default()
+    });
+    request
+        .metadata_mut()
+        .insert("x-openape-lease", grant.token.parse().expect("租约"));
+    let mut writes = proto::write_client::WriteClient::new(channel);
+    let applied = rpc(writes.write_memory(request)).await.into_inner();
+    assert_eq!(applied.after_hex, "00 00 20 40");
+    let audit = rpc(writes.list_audit(proto::Empty {})).await.into_inner();
+    assert_eq!(audit.entries.len(), 1);
+    daemon.crash();
+    assert!(
+        tokio::time::timeout(RPC_TIMEOUT, async {
+            while let Ok(Some(_)) = samples.message().await {}
+        })
+        .await
+        .is_ok(),
+        "旧采集流应在进程死亡后结束"
+    );
+
+    let mut recovered = Daemon::spawn(&state, &["--demo".as_ref()]);
+    let channel = recovered.connect().await;
+    let mut session = proto::session_client::SessionClient::new(channel.clone());
+    let value = rpc(session.read_memory(proto::ReadRequest {
+        address: "0x00002090".into(),
+        len: 4,
+    }))
+    .await
+    .into_inner();
+    assert_eq!(value.data_hex, "00 00 c0 3f", "新模拟 ECU 不应重放历史写");
+    let mut writes = proto::write_client::WriteClient::new(channel.clone());
+    assert_eq!(
+        rpc(writes.list_audit(proto::Empty {})).await.into_inner(),
+        audit
+    );
+    let mut recording = proto::recording_client::RecordingClient::new(channel);
+    let points = collect_recording(&mut recording, path.to_str().expect("路径"), "obs_flags").await;
+    assert_eq!(
+        points.iter().map(|point| point.value).collect::<Vec<_>>(),
+        expected
+    );
+    recovered.stop();
+    dir.cleanup().expect("清理状态与录制");
 }
