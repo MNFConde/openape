@@ -2,7 +2,7 @@
 type: architecture
 status: active
 summary: "部署形态与网关边界：本机、独立服务、车载盒子三形态，daemon 对外四条契约、前端三条纪律与 nginx/Caddy 反代示例"
-updated: 2026-12-21
+updated: 2026-12-23
 ---
 
 # 部署形态与网关边界
@@ -157,7 +157,7 @@ M5-22 将 `/openape.v1.Control/` 留给连接操作员。离线时先通过 SetC
 
 在源码工作区使用 `openaped --demo`，从另一终端执行 `openape project --json` 查看工程。演示模式自动装载示例 ELF 与 A2L，通过进程内 UDP 回环启动模拟 ECU，默认采集 obs_flags 和 obs_rpm。启动文件来自构建时工作区的 fixtures，移动二进制时仍需保留这些文件。演示模式与真机参数、外部配置、差异档案和自选工程互斥。断开后可用 ConnectEcu 重建演示会话，内存恢复示例初值。
 
-写入走正常的写权、快照和审计。示例标量 cal_kp 初值 1.5，曲线 cal_axis_x 有三个浮点数。该模式用于软件回归，真实设备差异仍由 M9 验证。
+写入走正常的写权、快照和审计。示例标量 cal_kp 初值 1.5，曲线 cal_axis_x 有三个浮点数。该模式用于软件回归，真实设备差异仍由 M10 验证。
 
 ## 同时观察 CAN 与 XCP（M5-24）
 

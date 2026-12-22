@@ -115,8 +115,8 @@ def manifest(commit):
                 packages={p: p for p in platforms},
                 known_limitations=["ZLG 需要显式通道", "外部配置验证限 schema v1",
                                    "F6 仅保存单路观测窗口"],
-                m9_checklist=["M9-01 真机通信与格式", "M9-02 台架标定与恢复",
-                              "M9-03 使用体验", "M9-04 交付确认"])
+                m10_checklist=["M10-01 真机通信与格式", "M10-02 台架标定与恢复",
+                               "M10-03 使用体验", "M10-04 交付确认"])
 
 
 def main():

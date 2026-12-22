@@ -15,7 +15,7 @@
 | [gui_spike.py](gui_spike.py) | Windows Python ≥3.11，`python script/gui_spike.py egui show`。候选 egui、cpui、gpui、nsh。可加 `--release`，动作 check、test、build、show、frames（300 个间隔）、bench（2 秒预热，10 秒采样）、summary（汇总仓内 Rust 1.100.1 三轮原始记录）。交叉构建附加 `--target x86_64-pc-windows-gnu`。输出位于 tmp/gui-build 和 tmp/gui-target。 | M7-03，Windows CI 对四个候选分别运行 test |
 | [Invoke-Mixed.ps1](gui_bench/Invoke-Mixed.ps1) | Windows 串行跑 egui 与 GPUI 五个混合场景，默认三轮。见下方 GUI 复测。 | D-34 补测 |
 | [gui_mixed.py](gui_mixed.py) | 校验每批序号、过滤、DTO、轮询对数、读回数，输出逐轮 CSV 与中位数。 | D-34 补测 |
-| [Invoke-GuiBench.ps1](gui_bench/Invoke-GuiBench.ps1) | bench 调用的 Windows 计数器探针。可附加 `--presentmon 路径` 与 `--power-csv 路径`（外部功率计持续记录 timestamp、watts）。[自测](gui_bench/Test-GuiBench.ps1) 用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File script/gui_bench/Test-GuiBench.ps1`。 | CI 自测，M9 复测 |
+| [Invoke-GuiBench.ps1](gui_bench/Invoke-GuiBench.ps1) | bench 调用的 Windows 计数器探针。可附加 `--presentmon 路径` 与 `--power-csv 路径`（外部功率计持续记录 timestamp、watts）。[自测](gui_bench/Test-GuiBench.ps1) 用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File script/gui_bench/Test-GuiBench.ps1`。 | CI 自测，M10 复测 |
 | [regression.py](regression.py) | `list --json` 列出矩阵（含两客户端事务回归），`run` 执行本机必跑项，`aggregate --platform linux --platform windows --report-dir tmp/regression` 汇总同一提交。Linux 需 vcan、建链权限和下表的 socketcand，先在 ui 执行 npm ci。默认矩阵先构建前端再运行 vcan；单选 vcan 时需自行先构建 ui/dist。 | M5-36/37 双平台 |
 | [test_regression.py](test_regression.py) | `python3 -B -m unittest discover -s script -p 'test_*.py'` 覆盖缺失、跳过、零执行、失败和提交不一致 | 回归入口自测 |
 | [daemon-smoke.py](daemon-smoke.py) | 构建 debug daemon 后运行，分配回环端口、检查健康响应、回收进程。Windows 重定向输出时与 CI 一样设置 `PYTHONIOENCODING=utf-8`，回归报告同样适用 | Windows 启动检查 |

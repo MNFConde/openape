@@ -9,7 +9,7 @@ Linux、Windows 报告，desktop 指向 Windows 自动化报告。每份 candida
 专用指标在下方逐项复核，不能用单个 ``status: passed`` 代替。
 
 发现缺报告、失败、提交不一致、证据不足、指标不合格或包校验失败时，
-输出 ``eligible_for_m9=false`` 并返回 1。
+输出 ``eligible_for_m10=false`` 并返回 1。
 """
 
 from __future__ import annotations
@@ -247,8 +247,8 @@ def _fact_list(
         value = value[key]
     if not isinstance(value, list):
         return [], [_failure("invalid_report", f"{key} 必须是列表", report=key)]
-    if key == "m9_checklist" and not value:
-        return [], [_failure("missing_m9_checklist", "M9 清单不能为空", report=key)]
+    if key == "m10_checklist" and not value:
+        return [], [_failure("missing_m10_checklist", "M10 清单不能为空", report=key)]
     return value, []
 
 
@@ -764,7 +764,7 @@ def evaluate(
         checks.append(group)
 
     limitations, limitation_failures = _fact_list(manifest, "known_limitations", base)
-    checklist, checklist_failures = _fact_list(manifest, "m9_checklist", base)
+    checklist, checklist_failures = _fact_list(manifest, "m10_checklist", base)
     failures.extend(limitation_failures)
     failures.extend(checklist_failures)
 
@@ -779,7 +779,7 @@ def evaluate(
         "schema_version": SCHEMA_VERSION,
         "kind": "candidate-summary",
         "status": status,
-        "eligible_for_m9": status == "passed",
+        "eligible_for_m10": status == "passed",
         "commit": commit or None,
         "jobs": jobs,
         "checks": {
@@ -795,7 +795,7 @@ def evaluate(
         "packages": packages,
         "artifacts": artifacts,
         "known_limitations": limitations,
-        "m9_checklist": checklist,
+        "m10_checklist": checklist,
         "failures": failures,
     }
     return report, 0 if status == "passed" else 1
@@ -806,14 +806,14 @@ def _empty_report(commit: object, failures: list[dict[str, object]]) -> dict[str
         "schema_version": SCHEMA_VERSION,
         "kind": "candidate-summary",
         "status": "failed",
-        "eligible_for_m9": False,
+        "eligible_for_m10": False,
         "commit": commit,
         "checks": {},
         "requirements": [],
         "packages": [],
         "artifacts": [],
         "known_limitations": [],
-        "m9_checklist": [],
+        "m10_checklist": [],
         "failures": failures,
     }
 

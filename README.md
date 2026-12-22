@@ -8,7 +8,7 @@ Rust 开发的开放汽车标定工具：XCP-on-CAN 观测量采集与标定量�
 
 > 状态：M4（MVP 面）已完成，M5 收尾中——XCP-on-CAN 采集与标定写入、ELF/A2L/DBC/CDF/MF4 解析、录制与离线重开、回放后端都在 vcan 与夹具上验过；真机抽验（周立功 CAN-FD 卡 + 目标 ECU）与桌面壳未做，进度见 [todo.todo](todo.todo)。License：Apache-2.0 OR MIT（双许可）。
 
-> 状态更正（2026-12-21）。上句保留为早期阶段记录，旧句中的“桌面壳未做”已由后续实现取代。当前仓库已有 GPUI + GPUI Kit Windows 工作台、Linux Web 包，以及带 `VERSION`、`COMMIT` 和 `SHA256SUMS` 的便携调试包。便携包支持无硬件演示和示例 ASC 回放，Windows MSVC 调试包已于 3e66d7b 通过托管验证，真实 ZLG 卡与目标 ECU 留到 M9 验收，阶段状态以 [todo.todo](todo.todo) 为准。
+> 状态更正（2026-12-21）。上句保留为早期阶段记录，旧句中的“桌面壳未做”已由后续实现取代。当前仓库已有 GPUI + GPUI Kit Windows 工作台、Linux Web 包，以及带 `VERSION`、`COMMIT` 和 `SHA256SUMS` 的便携调试包。便携包支持无硬件演示和示例 ASC 回放，Windows MSVC 调试包已于 3e66d7b 通过托管验证，真实 ZLG 卡与目标 ECU 留到 M10 验收，阶段状态以 [todo.todo](todo.todo) 为准。
 
 ## 便携包
 

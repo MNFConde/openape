@@ -2,7 +2,7 @@
 type: architecture
 status: active
 summary: "M5-19 采集和录制性能基线、测试边界与复测条件"
-updated: 2026-12-22
+updated: 2026-12-23
 ---
 
 # 采集与录制性能基线
@@ -104,7 +104,7 @@ M8-01 选用真实 daemon、UDP 模拟 ECU 和客户端 Recorder，每 10 ms 触
 
 常规 CI 两端各跑 30 秒与百次重连。main 的 CI 工作流启用 candidate 后，双端以 release 构建，保存测试程序和独立安装报告。长测执行包内 daemon，每 30 秒采样，按进程创建时间及父子关系核对归属。连续录制结束后再运行单独的百次重连用例。工作流只在仓库变量 OPENAPE_LONG_RUNNERS 为 true 时调度专用主机，要求 Linux 与 Windows 各有 openape-long、Windows 另有 openape-desktop 隔离交互会话。主机需 Python 3.11 以上，长测主机还需 Bash 与 tar。
 
-准入汇总同时校验实际包、各端报告、录制资源曲线、重连、桌面截图和日志，以及必跑作业状态。缺少专用主机时保留失败结论，不进入 M9。当前两端配置文件均为 v1，卸载保留和兼容旧配置已有自动用例，未发生跨版本迁移。
+准入汇总同时校验实际包、各端报告、录制资源曲线、重连、桌面截图和日志，以及必跑作业状态。缺少专用主机时保留失败结论，不进入 M10。当前两端配置文件均为 v1，卸载保留和兼容旧配置已有自动用例，未发生跨版本迁移。
 
 ### 2026-12-22 本机双端 8 小时结果
 
@@ -138,4 +138,4 @@ M8-01 选用真实 daemon、UDP 模拟 ECU 和客户端 Recorder，每 10 ms 触
 - Linux recording-linux.json 为 `151a15f24437f0bcf4e5f43243a6dbfc3f3d065b99cff585a6af5462c1623ff6`。
 - Windows recording-windows.json 为 `01fcf58f111e71d929cfe61ba1b8d4a683009b7ee065260e856ba7c5c5b9ecc8`。
 
-此次 workflow_dispatch 只选择 release_packages。将实际 CI 作业状态与本机原包复验报告一起送入准入程序，回归、golden、长测、安装和桌面五组实测证据均通过。candidate-desktop 与 endurance 两项专用作业跳过，仓库注册 runner 为 0，summary.json 中 eligible_for_m9 为 false。补齐专用机后需运行 candidate，保留同一提交的整套证据。不得用本机复验覆盖跳过状态。
+此次 workflow_dispatch 只选择 release_packages。将实际 CI 作业状态与本机原包复验报告一起送入准入程序，回归、golden、长测、安装和桌面五组实测证据均通过。candidate-desktop 与 endurance 两项专用作业跳过，仓库注册 runner 为 0，summary.json 中 eligible_for_m10 为 false。补齐专用机后需运行 candidate，保留同一提交的整套证据。不得用本机复验覆盖跳过状态。

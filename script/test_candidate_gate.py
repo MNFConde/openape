@@ -196,11 +196,11 @@ class CandidateGateTests(unittest.TestCase):
                 platform: str(path) for platform, path in self.packages.items()
             },
             "known_limitations": [
-                {"id": "hardware", "summary": "真机验收移至 M9"}
+                {"id": "hardware", "summary": "真机验收移至 M10"}
             ],
-            "m9_checklist": [
-                {"id": "M9-01", "item": "真机通信与格式"},
-                {"id": "M9-04", "item": "交付确认"},
+            "m10_checklist": [
+                {"id": "M10-01", "item": "真机通信与格式"},
+                {"id": "M10-04", "item": "交付确认"},
             ],
         }
 
@@ -208,7 +208,7 @@ class CandidateGateTests(unittest.TestCase):
         manifest = self.manifest()
         report, code = gate.evaluate(manifest, base_dir=self.base)
         self.assertEqual(code, 0, report["failures"])
-        self.assertTrue(report["eligible_for_m9"])
+        self.assertTrue(report["eligible_for_m10"])
         self.assertEqual(report["checks"]["desktop"]["platforms"], ["windows"])
         self.assertEqual(
             [item["platform"] for item in report["checks"]["long-test"]["reports"]],
@@ -220,7 +220,7 @@ class CandidateGateTests(unittest.TestCase):
         self.assertEqual({item["platform"] for item in report["packages"]}, {"linux", "windows"})
         self.assertTrue(all(len(item["sha256"]) == 64 for item in report["artifacts"]))
         self.assertEqual(report["known_limitations"], manifest["known_limitations"])
-        self.assertEqual(report["m9_checklist"], manifest["m9_checklist"])
+        self.assertEqual(report["m10_checklist"], manifest["m10_checklist"])
 
     def test_recomputes_resource_growth_even_when_status_is_green(self):
         rows = resource_rows()
@@ -243,7 +243,7 @@ class CandidateGateTests(unittest.TestCase):
             manifest["jobs"]["endurance"] = status
             report, code = gate.evaluate(manifest, base_dir=self.base)
             self.assertEqual(code, 1)
-            self.assertFalse(report["eligible_for_m9"])
+            self.assertFalse(report["eligible_for_m10"])
             self.assertIn("required_jobs", failure_codes(report))
 
     def test_missing_desktop_and_platform_reports_fail(self):
@@ -351,15 +351,15 @@ class CandidateGateTests(unittest.TestCase):
         requirements = {item["requirement"]: item for item in report["requirements"]}
         self.assertEqual(requirements["M8-04"]["status"], "incomplete")
 
-    def test_missing_known_limitations_and_empty_m9_checklist_fail(self):
+    def test_missing_known_limitations_and_empty_m10_checklist_fail(self):
         manifest = self.manifest()
         del manifest["known_limitations"]
-        manifest["m9_checklist"] = []
+        manifest["m10_checklist"] = []
         report, code = gate.evaluate(manifest, base_dir=self.base)
         self.assertEqual(code, 1)
         codes = failure_codes(report)
         self.assertIn("missing_known_limitations", codes)
-        self.assertIn("missing_m9_checklist", codes)
+        self.assertIn("missing_m10_checklist", codes)
 
     def test_paths_are_relative_to_manifest_and_cli_writes_summary(self):
         manifest_dir = self.base / "candidate"

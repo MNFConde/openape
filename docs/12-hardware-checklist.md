@@ -2,7 +2,7 @@
 type: checklist
 status: active
 summary: "真机抽验检查点矩阵：周立功 CAN-FD 卡与目标 ECU 上逐项人工确认的通过判据、失败常见原因与记录方式"
-updated: 2026-11-07
+updated: 2026-12-23
 ---
 
 # 真机抽验检查点矩阵
@@ -115,4 +115,4 @@ H-18 .. H-24 结果（未验要写明"硬件/驱动不在场"还是"做了但失
 
 - 旧实现把帧缓冲用作初始化配置，经典收发入口也与 FD 布局混用。按[公开绑定示例](https://github.com/guochuangjian/zlgcan_py/blob/master/zlgcan.py)区分初始化、发送和接收结构，选择 USBCANFD-200U 型号 41，默认仲裁 500 kbit/s、数据 2 Mbit/s。仅声明 FD 收发，未开放经典帧队列。
 - 仅从程序目录加载 `zlgcan.dll`。依赖的 `ZCAN_SetValue`、FD 收发等符号缺失即拒绝打开。速率属性在初始化前设置，暂参考[接口手册](https://files.waveshare.com/wiki/USB-CAN-FD/Manual/USB-CAN-FD-B-API-Manual.pdf#page=25)。以上资料仅作实现参考，尚未核对目标设备随附 SDK。
-- M9 上机前须核对型号、厂商头文件、句柄与结构体布局、函数签名和驱动版本，在隔离测试总线上确认速率、BRS、收发和关闭。未验证真实硬件，也未验证通道自动发现。
+- M10 上机前须核对型号、厂商头文件、句柄与结构体布局、函数签名和驱动版本，在隔离测试总线上确认速率、BRS、收发和关闭。未验证真实硬件，也未验证通道自动发现。

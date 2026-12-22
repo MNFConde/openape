@@ -25,7 +25,7 @@ class QualificationTests(unittest.TestCase):
         with patch.dict(os.environ, {"RESULTS": "{}"}), patch("builtins.print"):
             self.assertEqual(self.run_action("gate"), 1)
         report = json.loads((self.root / "summary.json").read_text())
-        self.assertFalse(report["eligible_for_m9"])
+        self.assertFalse(report["eligible_for_m10"])
         self.assertIn("endurance", report["failures"][0]["jobs"])
 
     def test_wrong_build_rejected_before_running_binary(self):
