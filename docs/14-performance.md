@@ -121,3 +121,21 @@ M8-01 选用真实 daemon、UDP 模拟 ECU 和客户端 Recorder，每 10 ms 触
 
 - Linux recording-linux.json 为 `faf1a6fe844ceb17c780c73ada94df6274e75919620dd7b530497b0c6f2814f3`。
 - Windows recording-windows.json 为 `c1e706109f76216275bb48a7794e36bfd2b986f9e82659fcfc2fb4bdc638f77a`。
+
+### 2026-12-22 托管构建原包复验
+
+[Actions 50943772588](https://github.com/MNFConde/openape/actions/runs/50943772588) 对应 `b0600d0460f6efb51842ac243b1bc990831aebfb`。托管环境通过双端 1210 项回归、两端 30 秒资源短测、release 包安装卸载、十个 golden 文件及独立浏览器测试。下载该次的 Linux 和 Windows MSVC 包与测试程序，核对提交号及 SHA-256 后在本机直接运行。Windows 原包通过空工程、混合曲线、标定回读、MF4 窗口重开、端口冲突与侧车重启。
+
+北京时间 09:50 至 17:50，沿用上节试验条件和阈值，两端各 962 个资源采样点。
+
+| 平台 | 采集秒数 | 录制行 | daemon RSS 增长（字节） | 测试进程 RSS 增长（字节） | 句柄或文件描述符增长 |
+|---|---:|---:|---:|---:|---:|
+| Linux | 28800.031 | 519036 | 90112 | 5414912 | 0 |
+| Windows MSVC | 28800.001 | 368847 | 53248 | 4460544 | 0 |
+
+两端录制、重开逐点校验、资源和各 100 次重连全部通过。两次长测各自独立计数。证据在工作区 tmp/host22，录制报告摘要如下。
+
+- Linux recording-linux.json 为 `151a15f24437f0bcf4e5f43243a6dbfc3f3d065b99cff585a6af5462c1623ff6`。
+- Windows recording-windows.json 为 `01fcf58f111e71d929cfe61ba1b8d4a683009b7ee065260e856ba7c5c5b9ecc8`。
+
+此次 workflow_dispatch 只选择 release_packages。将实际 CI 作业状态与本机原包复验报告一起送入准入程序，回归、golden、长测、安装和桌面五组实测证据均通过。candidate-desktop 与 endurance 两项专用作业跳过，仓库注册 runner 为 0，summary.json 中 eligible_for_m9 为 false。补齐专用机后需运行 candidate，保留同一提交的整套证据。不得用本机复验覆盖跳过状态。
