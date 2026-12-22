@@ -36,6 +36,10 @@ CHECK_PLATFORMS = {
 DESKTOP_ALIASES = ("desktop", "desktop-automation", "desktop-smoke")
 MIN_DURATION_SECONDS = 8 * 60 * 60
 MIN_RECONNECTS = 100
+REQUIRED_JOBS = frozenset({
+    "docs", "lint", "test", "golden", "frontend", "audit", "gui-spike",
+    "regression", "regression-summary", "endurance", "candidate-desktop",
+})
 HEX = set("0123456789abcdef")
 
 
@@ -684,6 +688,12 @@ def evaluate(
         failures.append(_failure("invalid_report", "候选清单 schema_version 不受支持"))
     if manifest.get("kind") != "candidate-manifest":
         failures.append(_failure("invalid_report", "候选清单 kind 必须是 candidate-manifest"))
+    jobs = manifest.get("jobs")
+    if not isinstance(jobs, dict):
+        jobs = {}
+    missing = sorted(name for name in REQUIRED_JOBS if jobs.get(name) != "success")
+    if missing:
+        failures.append(_failure("required_jobs", "必跑 CI 作业缺失或未通过", jobs=missing))
     commit = manifest.get("commit")
     if not isinstance(commit, str) or not commit.strip():
         failures.append(_failure("missing_commit", "候选清单缺少 commit"))
@@ -771,6 +781,7 @@ def evaluate(
         "status": status,
         "eligible_for_m9": status == "passed",
         "commit": commit or None,
+        "jobs": jobs,
         "checks": {
             "regression": {
                 "status": regression_summary["status"],

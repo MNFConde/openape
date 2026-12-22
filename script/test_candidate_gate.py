@@ -167,6 +167,7 @@ class CandidateGateTests(unittest.TestCase):
         return {
             "schema_version": 1,
             "kind": "candidate-manifest",
+            "jobs": {name: "success" for name in gate.REQUIRED_JOBS},
             "commit": self.commit,
             "regression_reports": regression_reports(self.commit),
             "golden_report": {
@@ -235,6 +236,15 @@ class CandidateGateTests(unittest.TestCase):
             report, code = gate.evaluate(manifest, base_dir=self.base)
             self.assertEqual(code, 1)
             self.assertIn("missing_evidence", failure_codes(report))
+
+    def test_direct_manifest_cannot_bypass_required_ci(self):
+        manifest = self.manifest()
+        for status in ("skipped", "cancelled", "failure", None):
+            manifest["jobs"]["endurance"] = status
+            report, code = gate.evaluate(manifest, base_dir=self.base)
+            self.assertEqual(code, 1)
+            self.assertFalse(report["eligible_for_m9"])
+            self.assertIn("required_jobs", failure_codes(report))
 
     def test_missing_desktop_and_platform_reports_fail(self):
         manifest = self.manifest()

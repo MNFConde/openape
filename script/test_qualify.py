@@ -21,10 +21,8 @@ class QualificationTests(unittest.TestCase):
         with patch("sys.argv", ["qualify", action, "--root", str(self.root), "--commit", "a"*40]):
             return qualify.main()
 
-    def test_missing_ci_jobs_block_even_when_manifest_passes(self):
-        with patch.dict(os.environ, {"RESULTS": "{}"}), patch.object(
-                qualify.candidate_gate, "evaluate",
-                return_value=({"eligible_for_m9": True, "failures": []}, 0)):
+    def test_missing_ci_jobs_block_local_summary(self):
+        with patch.dict(os.environ, {"RESULTS": "{}"}), patch("builtins.print"):
             self.assertEqual(self.run_action("gate"), 1)
         report = json.loads((self.root / "summary.json").read_text())
         self.assertFalse(report["eligible_for_m9"])

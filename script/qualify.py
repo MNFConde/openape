@@ -145,16 +145,10 @@ def main():
         desktop(root, root / "windows", args.commit)
     else:
         data = manifest(args.commit)
+        results = json.loads(os.environ.get("RESULTS", "{}"))
+        data["jobs"] = {key: value.get("result") for key, value in results.items()}
         write(root / "manifest.json", data)
         report, code = candidate_gate.evaluate(data, base_dir=root, expected_commit=args.commit)
-        results = json.loads(os.environ.get("RESULTS", "{}"))
-        required = {"docs", "lint", "test", "golden", "frontend", "audit", "gui-spike",
-                    "regression", "regression-summary", "endurance", "candidate-desktop"}
-        missing = sorted(name for name in required if results.get(name, {}).get("result") != "success")
-        if missing:
-            report["failures"].append({"code": "required_jobs", "jobs": missing})
-            report.update(status="failed", eligible_for_m9=False)
-            code = 1
         write(root / "summary.json", report)
         print(json.dumps(report["failures"], ensure_ascii=False))
         return code

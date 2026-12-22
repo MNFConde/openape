@@ -12,6 +12,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      release_packages:
+        description: 在托管机验证两端 release 包，不执行候选准入
+        type: boolean
+        default: false
       candidate:
         description: 构建正式候选包并验证双端长测、桌面与准入证据
         type: boolean
@@ -354,7 +358,7 @@ jobs:
           path: tmp/regression/
           if-no-files-found: error
 
-      - if: inputs.candidate && github.ref == 'refs/heads/main'
+      - if: (inputs.candidate || inputs.release_packages) && github.ref == 'refs/heads/main'
         name: 构建并验收本机 release 包
         shell: bash
         run: |
@@ -368,7 +372,7 @@ jobs:
           python script/qualify.py prepare --release --root tmp/rc --commit "$GITHUB_SHA"
           python script/package_release.py --bin-dir target/release --out "tmp/rc/$platform" --installation-report "tmp/rc/installation-$platform.json"
           tar -C tmp/rc -czf "tmp/rc-$platform.tar.gz" "$platform" "tests-$platform" "installation-$platform.json"
-      - if: inputs.candidate && github.ref == 'refs/heads/main'
+      - if: (inputs.candidate || inputs.release_packages) && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
           name: candidate-${{ runner.os }}
