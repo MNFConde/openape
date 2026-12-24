@@ -106,6 +106,41 @@ impl Link {
     }
 }
 
+/// 配置事务的进程内状态（M9-02）。
+///
+/// 只在持有配置锁之后取它：锁序固定为"配置 → 事务"，提交路径全程持有配置写
+/// 锁，因此不会有半发布的可见状态。
+#[derive(Debug)]
+pub struct ConfigTxState {
+    /// 提交守卫。版本化配置提交的唯一入口。
+    pub(crate) gate: openape_session::CommitGate,
+    /// 快照库。状态目录不可用时为 `None`（此时禁止提交）。
+    pub(crate) snapshots: Option<openape_session::SnapshotStore>,
+    /// 只追加账本。
+    pub(crate) ledger: Option<openape_session::ConfigLedger>,
+    /// 最近一次成功切换前的有效配置。仅供**当次运行**的显式回滚。
+    pub(crate) rollback: Option<crate::config::BootConfig>,
+}
+
+impl ConfigTxState {
+    /// 新进程里的初始状态：代次 0，摘要是默认配置的摘要。
+    pub(crate) fn new(instance: openape_cal_core::adapter::DaemonInstanceId) -> Self {
+        use openape_cal_core::adapter::{ConfigRevision, ConnectionEpoch};
+        let digest = crate::config::BootConfig::default().digest();
+        Self {
+            gate: openape_session::CommitGate::new(
+                instance,
+                ConfigRevision::INITIAL,
+                ConnectionEpoch::UNLINKED,
+                digest,
+            ),
+            snapshots: None,
+            ledger: None,
+            rollback: None,
+        }
+    }
+}
+
 /// daemon 的运行状态。
 #[derive(Debug)]
 pub struct AppState {
@@ -114,6 +149,8 @@ pub struct AppState {
     pub(crate) link: tokio::sync::RwLock<Link>,
     pub(crate) startup: Option<crate::boot::Args>,
     pub(crate) config: tokio::sync::RwLock<crate::config::BootConfig>,
+    /// 配置事务状态。锁序：先配置锁，后本锁。
+    pub(crate) config_tx: tokio::sync::Mutex<ConfigTxState>,
     pub(crate) overrides: crate::config::CliOverrides,
     pub(crate) backend_explicit: bool,
     pub(crate) demo: bool,
@@ -170,6 +207,7 @@ impl AppState {
             }),
             paths: Default::default(),
             config: Default::default(),
+            config_tx: tokio::sync::Mutex::new(ConfigTxState::new(instance.clone())),
             overrides: Default::default(),
             backend_explicit: false,
             dbc: None,
@@ -233,6 +271,7 @@ impl AppState {
             }),
             paths: Default::default(),
             config: Default::default(),
+            config_tx: tokio::sync::Mutex::new(ConfigTxState::new(instance.clone())),
             overrides: Default::default(),
             backend_explicit: false,
             dbc: None,
@@ -251,6 +290,59 @@ impl AppState {
     /// 读取当前连接。持有期间不会切换到另一个设备。
     pub async fn link(&self) -> tokio::sync::RwLockReadGuard<'_, Link> {
         self.link.read().await
+    }
+
+    /// 启动时把提交守卫对齐到最终有效配置与建链代次。
+    ///
+    /// 摘要是配置的身份：启动时不给守卫正确的摘要，第一次提交就会把"同值"误判
+    /// 成"有变化"。
+    pub fn bind_config(&mut self, config: &crate::config::BootConfig) {
+        use openape_cal_core::adapter::{ConfigRevision, ConnectionEpoch};
+        let metadata = self.link.get_mut().events().metadata().clone();
+        let kept = self
+            .config_tx
+            .get_mut()
+            .gate
+            .frozen_reason()
+            .map(str::to_owned);
+        let mut gate = openape_session::CommitGate::new(
+            metadata.instance().clone(),
+            ConfigRevision::INITIAL,
+            if metadata.epoch() == ConnectionEpoch::UNLINKED {
+                ConnectionEpoch::UNLINKED
+            } else {
+                metadata.epoch()
+            },
+            config.digest(),
+        );
+        if let Some(reason) = kept {
+            gate.freeze(reason);
+        }
+        gate.set_linked(self.link.get_mut().info().is_some());
+        self.config_tx.get_mut().gate = gate;
+    }
+
+    /// 接上状态目录：打开快照库与账本，并跑一遍启动扫描。
+    ///
+    /// 扫描到未闭合的涉及设备意图时冻结来源——历史不明的配置事务只允许核查、
+    /// 停机与授权恢复，不按启动配置推断旧结果。
+    pub fn bind_state_dir(
+        &mut self,
+        dir: &std::path::Path,
+    ) -> Result<Vec<openape_session::OpenIntent>, Fault> {
+        let snapshots = openape_session::SnapshotStore::open(dir)?;
+        let ledger = openape_session::ConfigLedger::open(dir)?;
+        let pending = crate::adapter_config::scan_on_startup(&snapshots, &ledger)?;
+        let tx = self.config_tx.get_mut();
+        tx.snapshots = Some(snapshots);
+        tx.ledger = Some(ledger);
+        if let Some(intent) = pending.first() {
+            tx.gate.freeze(format!(
+                "上一次配置事务 {} 未闭合：须比对快照与独立读回后核查结案",
+                intent.operation_id
+            ));
+        }
+        Ok(pending)
     }
 
     /// 指标出口。

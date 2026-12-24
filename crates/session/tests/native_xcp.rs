@@ -538,6 +538,51 @@ async fn a_switch_dispatched_without_the_pump_confirming_stops_the_capture() {
 }
 
 #[tokio::test]
+async fn a_reconnect_rebuilds_the_link_and_read_only_subscriptions_only() {
+    // 重连不重放写命令：把上次写过的值再写一遍会覆盖别人后来的改动。
+    let dev = fixture([Ok(0u8), Ok(0u8)]);
+    let mut session = dev.session();
+    session.connect(0).await.expect("建链成功");
+    session
+        .write_raw(Address::new(0x1000), &[0xDE, 0xAD])
+        .await
+        .expect("写入成功");
+    let list = daq_list(1, 1, 0x1000, 2);
+    let layout = session
+        .configure_daq(std::slice::from_ref(&list))
+        .await
+        .expect("配置 DAQ 成功");
+
+    let (info, reconfigured) = session.reconnect(0).await.expect("重连成功");
+    assert_eq!(info.max_cto, 8, "会话参数来自新的建链");
+    assert_eq!(reconfigured.as_ref(), Some(&layout), "只读订阅按原列表重建");
+    assert_eq!(
+        dev.called(),
+        vec![
+            "connect",
+            "write",
+            "configure_daq",
+            "disconnect",
+            "connect",
+            "configure_daq"
+        ],
+        "重连路径上没有第二个 write：只重建连接与只读订阅"
+    );
+
+    // 没有活动 DAQ 时只重建连接，不凭空配一份列表。
+    let bare = fixture([]);
+    let mut session = bare.session();
+    session.connect(0).await.expect("建链成功");
+    let (_, layout) = session.reconnect(0).await.expect("重连成功");
+    assert!(layout.is_none());
+    assert_eq!(
+        bare.called(),
+        vec!["connect", "disconnect", "connect"],
+        "没有 DAQ 就不发 DAQ 命令"
+    );
+}
+
+#[tokio::test]
 async fn an_invalid_daq_list_is_rejected_before_anything_is_sent() {
     // 非法列表：本地校验先挡，协议对象一个配置调用都不进。
     let fixture = fixture([Ok(0u8)]);

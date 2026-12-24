@@ -592,3 +592,150 @@ message CalibrationValues {
   repeated uint32 shape = 2;
   repeated double values = 3;
 }
+
+// 配置驱动接入（M9-02）：运行时校验、原子应用、回滚与有效配置回读。
+//
+// 旧的 Configuration/GetConfig 与 SetConfig 形状不变。SetConfig 保留"变更要求
+// 先断开"的限制，且不允许用 v1 文档清空 v2 专有字段。本服务是配置提交守卫的
+// 唯一线上入口，M9-04 的交互租约在同一入口扩展，不另建绕行路径。
+service AdapterConfig {
+  // 运行时校验（dry-run）：不开设备、不写文件、不换代次。
+  rpc Check(ConfigDocument) returns (ConfigCheck);
+  // 原子应用：守卫复核 → 快照落盘并同步 → 意图记账 → 设备侧 → 一次发布。
+  rpc Apply(ConfigCommitRequest) returns (ConfigCommitResult);
+  // 回滚到最近一次成功切换前的有效快照。快照只在当次运行有效。
+  rpc Rollback(ConfigCommitRequest) returns (ConfigCommitResult);
+  // 只读探测：显式占设备锁，失败、取消、超时都释放，不抢占活动连接。
+  rpc Probe(ConfigDocument) returns (ConfigProbe);
+  // 有效配置回读：规范化有效值、来源、摘要与代次一次给出。
+  rpc Effective(Empty) returns (EffectiveAdapterConfig);
+  // 导出当前有效配置。工具输出一律写 schema_version = 2。
+  rpc Export(Empty) returns (ConfigDocument);
+  // 配置事务账本与未闭合意图。
+  rpc Transactions(Empty) returns (ConfigTransactionList);
+}
+
+// 一个字段映射项的有效值。与 [[adapter.fields]] 一一对应。
+message AdapterField {
+  string id = 1;
+  uint32 can_id = 2;
+  bool extended = 3;
+  uint32 frame_len = 4;
+  uint32 start_bit = 5;
+  uint32 width = 6;
+  // little 或 big。位编号沿用 format-dbc。
+  string endian = 7;
+  bool signed = 8;
+  double scale = 9;
+  double offset = 10;
+  // 复用选择器。不给表示无条件字段。
+  optional string mux_id = 11;
+  optional sint64 mux_value = 12;
+}
+
+// 有效配置回读。规范化配置、来源、摘要与代次在同一份快照里。
+message EffectiveAdapterConfig {
+  // 配置文件 schema 版本。
+  uint32 schema_version = 1;
+  // 规范化有效值的 TOML 形态（写出去就是 v2 文档）。
+  string toml = 2;
+  // 有效配置代次。启动为 0，成功变更加一，不因重连重置。
+  uint64 config_revision = 3;
+  // 规范化有效配置的摘要。
+  string digest = 4;
+  // 来源标识。
+  string source_id = 5;
+  // 单次命令超时。缺省表示沿用会话默认。
+  optional uint32 timeout_ms = 6;
+  uint32 reconnect_attempts = 7;
+  uint32 reconnect_delay_ms = 8;
+  repeated AdapterField fields = 9;
+  string backend = 10;
+  string channel = 11;
+}
+
+// 运行时校验结果。
+message ConfigCheck {
+  bool valid = 1;
+  string message = 2;
+  // 相对当前有效配置的变更类别：unchanged、mapping 或 reconnect。
+  string change_class = 3;
+  // 候选配置的摘要。
+  string digest = 4;
+  // 有效值逐项来源：default、file 或 cli。
+  repeated string origins = 5;
+  repeated string notes = 6;
+}
+
+// 一次配置提交的输入。
+message ConfigCommitRequest {
+  // 候选配置文档。回滚时不看它。
+  string toml = 1;
+  // 操作标识。快照与账本按它关联。
+  string operation_id = 2;
+  // 主体（人、AI 或 CLI 的署名）。
+  string actor = 3;
+  // 请求方认为的 daemon 实例标识。
+  string instance_id = 4;
+  // 请求方基于的有效配置代次。
+  uint64 expected_revision = 5;
+  // 请求方认为的建链代次。给了就必须一致。
+  optional uint64 expected_epoch = 6;
+}
+
+// 一次配置提交的结果。软件侧与设备侧分开报告。
+message ConfigCommitResult {
+  // 软件侧是否已发布新配置。
+  bool committed = 1;
+  // 拒绝或失败的稳定码。空表示没有。
+  string code = 2;
+  string message = 3;
+  // 机器可读的下一步。
+  string next_action = 4;
+  string change_class = 5;
+  // 设备侧状态：not_dispatched、confirmed、restored 或 unknown。
+  string device_state = 6;
+  string operation_id = 7;
+  uint64 revision = 8;
+  string digest = 9;
+  EffectiveAdapterConfig config = 10;
+}
+
+// 只读探测结果。
+message ConfigProbe {
+  bool ok = 1;
+  string message = 2;
+  string channel = 3;
+  string backend = 4;
+  uint64 elapsed_ms = 5;
+  // 设备锁状态：released 或 busy。
+  string device_lock = 6;
+}
+
+// 一条配置事务。
+message ConfigTransaction {
+  string operation_id = 1;
+  string actor = 2;
+  // 落在哪一侧：software 或 device。
+  string kind = 3;
+  // 最后一次已知结果：applied、restored、failed、unknown、aborted 或
+  // expired_on_restart。空表示还没有结果记录。
+  string outcome = 4;
+  string device_state = 5;
+  string snapshot = 6;
+  string snapshot_digest = 7;
+  // 是否还没结案。
+  bool open = 8;
+  // 是否已经核查过。
+  bool reviewed = 9;
+  bool disconnect_required = 10;
+}
+
+message ConfigTransactionList {
+  repeated ConfigTransaction transactions = 1;
+  uint64 config_revision = 2;
+  string digest = 3;
+  // 来源是否被冻结。冻结时只允许核查、停机与授权恢复。
+  bool frozen = 4;
+  string frozen_reason = 5;
+}

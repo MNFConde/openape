@@ -17,7 +17,8 @@ impl proto::control_server::Control for OpenApeService {
     async fn connect_ecu(&self, _: Request<proto::Empty>) -> Reply {
         let state = self.state.clone();
         finish(tokio::spawn(async move {
-            let config = state.config.read().await;
+            // 配置先取快照再放读锁：重试要睡延时，不该按着配置锁睡。
+            let config = state.config.read().await.clone();
             let mut link = state.link.write().await;
             if link.session().is_some() {
                 return Err(Status::already_exists("请先断开当前连接"));
@@ -31,17 +32,52 @@ impl proto::control_server::Control for OpenApeService {
             }
             // 重连沿用本进程的来源登记表：同一来源的代次递增，实例标识不变。
             let registry = state.sources.clone();
-            let opened = crate::boot::open_link(
-                args,
-                state.dbc.clone(),
-                &config,
-                state.metrics().clone(),
-                registry,
-            )
-            .await
-            .map_err(to_status)?;
+            // 重连只重建连接与只读订阅（建链、配 DAQ、起泵），**不重放写命令**：
+            // 把上次写过的值再写一遍会覆盖别人后来的改动。
+            let policy = config.adapter().reconnect();
+            let mut attempt = 0u8;
+            let opened = loop {
+                match crate::boot::open_link(
+                    args,
+                    state.dbc.clone(),
+                    &config,
+                    state.metrics().clone(),
+                    registry.clone(),
+                )
+                .await
+                {
+                    Ok(opened) => break opened,
+                    Err(err) if attempt < policy.attempts() => {
+                        attempt += 1;
+                        tracing::warn!(
+                            attempt,
+                            delay_ms = policy.delay_ms(),
+                            message = %err,
+                            "重建只读连接失败，按配置延时后重试"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(u64::from(
+                            policy.delay_ms(),
+                        )))
+                        .await;
+                    }
+                    Err(err) => {
+                        if attempt > 0 {
+                            tracing::warn!(attempt, "重连重试已用尽，按原故障上报");
+                        }
+                        return Err(to_status(err));
+                    }
+                }
+            };
             *link = opened.link.into_inner();
-            Ok(Response::new(link.report()))
+            // 建链代次与"已建链"要同步给提交守卫：要求断开的变更据此拒绝，
+            // 来自旧连接的提交据此判陈旧。
+            let epoch = link.events().metadata().epoch();
+            let report = link.report();
+            drop(link);
+            let mut tx = state.config_tx.lock().await;
+            tx.gate.set_epoch(epoch);
+            tx.gate.set_linked(true);
+            Ok(Response::new(report))
         }))
         .await
     }
@@ -51,7 +87,10 @@ impl proto::control_server::Control for OpenApeService {
             let mut link = state.link.write().await;
             *state.leases.lock().await = Default::default();
             link.shutdown().await?;
-            Ok(Response::new(link.report()))
+            let report = link.report();
+            drop(link);
+            state.config_tx.lock().await.gate.set_linked(false);
+            Ok(Response::new(report))
         }))
         .await
     }

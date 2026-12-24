@@ -5,6 +5,7 @@
 pub mod audit;
 pub mod can_signal_stream;
 pub mod capture;
+pub mod config_tx;
 pub mod daq_stream;
 pub mod dbc_observer;
 pub mod engine;
@@ -21,6 +22,12 @@ pub mod write;
 pub use audit::{AUDIT_FILE, AuditLog, AuditRecord};
 pub use can_signal_stream::{CanSignalReader, CanSignalSample, CanSignalStats, CanSignalStream};
 pub use capture::{CaptureConfig, DaqCapture};
+pub use config_tx::{
+    BadOperationId, ChangeClass, CommitGate, CommitPermit, CommitRefusal, CommitRequest,
+    ConfigLedger, ConfigOperation, ConfigSnapshot, DeviceState, IntentKind, JournalRecord,
+    LayoutOdt, LayoutRef, OpenIntent, OperationId, PolicyRule, ReviewInput, SnapshotError,
+    SnapshotStore, TxOutcome, digest,
+};
 pub use daq_stream::{DaqSample, DaqStats, DaqStream, DaqStreamReader};
 pub use dbc_observer::{
     BindingError, BoundSignal, BoundSignalId, CanObserver, DbcBinding, DecodedFrame, DecodedSignal,

@@ -1,4 +1,8 @@
 //! 配置 RPC 不写回启动文件，离线应用整份 TOML 后返回合并结果。
+//!
+//! 旧的 `GetConfig` / `SetConfig` 形状不变（M9-02 起 `SetConfig` 走配置提交守卫
+//! 的同一条路径）：保留"变更要求先断开"的限制，并禁止用 v1 文档清空 v2 专有
+//! 字段。带代次复核、回滚与账本的新入口在 `adapter_config`。
 use crate::config::{BootConfig, ConnectionConfig, DtoHeader};
 use crate::service::OpenApeService;
 use openape_proto as proto;
@@ -63,41 +67,12 @@ impl proto::configuration_server::Configuration for OpenApeService {
         &self,
         request: Request<proto::ConfigDocument>,
     ) -> Result<Response<proto::EffectiveConfig>, Status> {
-        if self.state.demo {
-            return Err(Status::failed_precondition(
-                "演示模式使用固定的进程内 ECU，不能运行时替换配置",
-            ));
-        }
+        // 旧的离线入口：与 `AdapterConfig/Apply` 共用同一条提交路径（守卫、快照、
+        // 账本、一次发布），只是拒绝时按 gRPC 状态码报，且任何变更都要求先断开。
         let input = request.into_inner().toml;
-        let mut current = self.state.config.write().await;
-        let mut next = current.clone();
-        next.replace_from_toml(&input, &self.state.overrides)
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        if self.state.dbc.is_some() && matches!(next.connection(), ConnectionConfig::XcpUdp { .. })
-        {
-            return Err(Status::invalid_argument("UDP 不提供 CAN 信号"));
-        }
-        if matches!(next.connection(), ConnectionConfig::Replay { .. })
-            && next.connection() != current.connection()
-        {
-            return Err(Status::permission_denied("回放文件只能由本机启动参数指定"));
-        }
-        if self.state.backend_explicit
-            && !matches!(
-                next.connection(),
-                ConnectionConfig::Idle | ConnectionConfig::Channel { .. }
-            )
-        {
-            return Err(Status::invalid_argument("显式后端与非硬件连接冲突"));
-        }
-        if *current != next && self.state.link().await.session().is_some() {
-            return Err(Status::failed_precondition(
-                "连接或回放期间不能替换配置，请先断开",
-            ));
-        }
-        *current = next;
+        let submitted = crate::adapter_config::legacy_set_config(self, input).await?;
         Ok(Response::new(effective(
-            &current,
+            &submitted.config,
             self.state.backend.label(),
             false,
         )))
@@ -119,6 +94,14 @@ mod tests {
     #[tokio::test]
     async fn readback_honours_cli_and_rejection_is_atomic() {
         let mut state = AppState::idle(Arc::new(Metrics::new()));
+        // 配置事务要有快照与账本：给了状态目录才谈得上提交。
+        let dir = std::env::temp_dir().join(format!(
+            "openape-config-rpc-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        state.bind_state_dir(&dir).expect("状态目录可用");
         state.overrides.daq_event = Some(12);
         let service = OpenApeService::new(Arc::new(state));
         let udp=service.set_config(document("xcp_udp='127.0.0.1:5555'\ndaq_event=2\ndto_header='xcplite'\nxcp_udp_headered=true")).await.expect("有效配置").into_inner();

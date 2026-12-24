@@ -57,6 +57,10 @@ proptest = "1"
 prost = "0.14"
 roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
+# 配置事务的摘要（M9-02.06/10）：快照与有效配置都要按规范化文本校验完整性，
+# 非抗篡改的散列（FNV 之类）不能承担这一条。传递依树里已有它（tauri/wry 引入），
+# 不新增下载面。
+sha2 = "0.11"
 serde_json = "1"
 tokio-stream = "0.1"
 http-body-util = "0.1"

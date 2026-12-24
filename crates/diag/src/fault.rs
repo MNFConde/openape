@@ -150,6 +150,11 @@ impl Fault {
         self
     }
 
+    /// 读一个上下文字段。没有就是 `None`——缺证据不当成默认值。
+    pub fn context(&self, key: &str) -> Option<&str> {
+        self.context.get(key).map(String::as_str)
+    }
+
     /// 附加可操作建议。上层可直接展示，无需自己拼话术。
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());

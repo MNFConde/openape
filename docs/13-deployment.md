@@ -1,8 +1,8 @@
 ---
 type: architecture
 status: active
-summary: "部署形态与网关边界：本机、独立服务、车载盒子三形态，daemon 对外四条契约、前端三条纪律与 nginx/Caddy 反代示例"
-updated: 2026-12-23
+summary: "部署形态与网关边界：本机、独立服务、车载盒子三形态，daemon 对外四条契约、配置驱动接入的权限与落点、前端三条纪律与 nginx/Caddy 反代示例"
+updated: 2026-12-25
 ---
 
 # 部署形态与网关边界
@@ -144,6 +144,55 @@ daq_timestamp = true
 网关按完整方法授权。只读用户可查 `/openape.v1.Configuration/GetConfig`，仅受信操作员可调用 `/openape.v1.Configuration/SetConfig`。后者接受整份 TOML 内容，沿用 CLI 覆盖，校验通过才替换内存配置，不修改启动文件、不接受新回放路径。读取返回最终配置，拒绝后保留原值。离线更新不会自动连接。连接源、帧 ID、传输头需要重连，在线采集参数调整由 M5-22 单独处理。
 
 M5-22 将 `/openape.v1.Control/` 留给连接操作员。离线时先通过 SetConfig 指定连接，再调用 ConnectEcu、SetCapture 和 Disconnect。断开后必须重新订阅样本流。
+
+### 配置驱动接入（M9-02）
+
+上面那份 `schema_version = 1` 的连接配置仍然有效，v2 在它之上加两个新表：`[adapter]`（来源标识、超时、重连）与 `[[adapter.fields]]`（字段映射）。三条版本规则：
+
+- 缺 `schema_version` 与高于本软件支持的版本一律拒绝；新表 `[adapter]` / `[[adapter.fields]]` **严格拒绝未知键**（写错键名静默不生效比报错难查得多），旧表与顶层继续容忍未知键。
+- v1 文件带 `[adapter]` 会被新版拒绝并提示升级——不忽略、也不悄悄按 v1 解释。
+- 工具输出适配配置一律写 `schema_version = 2`（`openaped --print-config`、`AdapterConfig/Export`）。旧程序按"高版本拒绝"挡住 v2，所以**不能拿旧程序启动成功来证明适配配置生效**：手写的 v1 加新键会被旧程序忽略。
+
+```toml
+schema_version = 2
+channel = "vcan0"
+
+[adapter]
+source_id = "bench-a"
+timeout_ms = 150
+reconnect_attempts = 2
+reconnect_delay_ms = 40
+
+[[adapter.fields]]
+id = "rpm"
+can_id = 0x123
+extended = false
+frame_len = 8
+start_bit = 0
+width = 16
+endian = "little"
+signed = false
+scale = 0.5
+offset = 3.0
+```
+
+运行期入口是 `AdapterConfig` 服务，网关按完整前缀授权：只读用户给 `/openape.v1.AdapterConfig/Check|Effective|Export|Transactions`，连接操作员给 `Probe`，配置操作员给 `Apply|Rollback`。旧的 `Configuration/SetConfig` 保留它原有的限制（任何变更都要求先断开），并且**不允许用 v1 文档清空当前的 v2 专有字段**。
+
+| 方法 | 做什么 | 副作用 |
+|---|---|---|
+| `Check` | 运行时校验一份文档 | 不开设备、不写文件、不换代次 |
+| `Apply` | 守卫复核 → 快照落盘并同步 → 意图记账 → 设备侧 → 一次发布 | 成功换代次；拒绝时零下发零发布 |
+| `Rollback` | 回到**当次运行**里最近一次成功切换前的有效配置 | 成功产生新代次 |
+| `Probe` | 只读探测本地通道 | 显式占设备锁，失败/取消/超时都释放；已有活动连接时拒绝抢占 |
+| `Effective` | 有效配置回读：规范化值、来源、摘要与代次 | 无 |
+| `Export` | 导出当前有效配置（v2 TOML） | 无 |
+| `Transactions` | 配置事务账本与未闭合意图 | 无 |
+
+`Apply` / `Rollback` 必须带操作标识、主体、实例标识与预期代次：实例或代次不符即拒绝（重启过、或者别人已经改过）。**同值不递增代次**（判据是规范化摘要，不是口头声明）。
+
+快照与账本落在 `--state-dir` 下的受限目录：`config-snapshots/<操作标识>.json` 与 `config-tx.jsonl`（只追加，与标定写入审计分开记账）。快照存变更前后的完整规范化有效配置、来源、实例与代次、关联设备标识与 DAQ 布局引用，**不存令牌与凭据**；引用跨重启可解析并校验摘要。启动先扫描未闭合意图：纯软件变更注明重启已失效并结案，涉及设备的**冻结来源**，须比对快照与独立读回后授权核查——不按启动配置推断旧结果，也绝不重放命令或自动套用旧快照。
+
+设备侧与软件侧分开报告（`not_dispatched` / `confirmed` / `restored` / `unknown`）：映射切换不发设备命令，按样本边界切换；未知一律不发布并要求重新建链，**不许把旧快照当成设备已恢复的证明**。
 
 ## 写权与网关（M5-27）
 

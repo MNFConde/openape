@@ -53,3 +53,5 @@ pub const NO_FRAMES: u32 = 29;
 pub const CAPABILITY: u32 = 30;
 /// 事件身份或序号无法继续分配（计数到顶或来源重复）。
 pub const IDENTITY: u32 = 31;
+/// 配置事务（快照、账本、守卫）失败。
+pub const CONFIG_TX: u32 = 32;

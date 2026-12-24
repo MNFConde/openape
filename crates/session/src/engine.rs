@@ -180,6 +180,14 @@ impl Session {
         self.daq.as_ref().map(|active| &active.layout)
     }
 
+    /// 最近一次成功配置的 DAQ 列表。
+    ///
+    /// 配置提交后要按新的装配参数重发同一组列表时用它——list 的内容是采集面
+    /// 的决定，重发只换事件号、地址扩展与时间戳位。
+    pub fn active_lists(&self) -> Option<&[DaqListSpec]> {
+        self.daq.as_ref().map(|active| active.lists.as_slice())
+    }
+
     pub(crate) fn validate_daq_config(&self, lists: &[DaqListSpec]) -> Result<(), Fault> {
         self.connection.validate_daq(lists)
     }
@@ -230,6 +238,29 @@ impl Session {
         self.connection.disconnect().await?;
         self.daq = None;
         Ok(())
+    }
+
+    /// 重连：先断链，再建链，然后按当前的 DAQ 列表重新订阅（只读）。
+    ///
+    /// 写命令**不在**这条路径上（M9-02.02）：把上次写过的值再写一遍会覆盖别人
+    /// 后来的改动，而重连的语义只是"连接断了，接回来"。当前没有活动 DAQ 时
+    /// 只重建连接，布局留空等调用方重新配置。
+    pub async fn reconnect(&mut self, mode: u8) -> Result<(ConnectInfo, Option<DaqLayout>), Fault> {
+        self.connection.disconnect().await?;
+        let info = self.connection.connect(mode).await?;
+        let lists = self
+            .daq
+            .as_ref()
+            .map(|active| active.lists.clone())
+            .filter(|lists| !lists.is_empty());
+        let layout = match lists {
+            Some(lists) => Some(self.configure_daq(&lists).await?),
+            None => {
+                self.daq = None;
+                None
+            }
+        };
+        Ok((info, layout))
     }
 
     /// 往通道发一帧裸 CAN 帧，供探针与测试注入。

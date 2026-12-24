@@ -10,12 +10,19 @@
 //!
 //! [D-17]: ../../../docs/decisions.md#d-17-crate-分档与依赖方向
 
+pub mod fields;
+
 use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::Serialize;
 
 use crate::ir::MeasurementId;
+
+pub use fields::{
+    AdapterProfile, FieldError, FieldId, FieldMap, FieldSpec, FieldSpecInput, FieldValue,
+    MuxSelector, RawBits, ReconnectPolicy,
+};
 
 /// 一个来源声明的能力。
 ///

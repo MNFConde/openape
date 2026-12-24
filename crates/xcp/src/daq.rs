@@ -112,6 +112,16 @@ impl DaqLayout {
         self.odts.insert(pid, slices);
     }
 
+    /// 逐个 ODT 给出编号与各段字节数，编号顺序稳定。
+    ///
+    /// 配置核查要把布局当引用存下来：跨重启能按这份描述重建，算出的摘要也就
+    /// 能对上。没有这一步，布局只能靠"当前进程里的对象"证明。
+    pub fn odts(&self) -> impl Iterator<Item = (u8, Vec<u16>)> + '_ {
+        self.odts
+            .iter()
+            .map(|(pid, slices)| (*pid, slices.iter().map(|slice| slice.len.get()).collect()))
+    }
+
     /// 登记一条 DAQ list 的首个绝对 ODT 编号。
     pub fn insert_list(&mut self, daq_list: u16, first_odt: u8) {
         self.list_first.insert(daq_list, first_odt);

@@ -147,6 +147,10 @@ pub struct Args {
     /// daemon 只读加载、不写回。坏文件在连接硬件前直接拒绝。
     #[arg(long)]
     pub quirk_file: Option<PathBuf>,
+    /// 只打印最终有效配置（TOML，`schema_version = 2`）后退出，不开设备也不服务。
+    /// 工具输出的适配配置一律写 v2：旧程序按"高版本"拒绝，不会静默忽略新节。
+    #[arg(long)]
+    pub print_config: bool,
 }
 
 /// 描述文件装配在 `assembly` 里：daemon 与 CLI 共用同一次解析的结果。
@@ -844,6 +848,19 @@ async fn build_state_with_config(
         args.cli_overrides().map_err(|e| usage(e.to_string()))?
     };
     state.backend_explicit = args.backend.is_some();
+    // 配置事务：先把守卫对齐到最终有效配置与建链代次，再打开状态目录跑启动扫描。
+    // 两步顺序不能反：扫描要落结果，守卫要带着正确摘要与冻结状态。
+    state.bind_config(config);
+    let pending = state
+        .bind_state_dir(&state_dir(args))
+        .map_err(|err| usage(format!("配置事务状态目录不可用：{err}")))?;
+    if !pending.is_empty() {
+        tracing::warn!(
+            open = pending.len(),
+            first = %pending[0].operation_id,
+            "启动扫描到未闭合的配置事务：来源已冻结，须比对快照与独立读回后核查结案"
+        );
+    }
     let (elf, a2l) = if args.demo {
         let dir = std::env::current_exe()
             .ok()
@@ -929,6 +946,11 @@ async fn prepare_with_config(
 pub async fn run(args: Args) -> Result<(), Fault> {
     let metrics = Arc::new(Metrics::new());
     let config = args.boot_config()?;
+    if args.print_config {
+        // 只输出有效配置：不开设备、不写文件、不动任何状态。
+        print!("{}", config.to_toml());
+        return Ok(());
+    }
     let prepared = prepare_with_config(&args, &config, metrics).await?;
     if args.demo {
         tracing::info!(
