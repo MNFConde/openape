@@ -50,7 +50,7 @@ async fn cli_reads_through_the_daemon_without_stealing_the_lock() {
     )
     .expect("配置合法");
     let layout = session.configure_daq(&[list]).await.expect("配置应成功");
-    let capture = session.start_capture(layout);
+    let capture = session.start_capture(layout).expect("帧来源可以起泵");
 
     let state = Arc::new(AppState::with_capture(
         Arc::new(Metrics::new()),
@@ -132,7 +132,7 @@ async fn the_via_helpers_work_against_a_live_daemon() {
     )
     .expect("配置合法");
     let layout = session.configure_daq(&[list]).await.expect("配置应成功");
-    let capture = session.start_capture(layout);
+    let capture = session.start_capture(layout).expect("帧来源可以起泵");
 
     let state = Arc::new(AppState::with_capture(
         Arc::new(Metrics::new()),

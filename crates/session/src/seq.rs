@@ -47,3 +47,5 @@ pub const LEASE_ACTOR: u32 = 26;
 pub const LEASE_TTL: u32 = 27;
 /// 系统随机源不可用，无法签发写权令牌。
 pub const LEASE_ENTROPY: u32 = 28;
+/// 采集来源没有原始帧通道，做不了依赖原始帧的能力。
+pub const NO_FRAMES: u32 = 29;

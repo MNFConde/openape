@@ -116,7 +116,7 @@ async fn grpc_web_streaming_over_http1_carries_twenty_frames() {
     )
     .expect("配置合法");
     let layout = session.configure_daq(&[list]).await.expect("配置应成功");
-    let capture = session.start_capture(layout);
+    let capture = session.start_capture(layout).expect("帧来源可以起泵");
 
     let state = Arc::new(AppState::with_capture(
         Arc::new(Metrics::new()),

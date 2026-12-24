@@ -1,9 +1,14 @@
 //! XCP 连接抽象。这是三道屏蔽墙的第二道：上层只认本 trait，
 //! 传输介质（CAN 现在、以太网后补）差异收在实现里。
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
+use openape_cal_core::quirk::Quirks;
 use openape_cal_core::{Address, ByteLen};
 use openape_diag::{Domain, Fault, FaultCode, Severity};
+
+use crate::daq::DaqListSpec;
 
 /// 建链后从站报告的会话参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,8 +57,24 @@ pub struct DaqEvent {
 }
 
 /// 一条 XCP 连接。
+///
+/// 上层只经 `dyn` 使用本 trait：设备可以是 XCP-on-CAN 主站，也可以是原生
+/// 说协议的设备，两者都不向上暴露具体类型。
 #[async_trait]
 pub trait XcpConnection: Send + Sync {
+    /// 建链前换上对端怪癖声明（D-30）。
+    ///
+    /// 上层在第一条命令之前注入；实现要么真的按同一份声明解释响应，要么
+    /// 显式拒绝，不得收下之后默默忽略。
+    fn set_quirks(&mut self, quirks: Arc<dyn Quirks>);
+
+    /// 校验一批 DAQ 列表能否下发，且不发送任何帧。
+    ///
+    /// 运行时重配先用它挡掉本地可判定的错误，保证校验失败时旧采集不被
+    /// `FREE_DAQ` 破坏。空列表合法，用于清空从站上的 DAQ 配置。没有 DAQ
+    /// 能力的实现必须报错，不得以默认成功掩盖能力缺失。
+    fn validate_daq(&self, lists: &[DaqListSpec]) -> Result<(), Fault>;
+
     /// 建立会话。
     async fn connect(&mut self, mode: u8) -> Result<ConnectInfo, Fault>;
 

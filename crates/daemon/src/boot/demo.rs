@@ -83,7 +83,7 @@ pub async fn open(metrics: Arc<Metrics>) -> Result<AppState, Fault> {
     let capture = session.start_capture_with(
         layout,
         CaptureConfig::default().with_metrics(metrics.clone()),
-    );
+    )?;
     Ok(AppState::with_capture(
         metrics,
         CHANNEL.to_owned(),

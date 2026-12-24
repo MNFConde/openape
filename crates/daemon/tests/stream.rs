@@ -212,7 +212,7 @@ async fn twenty_samples_reach_a_grpc_client() {
     )
     .expect("配置合法");
     let layout = session.configure_daq(&[list]).await.expect("配置应成功");
-    let capture = session.start_capture(layout);
+    let capture = session.start_capture(layout).expect("帧来源可以起泵");
 
     let metrics = Arc::new(Metrics::new());
     let state = Arc::new(AppState::with_capture(
@@ -289,7 +289,7 @@ async fn headless_chrome_renders_the_curve() {
     )
     .expect("配置合法");
     let layout = session.configure_daq(&[list]).await.expect("配置应成功");
-    let capture = session.start_capture(layout);
+    let capture = session.start_capture(layout).expect("帧来源可以起泵");
 
     let state = Arc::new(AppState::with_capture(
         Arc::new(Metrics::new()),

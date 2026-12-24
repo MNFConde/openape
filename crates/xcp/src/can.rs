@@ -314,6 +314,16 @@ fn bus_fault(err: &BusError) -> Fault {
 
 #[async_trait]
 impl XcpConnection for CanXcpMaster {
+    /// 委托 [`CanXcpMaster::with_quirks`] 的值语义版本：`dyn` 里拿不到所有权。
+    fn set_quirks(&mut self, quirks: Arc<dyn Quirks>) {
+        self.quirks = quirks;
+    }
+
+    /// 委托 [`CanXcpMaster::validate_daq`]，语义与帧下发前的本地校验一致。
+    fn validate_daq(&self, lists: &[DaqListSpec]) -> Result<(), Fault> {
+        CanXcpMaster::validate_daq(self, lists)
+    }
+
     async fn connect(&mut self, mode: u8) -> Result<ConnectInfo, Fault> {
         let payload = self.transact(&Command::Connect { mode }).await?;
         let info = parse_connect_info(&payload)?;

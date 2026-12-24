@@ -3,9 +3,10 @@ resolver = "3"
 members = ["crates/*", "vendor/a2ltool-dwarf"]
 
 [workspace.package]
-# 0.4.0：RH-04 把 OpenApe 拆成按域 service（公开面 breaking），
+# 0.5.0：M5-30 给 XcpConnection 加了必填的 validate_daq/set_quirks，
+# 并改变 Session 的公开返回形态（公开面 breaking），
 # 0.x 阶段走 minor。cargo-semver-checks 认这个窗口。
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"

@@ -321,12 +321,12 @@ mod lifetime {
         let channel = format!("fake{}", std::process::id());
         let bus = acquire(&Fake, &channel).unwrap();
         let session = Session::open_with_bus(SessionConfig::new(&channel), bus.clone()).unwrap();
-        assert_eq!(session.backend(), "fake");
+        assert_eq!(session.backend(), Some("fake"));
         assert_eq!(bus.channel(), "test");
         assert_eq!(bus.timestamp_origin(), None);
         assert_eq!(
             session.capabilities(),
-            BusCapabilities::CLASSIC_SOFT_TIMESTAMP
+            Some(BusCapabilities::CLASSIC_SOFT_TIMESTAMP)
         );
         drop(session);
         assert!(acquire(&Fake, &channel).is_err());

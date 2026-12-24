@@ -315,10 +315,17 @@ impl proto::session_server::Session for OpenApeService {
             // 已接管：答自己知道的，再去抢一次锁必然撞锁。
             if let Some(session) = link.session() {
                 let guard = session.lock().await;
-                let capabilities = guard.capabilities();
+                // 原生协议来源没有帧总线，也就没有通道能力可报：明确拒绝，
+                // 不编造一个 CAN 能力出来，也不退回去重新开一遍硬件。
+                let (Some(backend), Some(capabilities)) = (guard.backend(), guard.capabilities())
+                else {
+                    return Err(Status::failed_precondition(format!(
+                        "已接管的会话 {channel} 没有原始帧总线，报不出通道能力"
+                    )));
+                };
                 return Ok(Response::new(proto::ChannelProbe {
                     channel,
-                    backend: guard.backend().to_owned(),
+                    backend: backend.to_owned(),
                     capabilities: Some(proto::BusCapabilities {
                         classic_can: capabilities.classic_can(),
                         can_fd: capabilities.can_fd(),

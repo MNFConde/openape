@@ -1,21 +1,26 @@
-//! DAQ 采集泵：从总线连续收 DTO 帧，解码后推进样本流。
+//! DAQ 采集泵：从采集来源连续收 DTO，解码后推进样本流。
 //!
 //! 一次采集只有一个读者。XCP 的 CTO 响应与 DTO 数据走同一个接收端，两个任务
 //! 同时 `recv` 会互相吃掉对方的帧——所以本阶段由 daemon 独占设备与总线：它既
 //! 是唯一读者，也是唯一命令发起方（M2-14 的 `--via-daemon` 复用同一会话）。
+//!
+//! 来源形态由 [`crate::source`] 决定：帧来源走"响应标识符过滤 → DBC 旁路 →
+//! 按档案剥头 → 相对编号还原"；原生协议来源交付的已经是绝对 ODT 编号与载荷，
+//! 直接推进样本流，不再剥头。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use openape_bus::{Bus, BusError, CanId};
-use openape_diag::Metrics;
+use openape_diag::{Domain, Fault, FaultCode, Metrics, Severity};
 use openape_xcp::DaqLayout;
 use openape_xcp_proto::dto_profile::{self, DtoProfile, PidKind};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::daq_stream::{DEFAULT_CAPACITY, DaqStats, DaqStream};
+use crate::seq;
+use crate::source::{CaptureSource, Captured, FrameChannel, Received};
 
 /// 每次等待接收的时长。暂停握手的确认窗口也由它推出来。
 const RECV_SLICE: Duration = Duration::from_millis(50);
@@ -203,12 +208,18 @@ impl Drop for DaqCapture {
 }
 
 /// 起泵。`layout` 来自 `configure_daq`，用它判断哪些 DTO 编号属于本次采集。
+///
+/// 带了 DBC 绑定而来源没有帧通道时明确拒绝：DBC 解码吃的是原始帧，原生协议
+/// 来源不伪造 CAN 帧来凑。
 pub(crate) fn spawn(
-    bus: Arc<dyn Bus>,
-    response_id: CanId,
+    source: Arc<dyn CaptureSource>,
     layout: DaqLayout,
     config: &CaptureConfig,
-) -> DaqCapture {
+) -> Result<DaqCapture, Fault> {
+    let frames = source.frames();
+    if config.dbc.is_some() && frames.is_none() {
+        return Err(no_frames_fault("DBC 解码"));
+    }
     let capacity = config.capacity;
     let metrics = config.metrics.clone();
     let mut stream = match metrics {
@@ -216,7 +227,10 @@ pub(crate) fn spawn(
         None => DaqStream::new(capacity),
     };
     // 回放构造与采集启动之间可能发生调度停顿。CAN 与 DAQ 必须共享日志零点。
-    if let Some(origin) = bus.timestamp_origin() {
+    if let Some(origin) = frames
+        .as_ref()
+        .and_then(|frames| frames.bus.timestamp_origin())
+    {
         stream.epoch = origin;
     }
     let stream = Arc::new(stream);
@@ -237,8 +251,8 @@ pub(crate) fn spawn(
         .unwrap_or_default();
     let task = tokio::spawn(async move {
         pump(
-            bus,
-            response_id,
+            source,
+            frames,
             layout,
             dto,
             worker,
@@ -248,19 +262,31 @@ pub(crate) fn spawn(
         )
         .await;
     });
-    DaqCapture {
+    Ok(DaqCapture {
         can,
         stream,
         cmd,
         task: Some(task),
         active,
-    }
+    })
+}
+
+/// 来源没有帧通道时的统一故障。原始发送与 DBC 解码共用这一条。
+pub(crate) fn no_frames_fault(capability: &str) -> Fault {
+    Fault::new(
+        FaultCode::from_const(Domain::Session, seq::NO_FRAMES),
+        Severity::Error,
+        format!("当前采集来源没有原始帧通道，做不了{capability}"),
+    )
+    .with_hint(
+        "原始帧能力只属于帧中继来源（CAN、UDP、socketcand、回放）；原生协议设备请走 XCP 命令",
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn pump(
-    bus: Arc<dyn Bus>,
-    response_id: CanId,
+    source: Arc<dyn CaptureSource>,
+    frames: Option<FrameChannel>,
     layout: DaqLayout,
     dto: &'static DtoProfile,
     stream: Arc<DaqStream>,
@@ -319,8 +345,33 @@ async fn pump(
             // 发送端没了说明句柄已丢弃，泵没有存在的理由。
             Err(mpsc::error::TryRecvError::Disconnected) => break,
         }
-        match bus.recv(RECV_SLICE).await {
-            Ok(frame) => {
+        let received = match source.recv(RECV_SLICE).await {
+            Ok(received) => received,
+            // 来源报错就没有可信输入了。留下计数与已入队的样本供上层收尾。
+            Err(fault) => {
+                tracing::warn!(%fault, "采集来源报错，采集泵退出");
+                break;
+            }
+        };
+        match received {
+            Received::Timeout => continue,
+            // 来源终止：泵也就没有输入了。
+            Received::Terminated => break,
+            Received::Data(Captured::Dto(native)) => {
+                // 原生协议已经给到绝对 ODT 编号与载荷，这里不再剥头、不再换算
+                // 编号。不认识的编号同样不猜。
+                let at = native.at.unwrap_or_else(Instant::now);
+                if layout.decode(native.pid, &native.payload).is_none() {
+                    continue;
+                }
+                stream.push_packet(native.pid, at, native.payload, Some(layout.clone()));
+            }
+            Received::Data(Captured::Frame(frame)) => {
+                // 帧路径只在有帧通道时成立；没有通道却收到帧说明实现自相矛盾。
+                let Some(frames) = frames.as_ref() else {
+                    stream.record_rejected();
+                    continue;
+                };
                 let at = frame.timestamp.unwrap_or_else(Instant::now);
                 if let Some((binding, output)) = &feed {
                     match binding.decode_frame(&frame) {
@@ -340,7 +391,7 @@ async fn pump(
                 }
                 // 命令响应与 DAQ 数据共用接收端：只认响应标识符上的帧，别把
                 // CTO 当成 DTO。
-                if frame.id != response_id {
+                if frame.id != frames.response_id {
                     continue;
                 }
                 // 按对端档案剥头（D-27）。档案不符或帧被截断就当它不是 DTO
@@ -378,9 +429,6 @@ async fn pump(
                 }
                 stream.push_packet(pid, at, decoded.payload.to_vec(), Some(layout.clone()));
             }
-            Err(BusError::Timeout { .. }) => continue,
-            // 总线没了，泵也就没有输入了。留下计数与已入队的样本供上层收尾。
-            Err(_) => break,
         }
     }
     active.store(false, Ordering::Release);
@@ -480,11 +528,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
-    use openape_bus::{BusCapabilities, BusError, CanFrame};
+    use openape_bus::{Bus, BusCapabilities, BusError, CanFrame, CanId};
     use openape_cal_core::ByteLen;
     use openape_xcp::DaqLayout;
 
     use super::*;
+    use crate::source::{FrameSource, NativeDto};
 
     /// 按顺序吐出预先塞进去的帧，吐完就超时。
     struct ScriptedBus {
@@ -558,15 +607,19 @@ mod tests {
         layout
     }
 
+    fn frame_source(bus: Arc<dyn Bus>) -> Arc<dyn CaptureSource> {
+        Arc::new(FrameSource::new(bus, response_id()))
+    }
+
     #[tokio::test]
     async fn a_dto_frame_becomes_one_sample() {
         let bus = Arc::new(ScriptedBus::new(vec![dto(0, &[0x11, 0x22, 0x33])]));
         let capture = spawn(
-            bus,
-            CanId::standard(0x601).expect("合法"),
+            frame_source(bus),
             layout_with(0, 3),
             &CaptureConfig::default(),
-        );
+        )
+        .expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
         let sample = tokio::time::timeout(Duration::from_secs(2), reader.recv())
             .await
@@ -586,11 +639,11 @@ mod tests {
             dto(0, &[0xAA]),
         ]));
         let capture = spawn(
-            bus,
-            CanId::standard(0x601).expect("合法"),
+            frame_source(bus),
             layout_with(0, 1),
             &CaptureConfig::default(),
-        );
+        )
+        .expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
         let sample = tokio::time::timeout(Duration::from_secs(2), reader.recv())
             .await
@@ -610,7 +663,7 @@ mod tests {
         layout.insert_list(0, 4);
         layout.insert_odt(5, &[ByteLen::new(2).expect("非零")]);
         let config = CaptureConfig::default().with_dto(&openape_xcp_proto::dto_profile::XCPLITE);
-        let capture = spawn(bus, CanId::standard(0x601).expect("合法"), layout, &config);
+        let capture = spawn(frame_source(bus), layout, &config).expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
         let sample = tokio::time::timeout(Duration::from_secs(2), reader.recv())
             .await
@@ -627,12 +680,7 @@ mod tests {
         let frame = raw(&[0x00, 0xAA, 0x07, 0x00, 0x03, 0x02, 0x01, 0x00, 0x11, 0x22]);
         let bus = Arc::new(ScriptedBus::new(vec![frame]));
         let config = CaptureConfig::default().with_dto(&openape_xcp_proto::dto_profile::XCPLITE);
-        let capture = spawn(
-            bus,
-            CanId::standard(0x601).expect("合法"),
-            layout_with(0, 2),
-            &config,
-        );
+        let capture = spawn(frame_source(bus), layout_with(0, 2), &config).expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
         assert!(
             tokio::time::timeout(Duration::from_millis(300), reader.recv())
@@ -656,7 +704,7 @@ mod tests {
         // list 0 的首号是 0：相对 0 就还原成绝对 0，与本例登记的 ODT 对上。
         let mut layout = layout_with(0, 4);
         layout.insert_list(0, 0);
-        let capture = spawn(bus, CanId::standard(0x601).expect("合法"), layout, &config);
+        let capture = spawn(frame_source(bus), layout, &config).expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
         let sample = tokio::time::timeout(Duration::from_secs(2), reader.recv())
             .await
@@ -675,12 +723,7 @@ mod tests {
             raw(&[0x01, 0x11]),
         ]));
         let config = CaptureConfig::default().with_dto(&openape_xcp_proto::dto_profile::XCPLITE);
-        let capture = spawn(
-            bus,
-            CanId::standard(0x601).expect("合法"),
-            layout_with(0, 1),
-            &config,
-        );
+        let capture = spawn(frame_source(bus), layout_with(0, 1), &config).expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
         assert!(
             tokio::time::timeout(Duration::from_millis(300), reader.recv())
@@ -758,11 +801,11 @@ mod tests {
         let (bus, _frames) = ChannelBus::pair();
         let recv_calls = Arc::clone(&bus.recv_calls);
         let capture = spawn(
-            Arc::new(bus),
-            response_id(),
+            frame_source(Arc::new(bus)),
             DaqLayout::default(),
             &CaptureConfig::default(),
-        );
+        )
+        .expect("帧来源可以起泵");
 
         capture.pause().await;
         capture.resume();
@@ -780,11 +823,11 @@ mod tests {
     async fn a_paused_pump_produces_no_samples() {
         let (bus, frames) = ChannelBus::pair();
         let capture = spawn(
-            Arc::new(bus),
-            response_id(),
+            frame_source(Arc::new(bus)),
             layout_with(0, 1),
             &CaptureConfig::default(),
-        );
+        )
+        .expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
 
         frames.send(dto(0, &[0x11])).await.expect("喂帧");
@@ -812,11 +855,11 @@ mod tests {
         let (bus, frames) = ChannelBus::pair();
         let bus: Arc<dyn Bus> = Arc::new(bus);
         let capture = spawn(
-            Arc::clone(&bus),
-            response_id(),
+            frame_source(Arc::clone(&bus)),
             layout_with(0, 1),
             &CaptureConfig::default(),
-        );
+        )
+        .expect("帧来源可以起泵");
 
         capture.pause().await;
         frames.send(dto(0, &[0x99])).await.expect("喂帧");
@@ -831,11 +874,11 @@ mod tests {
     async fn resuming_after_a_pause_keeps_the_stream_going() {
         let (bus, frames) = ChannelBus::pair();
         let capture = spawn(
-            Arc::new(bus),
-            response_id(),
+            frame_source(Arc::new(bus)),
             layout_with(0, 1),
             &CaptureConfig::default(),
-        );
+        )
+        .expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
 
         capture.pause().await;
@@ -861,11 +904,11 @@ mod tests {
     async fn shutdown_lets_the_pump_finish_on_its_own() {
         let (bus, _frames) = ChannelBus::pair();
         let capture = spawn(
-            Arc::new(bus),
-            response_id(),
+            frame_source(Arc::new(bus)),
             layout_with(0, 1),
             &CaptureConfig::default(),
-        );
+        )
+        .expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
         capture.shutdown().await;
         // 泵退出即停泵，样本流随之关闭：订阅者拿到"流已结束"而不是一直悬着。
@@ -878,6 +921,135 @@ mod tests {
         assert!(reader.recv().await.is_none(), "流结束应给出 None");
     }
 
+    /// 原生协议来源：测试直接往通道里喂已归一的 DTO。
+    struct NativeSource {
+        inbound: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Received>>,
+    }
+
+    #[async_trait]
+    impl CaptureSource for NativeSource {
+        async fn recv(&self, timeout: Duration) -> Result<Received, Fault> {
+            let mut inbound = self.inbound.lock().await;
+            match tokio::time::timeout(timeout, inbound.recv()).await {
+                Ok(Some(received)) => Ok(received),
+                // 发送端没了就是来源终止。
+                Ok(None) => Ok(Received::Terminated),
+                Err(_) => Ok(Received::Timeout),
+            }
+        }
+    }
+
+    fn native_source() -> (
+        Arc<dyn CaptureSource>,
+        tokio::sync::mpsc::UnboundedSender<Received>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Arc::new(NativeSource {
+                inbound: tokio::sync::Mutex::new(rx),
+            }),
+            tx,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_native_source_delivers_ready_dtos_and_ends_the_pump_on_termination() {
+        // 原生路径：编号与载荷都已归一，泵直接推进样本流。首字节长得像 PID
+        // 也不能再剥一次——那是帧路径的活。
+        let (source, outbound) = native_source();
+        let capture =
+            spawn(source, layout_with(3, 2), &CaptureConfig::default()).expect("原生来源可以起泵");
+        let mut reader = capture.stream().subscribe();
+
+        outbound
+            .send(Received::Data(Captured::Dto(NativeDto {
+                pid: 3,
+                payload: vec![0xFF, 0xAA],
+                at: None,
+            })))
+            .expect("喂 DTO");
+        let sample = tokio::time::timeout(Duration::from_secs(2), reader.recv())
+            .await
+            .expect("不该超时")
+            .expect("应有一条样本");
+        assert_eq!(sample.pid, 3, "已归一的绝对编号原样使用");
+        assert_eq!(
+            sample.payload,
+            vec![0xFF, 0xAA],
+            "已剥好的载荷原样进样本，不二次剥头"
+        );
+
+        drop(outbound);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), reader.recv())
+                .await
+                .expect("来源终止要关流")
+                .is_none(),
+            "来源终止后泵收工，订阅者收到流结束"
+        );
+        assert_eq!(capture.stats().produced, 1);
+    }
+
+    #[tokio::test]
+    async fn a_frame_from_a_source_without_a_frame_channel_is_counted_rejected() {
+        // 自称没有帧通道却交出一帧：不猜它是谁的数据，按被拒计数。
+        let (source, outbound) = native_source();
+        let capture =
+            spawn(source, layout_with(0, 1), &CaptureConfig::default()).expect("原生来源可以起泵");
+        let mut reader = capture.stream().subscribe();
+        outbound
+            .send(Received::Data(Captured::Frame(dto(0, &[0x11]))))
+            .expect("喂帧");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), reader.recv())
+                .await
+                .is_err(),
+            "没有帧通道就不该出样本"
+        );
+        assert_eq!(capture.stats().produced, 0);
+        assert_eq!(capture.stats().rejected, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_exclusive_wait_holds_neither_the_session_nor_the_receiver() {
+        // 泵没确认让权时拿不到独占——命令根本没有入口。失败的等待不留悬挂
+        // 占用：泵恢复后独占与收帧都照常。
+        let (bus, frames) = ChannelBus::pair();
+        let bus: Arc<dyn Bus> = Arc::new(bus);
+        let session = tokio::sync::Mutex::new(
+            crate::Session::open_with_bus(crate::SessionConfig::new("test"), Arc::clone(&bus))
+                .unwrap(),
+        );
+        let capture = spawn(
+            frame_source(Arc::clone(&bus)),
+            layout_with(0, 1),
+            &CaptureConfig::default(),
+        )
+        .expect("帧来源可以起泵");
+        let mut reader = capture.stream().subscribe();
+
+        // 外部暂停期间泵不接管独占：等不到回执就没有会话可用。
+        capture.pause().await;
+        assert!(
+            crate::tx::Exclusive::acquire(&session, Some(&capture))
+                .await
+                .is_err(),
+            "泵未确认让权时不得交付会话，也就发不出命令"
+        );
+        capture.resume();
+
+        let guard = crate::tx::Exclusive::acquire(&session, Some(&capture))
+            .await
+            .expect("被拒的等待不留悬挂占用");
+        drop(guard);
+        frames.send(dto(0, &[0xAA])).await.expect("喂帧");
+        let sample = tokio::time::timeout(Duration::from_secs(2), reader.recv())
+            .await
+            .expect("恢复后不应超时")
+            .expect("应有一条样本");
+        assert_eq!(sample.payload, vec![0xAA], "取消等待后收帧照常");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn exclusive_blocks_frames_until_last_command_finishes() {
         let (bus, frames) = ChannelBus::pair();
@@ -886,11 +1058,11 @@ mod tests {
             crate::Session::open_with_bus(crate::SessionConfig::new("test"), bus.clone()).unwrap(),
         );
         let capture = spawn(
-            bus,
-            response_id(),
+            frame_source(bus),
             layout_with(0, 1),
             &CaptureConfig::default(),
-        );
+        )
+        .expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
         let guard = crate::tx::Exclusive::acquire(&session, Some(&capture))
             .await

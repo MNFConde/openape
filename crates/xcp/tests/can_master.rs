@@ -105,6 +105,14 @@ fn master_with(bus: &Arc<ScriptedBus>, retries: u8) -> CanXcpMaster {
     CanXcpMaster::new(bus.clone(), config)
 }
 
+/// 经工厂拿 `Box<dyn XcpConnection>`：与 `session` 的注入路径完全一致。
+fn boxed_master(bus: &Arc<ScriptedBus>, retries: u8) -> Box<dyn XcpConnection> {
+    let mut config = XcpConfig::new(CanId::Standard(0x600), CanId::Standard(0x601));
+    config.timeout = Duration::from_millis(5);
+    config.retries = retries;
+    openape_xcp::can_master(bus.clone(), config)
+}
+
 fn connect_ok_payload() -> Vec<u8> {
     // 标准 CONNECT 响应布局：resource、commMode、maxCto(byte)、
     // maxDto(LE word)、protocol 版本、transport 版本。
@@ -904,4 +912,90 @@ async fn zero_length_seed_means_the_resource_is_already_open() {
     master.connect(0).await.expect("建链成功");
     master.unlock().await.expect("已经解锁");
     assert_eq!(bus.send_count(), 2, "不必再发 UNLOCK");
+}
+
+#[tokio::test]
+async fn a_boxed_connection_takes_the_quirk_profile_before_its_first_command() {
+    // 第二接缝（M5-30.03）：上层只拿 `Box<dyn XcpConnection>`，档案注入必须
+    // 在建链前生效，第一条靠档案解释响应的命令就得按它读。
+    let bus = Arc::new(ScriptedBus::new());
+    bus.queue_response(Response::Ok {
+        payload: connect_ok_payload(),
+    });
+    bus.queue_response(Response::Ok {
+        payload: vec![0x01],
+    }); // GET_CAL_PAGE 短回显：标准解析要 3 字节
+
+    let profile = QuirkProfile::from_toml("status = \"guessed\"\npage_echo = \"short\"\n")
+        .expect("短回显档案合法");
+    let mut master: Box<dyn XcpConnection> = boxed_master(&bus, 0);
+    master.set_quirks(Arc::new(profile.into_config().quirks()));
+    master.connect(0).await.expect("建链成功");
+
+    assert_eq!(
+        master
+            .cal_page()
+            .await
+            .expect("dyn 上注入的 short 档案已生效"),
+        1,
+        "建链后的第一条查页命令就按注入的档案解释"
+    );
+}
+
+#[tokio::test]
+async fn a_boxed_connection_validates_daq_locally_without_sending_a_frame() {
+    let bus = Arc::new(ScriptedBus::new());
+    bus.queue_response(Response::Ok {
+        payload: connect_ok_payload(),
+    });
+    let mut master: Box<dyn XcpConnection> = boxed_master(&bus, 0);
+    master.connect(0).await.expect("建链成功");
+    let sends_after_connect = bus.send_count();
+
+    let good = DaqListSpec::new(
+        1,
+        2,
+        vec![DaqSignal {
+            address: Address::new(0x1000),
+            len: ByteLen::TWO,
+        }],
+    )
+    .expect("合法 DAQ list");
+    master
+        .validate_daq(std::slice::from_ref(&good))
+        .expect("合法列表通过");
+
+    let mut invalid = good.clone();
+    invalid.prescaler = 0;
+    let fault = master
+        .validate_daq(&[invalid])
+        .expect_err("零预分频必须被拒");
+    assert!(fault.message().contains("prescaler"), "{fault}");
+    assert_eq!(
+        bus.send_count(),
+        sends_after_connect,
+        "本地校验不得下发任何帧，否则旧采集会被 FREE_DAQ 破坏"
+    );
+}
+
+#[tokio::test]
+async fn a_boxed_connection_never_reports_a_default_success_for_daq_validation() {
+    // 没有 DAQ 能力或不支持的实现不能靠"默认成功"混过去：这里未建链的
+    // XCP-on-CAN 主站必须报错。
+    let bus = Arc::new(ScriptedBus::new());
+    let offline: Box<dyn XcpConnection> = boxed_master(&bus, 0);
+    let list = DaqListSpec::new(
+        0,
+        1,
+        vec![DaqSignal {
+            address: Address::new(0x1000),
+            len: ByteLen::TWO,
+        }],
+    )
+    .expect("合法 DAQ list");
+    let fault = offline
+        .validate_daq(&[list])
+        .expect_err("未建链时不给默认成功");
+    assert!(fault.message().contains("会话未建立"), "{fault}");
+    assert_eq!(bus.send_count(), 0, "校验连命令都不发");
 }

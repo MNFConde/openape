@@ -1,4 +1,8 @@
 //! 会话与协议编排，设备由装配层打开。
+//!
+//! 会话只认两道接缝：[`XcpConnection`] 管"怎么跟 ECU 说协议"，[`CaptureSource`]
+//! 管"采集时从哪读数据"。会话不指名具体主站，也不向上依赖装配层——CAN 主站
+//! 由 [`openape_xcp::can_master`] 构造后注入，原生协议设备走同一条注入路径。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,9 +11,11 @@ use openape_bus::{Bus, BusCapabilities, CanFrame, CanId};
 use openape_cal_core::quirk::Quirks;
 use openape_cal_core::{Address, ByteLen};
 use openape_diag::{Domain, Fault, FaultCode, Severity};
-use openape_xcp::{CanXcpMaster, ConnectInfo, DaqLayout, DaqListSpec, XcpConfig, XcpConnection};
+use openape_xcp::{ConnectInfo, DaqLayout, DaqListSpec, XcpConfig, XcpConnection};
 
 use crate::capture::{self, CaptureConfig, DaqCapture};
+use crate::seq;
+use crate::source::{CaptureSource, FrameChannel, FrameSource};
 
 /// 会话参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,11 +45,15 @@ impl SessionConfig {
     }
 }
 
-/// 一次打开的会话。采集任务也可能持有总线引用。
+/// 一次打开的会话。
+///
+/// 持有协议对象、单读者采集来源与来源描述。帧总线（如果有）归采集来源所有，
+/// 采集泵拿着它的引用，硬件的生命周期随最后一个引用结束。
 pub struct Session {
-    bus: Arc<dyn Bus>,
-    master: CanXcpMaster,
-    channel: String,
+    connection: Box<dyn XcpConnection>,
+    source: Arc<dyn CaptureSource>,
+    /// 来源描述：帧来源上是通道名，原生协议设备上是设备标识。
+    description: String,
     daq: Option<ActiveDaq>,
 }
 
@@ -56,75 +66,97 @@ struct ActiveDaq {
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session")
-            .field("channel", &self.channel)
+            .field("channel", &self.description)
             .finish_non_exhaustive()
     }
 }
 
 impl Session {
     /// 接收装配好的总线。硬件锁随总线的最后一个引用释放。
+    ///
+    /// 这是 XCP-on-CAN 的会话入口：主站由 `xcp` 的工厂构造，会话只留抽象
+    /// 协议对象。原生协议设备走 [`Self::inject`]。
     pub fn open_with_bus(config: SessionConfig, bus: Arc<dyn Bus>) -> Result<Self, Fault> {
         let mut xcp_config = XcpConfig::new(config.command_id, config.response_id);
         xcp_config.timeout = config.timeout;
         xcp_config.retries = config.retries;
-        let master = CanXcpMaster::new(bus.clone(), xcp_config);
-        Ok(Self {
-            bus,
-            master,
-            channel: config.channel,
+        let connection = openape_xcp::can_master(Arc::clone(&bus), xcp_config);
+        let source = Arc::new(FrameSource::new(bus, config.response_id));
+        Ok(Self::inject(connection, source, config.channel))
+    }
+
+    /// 注入协议对象、采集来源与来源描述。
+    ///
+    /// 选哪台设备、走哪种传输由装配层决定：帧来源从 [`Bus`] 收帧，原生协议
+    /// 来源直接交付已归一的 DTO。会话不引用具体主站，也不向上依赖装配层。
+    pub fn inject(
+        connection: Box<dyn XcpConnection>,
+        source: Arc<dyn CaptureSource>,
+        description: impl Into<String>,
+    ) -> Self {
+        Self {
+            connection,
+            source,
+            description: description.into(),
             daq: None,
-        })
+        }
     }
 
     /// 换上真机侧怪癖声明（D-30）。应在建链前调用，使协议层按同一份
     /// 声明解释响应；不调用就是规范行为。
     pub fn with_quirks(mut self, quirks: Arc<dyn Quirks>) -> Self {
-        self.master = self.master.with_quirks(quirks);
+        self.connection.set_quirks(quirks);
         self
     }
 
-    /// 通道名。
+    /// 来源描述。帧来源上是通道名，原生协议设备上是设备标识。
     pub fn channel(&self) -> &str {
-        &self.channel
+        &self.description
     }
 
-    /// 已打开总线的实际后端。
-    pub fn backend(&self) -> &'static str {
-        self.bus.backend()
+    /// 已打开总线的实际后端。原生协议来源没有帧总线，返回 `None`——不编造
+    /// 一个 CAN 后端名出来。
+    pub fn backend(&self) -> Option<&'static str> {
+        self.frames().map(|frames| frames.bus.backend())
     }
-    /// 后端能力。上层据此降级。
-    pub fn capabilities(&self) -> BusCapabilities {
-        self.bus.capabilities()
+    /// 后端能力。上层据此降级；原生协议来源没有帧总线，返回 `None`。
+    pub fn capabilities(&self) -> Option<BusCapabilities> {
+        self.frames().map(|frames| frames.bus.capabilities())
+    }
+
+    /// 来源的帧通道。原始发送与 DBC 解码依赖它。
+    pub fn frames(&self) -> Option<FrameChannel> {
+        self.source.frames()
     }
 
     /// 建链。
     pub async fn connect(&mut self, mode: u8) -> Result<ConnectInfo, Fault> {
-        self.master.connect(mode).await
+        self.connection.connect(mode).await
     }
 
     /// 读一段内存。
     pub async fn read(&mut self, address: Address, len: ByteLen) -> Result<Vec<u8>, Fault> {
-        self.master.read(address, len).await
+        self.connection.read(address, len).await
     }
 
-    /// 写一段内存。写后读回由 master 负责，不一致即故障。
+    /// 写一段内存。写后读回由协议对象负责，不一致即故障。
     pub async fn write_raw(&mut self, address: Address, value: &[u8]) -> Result<(), Fault> {
-        self.master.write(address, value).await
+        self.connection.write(address, value).await
     }
 
     /// 当前标定页号。
     pub async fn cal_page(&mut self) -> Result<u8, Fault> {
-        self.master.cal_page().await
+        self.connection.cal_page().await
     }
 
     /// 切标定页（回读确认）。
     pub async fn set_cal_page(&mut self, page: u8) -> Result<(), Fault> {
-        self.master.set_cal_page(page).await
+        self.connection.set_cal_page(page).await
     }
 
     /// 解锁被保护的资源。
     pub async fn unlock(&mut self) -> Result<(), Fault> {
-        self.master.unlock().await
+        self.connection.unlock().await
     }
 
     /// 初始配置并启动 DAQ。从站随后按事件通道周期发帧。
@@ -132,7 +164,7 @@ impl Session {
     /// 采集已经运行时不要直接调用本方法；它无法回滚从站上的半配置状态。
     /// 运行时切换走 [`crate::tx::Exclusive::reconfigure_daq`]。
     pub async fn configure_daq(&mut self, lists: &[DaqListSpec]) -> Result<DaqLayout, Fault> {
-        let layout = self.master.configure_daq(lists).await?;
+        let layout = self.connection.configure_daq(lists).await?;
         self.daq = Some(ActiveDaq {
             lists: lists.to_vec(),
             layout: layout.clone(),
@@ -149,7 +181,7 @@ impl Session {
     }
 
     pub(crate) fn validate_daq_config(&self, lists: &[DaqListSpec]) -> Result<(), Fault> {
-        self.master.validate_daq(lists)
+        self.connection.validate_daq(lists)
     }
 
     pub(crate) fn configured_daq(&self) -> Option<(Vec<DaqListSpec>, DaqLayout)> {
@@ -162,36 +194,40 @@ impl Session {
         self.daq = None;
     }
 
-    /// 起采集泵：把总线上的 DTO 帧推进样本缓冲。
+    /// 起采集泵：把来源交付的 DTO 推进样本缓冲。
     ///
-    /// 采集期间本会话是总线的唯一读者，命令事务要让路（[`crate::capture`] 的
-    /// 模块文档说明了原因）。
-    pub fn start_capture(&self, layout: DaqLayout) -> DaqCapture {
+    /// 采集期间本会话是来源的唯一读者，命令事务要让路（[`crate::capture`] 的
+    /// 模块文档说明了原因）。来源没有帧通道却要 DBC 绑定时明确拒绝。
+    pub fn start_capture(&self, layout: DaqLayout) -> Result<DaqCapture, Fault> {
         self.start_capture_with(layout, CaptureConfig::default())
     }
 
-    /// 同 [`Self::start_capture`]，可指定缓冲容量。
-    pub fn start_capture_with(&self, layout: DaqLayout, config: CaptureConfig) -> DaqCapture {
-        capture::spawn(
-            Arc::clone(&self.bus),
-            self.master.config().response_id,
-            layout,
-            &config,
-        )
+    /// 同 [`Self::start_capture`]，可指定缓冲容量与 DBC 绑定。
+    pub fn start_capture_with(
+        &self,
+        layout: DaqLayout,
+        config: CaptureConfig,
+    ) -> Result<DaqCapture, Fault> {
+        capture::spawn(Arc::clone(&self.source), layout, &config)
     }
 
     /// 断链。
     pub async fn disconnect(&mut self) -> Result<(), Fault> {
-        self.master.disconnect().await?;
+        self.connection.disconnect().await?;
         self.daq = None;
         Ok(())
     }
 
     /// 往通道发一帧裸 CAN 帧，供探针与测试注入。
+    ///
+    /// 只有帧来源发得出裸帧；原生协议来源明确拒绝，不伪造 CAN 帧。
     pub async fn send_raw(&self, frame: CanFrame) -> Result<(), Fault> {
-        self.bus.send(frame).await.map_err(|err| {
+        let frames = self
+            .frames()
+            .ok_or_else(|| capture::no_frames_fault("原始帧发送"))?;
+        frames.bus.send(frame).await.map_err(|err| {
             Fault::new(
-                FaultCode::from_const(Domain::Session, 3),
+                FaultCode::from_const(Domain::Session, seq::SEND),
                 Severity::Error,
                 err.to_string(),
             )

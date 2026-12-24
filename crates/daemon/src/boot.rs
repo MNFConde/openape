@@ -378,7 +378,7 @@ async fn open_session_with(
             ..Default::default()
         }
         .with_metrics(metrics.clone()),
-    );
+    )?;
     Ok(AppState::with_capture(
         metrics,
         channel.to_owned(),
@@ -453,7 +453,7 @@ fn open_replay_session_with(
             ..Default::default()
         }
         .with_metrics(metrics.clone()),
-    );
+    )?;
     Ok(AppState::with_capture(
         metrics,
         "replay".to_owned(),
@@ -544,7 +544,7 @@ async fn open_udp_session_with(
         }
         .with_metrics(metrics.clone())
         .with_dto(link.dto_header.profile()),
-    );
+    )?;
     Ok(AppState::with_capture(
         metrics,
         "udp".to_owned(),
@@ -619,7 +619,7 @@ async fn open_socketcand_session_with(
             ..Default::default()
         }
         .with_metrics(metrics.clone()),
-    );
+    )?;
     Ok(AppState::with_capture(
         metrics,
         format!("socketcand:{channel}"),

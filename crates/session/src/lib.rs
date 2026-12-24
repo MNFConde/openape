@@ -12,6 +12,7 @@ pub mod lease;
 pub mod pages;
 pub mod recorder;
 pub mod seq;
+pub mod source;
 pub mod trigger;
 pub mod tx;
 pub mod write;
@@ -33,6 +34,7 @@ pub use pages::calibration_variables;
 pub use recorder::{
     DEFAULT_QUEUE_CAPACITY, Recorder, RecorderChannel, RecorderConfig, RecorderStats,
 };
+pub use source::{CaptureSource, Captured, FrameChannel, FrameSource, NativeDto, Received};
 pub use trigger::{
     Compare, Condition, TriggerConfig, TriggerHandle, TriggerRecorder, TriggerWindow, WindowExport,
     spawn_trigger,

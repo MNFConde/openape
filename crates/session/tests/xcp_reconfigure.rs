@@ -138,7 +138,9 @@ async fn runtime_reconfigure_keeps_the_stream_and_applies_event_and_prescaler() 
     let (bus, inbound, mut session) = connected_session().await;
     let old_list = daq_list(1, 2, 0x1000, 1);
     let old_layout = configure_initial(&mut session, &inbound, &old_list).await;
-    let capture = session.start_capture_with(old_layout.clone(), CaptureConfig::default());
+    let capture = session
+        .start_capture_with(old_layout.clone(), CaptureConfig::default())
+        .expect("帧来源可以起泵");
     let mut reader = capture.stream().subscribe();
     let stream_before = capture.stream() as *const DaqStream;
 
@@ -204,7 +206,9 @@ async fn runtime_reconfigure_keeps_the_stream_and_applies_event_and_prescaler() 
 #[tokio::test]
 async fn a_parked_pump_accepts_the_first_runtime_configuration() {
     let (_bus, inbound, session) = connected_session().await;
-    let capture = session.start_capture_with(DaqLayout::default(), CaptureConfig::default());
+    let capture = session
+        .start_capture_with(DaqLayout::default(), CaptureConfig::default())
+        .expect("帧来源可以起泵");
     let mut reader = capture.stream().subscribe();
     assert!(!capture.is_active(), "空布局不应报告正在采集");
     let session = tokio::sync::Mutex::new(session);
@@ -232,7 +236,9 @@ async fn invalid_reconfigure_is_rejected_before_touching_the_capture() {
     let (bus, inbound, mut session) = connected_session().await;
     let old_list = daq_list(1, 2, 0x1000, 1);
     let old_layout = configure_initial(&mut session, &inbound, &old_list).await;
-    let capture = session.start_capture_with(old_layout.clone(), CaptureConfig::default());
+    let capture = session
+        .start_capture_with(old_layout.clone(), CaptureConfig::default())
+        .expect("帧来源可以起泵");
     let mut reader = capture.stream().subscribe();
     let session = tokio::sync::Mutex::new(session);
     let sent_before = bus.sent().len();
@@ -266,7 +272,9 @@ async fn a_mid_reconfigure_failure_replays_the_old_config() {
     let (bus, inbound, mut session) = connected_session().await;
     let old_list = daq_list(1, 2, 0x1000, 1);
     let old_layout = configure_initial(&mut session, &inbound, &old_list).await;
-    let capture = session.start_capture_with(old_layout.clone(), CaptureConfig::default());
+    let capture = session
+        .start_capture_with(old_layout.clone(), CaptureConfig::default())
+        .expect("帧来源可以起泵");
     let mut reader = capture.stream().subscribe();
     let session = tokio::sync::Mutex::new(session);
 
@@ -319,7 +327,9 @@ async fn an_unrecoverable_reconfigure_stops_the_capture_and_clears_status() {
     let (_bus, inbound, mut session) = connected_session().await;
     let old_list = daq_list(1, 2, 0x1000, 1);
     let old_layout = configure_initial(&mut session, &inbound, &old_list).await;
-    let capture: DaqCapture = session.start_capture_with(old_layout, CaptureConfig::default());
+    let capture: DaqCapture = session
+        .start_capture_with(old_layout, CaptureConfig::default())
+        .expect("帧来源可以起泵");
     let mut reader = capture.stream().subscribe();
     let session = tokio::sync::Mutex::new(session);
 

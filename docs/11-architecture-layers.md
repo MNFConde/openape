@@ -2,7 +2,7 @@
 type: architecture
 status: active
 summary: "分层架构：三道屏蔽墙与能力描述、Bus 与 XcpConnection 两条接缝的分工、crate 六档依赖方向、装配归责现状、双前端共享引擎与两把锁、可观测层、公开面承诺与代码组织"
-updated: 2026-11-10
+updated: 2026-12-23
 ---
 
 # 分层架构
@@ -39,7 +39,9 @@ updated: 2026-11-10
 1. 原生协议设备**不得**塞进 `Bus`——那样只能靠假造 CAN 帧，属接缝装错位置。
 2. 帧中继场景（gRPC 中继、日志回放）**不得**绕过 `Bus` 直接调 `XcpConnection`。
 
-现状：`XcpConnection` 只有一个实现（`xcp::CanXcpMaster`），`Session.master` 还是具体类型而非 `dyn`——第二接缝尚未打通，等真有原生协议设备才动（M5-30）。
+判据的落点是"设备自己说什么"：`Bus` 是**面向帧的传输**（`send(CanFrame)` / `recv`，gRPC 中继、UDP、socketcand、日志回放都走这条），`XcpConnection` 是**面向协议的**（设备原生就说 CONNECT / DAQ / SHORT_UP，总线上没有帧可中转）。把原生协议设备塞进 `Bus` 只能靠假造 CAN 帧，那就是错接缝；反过来，帧中继场景绕过 `Bus` 直调协议实现，就把"帧从哪来"这件事塞进了协议层。真换设备时按这两条分诊，别在一处硬套。
+
+**2026-12-23 更正（M5-30）**：此前 `Session.master` 是具体类型 `CanXcpMaster`，`XcpConnection` 只有一处实现、没有任何 `dyn` 注入点，第二接缝按"等真有原生协议设备才动"挂着。现在接缝先打通：`Session` 持有 `Box<dyn XcpConnection>` 加一个单读者采集来源，两者由装配层注入（`Session::inject`：协议对象、采集来源、来源描述）；`Session::open_with_bus` 保留为 XCP-on-CAN 入口，CAN 主站构造收进 `xcp::can_master` 工厂，`session` 不再指名具体主站。协议侧的对象安全接口是 `XcpConnection::validate_daq(&self, lists)` 与建链前的 `XcpConnection::set_quirks`，都为必填方法——没有 DAQ 能力或没有怪癖概念就报错，不拿默认成功混过去。采集来源分两种形态：帧来源从 `Bus` 收帧（沿用响应标识符过滤、DBC 旁路与按档案剥头），原生协议来源直接交付已归一的绝对 ODT 编号与载荷，禁止二次剥头。原始帧发送与 DBC 解码依赖可选帧通道，来源没有帧通道时明确拒绝，不伪造 CAN 帧、也不改 `Bus` 签名。真设备接入时按上面两条判据选接缝，编排层不再改。
 
 ### 装配层唯一
 
@@ -58,7 +60,7 @@ xcp  ──依赖──> bus（trait）
 |---|---|
 | `bus` | 定义 `BackendFactory` 和 `Bus`，分开发现与收发 |
 | `assembly` | 注册工厂和别名，枚举、探测，创建持锁的 `OpenedBus`，合并描述文件 |
-| `session` | 只接收抽象总线，编排协议与采集。设备关闭后才释放锁，采集引用也计入生命周期 |
+| `session` | 只接收抽象协议对象与采集来源，编排协议与采集。设备关闭后才释放锁，采集引用也计入生命周期 |
 | `daemon::boot` | 解析接管参数和 DTO 档案。回放、UDP、socketcand 仍由启动层注入，无本地硬件锁 |
 | `ui-tauri::launch` | 拼装 sidecar 参数 |
 

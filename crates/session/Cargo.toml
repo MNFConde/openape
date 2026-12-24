@@ -8,6 +8,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 getrandom.workspace = true
 openape-format-dbc.workspace = true
 openape-format-mf4.workspace = true
@@ -23,7 +24,6 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 mf4-rs.workspace = true
 # 暂停握手用 tokio::time::pause() 加速，只在测试里需要 test-util。
 tokio = { workspace = true, features = ["test-util"] }

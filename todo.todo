@@ -349,7 +349,8 @@
     执行顺序为 M5-30 → M9-01 → M9-02。03 原型与 04 可并行，05 按 01 先建流再集成 02～04。06 清单随实现建立，先软件预验 → M8-06.01～02 冻结原包 → 06 正式软件矩阵及 07 双设备 → 06 汇总 → M9 结项 → M8-06.03～06 → M10。证据存作业产物，不为报告改受测 SHA。RH-02 和 CDF 轴引用继续独立待触发。
     先读 docs/11-architecture-layers.md、decisions.md 和各步指名文件（crate 路径相对 crates/）。更正 11 中等待原生设备再动的旧时机，按本计划先以无 Bus 假实现验接缝。共用领域契约归 L1，装配归 assembly，事务归 session，daemon 负责服务编排。新增接口名为计划约定。门禁、脚本入口分别回指 .agents/rules/commit.md、script/scripts.md。
     2026-12-23 初次人工审计结论：现场快速适配、内置脚本执行、AI/CLI 调试与 GUI 锁联动属于产品可用性的组成部分，全部完成后才进入人工验收。
-[ ] M5-30 refactor(session/xcp)（M9-01 前置）：`Session` 接 `Box<dyn XcpConnection>`，为原生 XCP 设备留第二接缝 → 验收：一个不通 CAN 帧的假 XCP 实现能跑通 CONNECT/读/写/DAQ，`session` 不再点名 `CanXcpMaster`
+[x] M5-30 refactor(session/xcp)（M9-01 前置）：`Session` 接 `Box<dyn XcpConnection>`，为原生 XCP 设备留第二接缝 → 验收：一个不通 CAN 帧的假 XCP 实现能跑通 CONNECT/读/写/DAQ，`session` 不再点名 `CanXcpMaster`
+    2026-12-23 完成。`XcpConnection` 新增必填的 `validate_daq(&self, lists)` 与建链前 `set_quirks`，CAN 委托原实现；`xcp::can_master` 工厂构造主站，`Session` 持 `Box<dyn XcpConnection>` 与单读者采集来源，新增 `Session::inject`（协议对象、采集来源、来源描述），`open_with_bus` 保留为 CAN 入口且 `session` 不再点名 `CanXcpMaster`。采集来源分帧路径（`FrameSource`，沿用响应 ID 过滤、DBC 旁路与档案剥头）与原生路径（已归一 PID 与载荷，不二次剥头）；`backend`/`capabilities` 改为 `Option`（无帧总线即 `None`），`send_raw` 与 DBC 在无帧通道时以 `seq::NO_FRAMES` 明确拒绝，`start_capture*` 相应返回 `Result`。新增假原生设备用例（CONNECT/读/写读回/配 DAQ/取样本/断链，核调用序列与断链清理）与 tx 分支用例（无旧布局、恢复布局不一致、已下发但泵未确认），重跑 CAN 建链/读写/页/解锁与 capture 私有头、相对 PID、独占用例。详见 docs/11-architecture-layers.md。
     M5-30.01 对照 session/src/{engine,capture,tx}.rs、xcp/src/{connection,can}.rs，列出 open_with_bus、with_quirks、validate_daq、response_id、send_raw、backend、capabilities 的调用者和返回语义。先锁定原 CAN 建链、读写核值、页操作、解锁及故障回归。
     M5-30.02 保留 open_with_bus，CAN 主站构造移到 xcp 工厂。Session 持有 Box<dyn XcpConnection>，新增注入入口接收协议对象、采集来源与来源描述。装配选择设备，session 不引用具体主站、不向上依赖 assembly。
     M5-30.03 协议侧提供对象安全的 validate_daq(&self, lists) → Result<(), Fault> 及建链前 quirk 注入，CAN 委托原实现。核验 dyn 调用、首条命令已使用指定档案、非法列表零下发。不得用默认成功掩盖能力缺失。
