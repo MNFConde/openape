@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use openape_bus::{Bus, BusCapabilities, BusError, CanFrame};
 use openape_cal_core::{Address, ByteLen};
 use openape_diag::{Domain, Fault, FaultCode, Metrics, Severity};
-use openape_session::{CaptureConfig, Session, SessionConfig};
+use openape_session::{CaptureConfig, Session, SessionConfig, SourceRegistry};
 use openape_sim_ecu::{SimEcu, SimEcuConfig};
 use openape_xcp::eth::{HeaderMode, UdpXcpBus};
 use openape_xcp::{DaqListSpec, DaqSignal};
@@ -69,7 +69,8 @@ const OBS_RPM: u32 = 0x4040;
 const OBS_SPEED: u32 = 0x4044;
 
 /// 起一台演示 ECU，并装配成与硬件模式同构的 [`AppState`]。
-pub async fn open(metrics: Arc<Metrics>) -> Result<AppState, Fault> {
+pub async fn open(metrics: Arc<Metrics>, registry: Arc<SourceRegistry>) -> Result<AppState, Fault> {
+    let sequencer = registry.legacy_default();
     let bus: Arc<dyn Bus> = Arc::new(open_bus().await?);
     let mut session = Session::open_with_bus(SessionConfig::new(CHANNEL), bus)?;
     let info = session.connect(0).await?;
@@ -80,17 +81,21 @@ pub async fn open(metrics: Arc<Metrics>) -> Result<AppState, Fault> {
     );
     let list = demo_daq_list().ok_or_else(|| demo_fault("演示 DAQ 配置为空"))?;
     let layout = session.configure_daq(&[list]).await?;
-    let capture = session.start_capture_with(
+    sequencer
+        .connect()
+        .map_err(openape_session::identity_fault)?;
+    let capture = session.start_capture_events(
         layout,
         CaptureConfig::default().with_metrics(metrics.clone()),
+        sequencer,
     )?;
-    Ok(AppState::with_capture(
-        metrics,
-        CHANNEL.to_owned(),
-        session,
-        capture,
-        Some(info),
-    ))
+    let mut state =
+        AppState::with_capture(metrics, CHANNEL.to_owned(), session, capture, Some(info));
+    state.sources = registry;
+    state.active_source = openape_cal_core::adapter::SourceId::constant(
+        openape_assembly::capabilities::sources::XCP_UDP,
+    );
+    Ok(state)
 }
 
 fn demo_daq_list() -> Option<DaqListSpec> {

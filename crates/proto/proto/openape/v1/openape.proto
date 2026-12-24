@@ -440,6 +440,120 @@ message CanValue {
   double physical = 4;
 }
 
+// 统一适配模型（M9-01）：能力查询与带版本样本订阅。
+//
+// 旧的 Observation（daq=1、can=2）与 Recording 流原样保留——新模型不改旧
+// RPC 的形状。原始 CAN 帧、XCP DTO 与已解析信号在这里走同一个包络，调用方
+// 按能力标签与载荷类型分支，不按后端名或厂商名分支。
+service Adapter {
+  // 服务端声明的能力、来源与支持的流模型版本。
+  rpc QueryCapabilities(Empty) returns (AdapterCapabilities);
+  // 带版本的样本订阅。版本取两端交集的最高项；请求的能力必须是服务端声明
+  // 的子集，否则明确拒绝。
+  rpc SubscribeVersioned(VersionedSubscribeRequest) returns (stream AdapterEvent);
+}
+
+message AdapterCapabilities {
+  // daemon 实例标识。进程启动新建，重启即换。
+  string instance_id = 1;
+  // 服务端支持的流模型版本。
+  repeated uint32 versions = 2;
+  // 当前有效配置代次。
+  uint32 config_revision = 3;
+  repeated AdapterSource sources = 4;
+  // 本进程里正在用的来源标识。
+  string active_source = 5;
+  // 当前建链代次。
+  uint64 connection_epoch = 6;
+}
+
+message AdapterSource {
+  string source_id = 1;
+  // 给界面看的名字。判别一律按 source_id。
+  string label = 2;
+  // 声明的能力标签。没声明的能力拒绝调用。
+  repeated string capabilities = 3;
+  // 是否已在本进程里登记为活动来源。
+  bool active = 4;
+  // 枚举结果：unsupported、empty、channels 或 failed。四者不合并。
+  string enumeration = 5;
+  repeated string channels = 6;
+  // 不支持或失败时的原因。
+  string diagnostic = 7;
+}
+
+message VersionedSubscribeRequest {
+  // 客户端支持的版本。空列表不是"随便"。
+  repeated uint32 versions = 1;
+  // 请求的能力标签。必须是服务端声明的子集，且不能为空。
+  repeated string capabilities = 2;
+  // 空表示全部活动来源。
+  string source_id = 3;
+  // 期望的建链代次。给了就必须与当前代次一致，陈旧请求拒绝。
+  optional uint64 expected_epoch = 4;
+}
+
+message AdapterEvent {
+  uint32 version = 1;
+  string instance_id = 2;
+  string source_id = 3;
+  uint64 connection_epoch = 4;
+  uint64 seq = 5;
+  // 相对流原点的单调微秒。
+  uint64 timestamp_us = 6;
+  uint64 config_revision = 7;
+  // 时间原点：capture_start 或 replay_origin。
+  string time_origin = 8;
+  // 时间异常：空表示正常，regression 表示时间倒退。
+  string time_anomaly = 9;
+  // 倒退时的已见最大值（微秒）。
+  uint64 time_anomaly_previous_us = 10;
+  DeviceTimestamp device_time = 11;
+  oneof payload {
+    RawCanFrame raw_can = 16;
+    XcpDtoSample xcp_dto = 17;
+    SignalSample signal = 18;
+    GapSample gap = 19;
+  }
+}
+
+// 设备原始时间。与流的相对时间分开携带并附来源与单位。
+message DeviceTimestamp {
+  string source = 1;
+  // 单位：未解释的从站计数器记 raw，不假设是微秒。
+  string unit = 2;
+  uint64 value = 3;
+}
+
+// 一帧原始 CAN 帧：标识符类型与实际字节都在。
+message RawCanFrame {
+  uint32 id = 1;
+  bool extended = 2;
+  bytes data = 3;
+  // 帧格式：classic、fd 或 unknown。缺证据记 unknown，不从通道能力猜。
+  string format = 4;
+}
+
+// 一条已归一的 XCP DTO。布局引用不在线上传：布局属会话状态。
+message XcpDtoSample {
+  uint32 pid = 1;
+  bytes payload = 2;
+}
+
+// 一个已解析信号值。raw 可缺，物理值与单位必带。
+message SignalSample {
+  string measurement_id = 1;
+  optional sint64 raw = 2;
+  double physical = 3;
+  string unit = 4;
+}
+
+// 一段缺口：缺了多少写在这里，不靠"没收到"暗示。
+message GapSample {
+  string reason = 1;
+  uint64 skipped = 2;
+}
+
 // 服务端独占事务。committed=false 时必须查看失败项和未恢复项。
 service Calibration {
   rpc WriteBatch(BatchWriteRequest) returns (BatchWriteResult);

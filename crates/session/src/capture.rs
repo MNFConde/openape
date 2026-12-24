@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use openape_cal_core::adapter::{EventData, FrameFormat, GapReason, RawCanFrame, XcpDto};
 use openape_diag::{Domain, Fault, FaultCode, Metrics, Severity};
 use openape_xcp::DaqLayout;
 use openape_xcp_proto::dto_profile::{self, DtoProfile, PidKind};
@@ -19,6 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::daq_stream::{DEFAULT_CAPACITY, DaqStats, DaqStream};
+use crate::event::EventSink;
 use crate::seq;
 use crate::source::{CaptureSource, Captured, FrameChannel, Received};
 
@@ -100,6 +102,7 @@ async fn wait_for_pump(done: oneshot::Receiver<()>) -> Result<(), crate::tx::Una
 pub struct DaqCapture {
     can: std::sync::Weak<crate::CanSignalStream>,
     stream: Arc<DaqStream>,
+    events: Option<Arc<crate::EventStream>>,
     cmd: mpsc::Sender<PumpCmd>,
     task: Option<JoinHandle<()>>,
     active: Arc<AtomicBool>,
@@ -109,6 +112,11 @@ impl DaqCapture {
     /// 只在配置了 DBC 且接收泵仍在运行时建立订阅。
     pub fn subscribe_can(&self) -> Option<crate::CanSignalReader> {
         self.can.upgrade().map(|stream| stream.subscribe())
+    }
+
+    /// 统一事件流。没给身份发放器时是 `None`——旧路径不凭空造一条流出来。
+    pub fn events(&self) -> Option<&crate::EventStream> {
+        self.events.as_deref()
     }
 
     pub(crate) async fn exclusive(&self) -> Result<PumpLease, crate::tx::Unavailable> {
@@ -211,10 +219,14 @@ impl Drop for DaqCapture {
 ///
 /// 带了 DBC 绑定而来源没有帧通道时明确拒绝：DBC 解码吃的是原始帧，原生协议
 /// 来源不伪造 CAN 帧来凑。
+///
+/// `sequencer` 给了就同时建一条统一事件流：原始帧、DTO、已解析信号与缺口走
+/// 同一个标准模型。身份发放器由装配侧给，泵不自己造实例标识。
 pub(crate) fn spawn(
     source: Arc<dyn CaptureSource>,
     layout: DaqLayout,
     config: &CaptureConfig,
+    sequencer: Option<crate::EventSequencer>,
 ) -> Result<DaqCapture, Fault> {
     let frames = source.frames();
     if config.dbc.is_some() && frames.is_none() {
@@ -227,13 +239,35 @@ pub(crate) fn spawn(
         None => DaqStream::new(capacity),
     };
     // 回放构造与采集启动之间可能发生调度停顿。CAN 与 DAQ 必须共享日志零点。
-    if let Some(origin) = frames
+    let origin = frames
         .as_ref()
-        .and_then(|frames| frames.bus.timestamp_origin())
-    {
+        .and_then(|frames| frames.bus.timestamp_origin());
+    if let Some(origin) = origin {
         stream.epoch = origin;
     }
     let stream = Arc::new(stream);
+    // 事件流与 DAQ、CAN 信号流共用同一原点：总线给了固定原点（回放，D-25）
+    // 就标 `replay_origin`，否则按采集起点算。
+    let (events, sink) = match sequencer {
+        Some(sequencer) => {
+            let (epoch, time_origin) = match origin {
+                Some(origin) => (origin, openape_cal_core::adapter::TimeOrigin::ReplayOrigin),
+                None => (
+                    stream.epoch,
+                    openape_cal_core::adapter::TimeOrigin::CaptureStart,
+                ),
+            };
+            let events = Arc::new(crate::EventStream::new(
+                capacity,
+                sequencer.metadata(),
+                epoch,
+                time_origin,
+            ));
+            let sink = EventSink::new(Arc::clone(&events), sequencer);
+            (Some(events), Some(sink))
+        }
+        None => (None, None),
+    };
     let (cmd, cmd_rx) = mpsc::channel(CMD_QUEUE);
     let worker = Arc::clone(&stream);
     let dto = config.dto;
@@ -259,12 +293,14 @@ pub(crate) fn spawn(
             worker_active,
             cmd_rx,
             feed,
+            sink,
         )
         .await;
     });
     Ok(DaqCapture {
         can,
         stream,
+        events,
         cmd,
         task: Some(task),
         active,
@@ -293,11 +329,15 @@ async fn pump(
     active: Arc<AtomicBool>,
     mut cmd_rx: mpsc::Receiver<PumpCmd>,
     feed: Option<(Arc<crate::DbcBinding>, Arc<crate::CanSignalStream>)>,
+    events: Option<EventSink>,
 ) {
     let mut layout = Arc::new(layout);
     let mut warned = false;
+    let mut last_epoch = None;
+    // 有事件流时原始帧本身也是观测量：不因为没有 DAQ 配置就停摆。
+    let observes_frames = events.is_some();
     loop {
-        if layout.is_empty() && feed.is_none() {
+        if layout.is_empty() && feed.is_none() && !observes_frames {
             match cmd_rx.recv().await {
                 Some(PumpCmd::Pause(ack)) => {
                     let _ = ack.send(());
@@ -362,7 +402,27 @@ async fn pump(
                 // 编号。不认识的编号同样不猜。
                 let at = native.at.unwrap_or_else(Instant::now);
                 if layout.decode(native.pid, &native.payload).is_none() {
+                    if !emit(
+                        &events,
+                        &mut last_epoch,
+                        at,
+                        None,
+                        gap_event(GapReason::RejectedInput, 1),
+                        None,
+                    ) {
+                        break;
+                    }
                     continue;
+                }
+                if !emit(
+                    &events,
+                    &mut last_epoch,
+                    at,
+                    None,
+                    EventData::XcpDto(XcpDto::new(native.pid, native.payload.clone())),
+                    Some(layout.clone()),
+                ) {
+                    break;
                 }
                 stream.push_packet(native.pid, at, native.payload, Some(layout.clone()));
             }
@@ -373,10 +433,42 @@ async fn pump(
                     continue;
                 };
                 let at = frame.timestamp.unwrap_or_else(Instant::now);
+                // 命令响应与 DAQ 数据共用接收端：只认响应标识符上的帧，别把
+                // CTO 当成 DTO。响应标识符上的字节要等剥头与布局确认之后才
+                // 广播——剥不成的可能是命令响应（GET_SEED 的种子、UNLOCK 的
+                // 密钥），观测面不许看到它的内容。
+                let is_response = frame.id == frames.response_id;
+                if !is_response
+                    && !emit(
+                        &events,
+                        &mut last_epoch,
+                        at,
+                        None,
+                        EventData::RawCan(raw_can(&frame)),
+                        None,
+                    )
+                {
+                    break;
+                }
                 if let Some((binding, output)) = &feed {
                     match binding.decode_frame(&frame) {
                         Ok(Some(values)) => {
                             for value in values {
+                                if !emit(
+                                    &events,
+                                    &mut last_epoch,
+                                    at,
+                                    None,
+                                    EventData::Signal(openape_cal_core::adapter::SignalValue::new(
+                                        value.measurement_id().clone(),
+                                        Some(value.raw()),
+                                        value.physical(),
+                                        value.signal().unit().to_owned(),
+                                    )),
+                                    None,
+                                ) {
+                                    break;
+                                }
                                 output.push_at(
                                     value.signal_arc(),
                                     value.raw(),
@@ -389,15 +481,13 @@ async fn pump(
                         Ok(None) => {}
                     }
                 }
-                // 命令响应与 DAQ 数据共用接收端：只认响应标识符上的帧，别把
-                // CTO 当成 DTO。
-                if frame.id != frames.response_id {
+                let Some(split) = is_response.then(|| dto_profile::split(dto, &frame.data)) else {
                     continue;
-                }
+                };
                 // 按对端档案剥头（D-27）。档案不符或帧被截断就当它不是 DTO
                 // 跳过——头长猜错比丢一帧糟得多：头字节混进载荷会让曲线看着
                 // 有数、实际全错。
-                let Ok(decoded) = dto_profile::split(dto, &frame.data) else {
+                let Ok(decoded) = split else {
                     stream.record_rejected();
                     // 只喊一次：一万帧里每帧喊一声只会把日志刷满，而这通常
                     // 是「档案配错」这一个确定性错误，不是一个持续故障。
@@ -407,6 +497,16 @@ async fn pump(
                             profile = dto.name,
                             "有帧按 DTO 档案解不出来（已计入 rejected）：若整段采集一条样本都没有，多半是 --dto-header 与从站不符"
                         );
+                    }
+                    if !emit(
+                        &events,
+                        &mut last_epoch,
+                        at,
+                        None,
+                        gap_event(GapReason::RejectedInput, 1),
+                        None,
+                    ) {
+                        break;
                     }
                     continue;
                 };
@@ -421,11 +521,60 @@ async fn pump(
                 };
                 let Some(pid) = pid else {
                     stream.record_rejected();
+                    if !emit(
+                        &events,
+                        &mut last_epoch,
+                        at,
+                        None,
+                        gap_event(GapReason::RejectedInput, 1),
+                        None,
+                    ) {
+                        break;
+                    }
                     continue;
                 };
                 // 不认识的 ODT 编号不猜：多半是上一轮采集的残留帧。
                 if layout.decode(pid, decoded.payload).is_none() {
+                    if !emit(
+                        &events,
+                        &mut last_epoch,
+                        at,
+                        None,
+                        gap_event(GapReason::RejectedInput, 1),
+                        None,
+                    ) {
+                        break;
+                    }
                     continue;
+                }
+                // 确认是 DTO 之后才把响应标识符上的原始字节放上观测面。
+                if !emit(
+                    &events,
+                    &mut last_epoch,
+                    at,
+                    None,
+                    EventData::RawCan(raw_can(&frame)),
+                    None,
+                ) {
+                    break;
+                }
+                if !emit(
+                    &events,
+                    &mut last_epoch,
+                    at,
+                    // 从站自己的时间戳只提取不解释（D-27）：附在事件上并标来源
+                    // 与单位，不混进相对时间轴，也不假设它是微秒。
+                    decoded.timestamp.map(|value| {
+                        openape_cal_core::adapter::DeviceTimestamp::new(
+                            format!("dto-profile:{}", dto.name),
+                            "raw",
+                            u64::from(value),
+                        )
+                    }),
+                    EventData::XcpDto(XcpDto::new(pid, decoded.payload.to_vec())),
+                    Some(layout.clone()),
+                ) {
+                    break;
                 }
                 stream.push_packet(pid, at, decoded.payload.to_vec(), Some(layout.clone()));
             }
@@ -433,6 +582,60 @@ async fn pump(
     }
     active.store(false, Ordering::Release);
     stream.close();
+    if let Some(sink) = &events {
+        sink.stream().close();
+    }
+}
+
+/// 推一条事件。没有事件流时是空操作；身份计数到顶时返回 `false`，泵据此停机
+/// 并留痕——计数不回绕，宁可少一段流。
+fn emit(
+    events: &Option<EventSink>,
+    last_epoch: &mut Option<openape_cal_core::adapter::ConnectionEpoch>,
+    at: Instant,
+    device: Option<openape_cal_core::adapter::DeviceTimestamp>,
+    data: EventData,
+    layout: Option<Arc<DaqLayout>>,
+) -> bool {
+    match events {
+        Some(sink) => {
+            let ok = sink.emit(last_epoch, at, device, data, layout);
+            if !ok {
+                tracing::error!("事件身份计数到顶，采集泵停止出流：计数不落盘也不回绕");
+            }
+            ok
+        }
+        None => true,
+    }
+}
+
+fn gap_event(reason: GapReason, skipped: u64) -> EventData {
+    EventData::Gap(openape_cal_core::adapter::Gap::new(reason, skipped))
+}
+
+/// 一帧总线帧变原始帧事件。标识符类型照实记，字节照实带。
+fn raw_can(frame: &openape_bus::CanFrame) -> RawCanFrame {
+    let (id, extended) = match frame.id {
+        openape_bus::CanId::Standard(raw) => (u32::from(raw), false),
+        openape_bus::CanId::Extended(raw) => (raw, true),
+    };
+    RawCanFrame::new(
+        id,
+        extended,
+        frame.data.clone(),
+        frame_format(frame.data.len()),
+    )
+}
+
+/// 帧格式凭证据定：经典 CAN 的上限是 8 字节，超了就是 FD；8 字节以内没有
+/// 证据只能记未知。`bus::CanFrame` 没有独立的 FD 位，通道能力
+/// （`BusCapabilities::can_fd`）说的是通道不是帧，不拿来猜。
+fn frame_format(len: usize) -> FrameFormat {
+    if len > 8 {
+        FrameFormat::Fd
+    } else {
+        FrameFormat::Unknown
+    }
 }
 
 enum PumpAction {
@@ -618,6 +821,7 @@ mod tests {
             frame_source(bus),
             layout_with(0, 3),
             &CaptureConfig::default(),
+            None,
         )
         .expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
@@ -642,6 +846,7 @@ mod tests {
             frame_source(bus),
             layout_with(0, 1),
             &CaptureConfig::default(),
+            None,
         )
         .expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
@@ -663,7 +868,7 @@ mod tests {
         layout.insert_list(0, 4);
         layout.insert_odt(5, &[ByteLen::new(2).expect("非零")]);
         let config = CaptureConfig::default().with_dto(&openape_xcp_proto::dto_profile::XCPLITE);
-        let capture = spawn(frame_source(bus), layout, &config).expect("帧来源可以起泵");
+        let capture = spawn(frame_source(bus), layout, &config, None).expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
         let sample = tokio::time::timeout(Duration::from_secs(2), reader.recv())
             .await
@@ -680,7 +885,8 @@ mod tests {
         let frame = raw(&[0x00, 0xAA, 0x07, 0x00, 0x03, 0x02, 0x01, 0x00, 0x11, 0x22]);
         let bus = Arc::new(ScriptedBus::new(vec![frame]));
         let config = CaptureConfig::default().with_dto(&openape_xcp_proto::dto_profile::XCPLITE);
-        let capture = spawn(frame_source(bus), layout_with(0, 2), &config).expect("帧来源可以起泵");
+        let capture =
+            spawn(frame_source(bus), layout_with(0, 2), &config, None).expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
         assert!(
             tokio::time::timeout(Duration::from_millis(300), reader.recv())
@@ -704,7 +910,7 @@ mod tests {
         // list 0 的首号是 0：相对 0 就还原成绝对 0，与本例登记的 ODT 对上。
         let mut layout = layout_with(0, 4);
         layout.insert_list(0, 0);
-        let capture = spawn(frame_source(bus), layout, &config).expect("帧来源可以起泵");
+        let capture = spawn(frame_source(bus), layout, &config, None).expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
         let sample = tokio::time::timeout(Duration::from_secs(2), reader.recv())
             .await
@@ -723,7 +929,8 @@ mod tests {
             raw(&[0x01, 0x11]),
         ]));
         let config = CaptureConfig::default().with_dto(&openape_xcp_proto::dto_profile::XCPLITE);
-        let capture = spawn(frame_source(bus), layout_with(0, 1), &config).expect("帧来源可以起泵");
+        let capture =
+            spawn(frame_source(bus), layout_with(0, 1), &config, None).expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
         assert!(
             tokio::time::timeout(Duration::from_millis(300), reader.recv())
@@ -804,6 +1011,7 @@ mod tests {
             frame_source(Arc::new(bus)),
             DaqLayout::default(),
             &CaptureConfig::default(),
+            None,
         )
         .expect("帧来源可以起泵");
 
@@ -826,6 +1034,7 @@ mod tests {
             frame_source(Arc::new(bus)),
             layout_with(0, 1),
             &CaptureConfig::default(),
+            None,
         )
         .expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
@@ -858,6 +1067,7 @@ mod tests {
             frame_source(Arc::clone(&bus)),
             layout_with(0, 1),
             &CaptureConfig::default(),
+            None,
         )
         .expect("帧来源可以起泵");
 
@@ -877,6 +1087,7 @@ mod tests {
             frame_source(Arc::new(bus)),
             layout_with(0, 1),
             &CaptureConfig::default(),
+            None,
         )
         .expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
@@ -907,6 +1118,7 @@ mod tests {
             frame_source(Arc::new(bus)),
             layout_with(0, 1),
             &CaptureConfig::default(),
+            None,
         )
         .expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
@@ -957,8 +1169,8 @@ mod tests {
         // 原生路径：编号与载荷都已归一，泵直接推进样本流。首字节长得像 PID
         // 也不能再剥一次——那是帧路径的活。
         let (source, outbound) = native_source();
-        let capture =
-            spawn(source, layout_with(3, 2), &CaptureConfig::default()).expect("原生来源可以起泵");
+        let capture = spawn(source, layout_with(3, 2), &CaptureConfig::default(), None)
+            .expect("原生来源可以起泵");
         let mut reader = capture.stream().subscribe();
 
         outbound
@@ -994,8 +1206,8 @@ mod tests {
     async fn a_frame_from_a_source_without_a_frame_channel_is_counted_rejected() {
         // 自称没有帧通道却交出一帧：不猜它是谁的数据，按被拒计数。
         let (source, outbound) = native_source();
-        let capture =
-            spawn(source, layout_with(0, 1), &CaptureConfig::default()).expect("原生来源可以起泵");
+        let capture = spawn(source, layout_with(0, 1), &CaptureConfig::default(), None)
+            .expect("原生来源可以起泵");
         let mut reader = capture.stream().subscribe();
         outbound
             .send(Received::Data(Captured::Frame(dto(0, &[0x11]))))
@@ -1024,6 +1236,7 @@ mod tests {
             frame_source(Arc::clone(&bus)),
             layout_with(0, 1),
             &CaptureConfig::default(),
+            None,
         )
         .expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();
@@ -1061,6 +1274,7 @@ mod tests {
             frame_source(bus),
             layout_with(0, 1),
             &CaptureConfig::default(),
+            None,
         )
         .expect("帧来源可以起泵");
         let mut reader = capture.stream().subscribe();

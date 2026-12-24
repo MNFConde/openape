@@ -9,6 +9,9 @@
 use std::sync::Arc;
 
 use openape_bus::Bus;
+use openape_cal_core::adapter::{
+    Capability, CapabilitySet, EnumerationOutcome, SourceDescriptor, SourceId,
+};
 use openape_diag::{Domain, Fault, FaultCode, Severity};
 
 /// 配置里写的后端名。
@@ -95,7 +98,45 @@ pub fn default_backend() -> Backend {
         Backend::SocketCan
     }
 }
+
+/// 硬件后端的能力声明：能力表按工厂注册表逐项填写。
+///
+/// 枚举只在后端真的能枚举时声明——ZLG 的 SDK 没有非侵入发现接口，声明了
+/// 就等于让上层去调一个必失败的能力。显示名也在这里给，厂商差异只出现在
+/// 本层（装配）与具体适配器里。
+pub fn sources() -> Vec<SourceDescriptor> {
+    FACTORIES
+        .iter()
+        .map(|(backend, factory, _)| {
+            let mut capabilities = CapabilitySet::of([
+                Capability::RawReceive,
+                Capability::RawTransmit,
+                Capability::XcpCommands,
+                Capability::DtoStream,
+            ]);
+            if factory.supports_enumeration() {
+                capabilities.insert(Capability::Enumerate);
+            }
+            SourceDescriptor::new(
+                SourceId::constant(factory.name()),
+                display_name(*backend),
+                capabilities,
+            )
+        })
+        .collect()
+}
+
+/// 后端在界面上的名字。
+fn display_name(backend: Backend) -> &'static str {
+    match backend {
+        Backend::SocketCan => "SocketCAN",
+        Backend::Zlg => "周立功 CAN-FD",
+    }
+}
 impl Backend {
+    /// 全部硬件后端，顺序与工厂注册表一致。
+    pub const ALL: [Self; 2] = [Self::SocketCan, Self::Zlg];
+
     /// 解析配置，未知名字拒绝打开。
     pub fn parse(name: &str) -> Option<Self> {
         let key = name.trim().to_ascii_lowercase();
@@ -126,6 +167,26 @@ impl Backend {
     /// 枚举指定后端。
     pub fn enumerate(self) -> Vec<String> {
         self.factory().enumerate()
+    }
+
+    /// 枚举结果，三种状态不合并。
+    ///
+    /// 后端声明不支持枚举时返回 [`EnumerationOutcome::Unsupported`]——这与
+    /// "枚举成功但没有在线通道"（空列表）以及"打开失败"是三件不同的事，界面
+    /// 与脚本据此给出的下一步也不同。打开具体通道失败走 [`Self::probe`] 与
+    /// [`open`]，拿到的是一条故障，不混进通道列表。
+    pub fn enumerate_outcome(self) -> EnumerationOutcome {
+        let factory = self.factory();
+        if !factory.supports_enumeration() {
+            return EnumerationOutcome::unsupported(
+                factory.name(),
+                "该后端的 SDK 没有非侵入发现接口，只能按已知通道探测",
+            );
+        }
+        EnumerationOutcome::Channels {
+            source: factory.name().to_owned(),
+            channels: factory.enumerate(),
+        }
     }
     /// 探测独占设备。
     pub fn probe(self, channel: &str) -> Result<ChannelProbe, Fault> {

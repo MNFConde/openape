@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adapter;
 pub mod boot;
 pub mod config;
 mod configuration;

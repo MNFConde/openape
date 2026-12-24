@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
+pub mod capabilities;
 mod lock;
 pub use lock::DeviceLock;
 pub mod descriptors;

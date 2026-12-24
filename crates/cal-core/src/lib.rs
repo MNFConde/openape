@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adapter;
 mod config;
 mod dataset;
 pub mod hex;

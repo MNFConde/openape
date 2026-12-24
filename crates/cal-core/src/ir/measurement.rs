@@ -110,6 +110,25 @@ impl MeasurementId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// 从线格式读回一个已经发放过的 ID。
+    ///
+    /// 只认 [`MeasurementKey::id`] 写出来的两种形态（`xcp:<符号>` 与
+    /// `can:<8 位十六进制>:<信号名>`），其余一律 `None`——ID 仍由本 crate
+    /// 发放，这里只是把发过的文本读回来（线格式往返与回放要用）。调用方仍应
+    /// 把它当不透明键：读得回来不等于认得里面的名字。
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        if let Some(symbol) = raw.strip_prefix("xcp:") {
+            return (!symbol.is_empty()).then(|| Self(raw.to_owned()));
+        }
+        let rest = raw.strip_prefix("can:")?;
+        let (message, signal) = rest.split_once(':')?;
+        let valid_message = message.len() == 8
+            && message
+                .chars()
+                .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase());
+        (valid_message && !signal.is_empty()).then(|| Self(raw.to_owned()))
+    }
 }
 
 impl fmt::Display for MeasurementId {
@@ -319,5 +338,34 @@ mod tests {
         let id = MeasurementKey::can(256, "EngineSpeed").id();
         let json = serde_json::to_string(&id).expect("可序列化");
         assert_eq!(json, "\"can:00000100:EngineSpeed\"");
+    }
+
+    #[test]
+    fn wire_form_round_trips_only_what_the_key_encoder_can_emit() {
+        for key in [
+            MeasurementKey::xcp(symbol("EngineSpeed")),
+            MeasurementKey::can(256, "EngineSpeed"),
+            MeasurementKey::can(0x8000_0100, "Value"),
+        ] {
+            let id = key.id();
+            assert_eq!(
+                MeasurementId::from_wire(id.as_str()).as_ref(),
+                Some(&id),
+                "{id} 应能读回"
+            );
+        }
+        for bogus in [
+            "",
+            "EngineSpeed",
+            "xcp:",
+            "can:100:Value",
+            "can:0000010:V",
+            "can:00000100:",
+        ] {
+            assert!(
+                MeasurementId::from_wire(bogus).is_none(),
+                "{bogus:?} 不是本 crate 写出来的形态"
+            );
+        }
     }
 }

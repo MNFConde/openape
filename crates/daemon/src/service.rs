@@ -6,10 +6,15 @@
 use std::sync::Arc;
 
 use openape_assembly::backend::{Backend, default_backend};
+use openape_cal_core::adapter::{
+    ConfigRevision, ConnectionEpoch, DaemonInstanceId, SourceId, StreamMetadata, TimeOrigin,
+};
 use openape_cal_core::{Address, ByteLen, SourceMode, Symbol, Variable, VariableTree, hex};
 use openape_diag::{Fault, Metrics};
 use openape_proto as proto;
-use openape_session::{CaptureConfig, DaqCapture, DaqStream, Session, WriteContext};
+use openape_session::{
+    CaptureConfig, DaqCapture, DaqStream, EventStream, Session, SourceRegistry, WriteContext,
+};
 use openape_xcp::ConnectInfo;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -19,6 +24,8 @@ use tonic::{Request, Response, Status};
 pub struct Link {
     /// 未接管硬件时的空流：客户端照常订阅，只是永远等不到样本。
     idle: Arc<DaqStream>,
+    /// 未接管硬件时的事件流：同一条订阅路径，只是永远等不到事件。
+    idle_events: EventStream,
     /// 采集与会话共享硬件句柄，最后一个引用释放设备锁。
     capture: Option<DaqCapture>,
     /// 代读命令串行使用会话。
@@ -30,6 +37,14 @@ impl Link {
     /// 已接管的通道名。
     pub fn channel(&self) -> Option<&str> {
         self.channel.as_deref()
+    }
+
+    /// 统一事件流。采集没开事件流时给空流，订阅路径不分岔。
+    pub(crate) fn events(&self) -> &EventStream {
+        match self.capture.as_ref().and_then(DaqCapture::events) {
+            Some(events) => events,
+            None => &self.idle_events,
+        }
     }
 
     /// 建链时从站报告的能力，供 CLI 与 UI 显示。
@@ -105,6 +120,12 @@ pub struct AppState {
     pub(crate) paths: (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
     pub(crate) project: tokio::sync::RwLock<Option<openape_assembly::LoadedVariables>>,
     pub(crate) backend: Backend,
+    /// 当前工程登记的来源。发放器带着本进程的实例标识；重连沿用同一条来源的
+    /// 发放器，代次才会递增。
+    pub(crate) sources: Arc<SourceRegistry>,
+    /// 当前连接实际用的来源标识。能力查询与订阅都按它核能力；旧单源的事件流
+    /// 就是这条来源的流。
+    pub(crate) active_source: SourceId,
     metrics: Arc<Metrics>,
     /// 已加载的变量清单。未加载描述文件时为空，界面据此说明原因。
     variables: Option<Arc<proto::VariableList>>,
@@ -121,6 +142,14 @@ pub struct AppState {
 impl AppState {
     /// 只提供健康与指标，不碰硬件。
     pub fn idle(metrics: Arc<Metrics>) -> Self {
+        let instance = openape_session::fresh_instance_id();
+        let sources = Arc::new(SourceRegistry::new(instance.clone()));
+        let metadata = StreamMetadata::new(
+            instance.clone(),
+            openape_cal_core::adapter::SourceId::legacy_default(),
+            ConnectionEpoch::UNLINKED,
+            ConfigRevision::INITIAL,
+        );
         Self {
             metrics,
             backend: default_backend(),
@@ -128,6 +157,12 @@ impl AppState {
             startup: None,
             link: tokio::sync::RwLock::new(Link {
                 idle: Arc::new(DaqStream::new(CaptureConfig::default().capacity)),
+                idle_events: EventStream::new(
+                    CaptureConfig::default().capacity,
+                    metadata,
+                    std::time::Instant::now(),
+                    TimeOrigin::CaptureStart,
+                ),
                 capture: None,
                 session: None,
                 channel: None,
@@ -140,6 +175,8 @@ impl AppState {
             dbc: None,
             demo: false,
             project: Default::default(),
+            sources,
+            active_source: SourceId::legacy_default(),
             variables: None,
             tree: None,
             mode: SourceMode::ElfOnly,
@@ -150,6 +187,9 @@ impl AppState {
 
     /// 接管一条通道并开始采集。`capture` 由调用方配好 DAQ 后起；回放
     /// （M5-10）不建链，`info` 为 `None`——界面如实显示未建链。
+    ///
+    /// 实例标识与来源取采集泵事件流里的那一份：装配侧先建发放器再起泵，
+    /// 状态与事件因此不会对不上。
     pub fn with_capture(
         metrics: Arc<Metrics>,
         channel: String,
@@ -157,6 +197,22 @@ impl AppState {
         capture: DaqCapture,
         info: Option<ConnectInfo>,
     ) -> Self {
+        let metadata = capture
+            .events()
+            .map(|events| events.metadata().clone())
+            .unwrap_or_else(|| {
+                StreamMetadata::new(
+                    openape_session::fresh_instance_id(),
+                    openape_cal_core::adapter::SourceId::legacy_default(),
+                    ConnectionEpoch::UNLINKED,
+                    ConfigRevision::INITIAL,
+                )
+            });
+        let instance = metadata.instance().clone();
+        let sources = Arc::new(SourceRegistry::new(instance.clone()));
+        let origin = capture
+            .events()
+            .map_or(TimeOrigin::CaptureStart, EventStream::origin);
         Self {
             metrics,
             backend: default_backend(),
@@ -164,6 +220,12 @@ impl AppState {
             startup: None,
             link: tokio::sync::RwLock::new(Link {
                 idle: Arc::new(DaqStream::new(CaptureConfig::default().capacity)),
+                idle_events: EventStream::new(
+                    CaptureConfig::default().capacity,
+                    metadata,
+                    std::time::Instant::now(),
+                    origin,
+                ),
                 capture: Some(capture),
                 session: Some(tokio::sync::Mutex::new(session)),
                 channel: Some(channel),
@@ -176,6 +238,8 @@ impl AppState {
             dbc: None,
             demo: false,
             project: Default::default(),
+            sources,
+            active_source: SourceId::legacy_default(),
             variables: None,
             tree: None,
             mode: SourceMode::ElfOnly,
@@ -192,6 +256,16 @@ impl AppState {
     /// 指标出口。
     pub fn metrics(&self) -> &Arc<Metrics> {
         &self.metrics
+    }
+
+    /// 本进程的实例标识。启动时新建，重启即换。
+    pub fn instance(&self) -> &DaemonInstanceId {
+        self.sources.instance()
+    }
+
+    /// 当前连接实际用的来源标识。
+    pub fn active_source(&self) -> &SourceId {
+        &self.active_source
     }
 
     /// 已加载的变量清单。

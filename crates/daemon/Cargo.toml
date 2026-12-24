@@ -43,6 +43,8 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
+# 线格式往返用例要自己编码解码一遍，验证真上线的不只是类型相同。
+prost.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

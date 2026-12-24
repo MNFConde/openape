@@ -8,6 +8,7 @@ pub mod capture;
 pub mod daq_stream;
 pub mod dbc_observer;
 pub mod engine;
+pub mod event;
 pub mod lease;
 pub mod pages;
 pub mod recorder;
@@ -26,6 +27,10 @@ pub use dbc_observer::{
     MappedSignal, MappingError, SignalSelector,
 };
 pub use engine::{ChannelProbe, Session, SessionConfig};
+pub use event::{
+    EventReader, EventRecord, EventSequencer, EventSink, EventStream, EventStreamStats,
+    SourceRegistry, fresh_instance_id, identity_fault,
+};
 pub use lease::{
     Actor, ActorKind, DEFAULT_LEASE_TTL, LeaseError, LeaseErrorCode, LeaseGrant, LeaseNextAction,
     LeaseOwner, LeaseSessionId, LeaseState, LeaseToken, LeaseView, WriteLeaseBook,

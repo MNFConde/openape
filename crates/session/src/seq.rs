@@ -49,3 +49,7 @@ pub const LEASE_TTL: u32 = 27;
 pub const LEASE_ENTROPY: u32 = 28;
 /// 采集来源没有原始帧通道，做不了依赖原始帧的能力。
 pub const NO_FRAMES: u32 = 29;
+/// 调用了来源没有声明的能力。
+pub const CAPABILITY: u32 = 30;
+/// 事件身份或序号无法继续分配（计数到顶或来源重复）。
+pub const IDENTITY: u32 = 31;

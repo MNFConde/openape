@@ -29,10 +29,17 @@ impl proto::control_server::Control for OpenApeService {
             if !state.demo && matches!(config.connection(), crate::config::ConnectionConfig::Idle) {
                 return Err(Status::failed_precondition("请先配置通道"));
             }
-            let opened =
-                crate::boot::open_link(args, state.dbc.clone(), &config, state.metrics().clone())
-                    .await
-                    .map_err(to_status)?;
+            // 重连沿用本进程的来源登记表：同一来源的代次递增，实例标识不变。
+            let registry = state.sources.clone();
+            let opened = crate::boot::open_link(
+                args,
+                state.dbc.clone(),
+                &config,
+                state.metrics().clone(),
+                registry,
+            )
+            .await
+            .map_err(to_status)?;
             *link = opened.link.into_inner();
             Ok(Response::new(link.report()))
         }))

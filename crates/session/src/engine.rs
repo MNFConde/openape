@@ -208,7 +208,21 @@ impl Session {
         layout: DaqLayout,
         config: CaptureConfig,
     ) -> Result<DaqCapture, Fault> {
-        capture::spawn(Arc::clone(&self.source), layout, &config)
+        capture::spawn(Arc::clone(&self.source), layout, &config, None)
+    }
+
+    /// 起采集泵，并同时开一条统一事件流。
+    ///
+    /// 身份发放器由装配侧给（实例标识进程启动新建，来源与代次由它记），泵把
+    /// 原始帧、DTO、已解析信号与缺口推进同一个标准模型。旧路径不解谐这条流
+    /// 时仍走 [`Self::start_capture_with`]，两条路共用同一个泵。
+    pub fn start_capture_events(
+        &self,
+        layout: DaqLayout,
+        config: CaptureConfig,
+        sequencer: crate::EventSequencer,
+    ) -> Result<DaqCapture, Fault> {
+        capture::spawn(Arc::clone(&self.source), layout, &config, Some(sequencer))
     }
 
     /// 断链。

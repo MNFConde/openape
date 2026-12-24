@@ -18,7 +18,9 @@ use openape_bus_socketcand::SocketcandBus;
 use openape_cal_core::quirk::{QuirkConfig, QuirkStatus, Quirks};
 use openape_cal_core::{Address, ByteLen};
 use openape_diag::{Domain, Fault, FaultCode, Metrics, Severity};
-use openape_session::{CaptureConfig, Session, SessionConfig, WriteContext};
+use openape_session::{
+    CaptureConfig, EventSequencer, Session, SessionConfig, SourceRegistry, WriteContext,
+};
 use openape_xcp::eth::HeaderMode;
 use openape_xcp::{DaqLayout, DaqListSpec, DaqSignal};
 
@@ -316,6 +318,46 @@ fn configured_quirks(path: Option<&Path>) -> Result<Arc<dyn Quirks>, Fault> {
     Ok(loaded.quirks())
 }
 
+/// 回放来源标识。
+fn replay_source() -> openape_cal_core::adapter::SourceId {
+    openape_cal_core::adapter::SourceId::constant(openape_assembly::capabilities::sources::REPLAY)
+}
+
+/// XCP-on-UDP 来源标识。
+fn udp_source() -> openape_cal_core::adapter::SourceId {
+    openape_cal_core::adapter::SourceId::constant(openape_assembly::capabilities::sources::XCP_UDP)
+}
+
+/// socketcand 来源标识。
+fn socketcand_source() -> openape_cal_core::adapter::SourceId {
+    openape_cal_core::adapter::SourceId::constant(
+        openape_assembly::capabilities::sources::SOCKETCAND,
+    )
+}
+
+/// 建好一条链的身份起点：同一条来源的代次加一，序号与有效配置代次不动。
+///
+/// 计数到顶就拒绝建链，不回绕。
+fn start_epoch(sequencer: &EventSequencer) -> Result<(), Fault> {
+    sequencer
+        .connect()
+        .map(|_| ())
+        .map_err(openape_session::identity_fault)
+}
+
+/// 装配收尾：把来源登记表与活动来源接到状态上。
+///
+/// 实例标识只有一份——发放器带着它，状态从登记表取，两边对得上。
+fn with_registry(
+    mut state: AppState,
+    registry: Arc<SourceRegistry>,
+    active: openape_cal_core::adapter::SourceId,
+) -> AppState {
+    state.sources = registry;
+    state.active_source = active;
+    state
+}
+
 /// 开会话、建链、配 DAQ、起采集泵。
 ///
 /// 任一失败都直接报错：半启动的 daemon 比不启动更难排查——设备锁在手却
@@ -329,6 +371,7 @@ pub async fn open_session(
     daq: DaqOptions,
     metrics: Arc<Metrics>,
 ) -> Result<AppState, Fault> {
+    let registry = Arc::new(SourceRegistry::new(openape_session::fresh_instance_id()));
     open_session_with(
         backend,
         channel,
@@ -339,6 +382,7 @@ pub async fn open_session(
         metrics,
         standard_quirks(),
         None,
+        registry,
     )
     .await
 }
@@ -354,6 +398,7 @@ async fn open_session_with(
     metrics: Arc<Metrics>,
     quirks: Arc<dyn Quirks>,
     dbc: Option<Arc<openape_session::DbcBinding>>,
+    registry: Arc<SourceRegistry>,
 ) -> Result<AppState, Fault> {
     let config = session_config(channel, tx_id, rx_id)?;
     let list = if specs.is_empty() {
@@ -361,6 +406,7 @@ async fn open_session_with(
     } else {
         daq.spec(signals(specs)?)
     };
+    let sequencer = registry.legacy_default();
 
     let bus = openape_assembly::backend::open(backend, channel)?;
     let mut session = Session::open_with_bus(config, bus)?.with_quirks(quirks);
@@ -371,20 +417,20 @@ async fn open_session_with(
     } else {
         DaqLayout::default()
     };
-    let capture = session.start_capture_with(
+    start_epoch(&sequencer)?;
+    let capture = session.start_capture_events(
         layout,
         CaptureConfig {
             dbc,
             ..Default::default()
         }
         .with_metrics(metrics.clone()),
+        sequencer,
     )?;
-    Ok(AppState::with_capture(
-        metrics,
-        channel.to_owned(),
-        session,
-        capture,
-        Some(info),
+    Ok(with_registry(
+        AppState::with_capture(metrics, channel.to_owned(), session, capture, Some(info)),
+        registry,
+        openape_assembly::capabilities::channel_source(backend),
     ))
 }
 
@@ -425,9 +471,20 @@ pub fn open_replay_session(
     specs: &[SampleSpec],
     metrics: Arc<Metrics>,
 ) -> Result<AppState, Fault> {
-    open_replay_session_with(path, tx_id, rx_id, specs, metrics, standard_quirks(), None)
+    let registry = Arc::new(SourceRegistry::new(openape_session::fresh_instance_id()));
+    open_replay_session_with(
+        path,
+        tx_id,
+        rx_id,
+        specs,
+        metrics,
+        standard_quirks(),
+        None,
+        registry,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_replay_session_with(
     path: &Path,
     tx_id: u32,
@@ -436,8 +493,10 @@ fn open_replay_session_with(
     metrics: Arc<Metrics>,
     quirks: Arc<dyn Quirks>,
     dbc: Option<Arc<openape_session::DbcBinding>>,
+    registry: Arc<SourceRegistry>,
 ) -> Result<AppState, Fault> {
     let config = session_config("replay", tx_id, rx_id)?;
+    let sequencer = registry.legacy_default();
     let frames = parse_replay(path)?;
     tracing::info!(frames = frames.len(), path = %path.display(), "回放日志装载");
     let bus: Arc<dyn Bus> = Arc::new(ReplayBus::new(frames));
@@ -446,20 +505,21 @@ fn open_replay_session_with(
     if !specs.is_empty() || dbc.is_none() {
         layout.insert(0, &signals(specs)?);
     }
-    let capture = session.start_capture_with(
+    // 回放不建链，但"形成了一条新的观察链"，代次照样加一。
+    start_epoch(&sequencer)?;
+    let capture = session.start_capture_events(
         layout,
         CaptureConfig {
             dbc,
             ..Default::default()
         }
         .with_metrics(metrics.clone()),
+        sequencer,
     )?;
-    Ok(AppState::with_capture(
-        metrics,
-        "replay".to_owned(),
-        session,
-        capture,
-        None,
+    Ok(with_registry(
+        AppState::with_capture(metrics, "replay".to_owned(), session, capture, None),
+        registry,
+        replay_source(),
     ))
 }
 
@@ -486,6 +546,7 @@ pub async fn open_udp_session(
     daq: DaqOptions,
     metrics: Arc<Metrics>,
 ) -> Result<AppState, Fault> {
+    let registry = Arc::new(SourceRegistry::new(openape_session::fresh_instance_id()));
     open_udp_session_with(
         link,
         tx_id,
@@ -495,6 +556,7 @@ pub async fn open_udp_session(
         metrics,
         standard_quirks(),
         None,
+        registry,
     )
     .await
 }
@@ -509,7 +571,9 @@ async fn open_udp_session_with(
     metrics: Arc<Metrics>,
     quirks: Arc<dyn Quirks>,
     dbc: Option<Arc<openape_session::DbcBinding>>,
+    registry: Arc<SourceRegistry>,
 ) -> Result<AppState, Fault> {
+    let sequencer = registry.legacy_default();
     let address: SocketAddr = link
         .peer
         .parse()
@@ -536,7 +600,8 @@ async fn open_udp_session_with(
     } else {
         DaqLayout::default()
     };
-    let capture = session.start_capture_with(
+    start_epoch(&sequencer)?;
+    let capture = session.start_capture_events(
         layout,
         CaptureConfig {
             dbc,
@@ -544,13 +609,12 @@ async fn open_udp_session_with(
         }
         .with_metrics(metrics.clone())
         .with_dto(link.dto_header.profile()),
+        sequencer,
     )?;
-    Ok(AppState::with_capture(
-        metrics,
-        "udp".to_owned(),
-        session,
-        capture,
-        Some(info),
+    Ok(with_registry(
+        AppState::with_capture(metrics, "udp".to_owned(), session, capture, Some(info)),
+        registry,
+        udp_source(),
     ))
 }
 
@@ -566,6 +630,7 @@ pub async fn open_socketcand_session(
     daq: DaqOptions,
     metrics: Arc<Metrics>,
 ) -> Result<AppState, Fault> {
+    let registry = Arc::new(SourceRegistry::new(openape_session::fresh_instance_id()));
     open_socketcand_session_with(
         address,
         channel,
@@ -576,6 +641,7 @@ pub async fn open_socketcand_session(
         metrics,
         standard_quirks(),
         None,
+        registry,
     )
     .await
 }
@@ -591,7 +657,9 @@ async fn open_socketcand_session_with(
     metrics: Arc<Metrics>,
     quirks: Arc<dyn Quirks>,
     dbc: Option<Arc<openape_session::DbcBinding>>,
+    registry: Arc<SourceRegistry>,
 ) -> Result<AppState, Fault> {
+    let sequencer = registry.legacy_default();
     let peer: SocketAddr = address
         .parse()
         .map_err(|_| usage(format!("{address} 形如 127.0.0.1:29536")))?;
@@ -612,20 +680,26 @@ async fn open_socketcand_session_with(
     } else {
         DaqLayout::default()
     };
-    let capture = session.start_capture_with(
+    start_epoch(&sequencer)?;
+    let capture = session.start_capture_events(
         layout,
         CaptureConfig {
             dbc,
             ..Default::default()
         }
         .with_metrics(metrics.clone()),
+        sequencer,
     )?;
-    Ok(AppState::with_capture(
-        metrics,
-        format!("socketcand:{channel}"),
-        session,
-        capture,
-        Some(info),
+    Ok(with_registry(
+        AppState::with_capture(
+            metrics,
+            format!("socketcand:{channel}"),
+            session,
+            capture,
+            Some(info),
+        ),
+        registry,
+        socketcand_source(),
     ))
 }
 
@@ -634,9 +708,10 @@ pub(crate) async fn open_link(
     dbc: Option<Arc<openape_session::DbcBinding>>,
     config: &BootConfig,
     metrics: Arc<Metrics>,
+    registry: Arc<SourceRegistry>,
 ) -> Result<AppState, Fault> {
     if args.demo {
-        return demo::open(metrics).await;
+        return demo::open(metrics, registry).await;
     }
     if dbc.is_some() && matches!(config.connection(), ConnectionConfig::XcpUdp { .. }) {
         return Err(usage("UDP 不提供 CAN 信号"));
@@ -668,6 +743,7 @@ pub(crate) async fn open_link(
                 metrics,
                 quirks,
                 dbc,
+                Arc::clone(&registry),
             )
             .await?
         }
@@ -679,6 +755,7 @@ pub(crate) async fn open_link(
             metrics,
             quirks,
             dbc,
+            Arc::clone(&registry),
         )?,
         ConnectionConfig::XcpUdp {
             peer,
@@ -699,6 +776,7 @@ pub(crate) async fn open_link(
                 metrics,
                 quirks,
                 dbc,
+                Arc::clone(&registry),
             )
             .await?
         }
@@ -713,6 +791,7 @@ pub(crate) async fn open_link(
                 metrics,
                 quirks,
                 dbc,
+                Arc::clone(&registry),
             )
             .await?
         }
@@ -750,7 +829,11 @@ async fn build_state_with_config(
             Ok(Arc::new(binding))
         })
         .transpose()?;
-    let mut state = open_link(args, dbc.clone(), config, metrics).await?;
+    // 登记表给各条连接路径共用：重连时沿用同一份，代次才会递增。
+    // 只有接管了设备的路径会把登记表接到状态上；空闲状态留自己的那一份，
+    // 它的空事件流元数据才与状态一致。
+    let registry = Arc::new(SourceRegistry::new(openape_session::fresh_instance_id()));
+    let mut state = open_link(args, dbc.clone(), config, metrics, Arc::clone(&registry)).await?;
     state.dbc = dbc;
     state.startup = Some(args.clone());
     state.demo = args.demo;

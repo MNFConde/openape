@@ -8,8 +8,36 @@
 
 use std::path::Path;
 
+use openape_cal_core::adapter::{Capability, CapabilitySet, SourceDescriptor, SourceId};
 use openape_cal_core::{SourceMode, VariableTree};
 use openape_proto as proto;
+
+/// 描述文件来源标识。持久配置按它引用来源，一经发布不改名。
+pub mod sources {
+    /// ELF：地址、元素类型与维度（D-13 按 raw 对待）。
+    pub const ELF: &str = "elf";
+    /// A2L：换算、量程与观测量语义。
+    pub const A2L: &str = "a2l";
+}
+
+/// 描述文件来源的能力声明。
+///
+/// ELF 只给地址与类型，写得了内存但没有物理值语义；A2L 另给换算与量程，
+/// 所以它多一项"解析值"。两者都能写——写入的长度与元素类型都从变量树取。
+pub fn sources() -> Vec<SourceDescriptor> {
+    vec![
+        SourceDescriptor::new(
+            SourceId::constant(sources::ELF),
+            "ELF 符号表",
+            CapabilitySet::of([Capability::Write]),
+        ),
+        SourceDescriptor::new(
+            SourceId::constant(sources::A2L),
+            "A2L 描述文件",
+            CapabilitySet::of([Capability::SignalValues, Capability::Write]),
+        ),
+    ]
+}
 
 /// 加载出来的描述信息。
 #[derive(Debug, Clone)]
