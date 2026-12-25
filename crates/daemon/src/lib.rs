@@ -16,6 +16,7 @@ mod lease;
 mod observation;
 mod project;
 pub mod quirk;
+pub mod script;
 pub mod server;
 pub mod service;
 mod telemetry;

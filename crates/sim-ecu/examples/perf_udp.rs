@@ -1,4 +1,8 @@
 //! M5-19 UDP 端到端基线用的 sim-ecu 进程入口。
+//!
+//! M9-03.12 起还多做一件事：每 200 ms 往标准输出打一行 `STATS sent=<帧> dropped=<帧>`。
+//! 真实链路对账要区分"上游没发齐"与"内核丢了/脚本丢了"，没有上游自己的计数就
+//! 只能把两者混成一个数。
 
 use std::io::Write;
 use std::sync::Arc;
@@ -21,12 +25,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = SimEcuConfig::default_ids();
     config.event_period = Duration::from_millis(1);
     let ecu = SimEcu::new(config);
-    serve_udp(
-        ecu,
-        socket,
-        Arc::new(Metrics::new()),
-        HeaderMode::Headerless,
-    )
-    .await?;
+    let metrics = Arc::new(Metrics::new());
+    let reporter = Arc::clone(&metrics);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(200));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let snapshot = reporter.snapshot();
+            // 一次 write 出一整行：管道读者不会被中间截断。
+            let _ = writeln!(
+                std::io::stdout(),
+                "STATS sent={} dropped={}",
+                snapshot.daq_frames_total,
+                snapshot.dropped_frames_total
+            );
+            let _ = std::io::stdout().flush();
+        }
+    });
+    serve_udp(ecu, socket, metrics, HeaderMode::Headerless).await?;
     Ok(())
 }

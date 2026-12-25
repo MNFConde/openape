@@ -54,11 +54,12 @@ cargo audit
 python3 script/check-links.py
 python3 script/check-frontmatter.py
 python3 script/check-markers.py
-cargo semver-checks
+cargo semver-checks check-release --baseline-rev origin/main --exclude openape-script
 ```
 
 - cargo 四条自 workspace 脚手架落地（todo M1）起生效；此前文档三检查即门禁。
 - `cargo semver-checks` 自 M5-15 起生效：守公开面 semver（D-17/D-20），改动 L1 契约 crate（cal-core / xcp-proto / proto）公开面后必跑。网络失败/离线时与 cargo audit 同口径用 `--offline`。
+- `--exclude openape-script` 是 M9-03 起固定带的：该 crate 在 `origin/main` 基线上还没有，不排除的话"new crate" 与"删了又加"都无法对比，全仓命令直接红。**排除的是基线缺失的 crate，不是免检**：等它进了 main 之后要把这条 `--exclude` 摘掉（届时基线有了，再删就是真 semver 检查）。CI 的同名 job 用 action 的 `exclude` 入参（见 `.github/workflows/ci.yml`）；两边必须同时改或同时摘。
 - **CI 是本节的下游副本，不是另一个源**：[.github/workflows/ci.yml](../../.github/workflows/ci.yml) 逐 job 复刻上面的命令（push main 与 PR 都跑，M5-14 落地）。改本节必须同步改工作流；反之报告 CI 缺某项检查时改的是工作流，不是往这里加条款。
 - 触发细则（python3 / python / py -3 / uv run 四级探测，Windows 商店占位 stub 问题）单一源见 [script/scripts.md](../../script/scripts.md) 台账——本开发机实际执行 `uv run --no-project python script/{name}.py`。
 - 版本约束只钉一处（workspace 根 Cargo.toml 的 workspace.dependencies）；升级后必须跑全量测试 + `cargo audit`，勿随手升级。
@@ -201,7 +202,7 @@ AI 侧写入偶发把 CJK 字符坏成 U+FFFD 替换符，且能静默混进提�
   `inherent_method_missing` 判为需要 major，PR 红。
 - 对策：0.x 阶段删公开方法就 bump workspace 版本（那本就是 breaking
   窗口），别只改代码；本地先复验再推：
-  `cargo semver-checks check-release --baseline-rev origin/main -p <crate>`。
+  `cargo semver-checks check-release --baseline-rev origin/main -p <crate>`（单个 crate 就不必带 `--exclude`）。
 - 校验：semver job 绿（0.x 的 minor 变化时它把检查全部 skip）。
 - 详情：就地展开（2026-11-11，0.2.0 → 0.3.0）。
 

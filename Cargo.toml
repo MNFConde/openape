@@ -30,6 +30,7 @@ openape-bus-zlg = { path = "crates/bus-zlg" }
 openape-xcp = { path = "crates/xcp" }
 openape-assembly = { path = "crates/assembly" }
 openape-session = { path = "crates/session" }
+openape-script = { path = "crates/script" }
 openape-sim-ecu = { path = "crates/sim-ecu" }
 openape-daemon = { path = "crates/daemon" }
 
@@ -65,6 +66,10 @@ serde_json = "1"
 tokio-stream = "0.1"
 http-body-util = "0.1"
 mf4-rs = "5.2"
+# 脚本执行后端（M9-03 实测选型，见 docs/decisions.md D-38）。vendored 随包编译，
+# 现场不需要 Lua 工具链。
+# send：daemon 要把脚本宿主放进异步任务（跨线程），M9-03.12 的真实链路要用它。
+mlua = { version = "=0.12.3", features = ["lua54", "vendored", "send"] }
 socketcan = { version = "4", default-features = false, features = ["netlink", "tokio"] }
 thiserror = "2"
 # 桌面外壳（L5，仅 Windows，D-21）。别的平台不解析这两个版本，但要一个地方钉住。

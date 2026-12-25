@@ -226,10 +226,14 @@ jobs:
       # 基线取 base 分支而非 crates.io：这些 crate 都没发布，check-release
       # 会报 "not found in registry" 直接红（首跑实测）。rust-toolchain 设
       # manual：用 rust-toolchain.toml 钉的那个，别被 action 换成最新 stable。
+      # `exclude` 与 .agents/rules/commit.md 门禁流水线里的 `--exclude openape-script`
+      # 是同一件事的两个入口：新 crate 在基线上不存在，不排除就报 baseline 缺失而整 job 红。
+      # 等 openape-script 进了 main 后两边同时摘掉这条排除。
       - uses: obi1kenobi/cargo-semver-checks-action@v2
         with:
           baseline-rev: origin/${{ github.base_ref }}
           rust-toolchain: manual
+          exclude: openape-script
 
   perf-smoke:
     name: 性能基准冒烟

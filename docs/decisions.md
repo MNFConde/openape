@@ -1,8 +1,8 @@
 ---
 type: adr
 status: accepted
-summary: "OpenAPE 决策记录（D-xx 单文件形态）；含 D-36 统一适配模型与 D-37 配置驱动接入与变更守卫"
-updated: 2026-12-25
+summary: "OpenAPE 决策记录（D-xx 单文件形态）；含 D-36 统一适配模型、D-37 配置驱动接入与变更守卫、D-38 现场脚本采用内嵌 Lua 5.4"
+updated: 2026-12-26
 ---
 
 # 决策记录
@@ -467,3 +467,21 @@ D-34 补测更正：以[混合采集 Release 结果](16-gui.md)为准，开发�
 - 依据：（1）现场适配的价值在于"改一行配置就能对上从站"，若换个映射要重启断链，等于把断链成本转嫁给每次试错；（2）配置写错键名的失败模式是"静默不生效"，只有解析期严格拒绝才可能被 review 判定；（3）多主体（人、AI、CLI）同时改配置时，没有代次基线与摘要判定的"最新一次赢"会把别人的改动无声覆盖；（4）软件侧发布与设备侧确认是两件事，混成一个"成功"会在设备侧未知时把旧数据说成新映射的；（5）位编号、符号扩展、缩放顺序在 DBC 侧已有实现与回归，现场要靠两份实现互相核对，另立一套等于让人对不上账。
 - 影响：`cal-core::adapter` 新增 `fields` 模块（公开面，加法；`adapter.rs` 改为 `adapter/mod.rs` 保持模块路径不变）；`session` 新增 `config_tx` 模块；`daemon` 新增 `adapter_config` 服务编排与 `AdapterConfig` service（新服务，不改旧 `Configuration` 的签名）；`proto` 新增六个消息；`xcp` 新增 `DaqLayout::odts()`；`diag::Fault` 新增 `context()` 读取方法。旧的 `GetConfig` / `SetConfig` 形状与行为限制保持不变，`cargo semver-checks check-release --baseline-rev origin/main` 全仓 no semver update required。`session` 新增一个直接依赖 `sha2`（传递依赖树里已有，tauri/wry 引入，不新增下载面）：配置摘要与快照完整性要抗篡改的散列，FNV 一类不能承担这一条。
 - 限制与待验：字段映射的解码契约与手算向量在 `cal-core`，把它接进采集泵出 `Signal` 事件归 M9-05（先建流再集成 02～04）。硬强退的各落盘点以"预置未闭合意图 + 启动扫描"等价覆盖（进程内无法在 fsync 与 rename 之间注入挂起点），真实进程强杀纳入 M9-06 的证据矩阵。`reconnect_attempts` 目前只用于 `ConnectEcu` 的只读重建重试；断流后的自动重连策略仍属后续步骤。
+
+## D-38 现场脚本采用内嵌 Lua 5.4（2026-12-26）
+
+- 状态：已决策
+- 日期：2026-12-26
+- 规范位置：[17-script.md](17-script.md)（证据：六候选实测、接口、隔离、缓存、热替换与三档基准）；M9-03 子项见 `todo.todo`
+- 背景：M9 需要现场可写的转接脚本（报文解析、信号映射、DTO 事务与有限状态机），且必须随包内置编译与运行能力、不依赖现场工具链，可隔离、可热替换、可回退。候选池有六个方向：LuaJIT、Luau、Lua + Pallene、Wasm Component 与 AI 前端、自建形式化 DSL + Core Wasm AOT、Rhai。没有预设胜者。
+- 决策：
+  1. **主方案取内嵌 Lua 5.4（`mlua` 0.12.3 + vendored `lua-src` 551.1.1），两个都是 MIT，随包编译。** 沙箱只装 `STRING|MATH|TABLE`，`io`/`os`/`package`/`debug`/FFI 不装，`load`/`loadfile`/`dofile`/`string.dump` 在实例建好后显式置空。
+  2. **正确性硬门先砍掉两个"更快"的：** LuaJIT 与 Luau 的数字模型只有 double，64 位原值在 `2^53` 以上丢精度（实测 `9007199254740993 % 2 == 1` 在两者返回 `false`，Lua 5.4 返回 `true`），而宿主接口 v1 的 `raw` 必须保留 64 位全幅；Pallene 的脚本编译要现场 C 工具链，直接违反"不依赖现场工具链"硬约束，出货包里也没有编译器。
+  3. **可终止性落在按指令计数的钩子上：** 每 N 条指令一次钩子，到顶报 `limits_exceeded`；实测能中断 `while true do end`，代价是吞吐 −34%（650 信号：49,264 → 32,463 拍/秒）。Wasm 的 fuel/epoch 更好，但换不到目标负载需要的量级。
+  4. **执行与编译分两个受限工作进程，状态由宿主逐批传进传出。** 一条请求一个看门狗期限，超时或崩溃就杀整棵受控进程树并回收句柄；因为状态是显式数据，重启子进程不丢已提交状态，也不会重放写命令。
+  5. **不选自建 DSL + Core Wasm，但留为备选。** 它实测吞吐高 30–150 倍、有线性内存与 fuel 的形式化强项，代价是必须自建并随包分发前端（"AI 不手写 WASM"这条要求把选引擎变成写编译器）、包增量 15.31 MB 对 1.13 MB，而且 wasmtime 的 AOT 制品载入走 `unsafe` 的 `Module::deserialize`（跳过校验），与本仓 `forbid(unsafe_code)` 和"禁止复用不可信缓存"同时冲突。若 M9-06 的不变量证据要求静态证明、或压力档目标速率再提一个量级，回到该备选。
+  6. **产品主路径定在每拍批处理，不用逐帧。** 逐帧经工作进程在基准档 1 ms 周期下最差余量为负（−0.91），这是进程边界成本而非引擎能力：进程内逐帧仍有余量 3.63。逐帧只允许进程内或低频场景。
+  7. **转接开发辅助不绑定模型、不参与选型。** 交付 `openape script capabilities|check|verify|samples|probe`、`openape mcp`（stdio MCP）与 `.agents/skills/openape-script`，并用固定任务集（10 条，工具判定一致 10/10）记录用户 AI 的生成成本与声明成功率；样本不足不下结论。
+- 依据：（1）宿主接口要求 64 位原值不截断，这条在 D-37 的字段映射里已经定死，脚本侧不能另立一套精度语义；（2）目标负载（现实档 100 拍/秒、压力档 1000 拍/秒 × 650 信号）在实测余量 3–30 倍区间内已经满足，余量再高不产生功能差别，却要付包增量、自建前端与 `unsafe` 三笔成本；（3）现场出问题最先问的是"哪一行、什么错、怎么修"，Lua 的行号 + 稳定码 + 期望/实测 + 下一步四段式诊断比堆栈更可靠；（4）编译与执行分进程能让"运行脚本不继承编译权限"落到进程边界而不是靠调用方自觉。
+- 影响：新增 `openape-script`（L2，公开面：`abi`/`wire`/`engine`/`host`/`cache`/`supervisor`/`vectors`/`rustref` 与一个 bin `openape-script-worker`），`cli` 新增 `script` 子命令组与 `mcp`；新增两个第三方依赖面：`mlua =0.12.3`（MIT，vendored 编译 Lua 5.4，现场零工具链）与它的传递树（`lua-src`、`mlua-sys`、`rustc-hash`、`either`、`maybe-dangling` 等，均 MIT 或 MIT/Apache-2.0），版本只钉在 workspace 根 `Cargo.toml`。构建期需要 C 编译器（`cc`）编译 vendored Lua，交叉到 `x86_64-pc-windows-gnu` 需要 mingw-w64；**运行时不需要任何工具链**。`cal-core` 的公开面未改，`cargo semver-checks check-release --baseline-rev origin/main` 期望仍是 no semver update required。
+- 限制与待验：脚本宿主尚未挂进 daemon 的采样路径，M9-03.12 的真实链路 UDP 证据**没有**（所有性能数据都是进程内或工作进程的确定性夹具，不能声称实时放行）；03.09 的新旧实例并存与进程树峰值 RSS 标定未做；压力档未额外注入两倍突发；OS 级文件/网络沙箱未做（当前威胁模型是同用户不可信脚本，不是对抗本地恶意代码）。这些在 [17-script.md](17-script.md) 第十一节逐条登记。

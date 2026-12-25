@@ -1,0 +1,649 @@
+//! 脚本运行时（M9-03.12 / 03.04）：把脚本宿主挂到真实采样链路，并执行事务意图。
+//!
+//! 三块职责，全在 daemon 侧这一处：
+//!
+//! 1. **喂流**：订阅当前链路的统一事件流（`Link::events`），把原始帧、DTO 与已解析
+//!    信号按拍窗口攒成一批交给脚本宿主；批次号单调递增，逐批核对输入/输出，并记
+//!    事件序号缺口（流侧滞后）。
+//! 2. **意图执行**：脚本只能发事务意图；执行走 [`OpenApeService::execute_script_intent`]
+//!    ——代次、写权、工程、地址范围再次复核，设备侧复用既有的独占事务与写入口，
+//!    审计与快照仍由那条路径写。未知结果按未确认处理，不重放。
+//! 3. **报告**：状态目录外的报告文件周期性原子重写，供真实链路对账读取。
+//!
+//! 放 daemon 而不是 `openape-script`：订阅事件流、拿写权租约、用独占事务都是
+//! daemon 的职责；脚本 crate 只认逻辑批次与意图，不认识 gRPC 与租约。
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use openape_cal_core::adapter::{AdapterEvent, EventData};
+use openape_script::host::{HostConfig, IntentGate, StepOutcome};
+use openape_script::supervisor::{WorkerConfig, WorkerEngine};
+use openape_script::{BatchIn, DtoIn, LoadOptions, RawFrameIn, ScriptHost, SignalIn, TxIntent};
+use openape_session::EventReader;
+
+use crate::service::{AppState, OpenApeService};
+
+/// 一批脚本输入的载荷单元上限（帧 + DTO + 信号）。到顶就冲批，不无限攒。
+const MAX_UNITS_PER_BATCH: usize = 1200;
+/// 报告最小重写间隔。
+const REPORT_INTERVAL: Duration = Duration::from_millis(200);
+/// 工作进程看门狗期限（单批）。脚本单拍不该接近这个数。
+const WATCHDOG: Duration = Duration::from_secs(2);
+
+/// 脚本运行参数（来自命令行）。
+#[derive(Debug, Clone)]
+pub struct ScriptOptions {
+    /// 脚本源码文件。
+    pub path: PathBuf,
+    /// 报告落盘路径（`None` 表示只在日志里报数）。
+    pub report: Option<PathBuf>,
+    /// 工作进程可执行文件（默认取 daemon 同目录）。
+    pub worker: Option<PathBuf>,
+    /// 写权令牌。没有就只能看不能写：意图一律拒。
+    pub lease: Option<String>,
+    /// 审计主体名。
+    pub actor: String,
+    /// 每拍收集窗口（微秒）。
+    pub tick_us: u64,
+    /// 是否走有状态路径（缺批暂停）。
+    pub stateful: bool,
+}
+
+/// 意图执行结果。分类决定"能不能重试"：只有拒收类可以（脚本下拍再发）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntentOutcome {
+    /// 已执行：设备写入、读回与审计都完成。
+    Executed {
+        /// 目标符号。
+        symbol: String,
+        /// 目标地址。
+        address: u64,
+        /// 写入字节数。
+        bytes: usize,
+    },
+    /// 拒收：没有碰设备（无写权、代次不符、地址越权、无工程等）。
+    Rejected {
+        /// 稳定原因码。
+        code: &'static str,
+        /// 人话说明。
+        detail: String,
+    },
+    /// 未确认：设备侧可能已经执行，按未确认处理，**不重放**。
+    Unconfirmed {
+        /// 人话说明。
+        detail: String,
+    },
+}
+
+impl IntentOutcome {
+    /// 稳定码标签。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Executed { .. } => "executed",
+            Self::Rejected { .. } => "rejected",
+            Self::Unconfirmed { .. } => "unconfirmed",
+        }
+    }
+}
+
+/// 喂流与意图计数的汇总。
+#[derive(Debug, Default, Clone)]
+pub struct ScriptReport {
+    /// 批次总数。
+    pub batches: u64,
+    /// 最后一批的批号。
+    pub last_batch: u64,
+    /// 进入批次的载荷单元总数（帧 + DTO + 信号）。
+    pub units_in: u64,
+    /// 已提交批次的载荷单元总数（少的那些就是脚本新增丢失）。
+    pub units_committed: u64,
+    /// 收到的事件数。
+    pub events_seen: u64,
+    /// 事件序号缺口（流侧滞后丢的事件数）。
+    pub events_gap: u64,
+    /// 首个/末个事件序号。
+    pub seq_first: Option<u64>,
+    /// 末个事件序号。
+    pub seq_last: Option<u64>,
+    /// 已执行的意图数。
+    pub intents_executed: u64,
+    /// 被拒的意图数。
+    pub intents_rejected: u64,
+    /// 未确认的意图数。
+    pub intents_unconfirmed: u64,
+    /// 因前面出现未确认而跳过的本批剩余意图数。
+    pub intents_skipped: u64,
+    /// 最近一条拒收/错误说明。
+    pub last_detail: Option<String>,
+}
+
+/// 脚本运行时当前状态。
+struct Inner {
+    host: ScriptHost,
+    options: ScriptOptions,
+    generation: u64,
+    report: ScriptReport,
+    started: Instant,
+    last_report: Option<Instant>,
+    tick_us: u64,
+}
+
+/// 脚本运行时的可共享句柄。
+pub struct ScriptHandle {
+    inner: tokio::sync::Mutex<Inner>,
+}
+
+impl std::fmt::Debug for ScriptHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScriptHandle")
+    }
+}
+
+impl ScriptHandle {
+    /// 当前报告快照。
+    pub async fn report(&self) -> ScriptReport {
+        self.inner.lock().await.report.clone()
+    }
+
+    /// 当前报告的一行 JSON（测试与诊断用）。
+    pub async fn report_json(&self) -> String {
+        let inner = self.inner.lock().await;
+        inner.report_json()
+    }
+}
+
+impl Inner {
+    fn report_json(&self) -> String {
+        let counters = self.host.counters();
+        let latency = self.host.latency();
+        let report = &self.report;
+        serde_json::json!({
+            "script": self.options.path.display().to_string(),
+            "tick_us": self.tick_us,
+            "stateful": self.options.stateful,
+            "generation": self.generation,
+            "uptime_ms": self.started.elapsed().as_millis() as u64,
+            "batches": report.batches,
+            "last_batch": report.last_batch,
+            "units_in": report.units_in,
+            "units_committed": report.units_committed,
+            "events_seen": report.events_seen,
+            "events_gap": report.events_gap,
+            "seq_first": report.seq_first,
+            "seq_last": report.seq_last,
+            "intents": {
+                "executed": report.intents_executed,
+                "rejected": report.intents_rejected,
+                "unconfirmed": report.intents_unconfirmed,
+                "skipped": report.intents_skipped,
+                "pending": self.host.pending_intents(),
+                "last_detail": report.last_detail,
+            },
+            "counters": {
+                "received": counters.received,
+                "rejected": counters.rejected,
+                "entered": counters.entered,
+                "completed": counters.completed,
+                "dropped": counters.dropped,
+                "late": counters.late,
+                "gaps": counters.gaps,
+                "failed": counters.failed,
+                "intents": counters.intents,
+            },
+            "consistent": counters.balanced() && self.host.pending_intents() == 0,
+            "latency": {
+                "samples": latency.len(),
+                "p50_us": latency.quantile(0.5),
+                "p99_us": latency.quantile(0.99),
+                "max_us": latency.max(),
+            },
+            "cross_tick_ratio": self.host.cross_tick_ratio(),
+        })
+        .to_string()
+    }
+
+    /// 报告落盘：临时文件写完再 rename，读到的永远是完整的一份。
+    ///
+    /// `force` 用于流关闭时的收尾：最后一拍必须落下去，不能被节流吞掉。
+    fn write_report(&mut self, force: bool) {
+        let Some(path) = self.options.report.clone() else {
+            return;
+        };
+        if !force
+            && let Some(last) = self.last_report
+            && last.elapsed() < REPORT_INTERVAL
+        {
+            return;
+        }
+        self.last_report = Some(Instant::now());
+        let json = self.report_json();
+        let tmp = path.with_extension("tmp");
+        if let Some(parent) = path.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            tracing::warn!(%error, "建脚本报告目录失败");
+            return;
+        }
+        match std::fs::write(&tmp, json.as_bytes()).and_then(|()| std::fs::rename(&tmp, &path)) {
+            Ok(()) => {}
+            Err(error) => tracing::warn!(%error, path = %path.display(), "写脚本报告失败"),
+        }
+    }
+}
+
+/// 把脚本运行时挂到状态上并起喂流任务。
+///
+/// 失败即返回 `Fault`：脚本加载不过就不该让 daemon 假装在跑脚本。
+pub fn attach(
+    state: &Arc<AppState>,
+    args: &crate::boot::Args,
+) -> Result<Option<Arc<ScriptHandle>>, openape_diag::Fault> {
+    let Some(path) = args.script.clone() else {
+        return Ok(None);
+    };
+    let worker = resolve_worker(args.script_worker.as_ref())?;
+    let options = ScriptOptions {
+        path: path.clone(),
+        report: args.script_report.clone(),
+        worker: Some(worker.clone()),
+        lease: args.script_lease.clone(),
+        actor: args.script_actor.clone(),
+        tick_us: args.script_tick_us.max(100),
+        stateful: args.script_stateful,
+    };
+    let handle = build_handle(state, &options).map_err(|error| {
+        openape_diag::Fault::new(
+            openape_diag::FaultCode::from_const(openape_diag::Domain::Session, 46),
+            openape_diag::Severity::Fatal,
+            format!("脚本 {} 装载失败：{error}", path.display()),
+        )
+        .with_hint("先跑 `openape script check <file>` 看诊断，再改脚本")
+    })?;
+    let _ = state.script.set(handle.clone());
+    tokio::spawn(feed(state.clone(), handle.clone()));
+    Ok(Some(handle))
+}
+
+/// 解析工作进程路径：显式给出 → 环境变量 → daemon 同目录。
+fn resolve_worker(explicit: Option<&PathBuf>) -> Result<PathBuf, openape_diag::Fault> {
+    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    let mut candidates = Vec::new();
+    if let Some(path) = explicit {
+        candidates.push(path.clone());
+    }
+    if let Ok(path) = std::env::var("OPENAPE_SCRIPT_WORKER") {
+        candidates.push(PathBuf::from(path));
+    }
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        candidates.push(dir.join(format!("openape-script-worker{suffix}")));
+    }
+    if let Some(found) = candidates.iter().find(|path| path.is_file()) {
+        return Ok(found.clone());
+    }
+    Err(openape_diag::Fault::new(
+        openape_diag::FaultCode::from_const(openape_diag::Domain::Session, 47),
+        openape_diag::Severity::Fatal,
+        "找不到脚本工作进程 openape-script-worker".to_owned(),
+    )
+    .with_hint("把它与 daemon 放在同一目录，或用 --script-worker / OPENAPE_SCRIPT_WORKER 指定"))
+}
+
+/// 建运行时：读源码、编译、初始化。意图门的地址范围取当前工程的可写量。
+fn build_handle(
+    state: &Arc<AppState>,
+    options: &ScriptOptions,
+) -> Result<Arc<ScriptHandle>, String> {
+    let source = std::fs::read_to_string(&options.path)
+        .map_err(|error| format!("读不了 {}：{error}", options.path.display()))?;
+    let program = options
+        .worker
+        .clone()
+        .ok_or_else(|| "没有工作进程路径".to_owned())?;
+    let engine = WorkerEngine::new(WorkerConfig::new(program).with_watchdog(WATCHDOG));
+    let gate = IntentGate::new(writable_ranges(state));
+    let host_config = HostConfig {
+        period_us: options.tick_us,
+        stateful: options.stateful,
+        ..HostConfig::default()
+    };
+    let mut host = ScriptHost::new(Box::new(engine), host_config, gate);
+    host.load(&source, &LoadOptions::default())
+        .map_err(|error| error.to_string())?;
+    let generation = current_generation(state);
+    host.init("startup", generation, 0)
+        .map_err(|error| error.to_string())?;
+    Ok(Arc::new(ScriptHandle {
+        inner: tokio::sync::Mutex::new(Inner {
+            host,
+            options: options.clone(),
+            generation,
+            report: ScriptReport::default(),
+            started: Instant::now(),
+            last_report: None,
+            tick_us: options.tick_us,
+        }),
+    }))
+}
+
+/// 工程里可写的地址范围（非观测量）：意图门的第一道，宿主的复核是第二道。
+fn writable_ranges(state: &AppState) -> Vec<(u64, usize)> {
+    let Some(tree) = state.tree() else {
+        return Vec::new();
+    };
+    tree.iter()
+        .filter(|variable| variable.role() != Some(openape_cal_core::Role::Measurement))
+        .filter_map(|variable| {
+            let len = variable.byte_len()?;
+            Some((variable.address().get() as u64, len.get() as usize))
+        })
+        .collect()
+}
+
+/// 当前配置代次。
+fn current_generation(state: &AppState) -> u64 {
+    match state.config_tx.try_lock() {
+        Ok(tx) => tx.gate.revision().get(),
+        // 锁被占着说明正在提交：沿用 0，下一批会被代次门拒收后重新对齐。
+        Err(_) => 0,
+    }
+}
+
+/// 喂流任务：等链路起来 → 订阅事件流 → 按拍冲批 → 意图执行 → 周期性写报告。
+async fn feed(state: Arc<AppState>, handle: Arc<ScriptHandle>) {
+    loop {
+        let reader = {
+            let link = state.link.read().await;
+            if link.capture().is_some() {
+                Some(link.events().subscribe())
+            } else {
+                None
+            }
+        };
+        let Some(mut reader) = reader else {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        };
+        consume(&state, &handle, &mut reader).await;
+        // 流关闭（断链）后回到等待，重连起来再订阅。
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// 消费一条事件流直到它关闭。
+///
+/// 批窗口按"从本批第一条事件起算"的固定期限切批，不是每次收到事件就重置——
+/// 后者在有持续流量时永远等不到静默，批会退化成"读者追上生产者就切"，不再是
+/// 一拍一批。
+async fn consume(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, reader: &mut EventReader) {
+    let tick_us = handle.inner.lock().await.tick_us;
+    let window = Duration::from_micros(tick_us);
+    let mut pending = BatchBuilder::default();
+    let mut deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let wait = match deadline {
+            Some(at) => at.saturating_duration_since(tokio::time::Instant::now()),
+            None => window,
+        };
+        match tokio::time::timeout(wait, reader.recv()).await {
+            Ok(Some(record)) => {
+                pending.push(record.event());
+                if deadline.is_none() {
+                    deadline = Some(tokio::time::Instant::now() + window);
+                }
+                if pending.len() >= MAX_UNITS_PER_BATCH {
+                    flush(state, handle, &mut pending).await;
+                    deadline = None;
+                }
+            }
+            Ok(None) => {
+                flush(state, handle, &mut pending).await;
+                handle.inner.lock().await.write_report(true);
+                return;
+            }
+            Err(_) => {
+                // 窗口到期：有东西就冲一批，没有就空转等下一拍。
+                if !pending.is_empty() {
+                    flush(state, handle, &mut pending).await;
+                }
+                deadline = None;
+            }
+        }
+    }
+}
+
+/// 攒一批事件的缓冲区。
+#[derive(Default)]
+struct BatchBuilder {
+    frames: Vec<RawFrameIn>,
+    dtos: Vec<DtoIn>,
+    signals: Vec<SignalIn>,
+    time_us: u64,
+    seq: u64,
+    first_seq: Option<u64>,
+    last_seq: Option<u64>,
+    seen: u64,
+    /// 本批内的事件序号缺口（流侧滞后丢的事件数）。
+    gap: u64,
+}
+
+impl BatchBuilder {
+    /// 本批载荷单元数。
+    fn len(&self) -> usize {
+        self.frames.len() + self.dtos.len() + self.signals.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.frames.is_empty() && self.dtos.is_empty() && self.signals.is_empty()
+    }
+
+    fn push(&mut self, event: &AdapterEvent) {
+        let seq = event.identity().seq().get();
+        if let Some(previous) = self.last_seq
+            && seq > previous + 1
+        {
+            self.gap += seq - previous - 1;
+        }
+        self.first_seq.get_or_insert(seq);
+        self.last_seq = Some(seq);
+        self.seen += 1;
+        self.time_us = event.timestamp_us();
+        self.seq = seq;
+        match event.data() {
+            EventData::RawCan(frame) => self.frames.push(RawFrameIn {
+                id: frame.id(),
+                extended: frame.extended(),
+                data: frame.data().to_vec(),
+            }),
+            EventData::XcpDto(dto) => self.dtos.push(DtoIn {
+                odt: u16::from(dto.pid()),
+                data: dto.payload().to_vec(),
+            }),
+            EventData::Signal(signal) => self.signals.push(SignalIn {
+                key: signal.measurement().to_string(),
+                raw: signal.raw().unwrap_or(0),
+                physical: signal.physical(),
+            }),
+            // 缺口事件只进序号对账，不进脚本输入；未知载荷同样不进（宁可少喂不猜）。
+            EventData::Gap(_) | _ => {}
+        }
+    }
+}
+
+/// 把攒好的批次交给脚本宿主，并执行它发出的事务意图。
+async fn flush(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, pending: &mut BatchBuilder) {
+    let batch = std::mem::take(pending);
+    let mut inner = handle.inner.lock().await;
+    inner.report.batches += 1;
+    let batch_no = inner.report.batches;
+    inner.report.last_batch = batch_no;
+    inner.report.events_seen += batch.seen;
+    inner.report.events_gap += batch.gap;
+    if let Some(first) = batch.first_seq
+        && inner.report.seq_first.is_none()
+    {
+        inner.report.seq_first = Some(first);
+    }
+    if let Some(last) = batch.last_seq {
+        inner.report.seq_last = Some(last);
+    }
+    let generation = current_generation(state);
+    if generation != inner.generation {
+        // 配置换过代：按新代次重新 init，旧状态不留（无状态路径）。
+        let digest = format!("generation-{generation}");
+        match inner.host.init(&digest, generation, 0) {
+            Ok(()) => inner.generation = generation,
+            Err(error) => {
+                inner.report.last_detail = Some(error.to_string());
+            }
+        }
+    }
+    let units_in = (batch.frames.len() + batch.dtos.len() + batch.signals.len()) as u64;
+    inner.report.units_in += units_in;
+    let input = BatchIn {
+        batch_no,
+        generation: inner.generation,
+        epoch: 1,
+        time_us: batch.time_us,
+        seq: batch.seq,
+        frames: batch.frames,
+        dtos: batch.dtos,
+        signals: batch.signals,
+    };
+    if let Err(error) = inner.host.submit(input) {
+        inner.report.last_detail = Some(error.to_string());
+        inner.write_report(false);
+        return;
+    }
+    let outcomes = inner.host.service();
+    for outcome in outcomes {
+        match outcome {
+            StepOutcome::Committed { .. } => {
+                inner.report.units_committed += units_in;
+                // 意图从宿主队列里取走再执行：不排空的话队列会一直涨到上限，之后
+                // 每批提交都返回 busy，"待确认意图"也永远不清零。
+                let queued = inner.host.take_intents();
+                if queued.is_empty() {
+                    continue;
+                }
+                let token = parse_token(&inner.options.lease);
+                // 意图逐条执行：出现未确认就停手，本批剩余的不再下发（不重放）。
+                let mut stop = false;
+                for (_, intent) in &queued {
+                    if stop {
+                        inner.report.intents_skipped += 1;
+                        continue;
+                    }
+                    let outcome =
+                        execute_intent(state, token.as_ref(), inner.generation, intent).await;
+                    match &outcome {
+                        IntentOutcome::Executed { .. } => inner.report.intents_executed += 1,
+                        IntentOutcome::Rejected { detail, .. } => {
+                            inner.report.intents_rejected += 1;
+                            inner.report.last_detail = Some(detail.clone());
+                        }
+                        IntentOutcome::Unconfirmed { detail } => {
+                            inner.report.intents_unconfirmed += 1;
+                            inner.report.last_detail = Some(detail.clone());
+                            stop = true;
+                        }
+                    }
+                }
+            }
+            StepOutcome::Rejected { error, .. } => {
+                inner.report.last_detail = Some(error.to_string());
+            }
+            other => {
+                inner.report.last_detail = Some(format!("{other:?}"));
+            }
+        }
+    }
+    inner.write_report(false);
+}
+
+/// 解析写权令牌。格式不对就当作没有。
+fn parse_token(raw: &Option<String>) -> Option<openape_session::LeaseToken> {
+    raw.as_deref()
+        .and_then(|text| openape_session::LeaseToken::parse_wire(text.trim()).ok())
+}
+
+/// 走既有事务入口执行一条意图。
+///
+/// 这是 daemon 侧唯一一处把脚本意图变成设备写入的地方：参数校验、写权、独占
+/// 会话与审计都在 [`OpenApeService::execute_script_intent`] 里，不在脚本 crate 里
+/// 再写一遍。M9-04 的交互租约复核加在同一处。
+pub async fn execute_intent(
+    state: &Arc<AppState>,
+    token: Option<&openape_session::LeaseToken>,
+    generation: u64,
+    intent: &TxIntent,
+) -> IntentOutcome {
+    let service = OpenApeService::new(Arc::clone(state));
+    service
+        .execute_script_intent(token, generation, intent)
+        .await
+}
+
+/// 当前配置代次（脚本意图的复核基线）。
+///
+/// 只在测试与诊断里调：热路径上的代次由喂流任务在读配置锁时取。
+pub async fn generation_of(state: &Arc<AppState>) -> u64 {
+    state.config_tx.lock().await.gate.revision().get()
+}
+
+/// 从同一本写权簿里申请一个令牌。
+///
+/// 生产路径是 `WriteLease/Acquire` RPC（网关按方法授权）；这里给测试与本地
+/// 编排用，走的是**同一本** `WriteLeaseBook`，不是另一套权限。
+pub async fn grant_lease(
+    state: &Arc<AppState>,
+    kind: &str,
+    name: &str,
+) -> Result<openape_session::LeaseToken, String> {
+    let actor =
+        openape_session::Actor::parse(kind, name).map_err(|error| error.message().to_owned())?;
+    let mut book = state.leases.lock().await;
+    let grant = book
+        .acquire(actor, Instant::now())
+        .map_err(|error| error.message().to_owned())?;
+    Ok(grant.token().clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openape_cal_core::{Address, ElemType, Role, SourceMode, Symbol, Variable, VariableTree};
+
+    /// 意图门只放可写目标：明确标成观测量的地址不进白名单。
+    #[test]
+    fn writable_ranges_skip_measurements() {
+        let writable = Variable::new(
+            Symbol::new("cal_kp").expect("符号"),
+            Address::new(0x1000),
+            ElemType::U16,
+        )
+        .with_role(Role::Characteristic);
+        let read_only = Variable::new(
+            Symbol::new("obs_rpm").expect("符号"),
+            Address::new(0x2000),
+            ElemType::U16,
+        )
+        .with_role(Role::Measurement);
+        let tree = VariableTree::new(vec![writable, read_only]).expect("树");
+        let state = AppState::idle(Arc::new(openape_diag::Metrics::new()))
+            .with_tree(tree, SourceMode::ElfOnly);
+        let ranges = writable_ranges(&state);
+        assert!(
+            ranges.contains(&(0x1000, 2)),
+            "可写量应进白名单：{ranges:?}"
+        );
+        assert!(
+            !ranges.iter().any(|(address, _)| *address == 0x2000),
+            "观测量不得进白名单：{ranges:?}"
+        );
+    }
+}

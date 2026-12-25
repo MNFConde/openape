@@ -23,6 +23,7 @@ clap.workspace = true
 serde.workspace = true
 openape-diag.workspace = true
 openape-session.workspace = true
+openape-script.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 

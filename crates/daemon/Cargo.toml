@@ -24,6 +24,7 @@ openape-cal-core.workspace = true
 openape-diag.workspace = true
 openape-proto.workspace = true
 openape-session.workspace = true
+openape-script.workspace = true
 openape-sim-ecu.workspace = true
 openape-xcp.workspace = true
 openape-xcp-proto.workspace = true
@@ -40,6 +41,8 @@ tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# 脚本运行报告（M9-03.12）按 JSON 落盘，供真实链路对账读取。
+serde_json.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true

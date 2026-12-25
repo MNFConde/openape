@@ -75,6 +75,40 @@ enum Command {
         #[command(subcommand)]
         action: DatasetAction,
     },
+    /// 现场脚本工具：能力探测、快速校验、样例（M9-03.15）
+    Script {
+        #[command(subcommand)]
+        action: ScriptAction,
+    },
+    /// 以 MCP 服务方式跑在标准输入输出上，暴露脚本相关工具
+    Mcp,
+}
+
+/// 脚本子命令。
+#[derive(Debug, Subcommand)]
+enum ScriptAction {
+    /// 查脚本运行能力：后端、版本、ABI、上限与被禁用的逃逸接口
+    Capabilities,
+    /// 快速校验一份脚本：编译 + 初始化 + 跑一拍，给出分阶段诊断
+    Check {
+        /// 脚本文件路径
+        path: std::path::PathBuf,
+        /// 只输出诊断 JSON
+        #[arg(long)]
+        raw_json: bool,
+    },
+    /// 与 check 同路径，但额外报资源上限与样例拍输入，用于配置 dry-run/probe
+    Probe {
+        /// 脚本文件路径
+        path: std::path::PathBuf,
+    },
+    /// 字段映射与端序/缩放/复用样例
+    Samples,
+    /// 放到共用适配向量上跑：端序/缩放、复用、DTO/ODT、超时、畸形包
+    Verify {
+        /// 脚本文件路径
+        path: std::path::PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -372,6 +406,90 @@ async fn run(cli: &Cli) -> Result<String, Fault> {
         Command::Write(args) => write(cli, args).await,
         Command::Page { action } => page(cli, action).await,
         Command::Dataset { action } => dataset(cli, action).await,
+        Command::Script { action } => script_command(action).await,
+        Command::Mcp => {
+            let code = openape_cli::script::mcp_server();
+            if code == 0 {
+                Ok(String::new())
+            } else {
+                Err(openape_cli::usage_fault("MCP 服务异常退出".to_owned()))
+            }
+        }
+    }
+}
+
+/// 脚本子命令的实现。判定逻辑全在 `openape_script`，这里只负责读写与渲染。
+async fn script_command(action: &ScriptAction) -> Result<String, Fault> {
+    match action {
+        ScriptAction::Capabilities => Ok(openape_cli::script::capabilities()),
+        ScriptAction::Samples => Ok(openape_cli::script::samples()),
+        ScriptAction::Check { path, raw_json } => {
+            let source = std::fs::read_to_string(path).map_err(|error| {
+                openape_cli::script::unreadable(&path.display().to_string(), &error.to_string())
+            })?;
+            match openape_cli::script::check(&source) {
+                Ok(message) => {
+                    if *raw_json {
+                        Ok(format!(
+                            "{{\"ok\":true,\"detail\":{}}}",
+                            json_text(&message)
+                        ))
+                    } else {
+                        Ok(message)
+                    }
+                }
+                Err(error) => {
+                    if *raw_json {
+                        Ok(format!("{{\"ok\":false,\"error\":{}}}", error.to_json()))
+                    } else {
+                        Err(openape_cli::script::to_fault(&error))
+                    }
+                }
+            }
+        }
+        ScriptAction::Verify { path } => {
+            let source = std::fs::read_to_string(path).map_err(|error| {
+                openape_cli::script::unreadable(&path.display().to_string(), &error.to_string())
+            })?;
+            let report = openape_cli::script::verify_report(&source)
+                .map_err(|error| openape_cli::script::to_fault(&error))?;
+            if !report.is_ok() {
+                // 机读报告照常走标准输出，退出码按故障给：AI 侧两样都能拿到。
+                // 故障里点名到用例并指到 SKILL.md 的对应小节，不再给"看 --help"。
+                println!("{}", report.to_json());
+                return Err(openape_cli::script::verify_fault(&report));
+            }
+            Ok(report.to_json())
+        }
+        ScriptAction::Probe { path } => {
+            let source = std::fs::read_to_string(path).map_err(|error| {
+                openape_cli::script::unreadable(&path.display().to_string(), &error.to_string())
+            })?;
+            let mut report = format!(
+                "{{\"capabilities\":{},\"limits\":{},\"engine\":\"{}\"",
+                openape_cli::script::capabilities(),
+                openape_cli::script::limits_json(),
+                openape_script::engine::lua::VERSION
+            );
+            match openape_cli::script::check(&source) {
+                Ok(message) => report.push_str(&format!(
+                    ",\"ok\":true,\"detail\":{}}}",
+                    json_text(&message)
+                )),
+                Err(error) => {
+                    report.push_str(&format!(",\"ok\":false,\"error\":{}}}", error.to_json()))
+                }
+            }
+            Ok(report)
+        }
+    }
+}
+
+/// 简单 JSON 字符串转义（诊断文案里没有控制字符，仍按统一规则转）。
+fn json_text(text: &str) -> String {
+    match serde_json::to_string(text) {
+        Ok(text) => text,
+        Err(_) => "\"\"".to_owned(),
     }
 }
 

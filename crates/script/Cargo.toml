@@ -1,0 +1,27 @@
+[package]
+name = "openape-script"
+description = "现场脚本宿主接口、内嵌 Lua 5.4 执行后端、制品缓存与受限工作进程"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+openape-diag.workspace = true
+openape-cal-core.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+mlua.workspace = true
+
+
+[[bin]]
+name = "openape-script-worker"
+path = "src/bin/openape-script-worker.rs"
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

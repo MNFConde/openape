@@ -738,6 +738,7 @@ pub async fn serve_udp(
                     udp_fault(format!("从站收包失败：{err}"))
                 })?;
                 peer = Some(source);
+                let started = std::time::Instant::now();
                 let message = mode
                     .unwrap(&buffer[..count])
                     .map_err(udp_fault)?;
@@ -748,6 +749,9 @@ pub async fn serve_udp(
                     .send_to(&packet, source)
                     .await
                     .map_err(|err| udp_fault(format!("从站发响应失败：{err}")))?;
+                // 每个处理过的命令记一次：M9-03.04 的"拒绝路径零设备调用"要一个
+                // 可数的设备侧凭据，不能只看"值没变"。
+                metrics.record_command_latency(started.elapsed());
             }
             _ = tokio::time::sleep_until(next_tick) => {
                 let output = ecu.on_tick();

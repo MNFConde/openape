@@ -2,7 +2,7 @@
 type: architecture
 status: active
 summary: "docs/ 文档地图：OpenAPE 治理文档索引与稳定度分组"
-updated: 2026-12-20
+updated: 2026-12-26
 ---
 
 # docs/ 文档地图
@@ -27,6 +27,7 @@ OpenAPE（Rust 开放汽车标定工具）项目文档索引。所有文档为�
 | [12-hardware-checklist.md](12-hardware-checklist.md) | 真机抽验检查点矩阵：链路、传输层、协议语义、作业前确认四组，含通过判据与记录表 | 里程碑合入前、接新硬件/新 ECU 时 |
 | [13-deployment.md](13-deployment.md) | 部署形态与网关边界：本机/独立服务/车载盒子三形态、daemon 对外四条契约、前端三条纪律、nginx 与 Caddy 反代示例 | 部署 daemon、接反向代理、决定监听地址时 |
 | [14-performance.md](14-performance.md) | 采集和录制性能基线与复测条件 | 修改采集热路径或判断回归时 |
+| [17-script.md](17-script.md) | M9-03 现场脚本：六候选实测选型、宿主接口 v1、受限工作进程隔离、制品缓存与原子热替换、转接开发辅助与三档基准证据 | 改脚本宿主、复核选型或复跑基准时 |
 | [15-code-quality.md](15-code-quality.md) | M5-18 代码质量台账：历史 mutator 存活点、CRAP 高值函数与 dryer 已知边界 | 审查代码质量基线或处理 M5-18 时 |
 | [16-gui.md](16-gui.md) | M7-03 桌面原型与 Windows 采样 | 复核 D-32 和笔记本复验时 |
 | [90-env.md](90-env.md) | 开发环境：uv 管理 Python、vcan 虚拟总线、pyXCP 对照 master、浏览器侧验证环境、本机 agent 工具链 | 搭环境/复现实验时 |

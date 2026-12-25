@@ -1,0 +1,9 @@
+[package]
+name = "probe-luau"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+probe-harness = { path = "../harness" }
+mlua = { version = "=0.12.3", features = ["luau", "vendored"] }

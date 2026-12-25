@@ -134,6 +134,28 @@ pub struct Args {
     /// 采样信号，`地址:长度`（可重复），例如 `0x1000:2`。
     #[arg(long = "sample", value_parser = parse_signal)]
     pub samples: Vec<SampleSpec>,
+
+    /// 现场脚本（M9-03）：在真实采样链路上跑一份转接脚本。
+    #[arg(long, value_name = "FILE")]
+    pub script: Option<PathBuf>,
+    /// 脚本运行报告的落盘路径（周期性原子重写）。
+    #[arg(long, value_name = "FILE")]
+    pub script_report: Option<PathBuf>,
+    /// 脚本工作进程的可执行文件（默认取 daemon 同目录的 openape-script-worker）。
+    #[arg(long, value_name = "FILE")]
+    pub script_worker: Option<PathBuf>,
+    /// 脚本每拍的收集窗口（微秒）。
+    #[arg(long, default_value_t = 1000)]
+    pub script_tick_us: u64,
+    /// 脚本走有状态路径（缺批暂停）。
+    #[arg(long)]
+    pub script_stateful: bool,
+    /// 脚本意图使用的写权令牌。不给就只能看不能写。
+    #[arg(long, value_name = "TOKEN")]
+    pub script_lease: Option<String>,
+    /// 脚本意图的审计主体名。
+    #[arg(long, default_value = "script:openaped")]
+    pub script_actor: String,
     /// ELF 文件。给界面提供变量清单与地址。
     #[arg(long)]
     pub elf: Option<PathBuf>,
@@ -890,7 +912,10 @@ async fn build_state_with_config(
     };
     // 写入上下文与清单无关：没有清单也能按地址 raw 写。
     let context = WriteContext::open(&state_dir(args), "daemon", state_mode(&state))?;
-    Ok(Arc::new(state.with_write_context(context)))
+    let state = Arc::new(state.with_write_context(context));
+    // 脚本运行时在状态齐了之后挂：它要读变量树（可写地址范围）与配置代次。
+    crate::script::attach(&state, args)?;
+    Ok(state)
 }
 
 /// 审计与快照放在哪里。默认走临时目录：这两类数据是过程记录，不该混进
