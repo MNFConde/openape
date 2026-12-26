@@ -15,7 +15,9 @@ use openape_script::{
 };
 
 fn worker_program() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_openape-script-worker"))
+    std::env::var_os("OPENAPE_TEST_WORKER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_openape-script-worker")))
 }
 
 fn worker(watchdog_ms: u64) -> WorkerEngine {

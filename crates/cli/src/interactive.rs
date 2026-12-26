@@ -155,6 +155,11 @@ async fn serve(session: &Session) -> Result<(), Fault> {
                     json!({"request_id":id,"status":"error","code":value["code"],"next_action":value["next_action"],"result":value})
                 }
                 Ok(value) => json!({"request_id":id,"status":"ok","result":value}),
+                Err(err) if taken_over(&err) => {
+                    json!({"request_id":id,"status":"error","code":"lease_taken_over",
+                        "message":"桌面已接管，当前会话无法继续操作",
+                        "next_action":"请退出当前会话，核对有效配置后重新申请交互权"})
+                }
                 Err(err) => {
                     json!({"request_id":id,"status":"error","code":format!("{:?}",err.code()),"message":err.message(),"next_action":"核对会话和有效配置，结果不确定时查询 transactions"})
                 }
@@ -163,6 +168,22 @@ async fn serve(session: &Session) -> Result<(), Fault> {
         writeln!(std::io::stdout(), "{reply}").map_err(daemon_fault)?;
     }
     Ok(())
+}
+
+fn taken_over(status: &Status) -> bool {
+    status
+        .metadata()
+        .get("x-openape-reason")
+        .is_some_and(|v| v == "lease_taken_over")
+}
+
+fn session_fault(status: Status) -> Fault {
+    if taken_over(&status) {
+        daemon_fault("人工已接管，当前交互权已失效。请核对配置后重新申请会话。")
+            .with_context("x-openape-reason", "lease_taken_over")
+    } else {
+        daemon_status_fault(status)
+    }
 }
 
 pub(super) async fn run(url: &str, actor: &str) -> Result<String, Fault> {
@@ -200,7 +221,7 @@ pub(super) async fn run(url: &str, actor: &str) -> Result<String, Fault> {
             heartbeats
                 .heartbeat(session.signed(p::Empty {}))
                 .await
-                .map_err(daemon_status_fault)?;
+                .map_err(session_fault)?;
         }
     };
     let result = tokio::select! {
@@ -210,7 +231,7 @@ pub(super) async fn run(url: &str, actor: &str) -> Result<String, Fault> {
     let released = client
         .release(session.signed(p::Empty {}))
         .await
-        .map_err(daemon_status_fault);
+        .map_err(session_fault);
     result?;
     released?;
     Ok(String::new())

@@ -291,13 +291,8 @@ async fn interaction_lease_blocks_anonymous_operations_and_human_takeover_resets
         .expect("同主申请写权")
         .into_inner();
     let write_token = write_grant.token;
-    assert!(
-        write_grant
-            .holder
-            .expect("写权持有者")
-            .actor
-            .starts_with("cli:same@")
-    );
+    assert_ne!(write_token, cli_token);
+    assert_eq!(write_grant.holder.expect("写权持有者").actor, cli_holder);
     let numbered = |write| {
         let mut req = interactive_signed(write, &cli_token, &write_token);
         req.metadata_mut()

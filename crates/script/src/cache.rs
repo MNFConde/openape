@@ -7,7 +7,7 @@
 //!    目录或网络上来的字节码；
 //! 2. **临时写完校验再原子发布**——先写 `<key>.tmp`、校对摘要、`fsync`、再
 //!    `rename`；半成品永远不是"存在的缓存项"；
-//! 3. **并发同键只编译一次**——键目录下的 `lock` 目录用 `create_dir` 原子抢，
+//! 3. **并发同键只编译一次**——每个键使用独立文件锁，
 //!    抢到后再查一遍缓存（别人可能刚编完）；
 //! 4. **损坏、错平台、版本变化一律重编**——清单里的任何一项与请求键不符就重编，
 //!    并覆盖旧条目；摘要不符的制品字节**绝不**交给引擎执行。
@@ -90,7 +90,7 @@ impl ArtifactCache {
         &self.dir
     }
 
-    /// 查缓存。命中返回制品；清单不符或字节损坏按**未命中**处理并清掉坏条目。
+    /// 查缓存。命中返回制品；清单不符或字节损坏按**未命中**处理，留给持锁写方覆盖。
     pub fn lookup(&self, key: &CacheKey) -> Option<Compiled> {
         let entry = self.entry_dir(key);
         let manifest = fs::read_to_string(entry.join("manifest")).ok()?;
@@ -103,7 +103,6 @@ impl ArtifactCache {
             || meta.mapping_digest != key.mapping_digest
         {
             // 版本/平台/映射不符：不是可复用的制品，重编。
-            let _ = fs::remove_dir_all(&entry);
             return None;
         }
         let bytes = fs::read(entry.join("artifact.bin")).ok()?;
@@ -111,7 +110,6 @@ impl ArtifactCache {
             || sha256_hex(&bytes) != meta.meta.artifact_digest
         {
             // 字节与清单不符＝损坏或被人换过，绝不执行。
-            let _ = fs::remove_dir_all(&entry);
             return None;
         }
         Some(Compiled {
@@ -122,6 +120,11 @@ impl ArtifactCache {
 
     /// 原子发布一个制品。
     pub fn store(&self, key: &CacheKey, compiled: &Compiled) -> Result<(), ScriptError> {
+        let _guard = self.lock(key)?;
+        self.publish(key, compiled)
+    }
+
+    fn publish(&self, key: &CacheKey, compiled: &Compiled) -> Result<(), ScriptError> {
         let entry = self.entry_dir(key);
         fs::create_dir_all(&entry).map_err(|error| self.io_error(&entry, error))?;
         let staging = entry.join("artifact.tmp");
@@ -171,24 +174,20 @@ impl ArtifactCache {
         if let Some(hit) = self.lookup(key) {
             return Ok(hit);
         }
-        let guard = self.lock(key)?;
-        let result = (|| {
-            if let Some(hit) = self.lookup(key) {
-                return Ok(hit);
-            }
-            let compiled = engine.load(source, options)?;
-            if compiled.bytecode.len() > limits::WIRE_MESSAGE_BYTES {
-                return Err(ScriptError::new(
-                    Phase::Compile,
-                    Code::LimitsExceeded,
-                    "制品字节数超过上限",
-                ));
-            }
-            self.store(key, &compiled)?;
-            Ok(compiled)
-        })();
-        drop(guard);
-        result
+        let _guard = self.lock(key)?;
+        if let Some(hit) = self.lookup(key) {
+            return Ok(hit);
+        }
+        let compiled = engine.load(source, options)?;
+        if compiled.bytecode.len() > limits::WIRE_MESSAGE_BYTES {
+            return Err(ScriptError::new(
+                Phase::Compile,
+                Code::LimitsExceeded,
+                "制品字节数超过上限",
+            ));
+        }
+        self.publish(key, &compiled)?;
+        Ok(compiled)
     }
 
     fn entry_dir(&self, key: &CacheKey) -> PathBuf {
@@ -203,56 +202,34 @@ impl ArtifactCache {
         )
     }
 
-    /// 抢同键编译锁。用 `create_dir` 当原子闸，等不到就报错而不是重复编译。
-    fn lock(&self, key: &CacheKey) -> Result<LockGuard, ScriptError> {
-        let entry = self.entry_dir(key);
-        fs::create_dir_all(&entry).map_err(|error| self.io_error(&entry, error))?;
-        let path = entry.join("lock");
+    /// 锁文件在条目外保留，最后一个句柄关闭时由操作系统释放锁。
+    /// 不按等待时间猜测持有者已经退出，也不删除其他进程正在打开的路径。
+    fn lock(&self, key: &CacheKey) -> Result<File, ScriptError> {
+        let path = self.entry_dir(key).with_extension("lock");
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|err| self.io_error(&path, err))?;
         let started = Instant::now();
         loop {
-            match fs::create_dir(&path) {
-                Ok(()) => {
-                    return Ok(LockGuard {
-                        path,
-                        release: true,
-                    });
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if started.elapsed() > LOCK_WAIT {
-                        // 锁可能是别人进程崩溃留下的。清掉它自己也重编，宁可多编一次
-                        // 也不要把"等锁"拖成现场故障。
-                        let _ = fs::remove_dir(&path);
-                        if fs::create_dir(&path).is_ok() {
-                            return Ok(LockGuard {
-                                path,
-                                release: true,
-                            });
-                        }
-                        return Err(ScriptError::new(
-                            Phase::Load,
-                            Code::CacheCorrupt,
-                            format!("缓存锁 {} 无法获取", path.display()),
-                        )
-                        .advice("清理缓存目录下的 lock 目录后重试"));
-                    }
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(fs::TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(error) => return Err(self.io_error(&path, error)),
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(ScriptError::new(
+                        Phase::Load,
+                        Code::CacheCorrupt,
+                        format!("等待缓存锁超时 {}", path.display()),
+                    )
+                    .advice("请检查同键编译任务是否仍在运行，稍后重试"));
+                }
+                Err(fs::TryLockError::Error(err)) => return Err(self.io_error(&path, err)),
             }
-        }
-    }
-}
-
-/// 锁守卫：离开作用域即释放。
-struct LockGuard {
-    path: PathBuf,
-    release: bool,
-}
-
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        if self.release {
-            let _ = fs::remove_dir(&self.path);
         }
     }
 }

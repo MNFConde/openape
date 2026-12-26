@@ -106,10 +106,10 @@ impl OpenApeService {
         }
         let mut book = self.state.leases.lock().await;
         let now = Instant::now();
-        let deadline = self
+        let session = self
             .state
             .interaction
-            .write_deadline(interaction.as_deref(), &actor)
+            .write_session(interaction.as_deref(), &actor)
             .await?;
         let mut grant = if take_over {
             book.take_over(actor, now)
@@ -117,8 +117,8 @@ impl OpenApeService {
             book.acquire(actor, now)
         }
         .map_err(error)?;
-        if let Some(deadline) = deadline {
-            book.cap_expiry(&mut grant, deadline);
+        if let Some(session) = session {
+            book.bind_interaction(&mut grant, &session).map_err(error)?;
         }
         Ok(Response::new(p::LeaseGrant {
             token: grant.token().to_wire(),

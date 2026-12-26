@@ -1,0 +1,70 @@
+//! CLI 原进程与桌面使用同一生产路由，靠回执同步，不猜测启动时间。
+#![allow(clippy::expect_used)]
+use openape_daemon::{server, service::AppState};
+use openape_desktop_source::settings::{access, return_to_manual};
+use openape_workbench::Access;
+use serde_json::{Value, json};
+use std::{process::Stdio, sync::Arc, time::Duration};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+#[tokio::test]
+async fn desktop_takeover_revokes_cli_without_replaying_changes() {
+    let mut state = AppState::idle(Arc::new(openape_diag::Metrics::new()));
+    let dir = std::env::temp_dir().join(format!("openape-desktop-session-{}", state.instance()));
+    std::fs::create_dir(&dir).expect("独占目录");
+    state.bind_state_dir(&dir).expect("绑定目录");
+    let router = server::build_router(Arc::new(state), &dir.join("missing"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定");
+    let addr = listener.local_addr().expect("地址");
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.expect("路由") });
+    let cli = std::env::var_os("OPENAPE_TEST_CLI")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_openape").into());
+    let mut child = tokio::process::Command::new(cli)
+        .arg(format!("--via-daemon=http://{addr}"))
+        .arg("session")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("CLI");
+    let mut input = child.stdin.take().expect("输入");
+    let mut lines = BufReader::new(child.stdout.take().expect("输出")).lines();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for (i, request) in [
+            json!({"request_id":1,"op":"effective"}),
+            json!({"request_id":2,"op":"apply","revision":0,"operation_id":"old-session","toml":"schema_version = 2\n[adapter]\nsource_id = \"stale\"\n"}),
+            json!({"request_id":3,"op":"effective"}),
+        ].iter().enumerate() {
+            input.write_all(format!("{request}\n").as_bytes()).await.expect("命令");
+            let line = lines.next_line().await.expect("通信").expect("回执");
+            let row: Value = serde_json::from_str(&line).expect("JSON");
+            assert_eq!(row["request_id"], i + 1);
+            if i == 1 {
+                assert_eq!(row["status"], "error", "{row}");
+                assert_eq!(row["code"], "lease_taken_over", "{row}");
+                continue;
+            }
+            assert_eq!(row["status"], "ok");
+            assert_eq!(row["result"]["config_revision"], 0);
+            if i == 0 {
+                let lock = access(addr.port()).await;
+                assert!(lock.restriction().is_some());
+                let Access::Held(owner, _) = lock else { panic!("应显示 CLI 持有者") };
+                assert!(owner.starts_with("cli:"));
+                return_to_manual(addr.port(), owner).await.expect("桌面确认接管");
+                assert_eq!(access(addr.port()).await, Access::Free);
+            }
+        }
+        drop(input);
+        let output = child.wait_with_output().await.expect("等待 CLI 退出");
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("已接管"));
+    }).await.expect("联动超时");
+    task.abort();
+    let _ = task.await;
+    assert_eq!(access(addr.port()).await, Access::Unknown);
+    std::fs::remove_dir_all(dir).expect("清理");
+}

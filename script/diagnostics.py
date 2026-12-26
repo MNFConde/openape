@@ -11,6 +11,8 @@ import time
 
 
 CASES = (
+    ("M9-04.13", "desktop_session", "desktop_takeover_revokes_cli_without_replaying_changes"),
+    ("M9-03.17", "lifecycle", "concurrent_same_key_compiles_once"),
     ("M5-30.03", "native_xcp", "a_native_device_runs_connect_read_write_daq_and_disconnect_without_a_bus"),
     ("M9-01", "native_xcp", "a_native_source_refuses_raw_frames_and_dbc_instead_of_faking_can"),
     ("M9-02.08", "config_tx", "a_dry_run_check_opens_nothing_writes_nothing_and_keeps_the_revision"),
@@ -38,11 +40,46 @@ CASES = (
     ("M9-07", "demo", "demo_can_restart_its_private_loopback_after_disconnect"),
     ("M9-07", "demo", "restart_keeps_past_audit_without_replaying_its_write"),
     ("M9-05", "lifecycle", "upstream_loss_pauses_stateful_scripts_even_when_local_batch_ids_are_contiguous"),
+    ("M9-03.04", "script_intent", "rejections_never_touch_the_device"),
+    ("M9-03.04", "script_intent", "accepted_intent_goes_through_the_write_entry_and_leaves_audit"),
+    ("M9-03.04", "script_intent", "unknown_device_outcome_is_unconfirmed_and_not_replayed"),
+    ("M9-03.02", "vectors", "compile_error_carries_phase_code_and_location"),
+    ("M9-03.02", "vectors", "missing_entry_is_reported_at_compile_time"),
+    ("M9-03.03", "vectors", "wire_roundtrip_and_rejections"),
+    ("M9-03.03", "vectors", "batch_order_and_generation_are_enforced"),
+    ("M9-03.03", "vectors", "escalation_intent_is_rejected_without_commit"),
+    ("M9-03.03", "vectors", "snapshot_and_options_roundtrip"),
+    ("M9-03.07", "isolation", "infinite_loop_is_killed_and_host_continues"),
+    ("M9-03.07", "isolation", "memory_exhaustion_is_a_contained_error"),
+    ("M9-03.07", "isolation", "compile_failure_stays_local"),
+    ("M9-03.07", "isolation", "state_and_engine_survive_a_worker_kill"),
+    ("M9-03.07", "isolation", "engine_limits_are_enforced_in_process"),
+    ("M9-03.07", "isolation", "replayed_batch_after_worker_kill_is_rejected"),
+    ("M9-03.07", "isolation", "memory_limit_survives_reinstantiation"),
+    ("M9-03.07", "sandbox", "escape_attempts_all_fail_without_side_effects"),
+    ("M9-03.07", "sandbox", "compile_and_run_are_separate_roles"),
+    ("M9-03.17", "lifecycle", "cache_hits_after_first_compile"),
+    ("M9-03.17", "lifecycle", "corrupted_artifact_is_recompiled_and_never_executed"),
+    ("M9-03.17", "lifecycle", "version_platform_and_mapping_changes_recompile"),
+    ("M9-03.18", "lifecycle", "hot_swap_switches_stateless_between_batches"),
+    ("M9-03.18", "lifecycle", "rollback_with_open_intents_disables_pending_review"),
+    ("M9-03.14", "lifecycle", "stateless_keeps_only_the_latest_pending_batch"),
+    ("M9-06.03", "mixed", "one_log_one_clock_and_one_catalog"),
+    ("M9-06.03", "mixed", "telemetry_projects_daq_with_can_filter_applied_only_to_can"),
+    ("M9-06.03", "mixed", "telemetry_rejects_can_filter_without_dbc_or_capture"),
+    ("M9-06.03", "mixed", "dbc_only_does_not_invent_a_calibration_target"),
+    ("M9-06.03", "recording", "a_recording_file_streams_points_for_the_named_channel"),
+    ("M9-06.03", "recording", "unknown_channel_names_the_available_ones"),
+    ("M9-06.03", "recording", "missing_file_is_not_found"),
 )
 TARGETS = sorted({target for _, target, _ in CASES})
 GUIDE = "session-guide"
 SUMMARY = dict(request_ids=list(range(1, 10)), revisions=[0, 1, 2],
                probe="probe_unavailable", restored=True, reacquired=True)
+SIMULATION = {"demo": "virtual-bus", "transaction": "udp-sim-ecu",
+              "runtime_e2e": "udp-sim-ecu", "native_xcp": "native-fake",
+              "lease": "udp-sim-ecu", "control": "udp-probe",
+              "script_intent": "udp-sim-ecu", "mixed": "replay"}
 
 
 def executable(platform, name):
@@ -71,9 +108,7 @@ def plan(root, platform, commit, package_hash):
         dict(schema_version=1, case_id=f"{step}/{target}/{name}/{platform}",
              commit=commit, platform=platform, target=target, expected=name,
              layer="package" if target in (GUIDE, "runtime_e2e") else "integration",
-             simulation={"demo": "virtual-bus", "transaction": "udp-sim-ecu",
-                         "runtime_e2e": "udp-sim-ecu", "native_xcp": "native-fake",
-                         "lease": "udp-sim-ecu", "control": "udp-probe"}.get(target, "software"),
+             simulation=SIMULATION.get(target, "software"),
              input_sha256=inputs[target], manifest_sha256=package_hash,
              attachment=f"{target}-{name}.log")
         for step, target, name in (*CASES, ("M9-04", GUIDE, "guide_and_reacquire"))
@@ -135,6 +170,7 @@ def guide(package, platform, daemon):
 def run(root, platform, commit):
     package = (root / platform).resolve()
     daemon = package / executable(platform, "openaped")
+    worker = package / executable(platform, "openape-script-worker")
     manifest = digest(package / "SHA256SUMS")
     cases = plan(root, platform, commit, manifest)
     directory = root / ("diagnostics-" + platform)
@@ -150,7 +186,9 @@ def run(root, platform, commit):
             binary = root / ("tests-" + platform) / executable(platform, target)
             with path.open("xb") as output:
                 subprocess.run([binary, "--exact", row["expected"], "--color", "never"],
-                               env=dict(os.environ, OPENAPE_TEST_DAEMON=str(daemon)),
+                               env=dict(os.environ, OPENAPE_TEST_DAEMON=str(daemon),
+                                        OPENAPE_TEST_WORKER=str(worker),
+                                        OPENAPE_TEST_CLI=str(package / executable(platform, "openape"))),
                                stdout=output, stderr=subprocess.STDOUT, timeout=180, check=True)
         row.update(status="passed", elapsed=time.monotonic() - start, exit_code=0, sha256=digest(path))
     (directory / "results.json").write_text(json.dumps(cases, indent=2))

@@ -24,10 +24,26 @@ struct Buffer {
     notices: VecDeque<AdapterEvent>,
     notice_bytes: usize,
     failure: Option<Status>,
+    // 仅对账数据，缺口是通知，不计作样本或慢端丢弃。
+    produced: u64,
+    delivered: u64,
+    dropped_slow_consumer: u64,
+    rejected: u64,
 }
 
 impl Buffer {
     fn insert(&mut self, item: AdapterEvent, count: usize, bytes: usize) -> bool {
+        let data = !matches!(item.payload, Some(Payload::Gap(_)));
+        let accepted = self.enqueue(item, count, bytes);
+        if !accepted {
+            self.rejected += 1;
+        } else if data {
+            self.produced += 1;
+        }
+        accepted
+    }
+
+    fn enqueue(&mut self, item: AdapterEvent, count: usize, bytes: usize) -> bool {
         let size = item.encoded_len();
         if size > bytes {
             self.failure = Some(Status::resource_exhausted("单个事件超过本订阅的字节上限"));
@@ -38,6 +54,9 @@ impl Buffer {
                 return false;
             };
             self.bytes -= removed;
+            if !matches!(evicted.payload, Some(Payload::Gap(_))) {
+                self.dropped_slow_consumer += 1;
+            }
             if let Some(last) = self.notices.back_mut()
                 && last.connection_epoch == evicted.connection_epoch
                 && last.config_revision == evicted.config_revision
@@ -80,9 +99,29 @@ impl Buffer {
         }
         if let Some((item, size)) = self.items.pop_front() {
             self.bytes -= size;
+            if !matches!(item.payload, Some(Payload::Gap(_))) {
+                self.delivered += 1;
+            }
             return Some(Ok(item));
         }
         self.failure.take().map(Err)
+    }
+}
+
+// 最后一方退出时结算一次，读端提前取消留下的排队数据与慢端驱逐分列。
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        tracing::info!(
+            produced = self.produced,
+            delivered = self.delivered,
+            dropped_slow_consumer = self.dropped_slow_consumer,
+            rejected = self.rejected,
+            abandoned = self
+                .produced
+                .saturating_sub(self.delivered)
+                .saturating_sub(self.dropped_slow_consumer),
+            "版本化订阅结束"
+        );
     }
 }
 
@@ -237,6 +276,38 @@ mod tests {
             sender.closed().await;
         }
         assert_eq!(SLOTS.available_permits(), LIMIT);
+    }
+
+    #[test]
+    fn drained_data_balances_across_reconfiguration_and_gap_eviction() {
+        for capacity in [1, 2, ITEMS] {
+            let mut q = Buffer::default();
+            let mut upstream = event(1);
+            upstream.payload = Some(Payload::Gap(GapSample {
+                reason: "upstream_lag_before_filter".into(),
+                skipped: 12,
+            }));
+            assert!(q.insert(upstream, capacity, BYTES));
+            for n in 2..=capacity as u64 + 4 {
+                let mut item = event(n);
+                item.config_revision = u64::from(n > 3);
+                assert!(q.insert(item, capacity, BYTES));
+                assert!(q.items.len() <= capacity && q.bytes <= BYTES);
+            }
+            assert!(!q.insert(event(10), capacity, 0));
+            let first = q.pop().expect("首项").expect("缺口");
+            assert!(matches!(
+                first.payload,
+                Some(Payload::Gap(GapSample { skipped: 12, .. }))
+            ));
+            while q.pop().is_some() {}
+            assert_eq!(q.produced, q.delivered + q.dropped_slow_consumer);
+            assert_eq!(
+                (q.delivered, q.dropped_slow_consumer, q.rejected),
+                (capacity as u64, 3, 1)
+            );
+            assert_eq!((q.bytes, q.notice_bytes), (0, 0));
+        }
     }
 
     #[test]

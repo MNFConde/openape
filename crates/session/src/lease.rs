@@ -550,6 +550,23 @@ impl WriteLeaseBook {
         Ok(grant)
     }
 
+    /// 绑定已核验的交互归属，写令牌仍独立生成，交互心跳不续写权。
+    pub fn bind_interaction(
+        &mut self,
+        grant: &mut LeaseGrant,
+        session: &LeaseView,
+    ) -> Result<(), LeaseError> {
+        let active = self
+            .current
+            .as_mut()
+            .filter(|a| a.token == grant.token && a.owner.actor == session.owner.actor)
+            .ok_or_else(LeaseError::invalid_token)?;
+        active.owner = session.owner.clone();
+        grant.view.owner = active.owner.clone();
+        self.cap_expiry(grant, session.expires_at);
+        Ok(())
+    }
+
     /// 将刚签发的写权限制在交互会话的当前有效期内。交互心跳不延长写权。
     pub fn cap_expiry(&mut self, grant: &mut LeaseGrant, deadline: Instant) {
         if let Some(active) = &mut self.current
@@ -836,7 +853,11 @@ fn heartbeat_never_revives_a_lease_or_extends_its_write_cap() {
     let mut grant = writes
         .acquire(actor, start + Duration::from_secs(1))
         .expect("写权");
-    writes.cap_expiry(&mut grant, session.expires_at());
+    writes
+        .bind_interaction(&mut grant, session.view())
+        .expect("绑定交互");
+    assert_ne!(grant.token(), session.token());
+    assert_eq!(grant.view().owner(), session.view().owner());
     let next = interaction
         .renew(
             session.token(),

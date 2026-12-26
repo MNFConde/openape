@@ -200,11 +200,11 @@ impl InteractionState {
             id,
         })
     }
-    pub(crate) async fn write_deadline(
+    pub(crate) async fn write_session(
         &self,
         raw: Option<&str>,
         actor: &Actor,
-    ) -> Result<Option<Instant>, Status> {
+    ) -> Result<Option<openape_session::LeaseView>, Status> {
         self.check()?;
         let mut book = self.book.lock().await;
         let now = Instant::now();
@@ -216,7 +216,7 @@ impl InteractionState {
                 if view.owner().actor() != actor {
                     return Err(Status::permission_denied("写权署名与已验证的交互会话不符"));
                 }
-                Ok(Some(view.expires_at()))
+                Ok(Some(view))
             }
             None if matches!(book.status(now), LeaseState::Free) => Ok(None),
             None => Err(Status::permission_denied("当前交互会话独占写权申请")),
@@ -326,12 +326,66 @@ pub(crate) async fn guard(
     .unwrap_or_else(|_| Status::internal("交互任务异常").into_http())
 }
 
+// gRPC 超时字段是最多八位十进制数，后接区分大小写的单位。
+fn wait_budget(raw: &str) -> Result<std::time::Duration, Status> {
+    use std::time::Duration;
+    let invalid = || Status::invalid_argument("无效的 grpc-timeout");
+    let (unit, digits) = raw.as_bytes().split_last().ok_or_else(invalid)?;
+    if !(1..=8).contains(&digits.len()) || !digits.iter().all(u8::is_ascii_digit) {
+        return Err(invalid());
+    }
+    let value = digits
+        .iter()
+        .fold(0u64, |n, d| n * 10 + u64::from(d - b'0'));
+    let duration = match unit {
+        b'H' => Duration::from_secs(value * 3600),
+        b'M' => Duration::from_secs(value * 60),
+        b'S' => Duration::from_secs(value),
+        b'm' => Duration::from_millis(value),
+        b'u' => Duration::from_micros(value),
+        b'n' => Duration::from_nanos(value),
+        _ => return Err(invalid()),
+    };
+    Ok(duration.min(DEFAULT_LEASE_TTL))
+}
+
+#[test]
+fn takeover_wait_never_exceeds_rpc_or_lease() {
+    use std::time::Duration;
+    for (raw, duration) in [
+        ("1M", DEFAULT_LEASE_TTL),
+        ("99999999H", DEFAULT_LEASE_TTL),
+        ("1S", Duration::from_secs(1)),
+        ("3m", Duration::from_millis(3)),
+        ("4u", Duration::from_micros(4)),
+        ("0n", Duration::ZERO),
+    ] {
+        assert_eq!(wait_budget(raw).ok(), Some(duration));
+    }
+    for raw in ["", "n", "-1S", "123456789m", "3s", "1秒"] {
+        assert!(wait_budget(raw).is_err());
+    }
+}
+
 impl OpenApeService {
     async fn interaction_grant(
         &self,
         req: Request<p::ActorRequest>,
         force: bool,
     ) -> Result<Response<p::LeaseGrant>, Status> {
+        let start = tokio::time::Instant::now();
+        let budget = req
+            .metadata()
+            .get("grpc-timeout")
+            .map(|v| {
+                wait_budget(
+                    v.to_str()
+                        .map_err(|_| Status::invalid_argument("无效的 grpc-timeout"))?,
+                )
+            })
+            .transpose()?
+            .unwrap_or(DEFAULT_LEASE_TTL);
+        let deadline = start + budget;
         let expected = req
             .metadata()
             .get("x-openape-expected-session")
@@ -341,13 +395,19 @@ impl OpenApeService {
         let req = req.into_inner();
         let actor = Actor::parse(&req.kind, req.name).map_err(error)?;
         let gate = &self.state.interaction;
+        let expired = || Status::deadline_exceeded("等待在途操作超时");
         gate.check()?;
         let pending = if force {
             if actor.kind() != ActorKind::Human {
                 return Err(Status::permission_denied("仅人工可接管"));
             }
             // 与发放、释放和心跳共用权属锁，不能抢占确认之后的新会话。
-            let book = gate.book.lock().await;
+            let book = tokio::time::timeout_at(deadline, gate.book.lock())
+                .await
+                .map_err(|_| expired())?;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(expired());
+            }
             gate.check()?;
             let current = book.status(Instant::now());
             if let Some(expected) = expected
@@ -384,14 +444,21 @@ impl OpenApeService {
         } else {
             None
         };
-        let _exclusive = tokio::time::timeout(DEFAULT_LEASE_TTL, gate.flight.write())
+        let _exclusive = tokio::time::timeout_at(deadline, gate.flight.write())
             .await
-            .map_err(|_| Status::deadline_exceeded("等待在途操作超时"))?;
+            .map_err(|_| expired())?;
         if !force {
             gate.check()?;
         }
-        let mut writes = self.state.leases.lock().await;
-        let mut book = gate.book.lock().await;
+        let mut writes = tokio::time::timeout_at(deadline, self.state.leases.lock())
+            .await
+            .map_err(|_| expired())?;
+        let mut book = tokio::time::timeout_at(deadline, gate.book.lock())
+            .await
+            .map_err(|_| expired())?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(expired());
+        }
         if !force {
             gate.check()?;
         }
@@ -506,4 +573,46 @@ fn every_rpc_has_an_explicit_policy() {
         }
     }
     assert!(active("/openape.v1.New/Health").is_none());
+}
+
+#[tokio::test]
+#[allow(clippy::expect_used)]
+async fn timed_out_takeover_stays_blocked_after_completion_and_restart() {
+    use std::time::Duration;
+    let mut state = AppState::idle(Arc::new(openape_diag::Metrics::new()));
+    let dir = std::env::temp_dir().join(format!("openape-pending-{}", state.instance()));
+    std::fs::create_dir(&dir).expect("独占目录");
+    state.interaction.bind(&dir);
+    let state = Arc::new(state);
+    let service = OpenApeService::new(state.clone());
+    let permit = state
+        .interaction
+        .admit(None, "test-operation")
+        .await
+        .expect("已在途");
+    let mut request = Request::new(p::ActorRequest {
+        kind: "human".into(),
+        name: "operator".into(),
+    });
+    request.set_timeout(Duration::from_millis(250));
+    let err = tokio::time::timeout(
+        Duration::from_secs(3),
+        service.interaction_grant(request, true),
+    )
+    .await
+    .expect("遵守较短的 RPC 期限")
+    .expect_err("仍有在途命令");
+    assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+    let pending = std::fs::read_to_string(dir.join("takeover.pending")).expect("保留登记");
+    assert!(pending.contains("test-operation"));
+    drop(permit);
+    assert!(state.interaction.admit(None, "late").await.is_err());
+    assert!(matches!(
+        state.interaction.book.lock().await.status(Instant::now()),
+        LeaseState::Free
+    ));
+    let mut restarted = InteractionState::default();
+    restarted.bind(&dir);
+    assert!(restarted.admit(None, "restart").await.is_err());
+    std::fs::remove_dir_all(dir).expect("清理");
 }
