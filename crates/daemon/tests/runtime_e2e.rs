@@ -6,7 +6,7 @@
 
 use std::future::Future;
 use std::io::BufRead;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,49 +31,13 @@ const RPM_ADDRESS: u32 = 0x4040;
 const FLAGS_VALUE: u16 = 0x1234;
 const RPM_VALUE: f32 = 42.5;
 
-struct TestDir(PathBuf);
-
-impl TestDir {
-    fn create() -> Self {
-        // Windows 并发启动时可能读到相同墙钟值。只有原子创建成功才能拥有目录。
-        for index in 0..1024 {
-            let path = std::env::temp_dir().join(format!(
-                "openape-runtime-e2e-{}-{index}",
-                std::process::id()
-            ));
-            match std::fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => panic!("创建临时目录失败：{err}"),
-            }
-        }
-        panic!("临时目录候选均已被占用")
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-
-    fn cleanup(mut self) -> std::io::Result<()> {
-        // 删除成功后其他测试可以立刻复用这个名字，Drop 不能再删一次。
-        std::fs::remove_dir_all(&self.0)?;
-        self.0.clear();
-        Ok(())
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        if !self.0.as_os_str().is_empty() {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-}
+mod support;
+use support::TestDir;
 
 #[test]
 fn runtime_directories_are_exclusive_and_cleaned_independently() {
-    let first = TestDir::create();
-    let second = TestDir::create();
+    let first = TestDir::create("runtime-e2e");
+    let second = TestDir::create("runtime-e2e");
     assert_ne!(first.path(), second.path());
     first.cleanup().expect("清理首个目录");
     assert!(second.path().is_dir());
@@ -216,7 +180,7 @@ async fn collect_recording(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dynamic_udp_session_records_and_reopens_mf4() {
-    let test_dir = TestDir::create();
+    let test_dir = TestDir::create("runtime-e2e");
     let state_dir = test_dir.path().join("state");
     let mf4_path = test_dir.path().join("runtime.mf4");
     let csv_path = test_dir.path().join("runtime.csv");
@@ -480,7 +444,7 @@ async fn dynamic_udp_session_records_and_reopens_mf4() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crash_preserves_completed_recording_and_audit_without_replaying_writes() {
-    let dir = TestDir::create();
+    let dir = TestDir::create("runtime-e2e");
     let state = dir.path().join("state");
     let path = dir.path().join("completed.mf4");
     let mut daemon = Daemon::spawn(&state, &["--demo".as_ref()]);

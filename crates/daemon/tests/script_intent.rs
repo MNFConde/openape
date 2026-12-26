@@ -16,6 +16,9 @@ use openape_script::TxIntent;
 use openape_sim_ecu::{SimEcu, SimEcuConfig};
 use std::sync::Arc;
 
+mod support;
+use support::TestDir;
+
 const ELF: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/elf/test.elf");
 
 struct Fixture {
@@ -26,6 +29,7 @@ struct Fixture {
     length: usize,
     /// 建链完成时的设备命令基线（CONNECT 算一条）。
     baseline_commands: u64,
+    _dir: TestDir,
 }
 
 impl Fixture {
@@ -45,21 +49,13 @@ impl Fixture {
             Arc::clone(&metrics),
             openape_xcp::eth::HeaderMode::Headerless,
         ));
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|value| value.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "openape-script-intent-{}-{nanos}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TestDir::create("script-intent");
         let args = boot::Args::parse_from([
             "openaped",
             "--xcp-udp",
             &addr.to_string(),
             "--state-dir",
-            dir.to_str().expect("目录"),
+            dir.path().to_str().expect("目录"),
             "--elf",
             ELF,
         ]);
@@ -84,6 +80,7 @@ impl Fixture {
             target: u64::from(target.address().get()),
             length: 2,
             baseline_commands,
+            _dir: dir,
         }
     }
 
@@ -199,14 +196,19 @@ async fn accepted_intent_goes_through_the_write_entry_and_leaves_audit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_device_outcome_is_unconfirmed_and_not_replayed() {
-    let fixture = Fixture::start().await;
+    let mut fixture = Fixture::start().await;
     let generation = script::generation_of(&fixture.state).await;
     let token = script::grant_lease(&fixture.state, "human", "alice")
         .await
         .expect("申请写权");
     // 从站退场：写入发出去也没有应答，属于"应答不明"。
     fixture.slave.abort();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        (&mut fixture.slave)
+            .await
+            .expect_err("从站应被取消")
+            .is_cancelled()
+    );
     let intent = fixture.intent(&[0x01, 0x02]);
     let outcome = script::execute_intent(&fixture.state, Some(&token), generation, &intent).await;
     assert!(
@@ -217,4 +219,15 @@ async fn unknown_device_outcome_is_unconfirmed_and_not_replayed() {
     // 调用方即使再问一次，也不会自动重放：第二次是调用方自己的新请求，这里只核
     // 对"第一次调用没有产生任何成功痕迹"，重放门在会话层（批号单调）。
     assert_eq!(fixture.commands(), 0, "从站已退场，不该再有任何应答");
+}
+
+#[test]
+fn script_audits_are_private_to_each_fixture() {
+    let writer = TestDir::create("script-intent");
+    let reader = TestDir::create("script-intent");
+    let audit = writer.path().join("audit.jsonl");
+    std::fs::write(&audit, b"writer").expect("写入标记");
+    assert!(!reader.path().join("audit.jsonl").exists());
+    reader.cleanup().expect("清理独立目录");
+    assert_eq!(std::fs::read(&audit).expect("标记仍在"), b"writer");
 }
