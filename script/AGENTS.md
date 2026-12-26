@@ -29,3 +29,8 @@ script/ 目录约定（本文件只约束 script/ 内的脚本组织与固化；
 ### 2. GPUI 的 D3D11 交叉编译
 
 - 非 Windows 主机 dev 构建可能链接空着色器。分别提供对应后端的 GPUI_SHADERS_DIR，再用窗口采样复核。详情见 本地 cairn/code-quality.md。
+
+### 3. Windows 原包诊断临时卷
+
+- 坑：WSL 共享卷上的缓存文件锁在 Windows 返回系统错误 1。
+- 对策：测试子进程用执行端本地临时目录，产物与报告仍在候选目录。校验同键并发编译和双端诊断，详情见本地 cairn/code-quality.md。

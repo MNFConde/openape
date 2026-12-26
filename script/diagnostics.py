@@ -201,7 +201,8 @@ def run(root, platform, commit):
             path.write_bytes(guide(package, platform, daemon))
         else:
             binary = root / ("tests-" + platform) / executable(platform, target)
-            with path.open("xb") as output, tempfile.TemporaryDirectory(dir=root.resolve()) as scratch:
+            # Windows 的 WSL 共享目录不支持系统文件锁。临时状态使用执行端本地卷。
+            with path.open("xb") as output, tempfile.TemporaryDirectory(prefix="openape-diag-") as scratch:
                 display = ["--show-output"] if row["expected"] in RECOVERY else []
                 subprocess.run([binary, "--exact", row["expected"], "--color", "never", *display],
                                env=dict(os.environ, TMPDIR=scratch, TMP=scratch, TEMP=scratch,
