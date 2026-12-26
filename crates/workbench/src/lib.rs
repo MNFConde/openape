@@ -1,5 +1,9 @@
 //! 桌面会话的只读投影。仅接收已经解码的值，历史按订阅隔离。
 pub mod downsample;
+pub mod identity;
+mod pages;
+pub mod selection;
+pub mod timeline;
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
 
@@ -47,7 +51,8 @@ pub enum Event {
 
 /// 一次订阅内按首次出现顺序排列的信号及其有界历史。
 pub struct Workbench {
-    selection: Vec<String>,
+    pages: Vec<pages::Page>,
+    active: usize,
     status: Status,
     daq: u64,
     rejected: u64,
@@ -104,7 +109,8 @@ impl Workbench {
     /// 每路至少保留一个点。
     pub fn new(capacity: NonZeroUsize) -> Self {
         Self {
-            selection: Vec::new(),
+            pages: vec![pages::Page::new("工况 1")],
+            active: 0,
             status: Status::Waiting,
             daq: 0,
             rejected: 0,
@@ -144,30 +150,36 @@ impl Workbench {
 
     /// 曲线按选择顺序显示，未知信号不进入列表。
     pub fn selected(&self) -> &[String] {
-        &self.selection
+        &self.pages[self.active].signals
     }
 
     /// 切换一条曲线，返回切换后的状态。
     pub fn toggle(&mut self, id: &str) -> bool {
-        if let Some(i) = self.selection.iter().position(|current| current == id) {
-            self.selection.remove(i);
+        if let Some(i) = self.pages[self.active]
+            .signals
+            .iter()
+            .position(|current| current == id)
+        {
+            self.pages[self.active].signals.remove(i);
             return false;
         }
         if !self.index.contains_key(id) {
             return false;
         }
-        self.selection.push(id.to_owned());
+        self.pages[self.active].signals.push(id.to_owned());
         true
     }
 
     /// 删除一条曲线，不丢弃其历史。
     pub fn remove(&mut self, id: &str) {
-        self.selection.retain(|current| current != id);
+        self.pages[self.active]
+            .signals
+            .retain(|current| current != id);
     }
 
     /// 恢复空选择，保留全部信号和历史。
     pub fn clear(&mut self) {
-        self.selection.clear();
+        self.pages[self.active].signals.clear();
     }
 
     /// 表格只访问可见行。

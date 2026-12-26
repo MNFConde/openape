@@ -288,6 +288,16 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui::component::button::Button;
+        let data = &self.model.read(cx).data;
+        let active = data.active_page();
+        let count = data.page_names().len();
+        let page_label = format!(
+            "{}   {}/{}",
+            data.page_names().nth(active).unwrap_or_default(),
+            active + 1,
+            count
+        );
         let theme = cx.theme();
         let (rows, selected, daq, rejected, status) = {
             let model = self.model.read(cx);
@@ -349,6 +359,59 @@ impl Render for Workspace {
                                 cx.notify();
                             })),
                     ),
+            )
+            .child(
+                h_flex()
+                    .px_4()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("prev-page")
+                            .label("上一页")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.model.update(cx, |m, cx| {
+                                    let count = m.data.page_names().len();
+                                    m.data.show_page((m.data.active_page() + count - 1) % count);
+                                    cx.notify();
+                                });
+                            })),
+                    )
+                    .child(page_label)
+                    .child(
+                        Button::new("next-page")
+                            .label("下一页")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.model.update(cx, |m, cx| {
+                                    let count = m.data.page_names().len();
+                                    m.data.show_page((m.data.active_page() + 1) % count);
+                                    cx.notify();
+                                });
+                            })),
+                    )
+                    .child(
+                        Button::new("new-page")
+                            .label("+ 新建工况")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.model.update(cx, |m, cx| {
+                                    let mut n = m.data.page_names().len() + 1;
+                                    while !m.data.add_page(&format!("工况 {n}")) {
+                                        n += 1;
+                                    }
+                                    cx.notify();
+                                });
+                            })),
+                    )
+                    .when(count > 1 && selected == 0, |row| {
+                        row.child(Button::new("close-page").label("删除空页").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.model.update(cx, |m, cx| {
+                                    if m.selected().is_empty() && m.data.close_page() {
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                        ))
+                    }),
             )
             .when(self.expanded, |root| root.child(self.settings.clone()))
             .child(div().flex_1().min_h_0().child(self.area.clone()))
