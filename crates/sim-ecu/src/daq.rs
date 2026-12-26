@@ -13,6 +13,28 @@
 
 use openape_xcp_proto::{ErrorCode, PID_DAQ_MAX};
 
+/// `sim-tick` 事件通道号，周期等于基础事件周期。
+pub const EVENT_TICK: u16 = 0;
+/// `sim-slow` 事件通道号，周期为基础事件周期的 5 倍。
+pub const EVENT_SLOW: u16 = 1;
+/// 支持的事件通道总数。
+pub const EVENT_COUNT: u16 = 2;
+/// 慢事件相对快事件的周期倍数。
+pub const SLOW_EVENT_SCALE: u32 = 5;
+
+fn event_spec(event: u16) -> Option<(&'static str, u32)> {
+    match event {
+        EVENT_TICK => Some(("sim-tick", 1)),
+        EVENT_SLOW => Some(("sim-slow", SLOW_EVENT_SCALE)),
+        _ => None,
+    }
+}
+
+/// 按事件号返回名称；未知事件返回 `None`。
+pub fn event_name(event: u16) -> Option<&'static str> {
+    event_spec(event).map(|(name, _)| name)
+}
+
 /// 一条 ODT 条目：从 `address` 取 `size` 字节放进 DTO。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OdtEntry {
@@ -144,11 +166,19 @@ impl DaqState {
         Ok(())
     }
 
-    /// 设置 list 的模式。`prescaler` 为 0 时按 1 处理。
+    /// 设置 list 的事件通道与预分频。`prescaler` 为 0 时按 1 处理。
+    ///
+    /// 未知事件返回 `OutOfRange`，不改动任何 list；事件或预分频变化时重置
+    /// 该 list 的计数，避免从旧节拍半途继承。
     pub fn set_mode(&mut self, daq_list: u16, event: u16, prescaler: u8) -> Result<(), ErrorCode> {
+        event_spec(event).ok_or(ErrorCode::OutOfRange)?;
         let list = self.list_mut(daq_list)?;
+        let prescaler = prescaler.max(1);
+        if list.event != event || list.prescaler != prescaler {
+            list.ticks = 0;
+        }
         list.event = event;
-        list.prescaler = prescaler.max(1);
+        list.prescaler = prescaler;
         Ok(())
     }
 
@@ -178,7 +208,9 @@ impl DaqState {
         Ok(())
     }
 
-    /// 推进一个事件 tick，返回本 tick 该发的帧。
+    /// 推进一个 `sim-tick` 事件 tick，返回本 tick 该发的帧。
+    ///
+    /// `sim-slow` 上的 list 每 5 个基础 tick 再按预分频出帧。
     pub fn tick(&mut self) -> Vec<FramePlan> {
         let mut plans = Vec::new();
         for list in &mut self.lists {
@@ -186,7 +218,9 @@ impl DaqState {
                 continue;
             }
             list.ticks += 1;
-            if list.ticks < u32::from(list.prescaler) {
+            let scale = event_spec(list.event).map_or(1, |(_, scale)| scale);
+            let divider = scale * u32::from(list.prescaler.max(1));
+            if list.ticks < divider {
                 continue;
             }
             list.ticks = 0;
@@ -464,5 +498,122 @@ mod tests {
             Err(ErrorCode::OutOfRange),
             "0xFC 起是命令与响应的 PID，不能再当 ODT 编号"
         );
+    }
+
+    fn single_odt(daq: &mut DaqState, daq_list: u16, address: u32) {
+        daq.alloc_odts(daq_list, 1).expect("分配 ODT");
+        daq.alloc_entries(daq_list, 0, 1).expect("分配条目槽");
+        daq.set_ptr(daq_list, 0, 0).expect("设游标");
+        daq.write_entry(entry(address, 2)).expect("写条目");
+    }
+
+    #[test]
+    fn slow_event_runs_at_one_fifth_of_the_fast_rate() {
+        let mut daq = DaqState::default();
+        daq.alloc_lists(2).expect("两条 list");
+        single_odt(&mut daq, 0, 0x1000);
+        single_odt(&mut daq, 1, 0x1002);
+        daq.set_mode(0, EVENT_TICK, 1).expect("快事件");
+        daq.set_mode(1, EVENT_SLOW, 1).expect("慢事件");
+        daq.start_stop_synch(true);
+
+        let mut fast = Vec::new();
+        let mut slow = Vec::new();
+        for tick in 1..=10 {
+            let plans = daq.tick();
+            if plans.iter().any(|plan| plan.pid == 0) {
+                fast.push(tick);
+            }
+            if plans.iter().any(|plan| plan.pid == 1) {
+                slow.push(tick);
+            }
+        }
+        assert_eq!(
+            fast,
+            (1..=10).collect::<Vec<_>>(),
+            "快事件每个基础 tick 出帧"
+        );
+        assert_eq!(slow, vec![5, 10], "慢事件每 5 个基础 tick 出帧");
+
+        daq.start_stop_list(0, false).expect("停快 list");
+        daq.set_mode(1, EVENT_SLOW, 2).expect("慢事件预分频 2");
+        daq.start_stop_list(1, true).expect("重启慢 list");
+        let mut rounds = Vec::new();
+        for tick in 1..=20 {
+            if !daq.tick().is_empty() {
+                rounds.push(tick);
+            }
+        }
+        assert_eq!(rounds, vec![10, 20], "慢事件周期 5 倍再乘预分频");
+    }
+
+    #[test]
+    fn switching_event_resets_the_list_counter() {
+        let mut daq = configured();
+        daq.set_mode(0, EVENT_TICK, 3).expect("快事件预分频 3");
+        daq.start_stop_list(0, true).expect("启动");
+        assert!(daq.tick().is_empty(), "第 1 tick 只计数");
+        assert!(daq.tick().is_empty(), "第 2 tick 只计数");
+
+        daq.set_mode(0, EVENT_SLOW, 1).expect("切到慢事件");
+        for _ in 1..=4 {
+            assert!(daq.tick().is_empty(), "切换后重新计满 5 个基础 tick");
+        }
+        assert!(!daq.tick().is_empty(), "第 5 tick 才出帧");
+
+        daq.set_mode(0, EVENT_TICK, 2).expect("切回快事件");
+        assert!(daq.tick().is_empty(), "切回后先计第 1 tick");
+        assert!(!daq.tick().is_empty(), "第 2 tick 出帧");
+    }
+
+    #[test]
+    fn invalid_event_is_rejected_without_touching_any_list() {
+        let mut daq = DaqState::default();
+        daq.alloc_lists(2).expect("两条 list");
+        single_odt(&mut daq, 0, 0x1000);
+        single_odt(&mut daq, 1, 0x1002);
+        daq.set_mode(0, EVENT_TICK, 2)
+            .expect("list 0 快事件预分频 2");
+        daq.set_mode(1, EVENT_SLOW, 1).expect("list 1 慢事件");
+        daq.start_stop_synch(true);
+        assert!(daq.tick().is_empty(), "第 1 tick 两条都只计数");
+
+        assert_eq!(
+            daq.set_mode(0, EVENT_COUNT, 7),
+            Err(ErrorCode::OutOfRange),
+            "未知事件要拒绝"
+        );
+        assert_eq!(
+            daq.list(0)
+                .map(|list| (list.event, list.prescaler, list.ticks)),
+            Some((EVENT_TICK, 2, 1)),
+            "被拒的调用不能改动目标 list"
+        );
+        assert_eq!(
+            daq.list(1)
+                .map(|list| (list.event, list.prescaler, list.ticks)),
+            Some((EVENT_SLOW, 1, 1)),
+            "其它 list 也不受影响"
+        );
+
+        assert_eq!(
+            daq.set_mode(1, 7, 5),
+            Err(ErrorCode::OutOfRange),
+            "未知事件在另一条 list 上同样拒绝"
+        );
+
+        let mut fast = Vec::new();
+        let mut slow = Vec::new();
+        for tick in 2..=5 {
+            let plans = daq.tick();
+            if plans.iter().any(|plan| plan.pid == 0) {
+                fast.push(tick);
+            }
+            if plans.iter().any(|plan| plan.pid == 1) {
+                slow.push(tick);
+            }
+        }
+        assert_eq!(fast, vec![2, 4], "list 0 仍按原预分频出帧");
+        assert_eq!(slow, vec![5], "list 1 仍按慢事件节奏出帧");
     }
 }

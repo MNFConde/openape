@@ -1,0 +1,804 @@
+//! P5 便携工程包：内存编解码、原子导出与空工程导入。
+//!
+//! 包是单文件二进制容器：魔数、清单长度、JSON 清单、顺序载荷。配置文本在前，
+//! A2L/DBC/ELF 内嵌在后；清单记录逐文件长度与 SHA-256。解析只返回内存结构，
+//! 不自动展开到磁盘；落盘由显式导出/导入函数完成。
+
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fmt::Write as _,
+    fs::{self, OpenOptions},
+    io::{Read as _, Write as _},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+/// 当前包格式版本。
+pub const SCHEMA_VERSION: u32 = 1;
+/// 工程配置文件名。
+pub const CONFIG_FILE: &str = "project.toml";
+/// 配置文本上限。
+pub const MAX_CONFIG_BYTES: u64 = 1 << 20;
+/// A2L/DBC 文本上限。
+pub const MAX_TEXT_DEPENDENCY_BYTES: u64 = 16 << 20;
+/// ELF 文件上限。
+pub const MAX_ELF_BYTES: u64 = 64 << 20;
+/// 整包上限。
+pub const MAX_PACKAGE_BYTES: u64 = 128 << 20;
+/// 清单 JSON 上限。
+pub const MAX_MANIFEST_BYTES: usize = 1 << 20;
+/// 依赖文件数量上限。
+pub const MAX_DEPENDENCIES: usize = 64;
+const MAGIC: &[u8; 8] = b"OPENAPE\0";
+const HEADER_LEN: usize = 12;
+
+/// 内嵌依赖类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DependencyKind {
+    /// A2L 描述文件。
+    A2l,
+    /// DBC 数据库。
+    Dbc,
+    /// ELF 调试镜像。
+    Elf,
+}
+
+impl DependencyKind {
+    /// 清单中的稳定名称。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::A2l => "a2l",
+            Self::Dbc => "dbc",
+            Self::Elf => "elf",
+        }
+    }
+
+    /// 解析清单中的类型名。
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "a2l" => Some(Self::A2l),
+            "dbc" => Some(Self::Dbc),
+            "elf" => Some(Self::Elf),
+            _ => None,
+        }
+    }
+
+    /// 该类型允许的最大字节数。
+    pub fn max_bytes(self) -> u64 {
+        match self {
+            Self::A2l | Self::Dbc => MAX_TEXT_DEPENDENCY_BYTES,
+            Self::Elf => MAX_ELF_BYTES,
+        }
+    }
+}
+
+/// 一个内嵌依赖。`path` 始终是 `/` 分隔的安全相对路径。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortableFile {
+    /// 工程内相对路径。
+    pub path: String,
+    /// 依赖类型。
+    pub kind: DependencyKind,
+    /// 文件原始字节。
+    pub bytes: Vec<u8>,
+}
+
+impl PortableFile {
+    /// 构造内嵌文件；合法性由 [`PortableProject::validate`] 或编解码检查。
+    pub fn new(path: impl Into<String>, kind: DependencyKind, bytes: impl Into<Vec<u8>>) -> Self {
+        Self {
+            path: path.into(),
+            kind,
+            bytes: bytes.into(),
+        }
+    }
+
+    /// 内容的 SHA-256 小写十六进制。
+    pub fn sha256(&self) -> String {
+        sha256_hex(&self.bytes)
+    }
+}
+
+/// 内存中的便携工程。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortableProject {
+    /// 包格式版本。
+    pub schema_version: u32,
+    /// 工程配置文本。
+    pub config: String,
+    /// 内嵌依赖。
+    pub files: Vec<PortableFile>,
+}
+
+impl PortableProject {
+    /// 校验并构造当前版本工程，依赖按路径排序以获得稳定输出。
+    pub fn new(config: impl Into<String>, mut files: Vec<PortableFile>) -> Result<Self, String> {
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+        let project = Self {
+            schema_version: SCHEMA_VERSION,
+            config: config.into(),
+            files,
+        };
+        project.validate()?;
+        Ok(project)
+    }
+
+    /// 严格校验版本、大小、路径、重复项和文件内容约束。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(format!(
+                "不支持的便携工程版本 {}；当前支持 {SCHEMA_VERSION}",
+                self.schema_version
+            ));
+        }
+        if self.config.trim().is_empty() {
+            return Err("工程配置文本为空".into());
+        }
+        check_size("工程配置", self.config.len() as u64, MAX_CONFIG_BYTES)?;
+        if self.files.len() > MAX_DEPENDENCIES {
+            return Err(format!(
+                "依赖文件过多：{}，上限 {MAX_DEPENDENCIES}",
+                self.files.len()
+            ));
+        }
+        let mut total = self.config.len() as u64;
+        let mut names = vec![CONFIG_FILE.to_owned()];
+        for file in &self.files {
+            validate_relative_path(&file.path)?;
+            if file.bytes.is_empty() {
+                return Err(format!("依赖文件 {} 为空", file.path));
+            }
+            check_size(
+                &format!("依赖文件 {}", file.path),
+                file.bytes.len() as u64,
+                file.kind.max_bytes(),
+            )?;
+            total = total
+                .checked_add(file.bytes.len() as u64)
+                .ok_or("工程包大小溢出")?;
+            names.push(file.path.to_ascii_lowercase());
+        }
+        if total > MAX_PACKAGE_BYTES {
+            return Err(format!(
+                "工程内容总大小 {total} 字节超过上限 {MAX_PACKAGE_BYTES}"
+            ));
+        }
+        names.sort();
+        for pair in names.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(format!("重复路径：{}", pair[0]));
+            }
+            if pair[1].starts_with(&format!("{}/", pair[0])) {
+                return Err(format!("路径冲突：{} 与 {}", pair[0], pair[1]));
+            }
+        }
+        Ok(())
+    }
+
+    /// 按相对路径读取内嵌依赖。
+    pub fn file(&self, path: &str) -> Option<&PortableFile> {
+        self.files.iter().find(|file| file.path == path)
+    }
+
+    /// 编码为便携包字节，不写磁盘。
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        encode(self)
+    }
+
+    /// 从便携包字节解析，不展开文件。
+    pub fn decode(package: &[u8]) -> Result<Self, String> {
+        decode(package)
+    }
+
+    /// 读取包文件到内存，不展开文件。
+    pub fn read(package: &Path) -> Result<Self, String> {
+        read_package(package)
+    }
+
+    /// 原子导出到目标文件。
+    pub fn export(&self, destination: &Path) -> Result<(), String> {
+        export(self, destination)
+    }
+
+    /// 写入不存在或空的工程目录，失败不留下部分文件。
+    pub fn materialize(&self, empty_project: &Path) -> Result<(), String> {
+        materialize(self, empty_project)
+    }
+
+    /// 读取并导入到空工程。
+    pub fn import(package: &Path, empty_project: &Path) -> Result<Self, String> {
+        import(package, empty_project)
+    }
+}
+
+/// 将工程编码为便携包字节；不写磁盘。
+pub fn encode(project: &PortableProject) -> Result<Vec<u8>, String> {
+    project.validate()?;
+    let mut files: Vec<&PortableFile> = project.files.iter().collect();
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    let mut payload = project.config.as_bytes().to_vec();
+    let mut entries = Vec::with_capacity(files.len());
+    for file in files {
+        entries.push(json!({
+            "path": file.path,
+            "kind": file.kind.as_str(),
+            "size": file.bytes.len() as u64,
+            "sha256": sha256_hex(&file.bytes),
+        }));
+        payload.extend_from_slice(&file.bytes);
+    }
+    let manifest = json!({
+        "schema_version": project.schema_version,
+        "config": {
+            "size": project.config.len() as u64,
+            "sha256": sha256_hex(project.config.as_bytes()),
+        },
+        "files": entries,
+    });
+    let manifest =
+        serde_json::to_vec(&manifest).map_err(|error| format!("清单序列化失败：{error}"))?;
+    if manifest.len() > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "清单过大：{} 字节，上限 {MAX_MANIFEST_BYTES}",
+            manifest.len()
+        ));
+    }
+    let manifest_len =
+        u32::try_from(manifest.len()).map_err(|_| "清单长度超过容器限制".to_owned())?;
+    let total = HEADER_LEN
+        .checked_add(manifest.len())
+        .and_then(|value| value.checked_add(payload.len()))
+        .ok_or("便携包大小溢出")?;
+    if total as u64 > MAX_PACKAGE_BYTES {
+        return Err(format!(
+            "便携包过大：{total} 字节，上限 {MAX_PACKAGE_BYTES}"
+        ));
+    }
+    let mut package = Vec::with_capacity(total);
+    package.extend_from_slice(MAGIC);
+    package.extend_from_slice(&manifest_len.to_le_bytes());
+    package.extend_from_slice(&manifest);
+    package.extend_from_slice(&payload);
+    Ok(package)
+}
+
+/// 从便携包字节解析工程到内存；不展开任何文件。
+pub fn decode(package: &[u8]) -> Result<PortableProject, String> {
+    if package.len() as u64 > MAX_PACKAGE_BYTES {
+        return Err(format!(
+            "便携包过大：{} 字节，上限 {MAX_PACKAGE_BYTES}",
+            package.len()
+        ));
+    }
+    if package.len() < HEADER_LEN || &package[..8] != MAGIC {
+        return Err("不是 OpenAPE 便携工程包或文件头损坏".into());
+    }
+    let manifest_len = u32::from_le_bytes(
+        package[8..HEADER_LEN]
+            .try_into()
+            .map_err(|_| "清单长度字段损坏".to_owned())?,
+    ) as usize;
+    if manifest_len == 0 || manifest_len > MAX_MANIFEST_BYTES {
+        return Err(format!("清单长度非法：{manifest_len}"));
+    }
+    let manifest_end = HEADER_LEN.checked_add(manifest_len).ok_or("清单长度溢出")?;
+    if manifest_end > package.len() {
+        return Err("清单长度越界或包被截断".into());
+    }
+    let manifest: Value = serde_json::from_slice(&package[HEADER_LEN..manifest_end])
+        .map_err(|error| format!("清单 JSON 无效：{error}"))?;
+    let object = as_object(&manifest, "清单")?;
+    exact_keys(object, &["schema_version", "config", "files"], "清单")?;
+    let version = object
+        .get("schema_version")
+        .and_then(Value::as_u64)
+        .ok_or("清单缺少有效的 schema_version")?;
+    if version != u64::from(SCHEMA_VERSION) {
+        return Err(if version > u64::from(SCHEMA_VERSION) {
+            format!("便携工程版本 {version} 高于当前支持版本 {SCHEMA_VERSION}，请升级软件")
+        } else {
+            format!("不支持的便携工程版本 {version}；当前支持 {SCHEMA_VERSION}")
+        });
+    }
+    let mut cursor = manifest_end;
+    let config = as_object(object.get("config").ok_or("清单缺少 config")?, "config")?;
+    exact_keys(config, &["size", "sha256"], "config")?;
+    let config_size = read_size(config, MAX_CONFIG_BYTES, "config")?;
+    let config_digest = read_sha(config, "config")?;
+    let config_end = slice_end(cursor, config_size, package.len(), "config")?;
+    let config_bytes = &package[cursor..config_end];
+    verify_digest(config_bytes, &config_digest, "工程配置")?;
+    let config = std::str::from_utf8(config_bytes)
+        .map_err(|_| "工程配置不是有效 UTF-8 文本".to_owned())?
+        .to_owned();
+    cursor = config_end;
+
+    let entries = object
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or("清单缺少 files 数组")?;
+    if entries.len() > MAX_DEPENDENCIES {
+        return Err(format!(
+            "依赖文件过多：{}，上限 {MAX_DEPENDENCIES}",
+            entries.len()
+        ));
+    }
+    let mut files = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let entry = as_object(entry, "files 项")?;
+        exact_keys(entry, &["path", "kind", "size", "sha256"], "files 项")?;
+        let path = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("files 项缺少 path")?
+            .to_owned();
+        validate_relative_path(&path)?;
+        let kind = entry
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(DependencyKind::parse)
+            .ok_or_else(|| format!("文件 {path} 的 kind 无效"))?;
+        let size = read_size(entry, kind.max_bytes(), &path)?;
+        let digest = read_sha(entry, &path)?;
+        let end = slice_end(cursor, size, package.len(), &path)?;
+        let bytes = &package[cursor..end];
+        verify_digest(bytes, &digest, &path)?;
+        cursor = end;
+        files.push(PortableFile {
+            path,
+            kind,
+            bytes: bytes.to_vec(),
+        });
+    }
+    if cursor != package.len() {
+        return Err("包尾存在未声明的数据".into());
+    }
+    let project = PortableProject {
+        schema_version: SCHEMA_VERSION,
+        config,
+        files,
+    };
+    project.validate()?;
+    Ok(project)
+}
+
+/// 原子导出便携工程包：先写同目录临时文件并同步，成功后再改名。
+pub fn export(project: &PortableProject, destination: &Path) -> Result<(), String> {
+    let bytes = encode(project)?;
+    let parent = parent_dir(destination)?;
+    let (temporary, mut file) = create_unique(parent, ".openape-portable", |path| {
+        OpenOptions::new().write(true).create_new(true).open(path)
+    })?;
+    let result = (|| {
+        file.write_all(&bytes)
+            .map_err(|error| format!("写入临时包失败：{error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("同步临时包失败：{error}"))?;
+        drop(file);
+        fs::rename(&temporary, destination).map_err(|error| format!("发布便携包失败：{error}"))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// 读取并校验包文件，仅返回内存结构，不展开到磁盘。
+pub fn read_package(package: &Path) -> Result<PortableProject, String> {
+    let metadata = fs::symlink_metadata(package)
+        .map_err(|error| format!("无法读取便携包 {}：{error}", package.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(format!(
+            "便携包 {} 必须是普通文件，不能是符号链接或目录",
+            package.display()
+        ));
+    }
+    if metadata.len() > MAX_PACKAGE_BYTES {
+        return Err(format!(
+            "便携包过大：{} 字节，上限 {MAX_PACKAGE_BYTES}",
+            metadata.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(package)
+        .and_then(|file| file.take(MAX_PACKAGE_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("读取便携包 {} 失败：{error}", package.display()))?;
+    decode(&bytes)
+}
+
+/// 仅导入到不存在或空的工程目录，失败时保持目标不变并清理临时目录。
+pub fn import(package: &Path, empty_project: &Path) -> Result<PortableProject, String> {
+    let project = read_package(package)?;
+    materialize(&project, empty_project)?;
+    Ok(project)
+}
+
+/// 将内存工程写入空目录；内容先完整进入临时目录，再整体发布。
+pub fn materialize(project: &PortableProject, empty_project: &Path) -> Result<(), String> {
+    project.validate()?;
+    let parent = parent_dir(empty_project)?;
+    let existed = match fs::symlink_metadata(empty_project) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(format!(
+                    "目标工程 {} 必须是真实目录",
+                    empty_project.display()
+                ));
+            }
+            let mut entries = fs::read_dir(empty_project).map_err(|error| {
+                format!("无法检查目标工程 {}：{error}", empty_project.display())
+            })?;
+            if entries.next().is_some() {
+                return Err(format!(
+                    "仅允许导入空工程：{} 非空",
+                    empty_project.display()
+                ));
+            }
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(format!(
+                "无法检查目标工程 {}：{error}",
+                empty_project.display()
+            ));
+        }
+    };
+    let (staging, ()) = create_unique(parent, ".openape-import", |path| fs::create_dir(path))?;
+    let result = (|| {
+        write_new(&staging.join(CONFIG_FILE), project.config.as_bytes())?;
+        for file in &project.files {
+            let destination = join_relative(&staging, &file.path);
+            if let Some(dir) = destination.parent() {
+                fs::create_dir_all(dir)
+                    .map_err(|error| format!("创建目录 {} 失败：{error}", dir.display()))?;
+            }
+            write_new(&destination, &file.bytes)?;
+        }
+        if let Err(first) = fs::rename(&staging, empty_project) {
+            if !existed {
+                return Err(format!("发布工程目录失败：{first}"));
+            }
+            fs::remove_dir(empty_project)
+                .map_err(|error| format!("替换空工程目录失败：{error}"))?;
+            if let Err(second) = fs::rename(&staging, empty_project) {
+                let _ = fs::create_dir(empty_project);
+                return Err(format!("发布工程目录失败：{second}"));
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+fn as_object<'a>(value: &'a Value, label: &str) -> Result<&'a Map<String, Value>, String> {
+    value
+        .as_object()
+        .ok_or_else(|| format!("{label} 必须是 JSON 对象"))
+}
+
+fn exact_keys(object: &Map<String, Value>, keys: &[&str], label: &str) -> Result<(), String> {
+    if object.len() != keys.len() || keys.iter().any(|key| !object.contains_key(*key)) {
+        return Err(format!("{label} 字段必须且只能为 {}", keys.join(", ")));
+    }
+    Ok(())
+}
+
+fn read_size(object: &Map<String, Value>, max: u64, label: &str) -> Result<u64, String> {
+    let size = object
+        .get("size")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("{label} 的 size 必须是非负整数"))?;
+    if size == 0 || size > max {
+        return Err(format!("{label} 大小 {size} 超出允许范围 1..={max}"));
+    }
+    Ok(size)
+}
+
+fn read_sha(object: &Map<String, Value>, label: &str) -> Result<String, String> {
+    let digest = object
+        .get("sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{label} 缺少 sha256"))?;
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!("{label} 的 sha256 必须是 64 位十六进制"));
+    }
+    Ok(digest.to_ascii_lowercase())
+}
+
+fn slice_end(cursor: usize, size: u64, total: usize, label: &str) -> Result<usize, String> {
+    let size = usize::try_from(size).map_err(|_| format!("{label} 大小超出平台限制"))?;
+    let end = cursor
+        .checked_add(size)
+        .ok_or_else(|| format!("{label} 偏移溢出"))?;
+    if end > total {
+        return Err(format!("{label} 载荷越界或包被截断"));
+    }
+    Ok(end)
+}
+
+fn verify_digest(bytes: &[u8], expected: &str, label: &str) -> Result<(), String> {
+    if sha256_hex(bytes) != expected {
+        return Err(format!("{label} 的 SHA-256 不符"));
+    }
+    Ok(())
+}
+
+fn check_size(label: &str, size: u64, max: u64) -> Result<(), String> {
+    if size > max {
+        return Err(format!("{label} 过大：{size} 字节，上限 {max}"));
+    }
+    Ok(())
+}
+
+fn validate_relative_path(path: &str) -> Result<(), String> {
+    if path.is_empty()
+        || path.len() > 512
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+    {
+        return Err(format!("非法相对路径 {path:?}：只允许 / 分隔的相对路径"));
+    }
+    for part in path.split('/') {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.len() > 255
+            || part.ends_with('.')
+            || part.ends_with(' ')
+            || part
+                .chars()
+                .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+            || is_windows_reserved(part)
+        {
+            return Err(format!("非法相对路径 {path:?}：包含越界或跨平台不安全片段"));
+        }
+    }
+    Ok(())
+}
+
+fn is_windows_reserved(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut text = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut text, "{byte:02x}");
+    }
+    text
+}
+
+fn parent_dir(path: &Path) -> Result<&Path, String> {
+    if path.file_name().is_none() {
+        return Err(format!("路径 {} 缺少文件名", path.display()));
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let metadata = fs::symlink_metadata(parent)
+        .map_err(|error| format!("无法访问父目录 {}：{error}", parent.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(format!("父目录 {} 必须是真实目录", parent.display()));
+    }
+    Ok(parent)
+}
+
+fn create_unique<T>(
+    parent: &Path,
+    prefix: &str,
+    create: impl Fn(&Path) -> std::io::Result<T>,
+) -> Result<(PathBuf, T), String> {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..32 {
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!("{prefix}-{}-{serial}.tmp", std::process::id()));
+        match create(&path) {
+            Ok(value) => return Ok((path, value)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(format!("无法创建临时项 {}：{error}", path.display()));
+            }
+        }
+    }
+    Err("无法创建唯一临时项".into())
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| format!("创建 {} 失败：{error}", path.display()))?;
+    file.write_all(bytes)
+        .map_err(|error| format!("写入 {} 失败：{error}", path.display()))?;
+    file.sync_all()
+        .map_err(|error| format!("同步 {} 失败：{error}", path.display()))
+}
+
+fn join_relative(root: &Path, relative: &str) -> PathBuf {
+    relative
+        .split('/')
+        .fold(root.to_path_buf(), |path, part| path.join(part))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "openape-portable-{name}-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    fn sample() -> PortableProject {
+        PortableProject::new(
+            "schema_version = 1\n",
+            vec![
+                PortableFile::new("deps/ecu.a2l", DependencyKind::A2l, b"ASAP2".to_vec()),
+                PortableFile::new("deps/car.dbc", DependencyKind::Dbc, b"VERSION \"\"\n"),
+                PortableFile::new("deps/ecu.elf", DependencyKind::Elf, [0, 127, 128, 255]),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn encodes_in_memory_and_exports_atomically() {
+        let root = temp_dir("roundtrip");
+        let project = sample();
+        let decoded = decode(&encode(&project).unwrap()).unwrap();
+        assert_eq!(decoded, project);
+        assert_eq!(decoded.file("deps/ecu.elf").unwrap().sha256().len(), 64);
+        let package = root.join("project.openape");
+        export(&project, &package).unwrap();
+        assert_eq!(read_package(&package).unwrap(), project);
+        let mut changed = project.clone();
+        changed.config.push_str("axis = []\n");
+        export(&changed, &package).unwrap();
+        assert_eq!(read_package(&package).unwrap(), changed);
+        let names: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("project.openape")]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_corruption_limits_duplicates_and_paths() {
+        let project = sample();
+        let mut package = encode(&project).unwrap();
+        let last = package.len() - 1;
+        package[last] ^= 1;
+        assert!(decode(&package).unwrap_err().contains("SHA-256"));
+        let mut package = encode(&project).unwrap();
+        package.pop();
+        assert!(decode(&package).is_err());
+        assert!(decode(b"bad").is_err());
+        assert!(PortableProject::new("   ", vec![]).is_err());
+        assert!(
+            PortableProject::new("x", vec![PortableFile::new("", DependencyKind::A2l, b"x")])
+                .is_err()
+        );
+        let duplicate = vec![
+            PortableFile::new("deps/a.a2l", DependencyKind::A2l, b"a"),
+            PortableFile::new("deps/A.a2l", DependencyKind::A2l, b"b"),
+        ];
+        assert!(
+            PortableProject::new("x", duplicate)
+                .unwrap_err()
+                .contains("重复路径")
+        );
+        for path in [
+            "../x.a2l", "/x.a2l", "a\\b.a2l", "C:/x.a2l", "a/./b", "a//b", "con.a2l",
+        ] {
+            let file = PortableFile::new(path, DependencyKind::A2l, b"x");
+            assert!(PortableProject::new("x", vec![file]).is_err(), "{path}");
+        }
+        let conflict = vec![
+            PortableFile::new("deps/x", DependencyKind::Elf, b"a"),
+            PortableFile::new("deps/x/a.a2l", DependencyKind::A2l, b"b"),
+        ];
+        assert!(PortableProject::new("x", conflict).is_err());
+        let oversized = "x".repeat(MAX_CONFIG_BYTES as usize + 1);
+        assert!(
+            PortableProject::new(oversized, vec![])
+                .unwrap_err()
+                .contains("过大")
+        );
+    }
+
+    #[test]
+    fn imports_only_into_empty_project_without_partial_writes() {
+        let root = temp_dir("import");
+        let project = sample();
+        let package = root.join("project.openape");
+        export(&project, &package).unwrap();
+        let target = root.join("empty");
+        import(&package, &target).unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join(CONFIG_FILE)).unwrap(),
+            project.config
+        );
+        assert_eq!(
+            fs::read(target.join("deps/ecu.elf")).unwrap(),
+            [0, 127, 128, 255]
+        );
+        let non_empty = root.join("non-empty");
+        fs::create_dir(&non_empty).unwrap();
+        fs::write(non_empty.join("keep.txt"), b"keep").unwrap();
+        assert!(import(&package, &non_empty).unwrap_err().contains("非空"));
+        assert_eq!(fs::read(non_empty.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&non_empty).unwrap().count(), 1);
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".openape-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symbolic_links() {
+        use std::os::unix::fs::symlink;
+        let root = temp_dir("links");
+        let real = root.join("real.openape");
+        export(&sample(), &real).unwrap();
+        let linked = root.join("linked.openape");
+        symlink(&real, &linked).unwrap();
+        assert!(read_package(&linked).unwrap_err().contains("符号链接"));
+        let real_dir = root.join("real-dir");
+        fs::create_dir(&real_dir).unwrap();
+        let linked_dir = root.join("linked-dir");
+        symlink(&real_dir, &linked_dir).unwrap();
+        assert!(
+            materialize(&sample(), &linked_dir)
+                .unwrap_err()
+                .contains("真实目录")
+        );
+        assert!(fs::read_dir(&real_dir).unwrap().next().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

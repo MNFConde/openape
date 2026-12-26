@@ -929,3 +929,96 @@ async fn replayed_batch_write_downloads_once_audits_each_item_and_rejects_change
 
     harness.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_map_whole_then_partial_update_preserves_neighbours() {
+    use std::fmt::Write as _;
+    let ecu = SimEcu::new(SimEcuConfig::default_ids());
+    let harness = start(ecu, "large-map").await;
+    let mut clients = connect_clients(&harness.url).await;
+    let lease = clients
+        .lease_a
+        .acquire(actor("human"))
+        .await
+        .expect("写权")
+        .into_inner();
+    // 64 × 64 U16，每个位置均可识别字节序和行列偏移。
+    let mut expected = String::new();
+    for n in 0..4096u16 {
+        write!(expected, "{:04x}", n.swap_bytes()).expect("编码");
+    }
+    let start = 2 * (31 * 64 + 17);
+    for (offset, hex) in [(0, expected.clone()), (start, "cdabefbe".into())] {
+        let address = format!("{:#x}", 0x4000 + offset);
+        let mut write = raw_write(&address, &hex);
+        write.len = u32::try_from(hex.len() / 2).expect("长度");
+        let result = clients
+            .calibration_a
+            .write_batch(signed(batch(vec![write]), &lease.token))
+            .await
+            .expect("写入 Map")
+            .into_inner();
+        assert!(result.committed, "{}", result.failure);
+        assert_eq!(result.written.len(), 1);
+        assert_eq!(compact_hex(&result.written[0].after_hex), hex);
+        expected.replace_range(2 * offset..2 * offset + hex.len(), &hex);
+        let actual = read_hex(&mut clients.reader, "0x4000", 8192).await;
+        assert_eq!(actual.len(), expected.len());
+        assert!(actual == expected, "整表独立回读不一致");
+    }
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_calibrations_commit_once_and_read_back_individually() {
+    use openape_sim_ecu::calibration::fixtures;
+    use std::fmt::Write as _;
+    let mut ecu = SimEcu::new(SimEcuConfig::default_ids());
+    let mut writes = Vec::new();
+    for item in fixtures() {
+        let bytes = item.initial_raw;
+        ecu.poke(item.address, &vec![0xa5; bytes.len()]);
+        let mut hex = String::new();
+        for byte in bytes {
+            write!(hex, "{byte:02x}").expect("编码");
+        }
+        let mut request = raw_write(&format!("{:#010x}", item.address), &hex);
+        request.len = u32::try_from(bytes.len()).expect("夹具长度");
+        writes.push(request);
+    }
+    assert_eq!(writes.len(), 24);
+    let harness = start(ecu, "mixed-calibrations").await;
+    let mut clients = connect_clients(&harness.url).await;
+    let lease = clients
+        .lease_a
+        .acquire(actor("human"))
+        .await
+        .expect("写权")
+        .into_inner();
+    let result = clients
+        .calibration_a
+        .write_batch(signed(batch(writes.clone()), &lease.token))
+        .await
+        .expect("混合批写")
+        .into_inner();
+    assert!(result.committed, "{}", result.failure);
+    assert!(result.unrestored.is_empty());
+    assert_eq!(result.written.len(), writes.len());
+    for request in writes {
+        let reply = result
+            .written
+            .iter()
+            .find(|item| item.address == request.address)
+            .expect("逐项响应");
+        assert_eq!(
+            compact_hex(&reply.before_hex),
+            "a5".repeat(request.len as usize)
+        );
+        assert_eq!(compact_hex(&reply.after_hex), request.data_hex);
+        assert_eq!(
+            read_hex(&mut clients.reader, &request.address, request.len).await,
+            request.data_hex
+        );
+    }
+    harness.stop().await;
+}

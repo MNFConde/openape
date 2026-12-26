@@ -15,6 +15,7 @@ use openape_xcp_proto::{
     Command, CommandCode, ErrorCode, ExampleSeedKey, HeaderMode, Response, SeedKey, resource,
 };
 
+pub mod calibration;
 pub mod daq;
 pub mod scenario;
 
@@ -35,7 +36,7 @@ pub struct SimEcuConfig {
     pub command_id: CanId,
     /// 响应帧标识符（从站发送）。
     pub response_id: CanId,
-    /// 事件通道周期。DAQ list 按它出帧。
+    /// `sim-tick` 事件周期；`sim-slow` 为其 5 倍。DAQ list 按各自事件周期出帧。
     pub event_period: Duration,
     /// 出帧节拍的最大抖动：实际间隔落在 `period ± jitter`。
     pub jitter: Duration,
@@ -184,8 +185,9 @@ impl SimEcu {
         self.daq.list_count()
     }
 
-    /// 推进一个事件 tick，返回本 tick 要发的 DTO 与丢弃数。
+    /// 推进一个 `sim-tick` 事件 tick，返回本 tick 要发的 DTO 与丢弃数。
     ///
+    /// `sim-slow` 上的 list 每 5 个基础 tick 按预分频出帧。
     /// 越界的条目整帧丢弃而不是补零：补零会让 master 把 0 当成真值记进曲线，
     /// 比少一帧更难查。
     pub fn on_tick(&mut self) -> TickOutput {
@@ -480,19 +482,18 @@ impl SimEcu {
             }
             Command::GetDaqProcessorInfo => ok(
                 code,
-                // properties=预分频与动态 DAQ、最多 4 条 list、最多 1 个事件通道
-                vec![0x03, 4, 0x00, 1, 0x00, 0x00],
+                // properties=预分频与动态 DAQ、最多 4 条 list、最多 2 个事件通道
+                vec![0x03, 4, 0x00, daq::EVENT_COUNT as u8, 0x00, 0x00],
             ),
             Command::GetDaqEventInfo { event } => {
-                const EVENT_NAME: &str = "sim-tick";
-                if event != 0 {
+                let Some(name) = daq::event_name(event) else {
                     return err(ErrorCode::OutOfRange);
-                }
+                };
                 // 名字不在响应帧里：放进 UPLOAD 旁路缓冲，master 随后
                 // UPLOAD 按 name_length 取。
-                self.upload_override = Some(EVENT_NAME.as_bytes().to_vec());
+                self.upload_override = Some(name.as_bytes().to_vec());
                 // properties=支持 DAQ、该事件最多 4 条 list、周期域暂不支持（全 0）
-                ok(code, vec![0x04, 4, EVENT_NAME.len() as u8, 0, 0, 0])
+                ok(code, vec![0x04, 4, name.len() as u8, 0, 0, 0])
             }
             Command::GetDaqResolutionInfo => ok(
                 code,
@@ -1000,7 +1001,7 @@ mod tests {
             send(&mut ecu, Command::GetDaqProcessorInfo),
             CommandCode::GetDaqProcessorInfo,
         );
-        assert_eq!(processor, vec![0x03, 4, 0x00, 1, 0x00, 0x00]);
+        assert_eq!(processor, vec![0x03, 4, 0x00, 2, 0x00, 0x00]);
 
         let resolution = expect_ok(
             send(&mut ecu, Command::GetDaqResolutionInfo),
@@ -1011,6 +1012,42 @@ mod tests {
             vec![1, 7, 0, 0, 0, 0],
             "条目粒度 1 字节、上限 7 字节"
         );
+    }
+
+    #[test]
+    fn daq_events_expose_tick_and_five_times_slow_names() {
+        let mut ecu = ecu();
+        for (event, expected) in [(0, "sim-tick"), (1, "sim-slow")] {
+            let payload = expect_ok(
+                send(&mut ecu, Command::GetDaqEventInfo { event }),
+                CommandCode::GetDaqEventInfo,
+            );
+            assert_eq!(
+                payload,
+                vec![0x04, 4, expected.len() as u8, 0, 0, 0],
+                "事件 {event} 的属性与名字长度"
+            );
+            let name = expect_ok(
+                send(&mut ecu, Command::Upload { len: 8 }),
+                CommandCode::Upload,
+            );
+            assert_eq!(name, expected.as_bytes(), "事件 {event} 的名字");
+        }
+
+        expect_ok(
+            send(&mut ecu, Command::GetDaqEventInfo { event: 1 }),
+            CommandCode::GetDaqEventInfo,
+        );
+        assert_eq!(
+            send(&mut ecu, Command::GetDaqEventInfo { event: 2 }),
+            err(ErrorCode::OutOfRange),
+            "未知事件要拒绝"
+        );
+        let name = expect_ok(
+            send(&mut ecu, Command::Upload { len: 8 }),
+            CommandCode::Upload,
+        );
+        assert_eq!(name, b"sim-slow", "被拒的事件查询不能覆盖已登记的名字缓冲");
     }
 
     /// 配一条 list：一个 ODT、一个两字节条目，供 DAQ 命令用例复用。
@@ -1063,6 +1100,66 @@ mod tests {
             ),
             CommandCode::WriteDaq,
         );
+    }
+
+    fn configure_single_odt(ecu: &mut SimEcu, daq_list: u16, address: u32) {
+        expect_ok(
+            send(
+                ecu,
+                Command::AllocOdt {
+                    daq_list,
+                    odt_count: 1,
+                },
+            ),
+            CommandCode::AllocOdt,
+        );
+        expect_ok(
+            send(
+                ecu,
+                Command::AllocOdtEntry {
+                    daq_list,
+                    odt: 0,
+                    entries: 1,
+                },
+            ),
+            CommandCode::AllocOdtEntry,
+        );
+        expect_ok(
+            send(
+                ecu,
+                Command::SetDaqPtr {
+                    daq_list,
+                    odt: 0,
+                    entry: 0,
+                },
+            ),
+            CommandCode::SetDaqPtr,
+        );
+        expect_ok(
+            send(
+                ecu,
+                Command::WriteDaq {
+                    bit_offset: 0,
+                    size: 2,
+                    address_extension: 0,
+                    address,
+                },
+            ),
+            CommandCode::WriteDaq,
+        );
+    }
+
+    fn set_list_mode(ecu: &mut SimEcu, daq_list: u16, event: u16, prescaler: u8) -> Response {
+        send(
+            ecu,
+            Command::SetDaqListMode {
+                mode: 0,
+                daq_list,
+                event,
+                prescaler,
+                priority: 0,
+            },
+        )
     }
 
     #[test]
@@ -1135,6 +1232,174 @@ mod tests {
             CommandCode::StartStopSynch,
         );
         assert!(ecu.on_tick().frames.is_empty(), "同步停止后不再出帧");
+    }
+
+    #[test]
+    fn dual_events_emit_fast_and_slow_lists_on_their_own_cadence() {
+        let mut ecu = ecu();
+        expect_ok(
+            send(&mut ecu, Command::AllocDaq { count: 2 }),
+            CommandCode::AllocDaq,
+        );
+        configure_single_odt(&mut ecu, 0, 0x1000);
+        configure_single_odt(&mut ecu, 1, 0x1002);
+        ecu.poke(0x1000, &[0x11, 0x22]);
+        ecu.poke(0x1002, &[0x33, 0x44]);
+        expect_ok(
+            set_list_mode(&mut ecu, 0, daq::EVENT_TICK, 1),
+            CommandCode::SetDaqListMode,
+        );
+        expect_ok(
+            set_list_mode(&mut ecu, 1, daq::EVENT_SLOW, 1),
+            CommandCode::SetDaqListMode,
+        );
+        expect_ok(
+            send(&mut ecu, Command::StartStopSynch { mode: 1 }),
+            CommandCode::StartStopSynch,
+        );
+
+        let mut fast = Vec::new();
+        let mut slow = Vec::new();
+        for tick in 1..=10 {
+            let output = ecu.on_tick();
+            assert_eq!(output.dropped, 0);
+            for frame in output.frames {
+                match frame.data.first() {
+                    Some(&0) => {
+                        assert_eq!(frame.data, [0, 0x11, 0x22]);
+                        fast.push(tick);
+                    }
+                    Some(&1) => {
+                        assert_eq!(frame.data, [1, 0x33, 0x44]);
+                        slow.push(tick);
+                    }
+                    other => panic!("意外的 DTO 帧：{other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            fast,
+            (1..=10).collect::<Vec<_>>(),
+            "sim-tick 每个基础 tick 出帧"
+        );
+        assert_eq!(slow, vec![5, 10], "sim-slow 每 5 个基础 tick 出帧");
+    }
+
+    #[test]
+    fn switching_event_resets_only_the_target_list_counter() {
+        let mut ecu = ecu();
+        expect_ok(
+            send(&mut ecu, Command::AllocDaq { count: 2 }),
+            CommandCode::AllocDaq,
+        );
+        configure_single_odt(&mut ecu, 0, 0x1000);
+        configure_single_odt(&mut ecu, 1, 0x1002);
+        ecu.poke(0x1000, &[1, 2]);
+        ecu.poke(0x1002, &[3, 4]);
+        expect_ok(
+            set_list_mode(&mut ecu, 0, daq::EVENT_TICK, 2),
+            CommandCode::SetDaqListMode,
+        );
+        expect_ok(
+            set_list_mode(&mut ecu, 1, daq::EVENT_TICK, 1),
+            CommandCode::SetDaqListMode,
+        );
+        expect_ok(
+            send(&mut ecu, Command::StartStopSynch { mode: 1 }),
+            CommandCode::StartStopSynch,
+        );
+        let first = ecu.on_tick();
+        assert_eq!(
+            first
+                .frames
+                .iter()
+                .map(|frame| frame.data[0])
+                .collect::<Vec<_>>(),
+            vec![1],
+            "list 0 还在预分频计数，list 1 立即出帧"
+        );
+
+        expect_ok(
+            set_list_mode(&mut ecu, 0, daq::EVENT_SLOW, 1),
+            CommandCode::SetDaqListMode,
+        );
+        let mut switched = Vec::new();
+        for tick in 1..=5 {
+            let pids: Vec<u8> = ecu
+                .on_tick()
+                .frames
+                .iter()
+                .map(|frame| frame.data[0])
+                .collect();
+            if pids.contains(&0) {
+                switched.push(tick);
+            }
+            assert!(pids.contains(&1), "无关 list 仍按原节奏出帧");
+        }
+        assert_eq!(
+            switched,
+            vec![5],
+            "切换后目标 list 从 0 计满 5 个基础 tick 才出帧"
+        );
+    }
+
+    #[test]
+    fn invalid_event_is_rejected_without_disturbing_other_lists() {
+        let mut ecu = ecu();
+        expect_ok(
+            send(&mut ecu, Command::AllocDaq { count: 2 }),
+            CommandCode::AllocDaq,
+        );
+        configure_single_odt(&mut ecu, 0, 0x1000);
+        configure_single_odt(&mut ecu, 1, 0x1002);
+        ecu.poke(0x1000, &[1, 2]);
+        ecu.poke(0x1002, &[3, 4]);
+        expect_ok(
+            set_list_mode(&mut ecu, 0, daq::EVENT_SLOW, 1),
+            CommandCode::SetDaqListMode,
+        );
+        expect_ok(
+            set_list_mode(&mut ecu, 1, daq::EVENT_TICK, 1),
+            CommandCode::SetDaqListMode,
+        );
+        expect_ok(
+            send(&mut ecu, Command::StartStopSynch { mode: 1 }),
+            CommandCode::StartStopSynch,
+        );
+        assert_eq!(
+            ecu.on_tick()
+                .frames
+                .iter()
+                .map(|frame| frame.data[0])
+                .collect::<Vec<_>>(),
+            vec![1],
+            "首个 tick 只有快 list 出帧"
+        );
+
+        assert_eq!(
+            set_list_mode(&mut ecu, 0, 9, 7),
+            err(ErrorCode::OutOfRange),
+            "未知事件要拒绝"
+        );
+        assert_eq!(
+            set_list_mode(&mut ecu, 1, 2, 4),
+            err(ErrorCode::OutOfRange),
+            "另一条 list 的未知事件同样拒绝"
+        );
+
+        let mut fast = Vec::new();
+        let mut slow = Vec::new();
+        for tick in 2..=5 {
+            for frame in ecu.on_tick().frames {
+                match frame.data.first() {
+                    Some(&0) => slow.push(tick),
+                    Some(&1) => fast.push(tick),
+                    other => panic!("意外的 DTO 帧：{other:?}"),
+                }
+            }
+        }
+        assert_eq!(fast, vec![2, 3, 4, 5], "快 list 不受非法事件影响");
+        assert_eq!(slow, vec![5], "慢 list 仍按原节奏出帧");
     }
 
     #[test]
