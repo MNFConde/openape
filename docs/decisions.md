@@ -485,3 +485,9 @@ D-34 补测更正：以[混合采集 Release 结果](16-gui.md)为准，开发�
 - 依据：（1）宿主接口要求 64 位原值不截断，这条在 D-37 的字段映射里已经定死，脚本侧不能另立一套精度语义；（2）目标负载（现实档 100 拍/秒、压力档 1000 拍/秒 × 650 信号）在实测余量 3–30 倍区间内已经满足，余量再高不产生功能差别，却要付包增量、自建前端与 `unsafe` 三笔成本；（3）现场出问题最先问的是"哪一行、什么错、怎么修"，Lua 的行号 + 稳定码 + 期望/实测 + 下一步四段式诊断比堆栈更可靠；（4）编译与执行分进程能让"运行脚本不继承编译权限"落到进程边界而不是靠调用方自觉。
 - 影响：新增 `openape-script`（L2，公开面：`abi`/`wire`/`engine`/`host`/`cache`/`supervisor`/`vectors`/`rustref` 与一个 bin `openape-script-worker`），`cli` 新增 `script` 子命令组与 `mcp`；新增两个第三方依赖面：`mlua =0.12.3`（MIT，vendored 编译 Lua 5.4，现场零工具链）与它的传递树（`lua-src`、`mlua-sys`、`rustc-hash`、`either`、`maybe-dangling` 等，均 MIT 或 MIT/Apache-2.0），版本只钉在 workspace 根 `Cargo.toml`。构建期需要 C 编译器（`cc`）编译 vendored Lua，交叉到 `x86_64-pc-windows-gnu` 需要 mingw-w64；**运行时不需要任何工具链**。`cal-core` 的公开面未改，`cargo semver-checks check-release --baseline-rev origin/main` 期望仍是 no semver update required。
 - 限制与待验：脚本宿主尚未挂进 daemon 的采样路径，M9-03.12 的真实链路 UDP 证据**没有**（所有性能数据都是进程内或工作进程的确定性夹具，不能声称实时放行）；03.09 的新旧实例并存与进程树峰值 RSS 标定未做；压力档未额外注入两倍突发；OS 级文件/网络沙箱未做（当前威胁模型是同用户不可信脚本，不是对抗本地恶意代码）。这些在 [17-script.md](17-script.md) 第十一节逐条登记。
+
+## D-39 软件验收与现场交付分阶段（2026-12-26）
+
+- 更正此前要求专用 runner 和双设备试点先于 M10 的安排。按用户授权，本轮可选实现由主会话按推荐方案决定，记录关键取舍。软件证据由 WSL Ubuntu、Windows 宿主机、虚拟 Bus 和模拟 ECU 产生，原有 CI 保留。双端同一提交的候选原包、摘要校验、长测时长、重连次数和失败判据保持不变。本机报告明确标注来源，不能冒充托管作业。
+- M9-07 检查模拟链路，M10-HW 集中核两台独立设备。真机、现场网络、真实工程和干净机器未验仍阻塞交付。详见 [真机清单](12-hardware-checklist.md)。
+- 补正 D-38 的进度记录。按 [脚本实测](17-script.md)，daemon 已接入脚本，Linux UDP 有五轮记录，Windows UDP 仍待测。继续采用 Lua 5.4 每拍批处理，按事件携带的配置和连接代次切批，避免积压期间把旧输入归到新配置。字段表与代次同时发布，原始帧与派生量共用同一份快照。
