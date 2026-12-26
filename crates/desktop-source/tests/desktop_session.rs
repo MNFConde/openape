@@ -19,8 +19,35 @@ async fn desktop_takeover_revokes_cli_without_replaying_changes() {
         .expect("绑定");
     let addr = listener.local_addr().expect("地址");
     let task = tokio::spawn(async move { axum::serve(listener, router).await.expect("路由") });
-    let cli = std::env::var_os("OPENAPE_TEST_CLI")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_openape").into());
+    // 候选验收只执行包内 CLI。单独运行此 crate 时 Cargo 不会自动构建其他包的二进制。
+    let cli = std::env::var_os("OPENAPE_TEST_CLI").unwrap_or_else(|| {
+        let output = std::process::Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--locked",
+                "-p",
+                "openape-cli",
+                "--bin",
+                "openape",
+                "--message-format=json-render-diagnostics",
+            ])
+            .output()
+            .expect("构建 CLI");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find_map(|row| {
+                (row["target"]["name"] == "openape")
+                    .then(|| row["executable"].as_str().map(std::ffi::OsString::from))
+                    .flatten()
+            })
+            .expect("CLI 构建产物")
+    });
     let mut child = tokio::process::Command::new(cli)
         .arg(format!("--via-daemon=http://{addr}"))
         .arg("session")

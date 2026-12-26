@@ -33,7 +33,7 @@ def prepare(root, release):
                "-p", "openape-daemon", "--test", "runtime_e2e", "--test", "demo"]
     names = ["runtime_e2e", "demo"]
     if release:
-        command.extend(["--release", "-p", "openape-cli", "-p", "openape-session", "-p", "openape-script"])
+        command.extend(["--release", "-p", "openape-desktop-source", "-p", "openape-session", "-p", "openape-script"])
         for target in diagnostics.TARGETS:
             if target not in names:
                 names.append(target)

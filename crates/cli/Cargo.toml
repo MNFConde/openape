@@ -28,14 +28,12 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-openape-desktop-source.workspace = true
-openape-workbench.workspace = true
 openape-daemon.workspace = true
 axum.workspace = true
 openape-sim-ecu.workspace = true
 openape-xcp.workspace = true
 openape-xcp-proto.workspace = true
-tokio = { workspace = true, features = ["process", "io-util"] }
+tokio = { workspace = true, features = ["process"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 openape-bus-socketcan.workspace = true

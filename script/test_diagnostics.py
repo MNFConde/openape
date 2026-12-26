@@ -15,7 +15,7 @@ import diagnostics
 
 
 ROOT = Path(__file__).resolve().parents[1]
-RELEASE_CRATES = ("daemon", "session", "script", "cli")
+RELEASE_CRATES = ("daemon", "session", "script", "desktop-source")
 ORIGINAL = "a" * 64
 CHANGED = "b" * 64
 OTHER = "c" * 64

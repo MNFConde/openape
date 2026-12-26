@@ -184,7 +184,7 @@ SCENARIOS: tuple[Scenario, ...] = (
                 "--lib",
                 "--test",
                 "probe_source",
-                "--test", "desktop_session",
+                "-p", "openape-desktop-source", "--test", "desktop_session",
                 "--",
                 "--nocapture",
             ),
