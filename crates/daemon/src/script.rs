@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use openape_cal_core::adapter::{AdapterEvent, EventData};
+use openape_script::abi::limits;
 use openape_script::host::{HostConfig, IntentGate, StepOutcome};
 use openape_script::supervisor::{WorkerConfig, WorkerEngine};
 use openape_script::{BatchIn, DtoIn, LoadOptions, RawFrameIn, ScriptHost, SignalIn, TxIntent};
@@ -410,7 +411,11 @@ async fn consume(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, reader: &mut
                 if deadline.is_none() {
                     deadline = Some(tokio::time::Instant::now() + window);
                 }
-                if pending.len() >= MAX_UNITS_PER_BATCH {
+                if pending.len() >= MAX_UNITS_PER_BATCH
+                    || pending.frames.len() >= limits::BATCH_FRAMES
+                    || pending.dtos.len() >= limits::BATCH_DTOS
+                    || pending.signals.len() >= limits::BATCH_SIGNALS
+                {
                     flush(state, handle, &mut pending).await;
                     deadline = None;
                 }

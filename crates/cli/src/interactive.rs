@@ -1,0 +1,201 @@
+//! 长会话将交互令牌留在内存中。标准输出每行恰好一个应答。
+use openape_cli::commands::{daemon_fault, daemon_status_fault};
+use openape_diag::Fault;
+use openape_proto::{
+    self as p, adapter_client::AdapterClient, adapter_config_client::AdapterConfigClient,
+    control_client::ControlClient, interaction_client::InteractionClient,
+};
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, Write},
+    time::Duration,
+};
+use tonic::{
+    Request, Status,
+    metadata::{Ascii, MetadataValue},
+    transport::{Channel, Endpoint},
+};
+
+struct Session {
+    channel: Channel,
+    token: MetadataValue<Ascii>,
+    actor: String,
+}
+
+impl Session {
+    fn signed<T>(&self, msg: T) -> Request<T> {
+        let mut req = Request::new(msg);
+        req.metadata_mut()
+            .insert("x-openape-interaction", self.token.clone());
+        req
+    }
+    async fn call(&self, input: &Value) -> Result<Value, Status> {
+        let channel = self.channel.clone();
+        let mut config = AdapterConfigClient::new(channel.clone());
+        let mut control = ControlClient::new(channel.clone());
+        let empty = p::Empty {};
+        let id = input["request_id"]
+            .as_u64()
+            .ok_or_else(|| Status::invalid_argument("缺少请求编号"))?;
+        let control_request = || {
+            let mut req = self.signed(empty);
+            req.metadata_mut().insert("x-openape-request-id", id.into());
+            req
+        };
+        let doc = || {
+            input["toml"]
+                .as_str()
+                .map(|s| p::ConfigDocument { toml: s.to_owned() })
+                .ok_or_else(|| Status::invalid_argument("需要完整的 toml 字符串"))
+        };
+        let op = input["op"].as_str().unwrap_or_default();
+        let result = match op {
+            "capabilities" => json!(
+                AdapterClient::new(channel)
+                    .query_capabilities(empty)
+                    .await?
+                    .into_inner()
+            ),
+            "effective" => json!(config.effective(empty).await?.into_inner()),
+            "transactions" => json!(config.transactions(empty).await?.into_inner()),
+            "check" => json!(config.check(doc()?).await?.into_inner()),
+            "probe" => json!(config.probe(self.signed(doc()?)).await?.into_inner()),
+            "connect" => json!(control.connect_ecu(control_request()).await?.into_inner()),
+            "disconnect" => json!(control.disconnect(control_request()).await?.into_inner()),
+            "apply" | "rollback" => {
+                let mut req = self.signed(p::ConfigCommitRequest {
+                    toml: if op == "apply" {
+                        doc()?.toml
+                    } else {
+                        String::new()
+                    },
+                    operation_id: input["operation_id"]
+                        .as_str()
+                        .ok_or_else(|| Status::invalid_argument("需要唯一 operation_id"))?
+                        .to_owned(),
+                    actor: self.actor.clone(),
+                    expected_revision: input["revision"].as_u64().ok_or_else(|| {
+                        Status::invalid_argument("先执行 effective 并提供 revision")
+                    })?,
+                    instance_id: input["instance_id"].as_str().unwrap_or_default().to_owned(),
+                    expected_epoch: input["epoch"].as_u64(),
+                });
+                req.metadata_mut().insert("x-openape-request-id", id.into());
+                let reply = if op == "apply" {
+                    config.apply(req).await?
+                } else {
+                    config.rollback(req).await?
+                };
+                json!(reply.into_inner())
+            }
+            _ => {
+                return Err(Status::invalid_argument(
+                    "未知操作，请查看 openape session --guide",
+                ));
+            }
+        };
+        Ok(result)
+    }
+}
+
+async fn serve(session: &Session) -> Result<(), Fault> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            if tx.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut highest = None;
+    while let Some(line) = rx.recv().await {
+        let line = line.map_err(daemon_fault)?;
+        let input: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+        let id = input["request_id"].as_u64();
+        let exit = input["op"] == "exit";
+        let reply = if id.is_none() || id <= highest {
+            json!({"request_id":id,"status":"error","code":"invalid_request_id","next_action":"使用递增的无符号整数 request_id，结果未知时先读回"})
+        } else {
+            highest = id;
+            if exit {
+                writeln!(
+                    std::io::stdout(),
+                    "{}",
+                    json!({"request_id":id,"status":"ok","result":"exit"})
+                )
+                .map_err(daemon_fault)?;
+                break;
+            }
+            match session.call(&input).await {
+                Ok(value) if value["valid"] == false || value["ok"] == false => {
+                    let code = if value["valid"] == false {
+                        "invalid_config"
+                    } else {
+                        "probe_unavailable"
+                    };
+                    json!({"request_id":id,"status":"error","code":code,"message":value["message"],"next_action":"校验配置并选择可探测的本地通道","result":value})
+                }
+                Ok(value) if value["committed"] == false => {
+                    json!({"request_id":id,"status":"error","code":value["code"],"next_action":value["next_action"],"result":value})
+                }
+                Ok(value) => json!({"request_id":id,"status":"ok","result":value}),
+                Err(err) => {
+                    json!({"request_id":id,"status":"error","code":format!("{:?}",err.code()),"message":err.message(),"next_action":"核对会话和有效配置，结果不确定时查询 transactions"})
+                }
+            }
+        };
+        writeln!(std::io::stdout(), "{reply}").map_err(daemon_fault)?;
+    }
+    Ok(())
+}
+
+pub(super) async fn run(url: &str, actor: &str) -> Result<String, Fault> {
+    let channel = Endpoint::new(url.to_owned())
+        .map_err(daemon_fault)?
+        .connect()
+        .await
+        .map_err(daemon_fault)?;
+    let mut client = InteractionClient::new(channel.clone());
+    let grant = client
+        .acquire(p::ActorRequest {
+            kind: "cli".into(),
+            name: actor.to_owned(),
+        })
+        .await
+        .map_err(daemon_status_fault)?
+        .into_inner();
+    let mut token = MetadataValue::try_from(grant.token.as_str()).map_err(daemon_fault)?;
+    token.set_sensitive(true);
+    let session = Session {
+        channel,
+        token,
+        actor: grant
+            .holder
+            .ok_or_else(|| daemon_fault("缺少交互持有者"))?
+            .actor,
+    };
+    eprintln!(
+        "已获得独占交互权。每行输入一个 JSON 请求，退出请输入带 request_id 的 exit 或关闭输入。"
+    );
+    let mut heartbeats = client.clone();
+    let renew = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            heartbeats
+                .heartbeat(session.signed(p::Empty {}))
+                .await
+                .map_err(daemon_status_fault)?;
+        }
+    };
+    let result = tokio::select! {
+        result=serve(&session)=>result,
+        result=renew=>result,
+    };
+    let released = client
+        .release(session.signed(p::Empty {}))
+        .await
+        .map_err(daemon_status_fault);
+    result?;
+    released?;
+    Ok(String::new())
+}

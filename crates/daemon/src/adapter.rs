@@ -14,17 +14,15 @@ use openape_cal_core::adapter::{
 };
 use openape_proto as proto;
 use openape_session::EventRecord;
-use tokio_stream::wrappers::ReceiverStream;
+mod queue;
+pub use queue::Subscription;
 use tonic::{Request, Response, Status};
 
 use crate::service::OpenApeService;
 
-/// 订阅流的出口缓冲。慢消费者丢最旧，丢的量在流统计里可查。
-const SUBSCRIPTION_QUEUE: usize = 64;
-
 #[tonic::async_trait]
 impl proto::adapter_server::Adapter for OpenApeService {
-    type SubscribeVersionedStream = ReceiverStream<Result<proto::AdapterEvent, Status>>;
+    type SubscribeVersionedStream = Subscription;
 
     async fn query_capabilities(
         &self,
@@ -130,21 +128,43 @@ impl proto::adapter_server::Adapter for OpenApeService {
         let mut reader = link.events().subscribe();
         drop(link);
 
-        let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIPTION_QUEUE);
+        let (tx, rx) = queue::channel()?;
         tokio::spawn(async move {
-            while let Some(record) = reader.recv().await {
-                if let Some(filter) = filter.as_ref()
-                    && record.event().identity().source() != filter
+            use openape_cal_core::adapter::Capability;
+            let mut seq = 0u64;
+            loop {
+                let record = tokio::select! {
+                    biased;
+                    ()=tx.closed()=>break,
+                    next=reader.recv()=>match next{Some(item)=>item,None=>break},
+                };
+                if filter
+                    .as_ref()
+                    .is_some_and(|id| record.event().identity().source() != id)
                 {
                     continue;
                 }
-                let message = to_proto(version, &record);
-                if tx.send(Ok(message)).await.is_err() {
+                let selected = match record.event().data() {
+                    EventData::RawCan(_) => requested.contains(Capability::RawReceive),
+                    EventData::XcpDto(_) => requested.contains(Capability::DtoStream),
+                    EventData::Signal(_) => requested.contains(Capability::SignalValues),
+                    _ => true,
+                };
+                if !selected {
+                    continue;
+                }
+                let Some(next) = seq.checked_add(1) else {
+                    break;
+                };
+                seq = next;
+                let mut message = to_proto(version, &record);
+                message.delivery_seq = seq;
+                if !tx.send(message) {
                     break;
                 }
             }
         });
-        Ok(Response::new(ReceiverStream::new(rx)))
+        Ok(Response::new(rx))
     }
 }
 
@@ -245,6 +265,7 @@ pub fn to_proto(version: u32, record: &EventRecord) -> proto::AdapterEvent {
         }),
     };
     proto::AdapterEvent {
+        delivery_seq: 0,
         version,
         instance_id: identity.instance().to_string(),
         source_id: identity.source().to_string(),

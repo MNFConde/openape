@@ -12,6 +12,7 @@ use gpui::{
 use openape_desktop_source::editor::{Action, Editor};
 
 pub(super) struct Form {
+    model: Entity<super::WorkspaceModel>,
     editor: Option<Editor>,
     names: Entity<InputState>,
     draft: Entity<TextareaState>,
@@ -21,9 +22,14 @@ pub(super) struct Form {
 }
 
 impl Form {
-    pub fn new(port: u16, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        model: Entity<super::WorkspaceModel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
-            editor: Some(Editor::new(port)),
+            editor: Some(Editor::new(model.read(cx).port)),
+            model,
             names: cx.new(|cx| InputState::new(window, cx).placeholder("标定量符号，以空格分隔")),
             draft: cx.new(|cx| TextareaState::new(window, cx)),
             confirmation: None,
@@ -48,6 +54,14 @@ impl Form {
     }
 
     fn run(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(action, Action::Inspect)
+            && let Some(reason) = self.model.read(cx).access.restriction()
+        {
+            self.confirmation = None;
+            self.report = reason;
+            cx.notify();
+            return;
+        }
         let Some(mut editor) = self.editor.take() else {
             return;
         };

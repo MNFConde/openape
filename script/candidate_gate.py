@@ -691,7 +691,14 @@ def evaluate(
     jobs = manifest.get("jobs")
     if not isinstance(jobs, dict):
         jobs = {}
-    missing = sorted(name for name in REQUIRED_JOBS if jobs.get(name) != "success")
+    # 本机准入只替代专用 runner 的调度结果。两端原包、长测、桌面附件仍走同一组校验。
+    local = manifest.get("execution") == "local-dual"
+    substitutes = {"endurance", "candidate-desktop"} if local else set()
+    missing = sorted(name for name in REQUIRED_JOBS if jobs.get(name) != "success"
+                     and not (name in substitutes and jobs.get(name, "skipped") == "skipped"))
+    if local and (not expected_commit or len(expected_commit) != 40
+                  or not set(expected_commit) <= HEX):
+        failures.append(_failure("local_commit", "本机准入必须指定完整受测 SHA"))
     if missing:
         failures.append(_failure("required_jobs", "必跑 CI 作业缺失或未通过", jobs=missing))
     commit = manifest.get("commit")
@@ -782,6 +789,7 @@ def evaluate(
         "eligible_for_m10": status == "passed",
         "commit": commit or None,
         "jobs": jobs,
+        "execution": "local-dual" if local else "hosted",
         "checks": {
             "regression": {
                 "status": regression_summary["status"],

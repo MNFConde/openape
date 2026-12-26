@@ -12,6 +12,7 @@ pub mod config;
 mod configuration;
 mod control;
 mod editor;
+mod interaction;
 mod lease;
 mod observation;
 mod project;

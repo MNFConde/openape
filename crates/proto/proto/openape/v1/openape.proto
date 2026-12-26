@@ -494,6 +494,8 @@ message VersionedSubscribeRequest {
 }
 
 message AdapterEvent {
+  // 订阅过滤后的序号，从 1 起。慢端缺口指向首个淘汰项。
+  uint64 delivery_seq = 12;
   uint32 version = 1;
   string instance_id = 2;
   string source_id = 3;
@@ -738,4 +740,13 @@ message ConfigTransactionList {
   // 来源是否被冻结。冻结时只允许核查、停机与授权恢复。
   bool frozen = 4;
   string frozen_reason = 5;
+}
+
+// daemon 交互独占。独立于 ECU 写权，凭据只经 x-openape-interaction 传递。
+service Interaction {
+  rpc Acquire(ActorRequest) returns (LeaseGrant);
+  rpc Heartbeat(Empty) returns (LeaseHolder);
+  rpc Release(Empty) returns (Empty);
+  rpc GetHolder(Empty) returns (LeaseHolder);
+  rpc TakeOver(ActorRequest) returns (LeaseGrant);
 }

@@ -83,7 +83,7 @@ class CandidateGateTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(dir=ROOT / "tmp", prefix="candidate-gate-")
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
-        self.commit = "abc1234"
+        self.commit = "abc1234" + "0" * 33
         self.packages = {platform: self.make_package(platform) for platform in gate.PLATFORMS}
         self.manifest_hashes = {
             platform: self.sha256(path / "SHA256SUMS")
@@ -245,6 +245,30 @@ class CandidateGateTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertFalse(report["eligible_for_m10"])
             self.assertIn("required_jobs", failure_codes(report))
+
+    def test_local_evidence_only_replaces_special_runners(self):
+        data = self.manifest()
+        data["execution"] = "local-dual"
+        del data["jobs"]["endurance"]
+        data["jobs"]["candidate-desktop"] = "skipped"
+
+        def check():
+            return gate.evaluate(data, base_dir=self.base, expected_commit=self.commit)
+
+        report, code = check()
+        self.assertEqual(code, 0, report["failures"])
+        self.assertEqual(report["execution"], "local-dual")
+        self.assertNotIn("endurance", report["jobs"])
+        self.assertEqual(gate.evaluate(data, base_dir=self.base)[1], 1)
+        for job in ("lint", "endurance", "candidate-desktop"):
+            previous = data["jobs"].get(job, "skipped")
+            data["jobs"][job] = "failure"
+            self.assertIn("required_jobs", failure_codes(check()[0]))
+            data["jobs"][job] = previous
+        for name in ("desktop", "long-test"):
+            saved = data["checks"].pop(name)
+            self.assertEqual(check()[1], 1)
+            data["checks"][name] = saved
 
     def test_missing_desktop_and_platform_reports_fail(self):
         manifest = self.manifest()

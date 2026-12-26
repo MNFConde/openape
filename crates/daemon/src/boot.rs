@@ -863,7 +863,17 @@ async fn build_state_with_config(
         openape_cal_core::adapter::ConfigRevision::INITIAL,
         Arc::new(config.adapter().fields().clone()),
     );
-    let mut state = open_link(args, dbc.clone(), config, metrics, Arc::clone(&registry)).await?;
+    // 在打开设备之前检查接管日志，隔离期间仍提供只读服务。
+    let mut state = if state_dir(args)
+        .join("takeover.pending")
+        .try_exists()
+        .map_err(|e| usage(format!("无法核查接管记录：{e}")))?
+    {
+        tracing::warn!("人工接管未闭合，跳过启动连接");
+        AppState::idle(metrics)
+    } else {
+        open_link(args, dbc.clone(), config, metrics, Arc::clone(&registry)).await?
+    };
     state.dbc = dbc;
     state.startup = Some(args.clone());
     state.demo = args.demo;

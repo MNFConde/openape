@@ -1,4 +1,5 @@
 //! 桌面会话的只读投影。仅接收已经解码的值，历史按订阅隔离。
+pub mod downsample;
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
 
@@ -282,5 +283,28 @@ mod tests {
         assert_eq!(t.row(0), Some(("can:0", point(10_001))));
         assert_eq!(t.row(9999), Some(("can:9999", point(1))));
         assert_eq!(t.row(10_000), None);
+    }
+}
+
+/// 独占交互权投影。没有新鲜的服务端状态时仅允许查看。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Access {
+    /// 刚启动、失联或等待操作收尾。
+    #[default]
+    Unknown,
+    /// 已刷新连接状态且没有独占会话。
+    Free,
+    /// 其他会话占用中，含审计署名及剩余秒数。
+    Held(String, u64),
+}
+
+impl Access {
+    /// 设备、工程和录制入口共用的禁用说明。
+    pub fn restriction(&self) -> Option<String> {
+        match self {
+            Self::Unknown => Some("正在核对连接与操作权，仅可查看".into()),
+            Self::Free => None,
+            Self::Held(owner, secs) => Some(format!("{owner} 独占中 · 剩余 {secs} 秒 · 仅可查看")),
+        }
     }
 }

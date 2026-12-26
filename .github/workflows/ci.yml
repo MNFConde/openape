@@ -327,14 +327,14 @@ jobs:
       - if: runner.os == 'Windows'
         run: cargo clippy --workspace --exclude openape-bus-socketcan --all-targets --locked -- -D warnings
       - if: runner.os == 'Windows'
-        run: cargo build --locked -p openape-daemon -p openape-ui-gpui -p openape-cli
+        run: cargo build --locked -p openape-daemon -p openape-ui-gpui -p openape-cli -p openape-script
       - if: runner.os == 'Windows'
         name: 启动 Windows daemon 并检查健康端点
         run: python script/daemon-smoke.py
       - if: runner.os == 'Windows'
         run: python script/regression.py run
       - if: runner.os == 'Linux'
-        run: cargo build --locked -p openape-daemon -p openape-cli
+        run: cargo build --locked -p openape-daemon -p openape-cli -p openape-script
       - name: 录制重开、资源短测和百次重连
         shell: bash
         run: |
@@ -372,7 +372,7 @@ jobs:
             platform=windows
             extra=(-p openape-ui-gpui)
           fi
-          cargo build --release --locked -p openape-daemon -p openape-cli "${extra[@]}"
+          cargo build --release --locked -p openape-daemon -p openape-cli -p openape-script "${extra[@]}"
           python script/qualify.py prepare --release --root tmp/rc --commit "$GITHUB_SHA"
           python script/package_release.py --bin-dir target/release --out "tmp/rc/$platform" --installation-report "tmp/rc/installation-$platform.json"
           tar -C tmp/rc -czf "tmp/rc-$platform.tar.gz" "$platform" "tests-$platform" "installation-$platform.json"

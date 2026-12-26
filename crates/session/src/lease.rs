@@ -550,6 +550,29 @@ impl WriteLeaseBook {
         Ok(grant)
     }
 
+    /// 将刚签发的写权限制在交互会话的当前有效期内。交互心跳不延长写权。
+    pub fn cap_expiry(&mut self, grant: &mut LeaseGrant, deadline: Instant) {
+        if let Some(active) = &mut self.current
+            && active.token == grant.token
+        {
+            active.expires_at = active.expires_at.min(deadline);
+            grant.view.expires_at = active.expires_at;
+        }
+    }
+
+    /// 只延长当前有效令牌。调用方须使用独立的交互租约簿，不能顺带续写权。
+    pub fn renew(&mut self, token: &LeaseToken, now: Instant) -> Result<LeaseView, LeaseError> {
+        self.authorize(token, now)?;
+        let active = self
+            .current
+            .as_mut()
+            .ok_or_else(LeaseError::invalid_token)?;
+        active.expires_at = now
+            .checked_add(self.ttl)
+            .ok_or_else(LeaseError::invalid_ttl)?;
+        Ok(active.view())
+    }
+
     /// 验证令牌并返回服务端认可的归属。
     ///
     /// 写操作必须使用返回的 [`LeaseView`] 归属记审计，而不是再次信任请求里
@@ -801,4 +824,38 @@ mod tests {
             "调试输出不得包含秘密令牌"
         );
     }
+}
+
+#[test]
+fn heartbeat_never_revives_a_lease_or_extends_its_write_cap() {
+    let mut interaction = WriteLeaseBook::default();
+    let mut writes = WriteLeaseBook::default();
+    let start = Instant::now();
+    let actor = Actor::cli("operator").expect("署名");
+    let session = interaction.acquire(actor.clone(), start).expect("交互");
+    let mut grant = writes
+        .acquire(actor, start + Duration::from_secs(1))
+        .expect("写权");
+    writes.cap_expiry(&mut grant, session.expires_at());
+    let next = interaction
+        .renew(
+            session.token(),
+            session.expires_at() - Duration::from_millis(1),
+        )
+        .expect("到期前续租");
+    assert!(
+        writes
+            .authorize(grant.token(), session.expires_at())
+            .is_err()
+    );
+    assert!(
+        interaction
+            .renew(session.token(), next.expires_at())
+            .is_err()
+    );
+    assert!(
+        interaction
+            .renew(session.token(), next.expires_at() + Duration::from_secs(1))
+            .is_err()
+    );
 }

@@ -32,6 +32,13 @@ impl Settings {
     }
 
     fn send(&mut self, action: Action, cx: &mut Context<Self>) {
+        if !matches!(action, Action::Inspect)
+            && let Some(reason) = self.model.read(cx).access.restriction()
+        {
+            self.message = reason;
+            cx.notify();
+            return;
+        }
         if self.busy {
             return;
         }

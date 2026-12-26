@@ -115,7 +115,7 @@ def manifest(commit):
                 packages={p: p for p in platforms},
                 known_limitations=["ZLG 需要显式通道", "外部配置验证限 schema v1",
                                    "F6 仅保存单路观测窗口"],
-                m10_checklist=["M10-01 真机通信与格式", "M10-02 台架标定与恢复",
+                m10_checklist=["M10-HW 双设备现场试点", "M10-01 真机通信与格式", "M10-02 台架标定与恢复",
                                "M10-03 使用体验", "M10-04 交付确认"])
 
 
@@ -126,6 +126,7 @@ def main():
     parser.add_argument("--commit", required=True)
     parser.add_argument("--seconds", type=int, default=28800)
     parser.add_argument("--release", action="store_true")
+    parser.add_argument("--local-dual", action="store_true", help="本机双端实测替代专用作业，仍须提供其余 CI 和全部实测报告")
     args = parser.parse_args()
     root = args.root.resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -145,6 +146,8 @@ def main():
         desktop(root, root / "windows", args.commit)
     else:
         data = manifest(args.commit)
+        if args.local_dual:
+            data["execution"] = "local-dual"
         results = json.loads(os.environ.get("RESULTS", "{}"))
         data["jobs"] = {key: value.get("result") for key, value in results.items()}
         write(root / "manifest.json", data)

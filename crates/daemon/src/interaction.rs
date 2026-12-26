@@ -1,0 +1,376 @@
+//! 交互租约覆盖整个 daemon，独立于写权和设备进程锁。
+use crate::{
+    lease::{error, holder},
+    service::{AppState, OpenApeService},
+};
+use axum::{
+    extract::{Request as HttpRequest, State},
+    middleware::Next,
+    response::Response as HttpResponse,
+};
+use openape_proto as p;
+use openape_session::{
+    Actor, ActorKind, DEFAULT_LEASE_TTL, LeaseState, LeaseToken, WriteLeaseBook,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+use tokio::sync::{Mutex, RwLock};
+use tonic::{Request, Response, Status};
+
+mod receipts;
+const HEADER: &str = "x-openape-interaction";
+
+#[derive(Debug, Default)]
+pub(crate) struct InteractionState {
+    // 仅在权属切换时排空已准入的请求。心跳、状态不排队等待设备。
+    flight: Arc<RwLock<()>>,
+    active: Active,
+    serial: std::sync::atomic::AtomicU64,
+    book: Mutex<WriteLeaseBook>,
+    receipts: Mutex<receipts::Receipts>,
+    blocked: AtomicBool,
+    dir: Option<PathBuf>,
+}
+
+type Active = Arc<std::sync::Mutex<std::collections::BTreeMap<u64, String>>>;
+
+pub(crate) struct Permit {
+    _guard: tokio::sync::OwnedRwLockReadGuard<()>,
+    active: Active,
+    id: u64,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
+impl InteractionState {
+    pub(crate) fn bind(&mut self, dir: &Path) {
+        self.blocked.store(
+            dir.join("takeover.pending").try_exists().unwrap_or(true),
+            Ordering::Release,
+        );
+        self.dir = Some(dir.to_owned());
+    }
+    fn check(&self) -> Result<(), Status> {
+        if self.blocked.load(Ordering::Acquire) {
+            return Err(Status::failed_precondition(
+                "人工接管待核查，已暂停设备操作",
+            ));
+        }
+        Ok(())
+    }
+    async fn admit(&self, token: Option<&str>, method: &str) -> Result<Permit, Status> {
+        self.check()?;
+        let permit = self.flight.clone().read_owned().await;
+        self.check()?;
+        let mut book = self.book.lock().await;
+        let now = Instant::now();
+        match token {
+            Some(raw) => {
+                book.authorize(&LeaseToken::parse_wire(raw).map_err(error)?, now)
+                    .map_err(error)?;
+            }
+            None => {
+                if let LeaseState::Held(view) = book.status(now) {
+                    let info = holder(&view);
+                    return Err(Status::permission_denied(format!(
+                        "{} 正在独占操作，剩余 {} ms，请等待释放或由人工接管",
+                        info.actor, info.remaining_ms
+                    )));
+                }
+            }
+        }
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.check()?;
+        let id = self.serial.fetch_add(1, Ordering::Relaxed);
+        active.insert(id, method.to_owned());
+        Ok(Permit {
+            _guard: permit,
+            active: self.active.clone(),
+            id,
+        })
+    }
+    pub(crate) async fn write_deadline(
+        &self,
+        raw: Option<&str>,
+        now: Instant,
+    ) -> Result<Option<Instant>, Status> {
+        self.check()?;
+        let mut book = self.book.lock().await;
+        match raw {
+            Some(raw) => Ok(Some(
+                book.authorize(&LeaseToken::parse_wire(raw).map_err(error)?, now)
+                    .map_err(error)?
+                    .expires_at(),
+            )),
+            None if matches!(book.status(now), LeaseState::Free) => Ok(None),
+            None => Err(Status::permission_denied("当前交互会话独占写权申请")),
+        }
+    }
+    pub(crate) async fn script_permit(&self) -> Result<Permit, Status> {
+        self.admit(None, "script").await
+    }
+}
+
+fn credential(req: &Request<p::Empty>) -> Result<LeaseToken, Status> {
+    let raw = req
+        .metadata()
+        .get(HEADER)
+        .and_then(|x| x.to_str().ok())
+        .ok_or_else(|| Status::permission_denied("缺少交互令牌"))?;
+    LeaseToken::parse_wire(raw).map_err(error)
+}
+
+// 所有新方法默认拒绝。列出完整服务名，避免同名方法继承只读权限。
+fn active(path: &str) -> Option<bool> {
+    Some(match path.strip_prefix("/openape.v1.")? {
+        "Session/Health"
+        | "Session/GetSession"
+        | "Write/ListAudit"
+        | "Recording/StreamSamples"
+        | "Project/ListVariables"
+        | "Project/ListFaults"
+        | "Metrics/GetMetrics"
+        | "Catalog/ListMeasurements"
+        | "Catalog/ListCharacteristics"
+        | "Configuration/GetConfig"
+        | "WriteLease/GetHolder"
+        | "Observation/StreamMixed"
+        | "Adapter/QueryCapabilities"
+        | "Adapter/SubscribeVersioned"
+        | "Telemetry/StreamValues"
+        | "AdapterConfig/Check"
+        | "AdapterConfig/Effective"
+        | "AdapterConfig/Export"
+        | "AdapterConfig/Transactions"
+        | "Interaction/Acquire"
+        | "Interaction/Heartbeat"
+        | "Interaction/Release"
+        | "Interaction/GetHolder"
+        | "Interaction/TakeOver" => false,
+        "Session/ListChannels"
+        | "Session/ProbeChannel"
+        | "Session/ReadMemory"
+        | "Write/WriteMemory"
+        | "Write/GetCalPage"
+        | "Write/SetCalPage"
+        | "Write/DiffPages"
+        | "Write/Unlock"
+        | "Recording/OpenRecording"
+        | "ProjectLoader/LoadProject"
+        | "Configuration/SetConfig"
+        | "Control/ConnectEcu"
+        | "Control/Disconnect"
+        | "Control/SetCapture"
+        | "WriteLease/Acquire"
+        | "WriteLease/TakeOver"
+        | "WriteLease/Release"
+        | "Calibration/WriteBatch"
+        | "CalibrationView/ReadValues"
+        | "CalibrationView/Prepare"
+        | "AdapterConfig/Apply"
+        | "AdapterConfig/Rollback"
+        | "AdapterConfig/Probe" => true,
+        _ => return None,
+    })
+}
+
+pub(crate) async fn guard(
+    State(state): State<Arc<AppState>>,
+    req: HttpRequest,
+    next: Next,
+) -> HttpResponse {
+    let path = req.uri().path();
+    if path == "/healthz" {
+        return next.run(req).await;
+    }
+    match active(path) {
+        Some(false) => return next.run(req).await,
+        None => return Status::unimplemented("未登记的方法").into_http(),
+        Some(true) => {}
+    }
+    let raw = match req.headers().get(HEADER).map(|v| v.to_str()).transpose() {
+        Ok(value) => value,
+        Err(_) => return Status::permission_denied("交互凭据无效").into_http(),
+    };
+    let permit = match state.interaction.admit(raw, path).await {
+        Ok(p) => p,
+        Err(err) => return err.into_http(),
+    };
+    // 客户端取消等待不应让接管与在途命令重叠。
+    tokio::spawn(async move {
+        let _permit = permit;
+        next.run(req).await
+    })
+    .await
+    .unwrap_or_else(|_| Status::internal("交互任务异常").into_http())
+}
+
+impl OpenApeService {
+    async fn interaction_grant(
+        &self,
+        req: Request<p::ActorRequest>,
+        force: bool,
+    ) -> Result<Response<p::LeaseGrant>, Status> {
+        let req = req.into_inner();
+        let actor = Actor::parse(&req.kind, req.name).map_err(error)?;
+        let gate = &self.state.interaction;
+        gate.check()?;
+        let pending = if force {
+            if actor.kind() != ActorKind::Human {
+                return Err(Status::permission_denied("仅人工可接管"));
+            }
+            let path = gate
+                .dir
+                .as_ref()
+                .ok_or_else(|| Status::failed_precondition("接管需要状态目录"))?
+                .join("takeover.pending");
+            let mut file = std::fs::File::create_new(&path)
+                .map_err(|_| Status::failed_precondition("无法登记接管"))?;
+            use std::io::Write;
+            gate.blocked.store(true, Ordering::Release);
+            let operations = gate
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let record = serde_json::json!({
+                "instance": self.state.sources.instance().to_string(),
+                "sources": self.state.sources.sources().iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "human": actor.name(),
+                "operations": operations,
+            });
+            writeln!(file, "{record}")
+                .and_then(|()| file.sync_all())
+                .map_err(|_| Status::internal("接管记录未同步"))?;
+            Some(path)
+        } else {
+            None
+        };
+        let _exclusive = tokio::time::timeout(DEFAULT_LEASE_TTL, gate.flight.write())
+            .await
+            .map_err(|_| Status::deadline_exceeded("等待在途操作超时"))?;
+        if !force {
+            gate.check()?;
+        }
+        let mut writes = self.state.leases.lock().await;
+        let mut book = gate.book.lock().await;
+        let now = Instant::now();
+        let grant = if let Some(path) = pending {
+            let grant = book.take_over(actor, now).map_err(error)?;
+            *writes = WriteLeaseBook::default();
+            let audit = path.with_file_name("takeover.jsonl");
+            let record = std::fs::read(&path).map_err(|_| Status::internal("接管记录不可读"))?;
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(audit)
+                .and_then(|mut file| {
+                    file.write_all(&record)?;
+                    file.sync_all()
+                })
+                .map_err(|_| Status::internal("接管审计未同步"))?;
+            std::fs::remove_file(path).map_err(|_| Status::internal("接管记录未闭合"))?;
+            gate.blocked.store(false, Ordering::Release);
+            grant
+        } else {
+            if matches!(writes.status(now), LeaseState::Held(_)) {
+                return Err(Status::failed_precondition("请先释放现有 ECU 写权"));
+            }
+            book.acquire(actor, now).map_err(error)?
+        };
+        *gate.receipts.lock().await = Default::default();
+        tracing::info!(actor=%grant.view().audit_label(),force,"获得独占交互权");
+        Ok(Response::new(p::LeaseGrant {
+            token: grant.token().to_wire(),
+            holder: Some(holder(grant.view())),
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl p::interaction_server::Interaction for OpenApeService {
+    async fn acquire(
+        &self,
+        req: Request<p::ActorRequest>,
+    ) -> Result<Response<p::LeaseGrant>, Status> {
+        self.interaction_grant(req, false).await
+    }
+    async fn take_over(
+        &self,
+        req: Request<p::ActorRequest>,
+    ) -> Result<Response<p::LeaseGrant>, Status> {
+        self.interaction_grant(req, true).await
+    }
+    async fn heartbeat(&self, req: Request<p::Empty>) -> Result<Response<p::LeaseHolder>, Status> {
+        let gate = &self.state.interaction;
+        gate.check()?;
+        let view = gate
+            .book
+            .lock()
+            .await
+            .renew(&credential(&req)?, Instant::now())
+            .map_err(error)?;
+        Ok(Response::new(holder(&view)))
+    }
+    async fn release(&self, req: Request<p::Empty>) -> Result<Response<p::Empty>, Status> {
+        let token = credential(&req)?;
+        let gate = &self.state.interaction;
+        let _exclusive = gate.flight.write().await;
+        let mut writes = self.state.leases.lock().await;
+        let actor = gate
+            .book
+            .lock()
+            .await
+            .release(&token, Instant::now())
+            .map_err(error)?;
+        *writes = WriteLeaseBook::default();
+        tracing::info!(actor=%actor.audit_label(),"释放独占交互权");
+        Ok(Response::new(p::Empty {}))
+    }
+    async fn get_holder(&self, _: Request<p::Empty>) -> Result<Response<p::LeaseHolder>, Status> {
+        let gate = &self.state.interaction;
+        gate.check()?;
+        Ok(Response::new(
+            match gate.book.lock().await.status(Instant::now()) {
+                LeaseState::Free => p::LeaseHolder::default(),
+                LeaseState::Held(view) => holder(&view),
+            },
+        ))
+    }
+}
+
+#[test]
+fn every_rpc_has_an_explicit_policy() {
+    let mut service = "";
+    for line in include_str!("../../proto/proto/openape/v1/openape.proto")
+        .lines()
+        .map(str::trim)
+    {
+        if let Some(rest) = line.strip_prefix("service ") {
+            service = rest.split_whitespace().next().unwrap_or_default();
+        }
+        if let Some(rest) = line.strip_prefix("rpc ") {
+            let name = rest.split('(').next().unwrap_or_default();
+            let path = format!("/openape.v1.{service}/{name}");
+            assert!(active(&path).is_some(), "{path}");
+        }
+    }
+    assert!(active("/openape.v1.New/Health").is_none());
+}

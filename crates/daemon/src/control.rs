@@ -14,147 +14,170 @@ async fn finish(task: tokio::task::JoinHandle<Reply>) -> Reply {
 
 #[tonic::async_trait]
 impl proto::control_server::Control for OpenApeService {
-    async fn connect_ecu(&self, _: Request<proto::Empty>) -> Reply {
-        let state = self.state.clone();
-        finish(tokio::spawn(async move {
-            // 配置先取快照再放读锁：重试要睡延时，不该按着配置锁睡。
-            let config = state.config.read().await.clone();
-            let mut link = state.link.write().await;
-            if link.session().is_some() {
-                return Err(Status::already_exists("请先断开当前连接"));
-            }
-            let args = state
-                .startup
-                .as_ref()
-                .ok_or_else(|| Status::failed_precondition("没有启动配置"))?;
-            if !state.demo && matches!(config.connection(), crate::config::ConnectionConfig::Idle) {
-                return Err(Status::failed_precondition("请先配置通道"));
-            }
-            // 重连沿用本进程的来源登记表：同一来源的代次递增，实例标识不变。
-            let registry = state.sources.clone();
-            // 重连只重建连接与只读订阅（建链、配 DAQ、起泵），**不重放写命令**：
-            // 把上次写过的值再写一遍会覆盖别人后来的改动。
-            let policy = config.adapter().reconnect();
-            let mut attempt = 0u8;
-            let opened = loop {
-                match crate::boot::open_link(
-                    args,
-                    state.dbc.clone(),
-                    &config,
-                    state.metrics().clone(),
-                    registry.clone(),
-                )
-                .await
-                {
-                    Ok(opened) => break opened,
-                    Err(err) if attempt < policy.attempts() => {
-                        attempt += 1;
-                        tracing::warn!(
-                            attempt,
-                            delay_ms = policy.delay_ms(),
-                            message = %err,
-                            "重建只读连接失败，按配置延时后重试"
-                        );
-                        tokio::time::sleep(std::time::Duration::from_millis(u64::from(
-                            policy.delay_ms(),
-                        )))
-                        .await;
+    async fn connect_ecu(&self, request: Request<proto::Empty>) -> Reply {
+        self.state
+            .interaction
+            .once("connect_ecu", request, |_request| async move {
+                let state = self.state.clone();
+                finish(tokio::spawn(async move {
+                    // 持有配置读锁直到链接状态发布，避免建链期间新配置抢先提交。
+                    let mut cancel=state.cancel_connect.subscribe();
+                    let config = state.config.read().await;
+                    let mut link = state.link.write().await;
+                    if link.session().is_some() {
+                        return Err(Status::already_exists("请先断开当前连接"));
                     }
-                    Err(err) => {
-                        if attempt > 0 {
-                            tracing::warn!(attempt, "重连重试已用尽，按原故障上报");
+                    let args = state
+                        .startup
+                        .as_ref()
+                        .ok_or_else(|| Status::failed_precondition("没有启动配置"))?;
+                    if !state.demo
+                        && matches!(config.connection(), crate::config::ConnectionConfig::Idle)
+                    {
+                        return Err(Status::failed_precondition("请先配置通道"));
+                    }
+                    // 重连沿用本进程的来源登记表：同一来源的代次递增，实例标识不变。
+                    let registry = state.sources.clone();
+                    // 重连只重建连接与只读订阅（建链、配 DAQ、起泵），**不重放写命令**：
+                    // 把上次写过的值再写一遍会覆盖别人后来的改动。
+                    let policy = config.adapter().reconnect();
+                    let mut attempt = 0u8;
+                    let opened = loop {
+                        if cancel.has_changed().unwrap_or(true){return Err(Status::cancelled("已取消重连"));}
+                        match crate::boot::open_link(
+                            args,
+                            state.dbc.clone(),
+                            &config,
+                            state.metrics().clone(),
+                            registry.clone(),
+                        )
+                        .await
+                        {
+                            Ok(opened) => break opened,
+                            Err(err) if attempt < policy.attempts() => {
+                                attempt += 1;
+                                tracing::warn!(
+                                    attempt,
+                                    delay_ms = policy.delay_ms(),
+                                    message = %err,
+                                    "重建只读连接失败，按配置延时后重试"
+                                );
+                                tokio::select!{
+                                    _=cancel.changed()=>return Err(Status::cancelled("已取消重连")),
+                                    ()=tokio::time::sleep(std::time::Duration::from_millis(u64::from(policy.delay_ms())))=>{}
+                                }
+                            }
+                            Err(err) => {
+                                if attempt > 0 {
+                                    tracing::warn!(attempt, "重连重试已用尽，按原故障上报");
+                                }
+                                return Err(to_status(err));
+                            }
                         }
-                        return Err(to_status(err));
-                    }
-                }
-            };
-            *link = opened.link.into_inner();
-            // 建链代次与"已建链"要同步给提交守卫：要求断开的变更据此拒绝，
-            // 来自旧连接的提交据此判陈旧。
-            let epoch = link.events().metadata().epoch();
-            let report = link.report();
-            drop(link);
-            let mut tx = state.config_tx.lock().await;
-            tx.gate.set_epoch(epoch);
-            tx.gate.set_linked(true);
-            Ok(Response::new(report))
-        }))
-        .await
+                    };
+                    *link = opened.link.into_inner();
+                    // 建链代次与"已建链"要同步给提交守卫：要求断开的变更据此拒绝，
+                    // 来自旧连接的提交据此判陈旧。
+                    let epoch = link.events().metadata().epoch();
+                    let report = link.report();
+                    drop(link);
+                    let mut tx = state.config_tx.lock().await;
+                    tx.gate.set_epoch(epoch);
+                    tx.gate.set_linked(true);
+                    Ok(Response::new(report))
+                }))
+                .await
+            })
+            .await
     }
-    async fn disconnect(&self, _: Request<proto::Empty>) -> Reply {
-        let state = self.state.clone();
-        finish(tokio::spawn(async move {
-            let mut link = state.link.write().await;
-            *state.leases.lock().await = Default::default();
-            link.shutdown().await?;
-            let report = link.report();
-            drop(link);
-            state.config_tx.lock().await.gate.set_linked(false);
-            Ok(Response::new(report))
-        }))
-        .await
+    async fn disconnect(&self, request: Request<proto::Empty>) -> Reply {
+        self.state
+            .interaction
+            .once("disconnect", request, |_request| async move {
+                let state = self.state.clone();
+                finish(tokio::spawn(async move {
+                    state.cancel_connect.send_replace(());
+                    let _config = state.config.read().await;
+                    let mut link = state.link.write().await;
+                    *state.leases.lock().await = Default::default();
+                    link.shutdown().await?;
+                    let report = link.report();
+                    drop(link);
+                    state.config_tx.lock().await.gate.set_linked(false);
+                    Ok(Response::new(report))
+                }))
+                .await
+            })
+            .await
     }
     async fn set_capture(&self, request: Request<proto::CaptureRequest>) -> Reply {
-        let state = self.state.clone();
-        let lists = request.into_inner().lists;
-        finish(tokio::spawn(async move {
-            let config = state.config.read().await;
-            let options = config.daq_options();
-            let link = state.link().await;
-            if link.info().is_none() {
-                return Err(Status::failed_precondition("请先连接 ECU"));
-            }
-            let project = state.project.read().await;
-            let tree = project
-                .as_ref()
-                .filter(|p| p.valid)
-                .and_then(|p| p.tree.as_ref())
-                .ok_or_else(|| Status::failed_precondition("请先装载有效工程"))?;
-            if lists.is_empty() {
-                return Err(Status::invalid_argument("采集列表为空"));
-            }
-            let catalog: std::collections::HashMap<_, _> = tree
-                .iter()
-                .filter(|v| v.role() != Some(Role::Characteristic))
-                .map(|v| (MeasurementKey::xcp(v.symbol().clone()).id().to_string(), v))
-                .collect();
-            let mut seen = std::collections::HashSet::new();
-            let mut specs = Vec::new();
-            for list in lists {
-                let event = u16::try_from(list.event)
-                    .map_err(|_| Status::invalid_argument("事件编号超出范围"))?;
-                let divider = u8::try_from(list.prescaler)
-                    .map_err(|_| Status::invalid_argument("预分频超出范围"))?;
-                let mut signals = Vec::new();
-                for id in list.measurement_ids {
-                    let var = catalog
-                        .get(&id)
-                        .ok_or_else(|| Status::invalid_argument(format!("未知观测量 {id}")))?;
-                    if !seen.insert(id) {
-                        return Err(Status::invalid_argument("重复观测量"));
+        self.state
+            .interaction
+            .once("set_capture", request, |request| async move {
+                let state = self.state.clone();
+                let lists = request.into_inner().lists;
+                finish(tokio::spawn(async move {
+                    let config = state.config.read().await;
+                    let options = config.daq_options();
+                    let link = state.link().await;
+                    if link.info().is_none() {
+                        return Err(Status::failed_precondition("请先连接 ECU"));
                     }
-                    signals.push(DaqSignal {
-                        address: var.address(),
-                        len: var
-                            .byte_len()
-                            .ok_or_else(|| Status::invalid_argument("长度超限"))?,
-                    });
-                }
-                let mut spec = DaqListSpec::new(event, divider, signals)
-                    .ok_or_else(|| Status::invalid_argument("预分频必须为 1..255 且列表不能为空"))?
-                    .with_address_extension(options.address_extension);
-                if options.timestamp {
-                    spec = spec.with_timestamp();
-                }
-                specs.push(spec);
-            }
-            link.exclusive()
-                .await?
-                .reconfigure_daq(&specs)
+                    let project = state.project.read().await;
+                    let tree = project
+                        .as_ref()
+                        .filter(|p| p.valid)
+                        .and_then(|p| p.tree.as_ref())
+                        .ok_or_else(|| Status::failed_precondition("请先装载有效工程"))?;
+                    if lists.is_empty() {
+                        return Err(Status::invalid_argument("采集列表为空"));
+                    }
+                    let catalog: std::collections::HashMap<_, _> = tree
+                        .iter()
+                        .filter(|v| v.role() != Some(Role::Characteristic))
+                        .map(|v| (MeasurementKey::xcp(v.symbol().clone()).id().to_string(), v))
+                        .collect();
+                    let mut seen = std::collections::HashSet::new();
+                    let mut specs = Vec::new();
+                    for list in lists {
+                        let event = u16::try_from(list.event)
+                            .map_err(|_| Status::invalid_argument("事件编号超出范围"))?;
+                        let divider = u8::try_from(list.prescaler)
+                            .map_err(|_| Status::invalid_argument("预分频超出范围"))?;
+                        let mut signals = Vec::new();
+                        for id in list.measurement_ids {
+                            let var = catalog.get(&id).ok_or_else(|| {
+                                Status::invalid_argument(format!("未知观测量 {id}"))
+                            })?;
+                            if !seen.insert(id) {
+                                return Err(Status::invalid_argument("重复观测量"));
+                            }
+                            signals.push(DaqSignal {
+                                address: var.address(),
+                                len: var
+                                    .byte_len()
+                                    .ok_or_else(|| Status::invalid_argument("长度超限"))?,
+                            });
+                        }
+                        let mut spec = DaqListSpec::new(event, divider, signals)
+                            .ok_or_else(|| {
+                                Status::invalid_argument("预分频必须为 1..255 且列表不能为空")
+                            })?
+                            .with_address_extension(options.address_extension);
+                        if options.timestamp {
+                            spec = spec.with_timestamp();
+                        }
+                        specs.push(spec);
+                    }
+                    link.exclusive()
+                        .await?
+                        .reconfigure_daq(&specs)
+                        .await
+                        .map_err(to_status)?;
+                    Ok(Response::new(link.report()))
+                }))
                 .await
-                .map_err(to_status)?;
-            Ok(Response::new(link.report()))
-        }))
-        .await
+            })
+            .await
     }
 }

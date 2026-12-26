@@ -5,14 +5,25 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 UI_SOURCE = ROOT / "ui" / "dist"
-BINARIES = {"windows": ("openape-ui-gpui.exe", "openaped.exe", "openape.exe"), "linux": ("openaped", "openape")}
+BINARIES = {
+    "windows": ("openape-ui-gpui.exe", "openaped.exe", "openape.exe", "openape-script-worker.exe"),
+    "linux": ("openaped", "openape", "openape-script-worker"),
+}
 FIXTURES = {
     "desktop-demo.asc": ROOT / "fixtures" / "replay" / "desktop-demo.asc",
     "typical.dbc": ROOT / "fixtures" / "dbc" / "typical.dbc",
     "test.elf": ROOT / "fixtures" / "elf" / "test.elf",
     "elf-export-golden.a2l": ROOT / "fixtures" / "a2l" / "elf-export-golden.a2l",
 }
-REQUIRED = {"LICENSE", "VERSION", "COMMIT", "SHA256SUMS"} | {f"demo/{name}" for name in FIXTURES}
+SKILLS = {
+    "openape-session": ROOT / "crates" / "cli" / "SKILL.md",
+    "openape-script": ROOT / "crates" / "script" / "SKILL.md",
+}
+REQUIRED = (
+    {"LICENSE", "VERSION", "COMMIT", "SHA256SUMS"}
+    | {f"demo/{name}" for name in FIXTURES}
+    | {f"skills/{name}/SKILL.md" for name in SKILLS}
+)
 
 def host_platform():
     return "windows" if os.name == "nt" else "linux"
@@ -256,6 +267,7 @@ def create_package(bin_dir, out, platform, smoke=True, installation_report=None)
     if platform == "linux" and not (UI_SOURCE / "index.html").is_file():
         missing.append(str(UI_SOURCE / "index.html"))
     missing.extend(str(path) for path in FIXTURES.values() if not path.is_file())
+    missing.extend(str(path) for path in SKILLS.values() if not path.is_file())
     if missing: raise FileNotFoundError(f"缺少构建输入: {', '.join(missing)}")
     version, commit = _workspace_version(), _commit()
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -270,6 +282,11 @@ def create_package(bin_dir, out, platform, smoke=True, installation_report=None)
         (staging / "demo").mkdir()
         for name, source in FIXTURES.items():
             shutil.copy2(source, staging / "demo" / name)
+        (staging / "skills").mkdir()
+        for name, source in SKILLS.items():
+            target = staging / "skills" / name / "SKILL.md"
+            target.parent.mkdir()
+            shutil.copy2(source, target)
         (staging / "LICENSE").write_bytes(_license())
         (staging / "VERSION").write_text(version + "\n", encoding="utf-8")
         (staging / "COMMIT").write_text(commit + "\n", encoding="utf-8")

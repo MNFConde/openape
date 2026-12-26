@@ -145,7 +145,9 @@ impl ConfigTxState {
 #[derive(Debug)]
 pub struct AppState {
     pub(crate) dbc: Option<Arc<openape_session::DbcBinding>>,
+    pub(crate) interaction: crate::interaction::InteractionState,
     pub(crate) leases: tokio::sync::Mutex<openape_session::WriteLeaseBook>,
+    pub(crate) cancel_connect: tokio::sync::watch::Sender<()>,
     pub(crate) link: tokio::sync::RwLock<Link>,
     pub(crate) startup: Option<crate::boot::Args>,
     pub(crate) config: tokio::sync::RwLock<crate::config::BootConfig>,
@@ -192,6 +194,8 @@ impl AppState {
         Self {
             metrics,
             backend: default_backend(),
+            cancel_connect: tokio::sync::watch::channel(()).0,
+            interaction: Default::default(),
             leases: Default::default(),
             startup: None,
             link: tokio::sync::RwLock::new(Link {
@@ -257,6 +261,8 @@ impl AppState {
         Self {
             metrics,
             backend: default_backend(),
+            cancel_connect: tokio::sync::watch::channel(()).0,
+            interaction: Default::default(),
             leases: Default::default(),
             startup: None,
             link: tokio::sync::RwLock::new(Link {
@@ -335,6 +341,7 @@ impl AppState {
         dir: &std::path::Path,
     ) -> Result<Vec<openape_session::OpenIntent>, Fault> {
         let snapshots = openape_session::SnapshotStore::open(dir)?;
+        self.interaction.bind(dir);
         let ledger = openape_session::ConfigLedger::open(dir)?;
         let pending = crate::adapter_config::scan_on_startup(&snapshots, &ledger)?;
         let tx = self.config_tx.get_mut();
@@ -479,6 +486,10 @@ impl OpenApeService {
         let reject = |code: &'static str, detail: String| IntentOutcome::Rejected { code, detail };
 
         // 1. 代次复核。
+        let _interaction = match self.state.interaction.script_permit().await {
+            Ok(value) => value,
+            Err(err) => return reject("interaction_locked", err.message().to_owned()),
+        };
         let _config = self.state.config.read().await;
         let revision = self.state.config_tx.lock().await.gate.revision().get();
         if revision != generation {
@@ -1192,76 +1203,83 @@ impl proto::calibration_server::Calibration for OpenApeService {
         &self,
         request: Request<proto::BatchWriteRequest>,
     ) -> Result<Response<proto::BatchWriteResult>, Status> {
-        let token = crate::lease::token(&request)?;
-        let state = self.state.clone();
-        let reqs = request.into_inner().writes;
-        if reqs.is_empty() || reqs.len() > 256 {
-            return Err(Status::invalid_argument("批次须包含 1 至 256 项"));
-        }
-        let service = self.clone();
-        tokio::spawn(async move {
-            let link = state.link().await;
-            let active = state.project.read().await;
-            if active.as_ref().is_some_and(|p| !p.valid) {
-                return Err(Status::failed_precondition("工程校验失败"));
-            }
-            let tree = active
-                .as_ref()
-                .and_then(|p| p.tree.as_ref())
-                .or_else(|| state.tree().map(Arc::as_ref));
-            let context = state
-                .write_context()
-                .ok_or_else(|| Status::failed_precondition("没有审计上下文"))?;
-            let mut inputs = Vec::new();
-            for req in reqs {
-                let address = parse_address(&req.address)?;
-                // 双来源时保留主工程的身份校验，再使用 A2L 的角色和量程复核整批。
-                let semantic = active.as_ref().and_then(|p| p.a2l_tree.as_ref());
-                let selected = if let Some(symbol) = Symbol::new(req.symbol.trim())
-                    && let Some(var) = semantic.and_then(|t| t.get(&symbol))
-                {
-                    let primary = tree
-                        .and_then(|t| t.get(&symbol))
-                        .ok_or_else(|| Status::invalid_argument("主工程缺少目标"))?;
-                    if var.address() != primary.address()
-                        || var.elem() != primary.elem()
-                        || var.byte_len() != primary.byte_len()
-                        || var.byte_order() != primary.byte_order()
-                    {
-                        return Err(Status::failed_precondition("标定目标布局冲突"));
-                    }
-                    semantic
-                } else {
-                    tree
-                };
-                let (target, data) = resolve_target(selected, &req.symbol, address, &req)?;
-                if address != target.address() || (req.len != 0 && req.len as usize != data.len()) {
-                    return Err(Status::invalid_argument("地址或长度与目标不一致"));
+        self.state
+            .interaction
+            .once("write_batch", request, |request| async move {
+                let token = crate::lease::token(&request)?;
+                let state = self.state.clone();
+                let reqs = request.into_inner().writes;
+                if reqs.is_empty() || reqs.len() > 256 {
+                    return Err(Status::invalid_argument("批次须包含 1 至 256 项"));
                 }
-                inputs.push((target, data));
-            }
-            let mut guard = link.exclusive().await?;
-            let (_lease, actor) = service.authorize(token).await?;
-            let result = guard.write_batch(&inputs, &context.with_actor(actor)).await;
-            let response = match result {
-                Ok(items) => proto::BatchWriteResult {
-                    committed: true,
-                    written: items
-                        .into_iter()
-                        .map(|item| write_response(&link, item))
-                        .collect(),
-                    ..Default::default()
-                },
-                Err(err) => proto::BatchWriteResult {
-                    failure: err.failure,
-                    unrestored: err.unrestored,
-                    ..Default::default()
-                },
-            };
-            Ok(Response::new(response))
-        })
-        .await
-        .map_err(|_| Status::internal("批次任务异常，请核对 ECU 与审计记录"))?
+                let service = self.clone();
+                tokio::spawn(async move {
+                    let link = state.link().await;
+                    let active = state.project.read().await;
+                    if active.as_ref().is_some_and(|p| !p.valid) {
+                        return Err(Status::failed_precondition("工程校验失败"));
+                    }
+                    let tree = active
+                        .as_ref()
+                        .and_then(|p| p.tree.as_ref())
+                        .or_else(|| state.tree().map(Arc::as_ref));
+                    let context = state
+                        .write_context()
+                        .ok_or_else(|| Status::failed_precondition("没有审计上下文"))?;
+                    let mut inputs = Vec::new();
+                    for req in reqs {
+                        let address = parse_address(&req.address)?;
+                        // 双来源时保留主工程的身份校验，再使用 A2L 的角色和量程复核整批。
+                        let semantic = active.as_ref().and_then(|p| p.a2l_tree.as_ref());
+                        let selected = if let Some(symbol) = Symbol::new(req.symbol.trim())
+                            && let Some(var) = semantic.and_then(|t| t.get(&symbol))
+                        {
+                            let primary = tree
+                                .and_then(|t| t.get(&symbol))
+                                .ok_or_else(|| Status::invalid_argument("主工程缺少目标"))?;
+                            if var.address() != primary.address()
+                                || var.elem() != primary.elem()
+                                || var.byte_len() != primary.byte_len()
+                                || var.byte_order() != primary.byte_order()
+                            {
+                                return Err(Status::failed_precondition("标定目标布局冲突"));
+                            }
+                            semantic
+                        } else {
+                            tree
+                        };
+                        let (target, data) = resolve_target(selected, &req.symbol, address, &req)?;
+                        if address != target.address()
+                            || (req.len != 0 && req.len as usize != data.len())
+                        {
+                            return Err(Status::invalid_argument("地址或长度与目标不一致"));
+                        }
+                        inputs.push((target, data));
+                    }
+                    let mut guard = link.exclusive().await?;
+                    let (_lease, actor) = service.authorize(token).await?;
+                    let result = guard.write_batch(&inputs, &context.with_actor(actor)).await;
+                    let response = match result {
+                        Ok(items) => proto::BatchWriteResult {
+                            committed: true,
+                            written: items
+                                .into_iter()
+                                .map(|item| write_response(&link, item))
+                                .collect(),
+                            ..Default::default()
+                        },
+                        Err(err) => proto::BatchWriteResult {
+                            failure: err.failure,
+                            unrestored: err.unrestored,
+                            ..Default::default()
+                        },
+                    };
+                    Ok(Response::new(response))
+                })
+                .await
+                .map_err(|_| Status::internal("批次任务异常，请核对 ECU 与审计记录"))?
+            })
+            .await
     }
 }
 

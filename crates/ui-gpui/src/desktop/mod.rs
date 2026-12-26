@@ -12,12 +12,15 @@ use gpui::component::{
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use openape_desktop_source::subscribe;
-use openape_workbench::{Status, Workbench};
+use openape_workbench::{Access, Status, Workbench};
 use std::{num::NonZeroUsize, time::Duration};
 
 const HISTORY_POINTS: usize = 1024;
 
 struct WorkspaceModel {
+    access: Access,
+    takeover: Option<String>,
+    taking: bool,
     data: Workbench,
     playback: Option<openape_desktop_source::recording::Playback>,
     saving: bool,
@@ -31,6 +34,9 @@ struct WorkspaceModel {
 impl WorkspaceModel {
     fn new(port: u16, restart: tokio::sync::watch::Receiver<()>, cx: &mut Context<Self>) -> Self {
         let mut model = Self {
+            access: Access::Unknown,
+            takeover: None,
+            taking: false,
             data: Workbench::new(NonZeroUsize::new(HISTORY_POINTS).unwrap_or(NonZeroUsize::MIN)),
             port,
             playback: None,
@@ -40,6 +46,19 @@ impl WorkspaceModel {
             snapshot: Default::default(),
             _stream: None,
         };
+        cx.spawn(async move |this,cx| {
+            loop {
+                let access=tokio::spawn(openape_desktop_source::settings::access(port)).await.unwrap_or_default();
+                if this.update(cx,|model,cx| {
+                    if !model.taking && access!=model.access {
+                        if !matches!(&access,Access::Held(owner,_) if Some(owner)==model.takeover.as_ref()) {model.takeover=None;}
+                        model.access=access;
+                        cx.notify();
+                    }
+                }).is_err(){break;}
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+            }
+        }).detach();
         model.subscribe(cx);
         model
     }
@@ -108,7 +127,40 @@ impl WorkspaceModel {
         self.data.clear();
     }
 
+    fn take_over(&mut self, cx: &mut Context<Self>) {
+        let Access::Held(owner, _) = &self.access else {
+            return;
+        };
+        if self.takeover.as_ref() != Some(owner) {
+            self.takeover = Some(owner.clone());
+            cx.notify();
+            return;
+        }
+        self.taking = true;
+        self.takeover = None;
+        self.access = Access::Unknown;
+        cx.notify();
+        let port = self.port;
+        cx.spawn(async move |this, cx| {
+            let result =
+                tokio::spawn(openape_desktop_source::settings::return_to_manual(port)).await;
+            let _ = this.update(cx, |model, cx| {
+                model.taking = false;
+                model.notice = match result {
+                    Ok(Ok(())) => "已切回人工操作，写入前请重新申请写权".to_owned(),
+                    Ok(Err(message)) => format!("接管失败 · {message}"),
+                    Err(_) => "接管结果未知，请先核查状态".to_owned(),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn capture_window(&mut self, cx: &mut Context<Self>) {
+        if self.playback.is_none() && self.access.restriction().is_some() {
+            return;
+        }
         if self.saving {
             return;
         }
@@ -163,6 +215,9 @@ impl WorkspaceModel {
     }
 
     fn status_text(&self) -> String {
+        if let Some(reason) = self.access.restriction() {
+            return reason;
+        }
         if !self.notice.is_empty() {
             return self.notice.clone();
         }
@@ -190,7 +245,7 @@ impl Workspace {
     fn new(host: crate::host::Host, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = cx.new(|cx| WorkspaceModel::new(host.port, host.restart, cx));
         let settings = cx.new(|cx| settings::Settings::new(model.clone(), window, cx));
-        let form = cx.new(|cx| editor::Form::new(host.port, window, cx));
+        let form = cx.new(|cx| editor::Form::new(model.clone(), window, cx));
         let shortcut_form = form.clone();
         let recording = model.clone();
         let shortcut = cx.observe_keystrokes(move |_, event, window, cx| {
@@ -306,6 +361,22 @@ impl Render for Workspace {
                     .text_color(theme.muted_foreground)
                     .justify_between()
                     .child(div().flex_1().truncate().child(status))
+                    .when(
+                        matches!(&self.model.read(cx).access, Access::Held(..)),
+                        |row| {
+                            row.child(
+                                gpui::component::button::Button::new("take-over")
+                                    .label(if self.model.read(cx).takeover.is_some() {
+                                        "确认终止独占并撤销写权"
+                                    } else {
+                                        "人工接管"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.model.update(cx, |model, cx| model.take_over(cx))
+                                    })),
+                            )
+                        },
+                    )
                     .child(
                         gpui::component::button::Button::new("capture-window")
                             .label(if self.model.read(cx).playback.is_some() {

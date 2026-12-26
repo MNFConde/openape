@@ -180,3 +180,60 @@ fn description_matches_only_exact_values() {
         assert_eq!(details.description(Raw::Daq(x)), "状态");
     }
 }
+
+/// 只连接本机 sidecar。更新交互状态前必须同时获得最新连接报告。
+pub async fn access(port: u16) -> openape_workbench::Access {
+    use openape_workbench::Access;
+    let Ok(mut client) = interaction(port).await else {
+        return Access::Unknown;
+    };
+    let Ok(reply) = client.get_holder(p::Empty {}).await else {
+        return Access::Unknown;
+    };
+    let info = reply.into_inner();
+    if info.actor.is_empty() {
+        Access::Free
+    } else {
+        Access::Held(info.actor, info.remaining_ms.div_ceil(1000))
+    }
+}
+
+async fn interaction(
+    port: u16,
+) -> Result<p::interaction_client::InteractionClient<tonic::transport::Channel>, String> {
+    let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+        .map_err(|e| e.to_string())?
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(3))
+        .connect()
+        .await
+        .map_err(|e| e.to_string())?;
+    p::session_client::SessionClient::new(channel.clone())
+        .get_session(p::Empty {})
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(p::interaction_client::InteractionClient::new(channel))
+}
+
+/// 人工确认后终止独占会话并归还交互权。操作员随后仍须独立申请写权。
+pub async fn return_to_manual(port: u16) -> Result<(), String> {
+    let mut client = interaction(port).await?;
+    let grant = client
+        .take_over(p::ActorRequest {
+            kind: "human".into(),
+            name: "desktop".into(),
+        })
+        .await
+        .map_err(|e| e.message().to_owned())?
+        .into_inner();
+    let mut req = tonic::Request::new(p::Empty {});
+    let mut token = tonic::metadata::MetadataValue::try_from(grant.token.as_str())
+        .map_err(|_| "无效交互凭据")?;
+    token.set_sensitive(true);
+    req.metadata_mut().insert("x-openape-interaction", token);
+    client
+        .release(req)
+        .await
+        .map_err(|e| e.message().to_owned())?;
+    Ok(())
+}

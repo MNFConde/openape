@@ -1,6 +1,6 @@
 """Standard-library tests for package_release.py."""
 
-import hashlib, io, json, subprocess, tempfile, unittest
+import hashlib, io, json, shutil, subprocess, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -231,6 +231,11 @@ class ReleasePackageTests(unittest.TestCase):
                     self.assertEqual((package / "demo" / name).read_bytes(), source.read_bytes())
                 for name in release.BINARIES[platform]:
                     self.assertTrue((package / name).is_file())
+                for name, source in release.SKILLS.items():
+                    self.assertEqual(
+                        (package / "skills" / name / "SKILL.md").read_bytes(),
+                        source.read_bytes(),
+                    )
                 self.assertEqual((package / "ui" / "index.html").exists(), platform == "linux")
                 self.assertTrue(all((ROOT / name).read_text() in (package / "LICENSE").read_text() for name in ("LICENSE-MIT", "LICENSE-APACHE")))
                 self.assertEqual((package / "VERSION").read_text().strip(), release._workspace_version())
@@ -241,6 +246,47 @@ class ReleasePackageTests(unittest.TestCase):
                 release.verify_package(package, platform, smoke=False)
                 lines = (package / "SHA256SUMS").read_text().splitlines()
                 self.assertEqual(lines, sorted(lines, key=lambda line: line.split("  ", 1)[1]))
+
+    def test_script_worker_and_skills_are_required_and_source_checked(self):
+        worker = {"windows": "openape-script-worker.exe", "linux": "openape-script-worker"}
+        for platform in ("windows", "linux"):
+            with self.subTest(platform=platform):
+                package = self.make_package(platform, f"required-{platform}")
+                assets = [worker[platform]] + [
+                    f"skills/{name}/SKILL.md" for name in release.SKILLS
+                ]
+                for relative in assets:
+                    candidate = self.base / f"missing-{platform}-{relative.replace('/', '-')}"
+                    shutil.copytree(package, candidate)
+                    (candidate / relative).unlink()
+                    lines = (candidate / "SHA256SUMS").read_text().splitlines()
+                    kept = [line for line in lines if not line.endswith(f"  {relative}")]
+                    (candidate / "SHA256SUMS").write_text("\n".join(kept) + "\n")
+                    with self.assertRaisesRegex(ValueError, "包缺少文件"):
+                        release.verify_package(candidate, platform, smoke=False)
+                binaries = self.make_binaries(platform, "debug", f"missing-src-{platform}")
+                (binaries / worker[platform]).unlink()
+                with mock.patch.object(release, "UI_SOURCE", self.ui):
+                    with self.assertRaisesRegex(FileNotFoundError, worker[platform]):
+                        release.create_package(
+                            binaries,
+                            self.base / f"no-worker-{platform}",
+                            platform,
+                            smoke=False,
+                        )
+                binaries = self.make_binaries(platform, "debug", f"no-skill-{platform}")
+                missing_skill = self.base / f"missing-{platform}-SKILL.md"
+                with (
+                    mock.patch.object(release, "UI_SOURCE", self.ui),
+                    mock.patch.object(release, "SKILLS", {"openape-script": missing_skill}),
+                ):
+                    with self.assertRaisesRegex(FileNotFoundError, "missing"):
+                        release.create_package(
+                            binaries,
+                            self.base / f"no-skill-out-{platform}",
+                            platform,
+                            smoke=False,
+                        )
 
     def test_tampering_and_unsafe_manifest_paths_fail(self):
         package = self.make_package("linux", "tampered")

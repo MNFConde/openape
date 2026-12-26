@@ -20,7 +20,7 @@ fn denied(code: Code, message: &str, reason: &'static str, action: &'static str)
     status
 }
 
-fn error(e: LeaseError) -> Status {
+pub(crate) fn error(e: LeaseError) -> Status {
     let code = match e.code() {
         LeaseErrorCode::Held => Code::AlreadyExists,
         LeaseErrorCode::InvalidActor => Code::InvalidArgument,
@@ -51,7 +51,7 @@ pub(crate) fn token<T>(request: &Request<T>) -> Result<LeaseToken, Status> {
     LeaseToken::parse_wire(raw).map_err(error)
 }
 
-fn holder(view: &LeaseView) -> p::LeaseHolder {
+pub(crate) fn holder(view: &LeaseView) -> p::LeaseHolder {
     p::LeaseHolder {
         actor: view.audit_label(),
         remaining_ms: u64::try_from(
@@ -80,6 +80,11 @@ impl OpenApeService {
         request: Request<p::ActorRequest>,
         take_over: bool,
     ) -> Result<Response<p::LeaseGrant>, Status> {
+        let interaction = request
+            .metadata()
+            .get("x-openape-interaction")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let req = request.into_inner();
         let actor = Actor::parse(&req.kind, req.name).map_err(error)?;
         if take_over && actor.kind() != ActorKind::Human {
@@ -101,12 +106,20 @@ impl OpenApeService {
         }
         let mut book = self.state.leases.lock().await;
         let now = Instant::now();
-        let grant = if take_over {
+        let deadline = self
+            .state
+            .interaction
+            .write_deadline(interaction.as_deref(), now)
+            .await?;
+        let mut grant = if take_over {
             book.take_over(actor, now)
         } else {
             book.acquire(actor, now)
         }
         .map_err(error)?;
+        if let Some(deadline) = deadline {
+            book.cap_expiry(&mut grant, deadline);
+        }
         Ok(Response::new(p::LeaseGrant {
             token: grant.token().to_wire(),
             holder: Some(holder(grant.view())),

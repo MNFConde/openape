@@ -307,6 +307,13 @@ async fn the_same_value_does_not_bump_the_revision() {
     assert!(again.committed, "同值仍算提交成功：{}", again.message);
     assert_eq!(again.change_class, "unchanged");
     assert_eq!(again.revision, 1, "同值不递增");
+    let restored = service
+        .rollback(commit_request("", "op-rb-after-noop", 1))
+        .await
+        .expect("回滚")
+        .into_inner();
+    assert_eq!(restored.revision, 2, "同值提交不能覆盖回滚目标");
+    assert_eq!(restored.config.expect("回读").source_id, "default");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

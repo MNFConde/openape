@@ -347,6 +347,24 @@ impl OpenApeService {
         };
         let now = Timestamp::from_unix_ms(now_unix_ms());
         let revision_after = permit.revision();
+        let before = layout_refs(&self.state).await;
+        let changing_daq = previous.daq_options() != candidate.daq_options();
+        let after = before
+            .iter()
+            .map(|list| {
+                let event = if list.event == previous.daq_options().event {
+                    candidate.daq_options().event
+                } else {
+                    list.event
+                };
+                LayoutRef::new(event, list.prescaler, list.odts.clone())
+            })
+            .collect();
+        let kind = if changing_daq && !before.is_empty() {
+            IntentKind::Device
+        } else {
+            IntentKind::Software
+        };
         let snapshot = match ConfigSnapshot::new(
             &submission.operation,
             submission.actor.clone(),
@@ -357,8 +375,8 @@ impl OpenApeService {
             (revision_after != tx.gate.revision()).then_some(revision_after),
             previous.canonical_text(),
             candidate.canonical_text(),
-            layout_refs(&self.state).await,
-            layout_refs(&self.state).await,
+            before,
+            after,
             now,
         ) {
             Ok(snapshot) => snapshot,
@@ -393,7 +411,7 @@ impl OpenApeService {
         if let Err(err) = ledger.append_intent(
             &submission.operation,
             &submission.actor,
-            IntentKind::Device,
+            kind,
             &candidate.digest(),
             class == ChangeClass::Reconnect,
             now,
@@ -512,7 +530,9 @@ impl OpenApeService {
             std::sync::Arc::new(candidate.adapter().fields().clone()),
         );
         *current = candidate.clone();
-        tx.rollback = Some(previous);
+        if class != ChangeClass::Unchanged {
+            tx.rollback = Some(previous);
+        }
         tx.gate.close_transaction();
         if let Err(err) = ledger.append_result(
             &submission.operation,
@@ -588,7 +608,12 @@ impl OpenApeService {
         let rebuilt: Vec<_> = lists
             .into_iter()
             .filter_map(|list| {
-                openape_xcp::DaqListSpec::new(list.event, list.prescaler, list.signals)
+                let event = if list.event == previous.daq_options().event {
+                    options.event
+                } else {
+                    list.event
+                };
+                openape_xcp::DaqListSpec::new(event, list.prescaler, list.signals)
                     .map(|spec| spec.with_address_extension(options.address_extension))
                     .map(|spec| {
                         if options.timestamp {
@@ -731,17 +756,29 @@ async fn layout_refs(state: &AppState) -> Vec<LayoutRef> {
     let (Some(lists), Some(layout)) = (session.active_lists(), session.active_daq()) else {
         return Vec::new();
     };
-    let odts: Vec<LayoutOdt> = layout
-        .odts()
-        .map(|(pid, lens)| LayoutOdt {
-            pid,
-            signal_lens: lens,
+    let mut groups = vec![Vec::new(); lists.len()];
+    let starts: Vec<_> = (0..lists.len())
+        .filter_map(|i| {
+            layout
+                .absolute_pid(u16::try_from(i).ok()?, 0)
+                .map(|first| (first, i))
         })
         .collect();
+    for (pid, signal_lens) in layout.odts() {
+        let index = starts
+            .iter()
+            .filter(|(first, _)| *first <= pid)
+            .max_by_key(|(first, _)| *first)
+            .map_or(0, |(_, i)| *i);
+        if let Some(group) = groups.get_mut(index) {
+            group.push(LayoutOdt { pid, signal_lens });
+        }
+    }
     lists
-        .first()
-        .map(|list| vec![LayoutRef::new(list.event, list.prescaler, odts)])
-        .unwrap_or_default()
+        .iter()
+        .zip(groups)
+        .map(|(list, odts)| LayoutRef::new(list.event, list.prescaler, odts))
+        .collect()
 }
 
 /// 有效配置的线上视图。
@@ -1088,40 +1125,50 @@ impl proto::adapter_config_server::AdapterConfig for OpenApeService {
         &self,
         request: Request<proto::ConfigCommitRequest>,
     ) -> Result<Response<proto::ConfigCommitResult>, Status> {
-        let inner = request.into_inner();
-        let submitted = self
-            .submit_toml(CommitArgs {
-                toml: Some(inner.toml),
-                operation_id: &inner.operation_id,
-                actor: &inner.actor,
-                instance: &inner.instance_id,
-                expected_revision: inner.expected_revision,
-                expected_epoch: inner.expected_epoch,
-                operation_kind: ConfigOperation::Apply,
-                entry: Entry::AdapterConfig,
+        self.state
+            .interaction
+            .once("apply", request, |request| async move {
+                let inner = request.into_inner();
+                let submitted = self
+                    .submit_toml(CommitArgs {
+                        toml: Some(inner.toml),
+                        operation_id: &inner.operation_id,
+                        actor: &inner.actor,
+                        instance: &inner.instance_id,
+                        expected_revision: inner.expected_revision,
+                        expected_epoch: inner.expected_epoch,
+                        operation_kind: ConfigOperation::Apply,
+                        entry: Entry::AdapterConfig,
+                    })
+                    .await;
+                Ok(Response::new(submitted.result))
             })
-            .await;
-        Ok(Response::new(submitted.result))
+            .await
     }
 
     async fn rollback(
         &self,
         request: Request<proto::ConfigCommitRequest>,
     ) -> Result<Response<proto::ConfigCommitResult>, Status> {
-        let inner = request.into_inner();
-        let submitted = self
-            .submit_toml(CommitArgs {
-                toml: None,
-                operation_id: &inner.operation_id,
-                actor: &inner.actor,
-                instance: &inner.instance_id,
-                expected_revision: inner.expected_revision,
-                expected_epoch: inner.expected_epoch,
-                operation_kind: ConfigOperation::Rollback,
-                entry: Entry::AdapterConfig,
+        self.state
+            .interaction
+            .once("rollback", request, |request| async move {
+                let inner = request.into_inner();
+                let submitted = self
+                    .submit_toml(CommitArgs {
+                        toml: None,
+                        operation_id: &inner.operation_id,
+                        actor: &inner.actor,
+                        instance: &inner.instance_id,
+                        expected_revision: inner.expected_revision,
+                        expected_epoch: inner.expected_epoch,
+                        operation_kind: ConfigOperation::Rollback,
+                        entry: Entry::AdapterConfig,
+                    })
+                    .await;
+                Ok(Response::new(submitted.result))
             })
-            .await;
-        Ok(Response::new(submitted.result))
+            .await
     }
 
     async fn probe(

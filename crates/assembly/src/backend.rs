@@ -86,7 +86,8 @@ fn zlg_index(channel: &str) -> Result<u32, Fault> {
         .ok_or_else(|| unknown_channel(channel, "周立功通道写成 `zlg:0` 或 `zlgbus0`"))
 }
 
-const FACTORIES: &[(Backend, &dyn BackendFactory, &[&str])] = &[
+type Registration<'a> = (Backend, &'a dyn BackendFactory, &'a [&'a str]);
+const FACTORIES: &[Registration<'static>] = &[
     (Backend::SocketCan, &SocketCan, &["can", "vcan"]),
     (Backend::Zlg, &Zlg, &[]),
 ];
@@ -233,7 +234,19 @@ fn acquire(factory: &dyn BackendFactory, channel: &str) -> Result<Arc<dyn Bus>, 
 }
 /// 只打开明确选择的后端，不试开其他设备。
 pub fn open(backend: Backend, channel: &str) -> Result<Arc<dyn Bus>, Fault> {
-    acquire(backend.factory(), channel)
+    open_selected(FACTORIES, backend, channel)
+}
+
+fn open_selected(
+    entries: &[Registration<'_>],
+    backend: Backend,
+    channel: &str,
+) -> Result<Arc<dyn Bus>, Fault> {
+    let (_, factory, _) = entries
+        .iter()
+        .find(|entry| entry.0 == backend)
+        .ok_or_else(|| unknown_backend(backend.label()))?;
+    acquire(*factory, channel)
 }
 /// 默认硬件会话。
 pub fn open_session(config: SessionConfig) -> Result<Session, Fault> {
@@ -346,6 +359,39 @@ mod tests {
 mod lifetime {
     use super::*;
     use openape_bus::CanId;
+    #[test]
+    fn a_failed_explicit_open_never_tries_another_factory() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Count(AtomicUsize);
+        impl BackendFactory for Count {
+            fn name(&self) -> &'static str {
+                "counted"
+            }
+            fn enumerate(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn open(&self, key: &str) -> Result<Arc<dyn Bus>, Fault> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(unknown_channel(key, "模拟打开失败"))
+            }
+        }
+        let selected = Count(AtomicUsize::new(0));
+        let other = Count(AtomicUsize::new(0));
+        let entries: [Registration<'_>; 2] = [
+            (Backend::SocketCan, &other, &[]),
+            (Backend::Zlg, &selected, &[]),
+        ];
+        assert!(
+            open_selected(
+                &entries,
+                Backend::Zlg,
+                &format!("test-{}", std::process::id())
+            )
+            .is_err()
+        );
+        assert_eq!(selected.0.load(Ordering::Relaxed), 1);
+        assert_eq!(other.0.load(Ordering::Relaxed), 0);
+    }
     struct Fake;
     impl BackendFactory for Fake {
         fn name(&self) -> &'static str {

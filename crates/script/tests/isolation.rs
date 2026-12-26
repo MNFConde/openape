@@ -336,3 +336,38 @@ fn resident_kb() -> Option<u64> {
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|value| value.parse().ok())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watchdog_also_covers_a_worker_that_never_reads_the_pipe() {
+    let mut engine = worker(1000);
+    let compiled = engine
+        .load(COUNTER_SCRIPT, &LoadOptions::default())
+        .expect("编译");
+    let state = engine.init(&compiled, &init_config()).expect("初始化");
+    let pid = engine.run_process_id().expect("运行进程");
+    let mut batch = BatchIn::empty(1, 0, 1, 0);
+    batch.signals = vec![
+        openape_script::SignalIn {
+            key: "a".repeat(64),
+            raw: 1,
+            physical: 1.0
+        };
+        4096
+    ];
+    // 暂停本用例创建、仍由 engine 持有的子进程，整批超过管道容量。
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-STOP", &pid.to_string()])
+            .status()
+            .expect("暂停")
+            .success()
+    );
+    let start = Instant::now();
+    let err = engine
+        .step(&compiled, &state, &batch)
+        .expect_err("管道堵塞必须超时");
+    assert_eq!(err.code(), Code::Timeout);
+    assert!(start.elapsed() < Duration::from_secs(4));
+    assert!(engine.crashes() > 0);
+}

@@ -57,11 +57,12 @@ impl Focusable for CurvePanel {
 }
 
 impl Render for CurvePanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let pixels = (f32::from(window.viewport_size().width) - 520.0).max(1.0) as usize;
         if let Some(playback) = self.model.read(cx).playback.as_ref() {
-            let points = playback.points.clone();
-            let name = format!("MF4 回放 · {} · {} 点", playback.id, points.len());
+            let points = openape_workbench::downsample::envelope(&playback.points, pixels);
+            let name = format!("MF4 回放 · {} · {} 点", playback.id, playback.points.len());
             return v_flex()
                 .size_full()
                 .p_3()
@@ -144,7 +145,7 @@ impl Render for CurvePanel {
                         range
                             .filter_map(|index| {
                                 let id = owner.read(cx).selected().get(index)?.clone();
-                                Some(curve_lane(owner.clone(), id, index, cx))
+                                Some(curve_lane(owner.clone(), id, index, pixels, cx))
                             })
                             .collect()
                     })
@@ -163,7 +164,13 @@ impl Render for CurvePanel {
     }
 }
 
-fn curve_lane(model: Entity<WorkspaceModel>, id: String, index: usize, cx: &mut App) -> AnyElement {
+fn curve_lane(
+    model: Entity<WorkspaceModel>,
+    id: String,
+    index: usize,
+    pixels: usize,
+    cx: &mut App,
+) -> AnyElement {
     let theme = cx.theme();
     let (points, latest_raw) = {
         let model = model.read(cx);
@@ -242,7 +249,12 @@ fn curve_lane(model: Entity<WorkspaceModel>, id: String, index: usize, cx: &mut 
             }),
     );
 
-    let chart = plot(points, id, index, cx);
+    let chart = plot(
+        openape_workbench::downsample::envelope(&points, pixels),
+        id,
+        index,
+        cx,
+    );
 
     v_flex()
         .w_full()

@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod interactive;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -42,6 +43,15 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// 独占调试会话。逐行输入 JSON，输入结束自动释放。用 session --guide 查看操作示例。
+    Session {
+        /// 审计署名。
+        #[arg(long, default_value = "operator")]
+        actor: String,
+        /// 显示随包操作指引，无需连接。
+        #[arg(long)]
+        guide: bool,
+    },
     /// 列出当前工程的观测量与标定量。
     Project {
         /// 先重新加载 daemon 启动时指定的文件。
@@ -398,6 +408,18 @@ async fn project(cli: &Cli, reload: bool) -> Result<String, Fault> {
 
 async fn run(cli: &Cli) -> Result<String, Fault> {
     match &cli.command {
+        Command::Session { actor, guide } => {
+            if *guide {
+                return Ok(include_str!("../SKILL.md").to_owned());
+            }
+            interactive::run(
+                cli.via_daemon
+                    .as_deref()
+                    .unwrap_or(commands::DAEMON_DEFAULT),
+                actor,
+            )
+            .await
+        }
         Command::Project { reload } => project(cli, *reload).await,
         Command::Probe { target } => probe(cli, target).await,
         Command::Metrics { watch } => metrics(cli, *watch).await,
@@ -706,7 +728,9 @@ fn main() -> ExitCode {
 
     match runtime.block_on(run(&cli)) {
         Ok(text) => {
-            println!("{text}");
+            if !text.is_empty() {
+                println!("{text}");
+            }
             ExitCode::SUCCESS
         }
         Err(fault) => {

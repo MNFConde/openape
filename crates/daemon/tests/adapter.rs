@@ -295,11 +295,11 @@ async fn direct_and_wire_paths_agree_on_one_fixture() {
             let decoded = p::AdapterEvent::decode(bytes.as_slice()).expect("线格式要解得回来");
             assert_eq!(decoded, message, "编码解码不能丢字段");
             let record = from_proto(&decoded).expect("域事件要读得回来");
-            assert_eq!(
-                to_proto(1, &record),
-                message,
-                "域类型与线格式来回一趟必须一致"
-            );
+            let mut roundtrip = to_proto(1, &record);
+            // 交付序号属于订阅，域记录只保存来源序号。
+            assert_eq!(message.delivery_seq, rounds.len() as u64 + 1);
+            roundtrip.delivery_seq = message.delivery_seq;
+            assert_eq!(roundtrip, message, "域类型与线格式来回一趟必须一致");
             over_the_wire.push(record.event().clone());
             rounds.push(message);
         }

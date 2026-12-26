@@ -1,8 +1,8 @@
 ---
 type: architecture
 status: active
-summary: "部署形态与网关边界：本机、独立服务、车载盒子三形态，daemon 对外四条契约、配置驱动接入的权限与落点、前端三条纪律与 nginx/Caddy 反代示例"
-updated: 2026-12-25
+summary: "部署形态与网关边界：本机、独立服务、车载盒子三形态，daemon 对外四条契约、配置驱动接入的权限与落点、交互与写权租约的网关边界、前端三条纪律与 nginx/Caddy 反代示例"
+updated: 2026-12-26
 ---
 
 # 部署形态与网关边界
@@ -176,7 +176,15 @@ scale = 0.5
 offset = 3.0
 ```
 
-运行期入口是 `AdapterConfig` 服务，网关按完整前缀授权：只读用户给 `/openape.v1.AdapterConfig/Check|Effective|Export|Transactions`，连接操作员给 `Probe`，配置操作员给 `Apply|Rollback`。旧的 `Configuration/SetConfig` 保留它原有的限制（任何变更都要求先断开），并且**不允许用 v1 文档清空当前的 v2 专有字段**。
+运行期入口是 `AdapterConfig` 服务。建议前置网关按完整方法授权，不对整个前缀只配一种角色：
+
+| 方法组 | 建议授权 | 请求头处理 |
+|---|---|---|
+| `Effective`、`Export`、`Check`、`Transactions` | 只读用户或配置只读角色 | 不要求租约 |
+| `Probe` | 连接操作员 | 原样转发 `x-openape-interaction`（如提供） |
+| `Apply`、`Rollback` | 配置操作员 | 原样转发 `x-openape-interaction`（如提供） |
+
+建议网关只做身份与方法级 ACL，不自行判定交互锁；`Probe` 与 `Apply` / `Rollback` 的 `x-openape-interaction` 请求头应保留转发，不得剥离、替换，也不得把 `x-openape-lease` 当成交互租约。旧的 `Configuration/SetConfig` 保留它原有的限制（任何变更都要求先断开），并且**不允许用 v1 文档清空当前的 v2 专有字段**。
 
 | 方法 | 做什么 | 副作用 |
 |---|---|---|
@@ -196,11 +204,25 @@ offset = 3.0
 
 ## 写权与网关（M5-27）
 
-`WriteLease/GetHolder` 可供查询。仅给写入角色授权 `Acquire` 和 `Release`，单独限制 `/openape.v1.WriteLease/TakeOver` 为经认证的人工操作员。daemon 在本机信任边界内接受自报类别与名称，不能据此鉴别真实人类身份。网络部署必须由网关校验身份、限制接管路径，使用 TLS 并避免记录响应凭据及 `x-openape-lease` 请求头。
+`WriteLease/GetHolder` 可供查询。仅给写入角色授权 `Acquire` 和 `Release`，单独限制 `/openape.v1.WriteLease/TakeOver` 为经认证的人工操作员。daemon 在本机信任边界内接受自报类别与名称，不能据此鉴别真实人类身份。网络部署必须由网关校验身份、限制接管路径，使用 TLS，并避免记录响应凭据及 `x-openape-lease`、`x-openape-interaction` 请求头。
 
 - 更正 D-28 的租约草案：同名客户端能伪造署名，因此使用服务端随机签发的短期持有凭据。默认 30 秒，固定到期。WriteMemory、SetCalPage、DiffPages（会临时切页）、Unlock 需要凭据。持有者以 `类别:名称@公开会话号` 进写入审计，旧 WriteRequest.actor 不参与鉴权。
 - 设备断开、接管、释放或到期后旧凭据失效。网络客户端意外消失只能靠到期回收，CLI 每次操作后主动释放。Web 只在内存持有，接管需明确确认。拒绝由 `x-openape-reason` 和 `x-openape-action` 给出原因与下一步。
 - 写操作先取得连接与独占事务，再查租约并持锁到操作结束。已开始的写入与接管串行。网关必须允许这些元数据通过，不能把写权授予所有能查看目录的访客。
+
+### 交互租约与写权租约的网关边界
+
+对 `Interaction` 服务，建议前置网关按完整方法授权：
+
+| 方法 | 建议授权 | 说明 |
+|---|---|---|
+| `Acquire`、`Heartbeat`、`Release` | 经认证的交互用户或交互操作角色 | 原样转发 `x-openape-interaction`；授权依据是网关认证身份，不是请求体内的 `actor` |
+| `GetHolder` | 只读用户或观察者 | 仅查询持有者信息，不在响应中返回令牌 |
+| `TakeOver` | 经认证的人工操作员，单独授权 | 不随普通交互角色默认放行，不授予 AI、CLI 或服务账号，也不采信请求体自报的 `human` |
+
+`x-openape-interaction` 与 `x-openape-lease` 相互独立：前者用于交互租约，后者用于 ECU 写权。网关应分别转发、分别授权，不得用其一替代另一枚；交互令牌不授予写入，写权令牌也不授予交互。既有的 `/openape.v1.WriteLease/TakeOver` 与新增的 `/openape.v1.Interaction/TakeOver` 同样仅限人工授权，建议使用单独放行规则并记录审计。
+
+令牌禁止写入日志：网关必须在访问日志、应用日志、调试日志、Tracing 和错误详情中省略或脱敏 `x-openape-interaction`、`x-openape-lease` 请求头，以及申请/接管响应中的令牌字段；审计只保留认证主体、方法、结果和必要的会话或持有者标识，不记录令牌原文。
 
 ## 无硬件演示（M5-23）
 
