@@ -234,7 +234,19 @@ impl OpenApeService {
             operation_kind: args.operation_kind,
             entry: args.entry,
         };
-        self.submit(submission).await
+        // 客户端取消等待时仍需完成设备恢复、发布和账本收尾。
+        let service = self.clone();
+        let id = submission.operation.to_string();
+        tokio::spawn(async move { service.submit(submission).await })
+            .await
+            .unwrap_or_else(|_| {
+                self.refuse_without_lock(
+                    &id,
+                    "transaction_interrupted",
+                    "配置任务异常终止，结果未知".to_owned(),
+                    "核查事务账本和设备状态，切勿直接重试",
+                )
+            })
     }
 
     /// 请求本身不合法（操作标识、实例标识）时的拒绝：没有拿到任何锁，什么都没动。
@@ -254,52 +266,45 @@ impl OpenApeService {
     /// 提交一条配置变更。所有入口共用这一条路径。
     async fn submit(&self, submission: Submission) -> Submitted {
         // 1. 候选：解析、校验、CLI 覆盖。这一步不碰设备、不写文件。
-        let candidate = match &submission.toml {
-            Some(text) => match BootConfig::from_toml(text)
+        let parsed = submission.toml.as_deref().map(|text| {
+            BootConfig::from_toml(text)
                 .and_then(|parsed| parsed.with_overrides(&self.state.overrides))
-            {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    let current = self.state.config.read().await.clone();
-                    let tx = self.state.config_tx.lock().await;
+        });
+        // 回滚目标和当下配置必须来自同一临界区。所有入口先配置、后事务。
+        let mut current = self.state.config.write().await;
+        let mut tx = self.state.config_tx.lock().await;
+        let candidate = match parsed {
+            Some(Ok(parsed)) => parsed,
+            Some(Err(err)) => {
+                return self.finish(
+                    &current,
+                    &tx,
+                    &submission,
+                    Conclusion::local(
+                        "invalid_config",
+                        err.to_string(),
+                        "按提示改配置后再提交",
+                        ChangeClass::Unchanged,
+                    ),
+                );
+            }
+            None => {
+                let Some(previous) = tx.rollback.clone() else {
                     return self.finish(
                         &current,
                         &tx,
                         &submission,
                         Conclusion::local(
-                            "invalid_config",
-                            err.to_string(),
-                            "按提示改配置后再提交",
-                            ChangeClass::Unchanged,
-                        ),
-                    );
-                }
-            },
-            None => {
-                // 回滚：目标只能是**当次运行**里最近一次成功切换前的有效配置。
-                let locked = self.state.config_tx.lock().await;
-                let Some(previous) = locked.rollback.clone() else {
-                    let current = self.state.config.read().await.clone();
-                    return self.finish(
-                        &current,
-                        &locked,
-                        &submission,
-                        Conclusion::local(
                             "no_snapshot",
-                            "没有可回滚的有效快照：只有本进程内成功切换过的配置才留快照",
+                            "没有可回滚的有效快照：只有本进程内成功切换过的配置才留快照".to_owned(),
                             "先成功应用过一份配置，或按文件与命令行重启进程",
                             ChangeClass::Unchanged,
                         ),
                     );
                 };
-                drop(locked);
                 previous
             }
         };
-
-        let mut current = self.state.config.write().await;
-        let mut tx = self.state.config_tx.lock().await;
-
         let previous = current.clone();
         // 旧入口的限制：v1 文档不带 `[adapter]`，不能用它抹掉当前的 v2 专有字段。
         if submission.entry == Entry::Legacy && clears_v2_fields(&previous, &candidate) {
@@ -502,6 +507,10 @@ impl OpenApeService {
                 );
             }
         };
+        self.state.sources.legacy_default().publish_fields(
+            revision,
+            std::sync::Arc::new(candidate.adapter().fields().clone()),
+        );
         *current = candidate.clone();
         tx.rollback = Some(previous);
         tx.gate.close_transaction();
@@ -1127,7 +1136,7 @@ impl proto::adapter_config_server::AdapterConfig for OpenApeService {
         &self,
         _: Request<proto::Empty>,
     ) -> Result<Response<proto::EffectiveAdapterConfig>, Status> {
-        let current = self.state.config.read().await.clone();
+        let current = self.state.config.read().await;
         let tx = self.state.config_tx.lock().await;
         let mut view = effective_view(&current, tx.gate.revision(), tx.gate.digest());
         view.backend = self.state.backend.label().to_owned();

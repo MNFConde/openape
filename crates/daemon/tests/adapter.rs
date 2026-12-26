@@ -18,11 +18,12 @@ use openape_cal_core::adapter::{
     legacy_projection,
 };
 use openape_daemon::adapter::{from_proto, to_proto};
-use openape_daemon::{boot, service::OpenApeService};
+use openape_daemon::{boot, server::build_router, service::OpenApeService};
 use openape_diag::Metrics;
 use openape_proto::{
-    self as p, adapter_server::Adapter as _, observation_sample::Sample,
-    observation_server::Observation as _, recording_server::Recording as _,
+    self as p, adapter_config_client::AdapterConfigClient, adapter_server::Adapter as _,
+    observation_sample::Sample, observation_server::Observation as _,
+    recording_server::Recording as _,
 };
 use prost::Message as _;
 use tokio_stream::StreamExt;
@@ -509,5 +510,59 @@ async fn a_restarted_daemon_is_a_new_instance_on_the_same_source() {
     assert_eq!(events.epoch().get(), 1, "新实例的代次从 1 起");
     assert_eq!(events.config_revision().get(), 0);
     drop((first, second));
+    std::fs::remove_dir_all(dir).expect("清理");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_real_router_exposes_adapter_config_effective_over_grpc() {
+    let (state, dir) = replay_state("openape-adapter-router").await;
+    let app = build_router(Arc::clone(&state), &dir.join("empty"));
+    // 先绑定监听口再起服务：连接就绪由已监听的套接字保证，不靠等待。
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("gRPC 绑端口");
+    let url = format!("http://{}", listener.local_addr().expect("gRPC 地址"));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("gRPC 服务");
+    });
+
+    let mut client = AdapterConfigClient::connect(url)
+        .await
+        .expect("连接真实路由上的 gRPC");
+    let effective = client
+        .effective(Request::new(p::Empty {}))
+        .await
+        .expect("AdapterConfig/Effective 必须通过 build_router 暴露")
+        .into_inner();
+
+    assert_eq!(effective.schema_version, 2);
+    assert_eq!(effective.config_revision, 0, "启动时有效配置代次为 0");
+    assert_eq!(effective.source_id, "default", "回放沿用旧单源投影");
+    assert!(
+        effective.fields.is_empty(),
+        "启动时没有字段映射：{:?}",
+        effective.fields
+    );
+    assert_eq!(effective.digest.len(), 64, "摘要应为 sha256 十六进制");
+    assert!(
+        effective.toml.starts_with("schema_version = 2\n"),
+        "{}",
+        effective.toml
+    );
+    assert_eq!(
+        effective.backend,
+        openape_assembly::backend::default_backend().label(),
+        "有效配置回读要带上当前后端"
+    );
+    assert!(
+        effective.channel.is_empty(),
+        "回放不是 CAN 通道：{}",
+        effective.channel
+    );
+
+    server.abort();
+    let _ = server.await;
+    drop(client);
+    drop(state);
     std::fs::remove_dir_all(dir).expect("清理");
 }

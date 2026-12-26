@@ -83,6 +83,90 @@ fn commit_request(toml: &str, operation: &str, revision: u64) -> Request<p::Conf
     })
 }
 
+/// 并发用例里一个候选配置的期望有效值。
+#[derive(Clone)]
+struct ExpectedConfig {
+    toml: String,
+    digest: String,
+    revision: u64,
+    source_id: String,
+    field_id: String,
+    scale: f64,
+    offset: f64,
+}
+
+/// 从 V2 夹具派生候选：来源、首字段 id、比例与偏置都随位置变化。
+fn variant_config(round: u64, writer: usize, writers: usize) -> String {
+    let index = round as usize * writers + writer;
+    let source_id = format!("bench-r{round}-w{writer}");
+    let field_id = format!("rpm-r{round}-w{writer}");
+    let scale = 0.25 * ((2 * index + 1) as f64);
+    let offset = 3.0 + scale;
+    V2.replace(
+        "source_id = \"bench-a\"",
+        &format!("source_id = \"{source_id}\""),
+    )
+    .replace("id = \"rpm\"", &format!("id = \"{field_id}\""))
+    .replace("scale = 0.5", &format!("scale = {scale}"))
+    .replace("offset = 3.0", &format!("offset = {offset}"))
+}
+
+fn expected_config(toml: String, revision: u64) -> ExpectedConfig {
+    let parsed = openape_daemon::config::BootConfig::from_toml(&toml).expect("候选配置可解析");
+    let fields = parsed.adapter().fields().fields();
+    assert_eq!(fields.len(), 2, "V2 夹具应有两个字段");
+    ExpectedConfig {
+        digest: parsed.digest(),
+        source_id: parsed.adapter().source_id().as_str().to_owned(),
+        field_id: fields[0].id().as_str().to_owned(),
+        scale: fields[0].scale(),
+        offset: fields[0].offset(),
+        toml,
+        revision,
+    }
+}
+
+fn assert_consistent_view(view: &p::EffectiveAdapterConfig, expected: &[ExpectedConfig]) {
+    let parsed =
+        openape_daemon::config::BootConfig::from_toml(&view.toml).expect("回读的 TOML 必须可解析");
+    assert_eq!(
+        parsed.digest(),
+        view.digest,
+        "回读摘要必须与同一视图的 TOML 一致"
+    );
+    if view.config_revision == 0 {
+        assert_eq!(view.source_id, "default", "初始来源应为旧单源投影");
+        assert!(view.fields.is_empty(), "初始有效配置不应有字段");
+        assert_eq!(
+            view.digest,
+            openape_daemon::config::BootConfig::default().digest(),
+            "初始摘要应为默认配置摘要"
+        );
+        return;
+    }
+    let matched = expected
+        .iter()
+        .find(|candidate| candidate.digest == view.digest)
+        .unwrap_or_else(|| panic!("回读摘要不属于任何候选配置：{}", view.digest));
+    assert_eq!(view.config_revision, matched.revision, "代次与摘要必须同源");
+    assert_eq!(view.source_id, matched.source_id, "来源与摘要必须同源");
+    assert_eq!(view.fields.len(), 2, "字段映射不能半发布");
+    assert_eq!(
+        view.fields[0].id, matched.field_id,
+        "首字段 id 与摘要必须同源"
+    );
+    assert_eq!(
+        view.fields[0].scale, matched.scale,
+        "首字段比例与摘要必须同源"
+    );
+    assert_eq!(
+        view.fields[0].offset, matched.offset,
+        "首字段偏置与摘要必须同源"
+    );
+    assert_eq!(view.fields[1].id, "mode", "次字段应保持夹具原样");
+    assert_eq!(view.channel, "vcan0", "连接通道不能与摘要错位");
+}
+
 #[tokio::test]
 async fn a_dry_run_check_opens_nothing_writes_nothing_and_keeps_the_revision() {
     let dir = state_dir("dry-run");
@@ -223,6 +307,130 @@ async fn the_same_value_does_not_bump_the_revision() {
     assert!(again.committed, "同值仍算提交成功：{}", again.message);
     assert_eq!(again.change_class, "unchanged");
     assert_eq!(again.revision, 1, "同值不递增");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_commits_and_effective_readbacks_stay_on_one_published_config() {
+    const ROUNDS: u64 = 4;
+    const WRITERS: usize = 4;
+    const READERS: usize = 3;
+    const READS_PER_READER: usize = 32;
+
+    let dir = state_dir("concurrent-consistency");
+    let service = Arc::new(daemon(&dir));
+    let initial = service
+        .effective(Request::new(p::Empty {}))
+        .await
+        .expect("初始回读")
+        .into_inner();
+    assert_eq!(initial.config_revision, 0);
+
+    let expected = Arc::new(
+        (0..ROUNDS)
+            .flat_map(|round| {
+                (0..WRITERS).map(move |writer| {
+                    expected_config(variant_config(round, writer, WRITERS), round + 1)
+                })
+            })
+            .collect::<Vec<_>>(),
+    );
+    assert_consistent_view(&initial, expected.as_slice());
+
+    for round in 0..ROUNDS {
+        let round_offset = round as usize * WRITERS;
+        let barrier = Arc::new(tokio::sync::Barrier::new(WRITERS + READERS));
+
+        let mut writer_tasks = Vec::with_capacity(WRITERS);
+        for writer in 0..WRITERS {
+            let service = Arc::clone(&service);
+            let barrier = Arc::clone(&barrier);
+            let expected = Arc::clone(&expected);
+            let index = round_offset + writer;
+            let operation = format!("op-r{round}-w{writer}");
+            writer_tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let result = service
+                    .apply(commit_request(&expected[index].toml, &operation, round))
+                    .await
+                    .expect("并发提交调用")
+                    .into_inner();
+                (index, result)
+            }));
+        }
+
+        let mut reader_tasks = Vec::with_capacity(READERS);
+        for _ in 0..READERS {
+            let service = Arc::clone(&service);
+            let barrier = Arc::clone(&barrier);
+            let expected = Arc::clone(&expected);
+            reader_tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                for _ in 0..READS_PER_READER {
+                    let view = service
+                        .effective(Request::new(p::Empty {}))
+                        .await
+                        .expect("并发回读")
+                        .into_inner();
+                    assert_consistent_view(&view, expected.as_slice());
+                }
+            }));
+        }
+
+        let mut results = Vec::with_capacity(WRITERS);
+        for task in writer_tasks {
+            results.push(task.await.expect("提交任务"));
+        }
+        for task in reader_tasks {
+            task.await.expect("回读任务");
+        }
+
+        let winners: Vec<usize> = results
+            .iter()
+            .enumerate()
+            .filter_map(|(position, (_, result))| result.committed.then_some(position))
+            .collect();
+        assert_eq!(
+            winners.len(),
+            1,
+            "第 {round} 轮同基线并发提交只允许成功一次"
+        );
+        let winner_position = winners[0];
+        let (winner_index, winner_result) = &results[winner_position];
+        let winner = &expected[*winner_index];
+        assert_eq!(winner_result.revision, round + 1, "成功提交只换代一次");
+        assert_eq!(winner_result.digest, winner.digest, "成功结果要报告新摘要");
+        assert_eq!(winner_result.change_class, "reconnect", "换来源要求断开");
+        assert_eq!(
+            winner_result.device_state,
+            DeviceState::NotDispatched.label()
+        );
+
+        for (position, (_, result)) in results.iter().enumerate() {
+            let committed_view = result.config.as_ref().expect("提交结果应带回有效配置");
+            assert_consistent_view(committed_view, expected.as_slice());
+            if position == winner_position {
+                continue;
+            }
+            assert!(!result.committed, "同基线其余提交不得成功");
+            assert_eq!(result.code, "stale_revision", "其余提交按陈旧代次拒绝");
+            assert_eq!(result.revision, round + 1, "拒绝结果要报告当前代次");
+            assert_eq!(result.digest, winner.digest, "拒绝结果要报告当前有效摘要");
+            assert_eq!(result.device_state, DeviceState::NotDispatched.label());
+        }
+
+        let view = service
+            .effective(Request::new(p::Empty {}))
+            .await
+            .expect("每轮提交后回读")
+            .into_inner();
+        assert_consistent_view(&view, expected.as_slice());
+        assert_eq!(view.config_revision, round + 1);
+        assert_eq!(view.digest, winner.digest);
+        assert_eq!(view.source_id, winner.source_id);
+        assert_eq!(view.fields[0].id, winner.field_id);
+        assert_eq!(view.fields[0].scale, winner.scale);
+        assert_eq!(view.fields[0].offset, winner.offset);
+    }
 }
 
 #[tokio::test]

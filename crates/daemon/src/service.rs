@@ -479,6 +479,7 @@ impl OpenApeService {
         let reject = |code: &'static str, detail: String| IntentOutcome::Rejected { code, detail };
 
         // 1. 代次复核。
+        let _config = self.state.config.read().await;
         let revision = self.state.config_tx.lock().await.gate.revision().get();
         if revision != generation {
             return reject(
@@ -493,10 +494,7 @@ impl OpenApeService {
                 "脚本没有写权令牌：意图只在持写权的会话下执行".to_owned(),
             );
         };
-        let actor = match self.authorize(token.clone()).await {
-            Ok((_book, actor)) => actor,
-            Err(status) => return reject("permission_denied", status.message().to_owned()),
-        };
+        let link = self.state.link().await;
         // 3. 工程与地址范围。
         let active = self.state.project.read().await;
         if active.as_ref().is_some_and(|project| !project.valid) {
@@ -539,10 +537,13 @@ impl OpenApeService {
             );
         };
         // 4. 设备侧执行：独占事务 + 既有写入口（快照、读回、审计都在里面）。
-        let link = self.state.link().await;
         let mut guard = match link.exclusive().await {
             Ok(guard) => guard,
             Err(status) => return reject("busy", status.message().to_owned()),
+        };
+        let (_lease, actor) = match self.authorize(token.clone()).await {
+            Ok(authorized) => authorized,
+            Err(status) => return reject("permission_denied", status.message().to_owned()),
         };
         match guard
             .write_one(&target, &intent.data, &context.with_actor(actor))

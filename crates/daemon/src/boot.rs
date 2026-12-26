@@ -859,6 +859,10 @@ async fn build_state_with_config(
     // 只有接管了设备的路径会把登记表接到状态上；空闲状态留自己的那一份，
     // 它的空事件流元数据才与状态一致。
     let registry = Arc::new(SourceRegistry::new(openape_session::fresh_instance_id()));
+    registry.legacy_default().publish_fields(
+        openape_cal_core::adapter::ConfigRevision::INITIAL,
+        Arc::new(config.adapter().fields().clone()),
+    );
     let mut state = open_link(args, dbc.clone(), config, metrics, Arc::clone(&registry)).await?;
     state.dbc = dbc;
     state.startup = Some(args.clone());

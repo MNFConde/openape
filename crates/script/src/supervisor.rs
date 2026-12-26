@@ -12,7 +12,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -373,7 +373,7 @@ fn response_kind(response: &Response) -> &'static str {
 /// 一条与子进程的管道连接。
 struct Connection {
     child: Child,
-    stdin: Option<ChildStdin>,
+    stdin: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     rx: Receiver<Vec<u8>>,
     reader: Option<JoinHandle<()>>,
     dead: bool,
@@ -450,7 +450,8 @@ impl Connection {
                 format!("拉不起工作进程 {}：{error}", program.display()),
             )
         })?;
-        let stdin = child.stdin.take();
+        let pipe = child.stdin.take();
+        let (stdin, requests) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
         let stdout = child.stdout.take().ok_or_else(|| {
             ScriptError::new(
                 Phase::Host,
@@ -461,7 +462,17 @@ impl Connection {
         let (tx, rx) = channel();
         let reader = thread::spawn(move || {
             let mut stdout = stdout;
-            loop {
+            let Some(mut pipe) = pipe else { return };
+            // 管道写入也可能阻塞。读写共用一个线程，宿主独立计时并可终止子进程。
+            for request in requests {
+                if pipe
+                    .write_all(&(request.len() as u32).to_le_bytes())
+                    .and_then(|()| pipe.write_all(&request))
+                    .and_then(|()| pipe.flush())
+                    .is_err()
+                {
+                    return;
+                }
                 let mut header = [0u8; 4];
                 if stdout.read_exact(&mut header).is_err() {
                     return;
@@ -481,7 +492,7 @@ impl Connection {
         });
         Ok(Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             rx,
             reader: Some(reader),
             dead: false,
@@ -507,21 +518,18 @@ impl Connection {
             ));
         }
         let payload = ipc::encode_request(&request)?;
-        if let Some(stdin) = self.stdin.as_mut() {
-            let header = (payload.len() as u32).to_le_bytes();
-            let write = stdin
-                .write_all(&header)
-                .and_then(|()| stdin.write_all(&payload))
-                .and_then(|()| stdin.flush());
-            if write.is_err() {
-                self.dead = true;
-                self.kill_tree();
-                return Err(ScriptError::new(
-                    Phase::Host,
-                    Code::WorkerCrash,
-                    "写不进工作进程管道：子进程已退出",
-                ));
-            }
+        if self
+            .stdin
+            .as_ref()
+            .is_none_or(|stdin| stdin.try_send(payload).is_err())
+        {
+            self.dead = true;
+            self.kill_tree();
+            return Err(ScriptError::new(
+                Phase::Host,
+                Code::WorkerCrash,
+                "写不进工作进程管道：子进程已退出",
+            ));
         }
         match self.rx.recv_timeout(timeout) {
             Ok(payload) => {

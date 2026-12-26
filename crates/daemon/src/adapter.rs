@@ -30,6 +30,7 @@ impl proto::adapter_server::Adapter for OpenApeService {
         &self,
         _request: Request<proto::Empty>,
     ) -> Result<Response<proto::AdapterCapabilities>, Status> {
+        let tx = self.state.config_tx.lock().await;
         let link = self.state.link().await;
         let metadata = link.events().metadata().clone();
         drop(link);
@@ -54,7 +55,7 @@ impl proto::adapter_server::Adapter for OpenApeService {
         Ok(Response::new(proto::AdapterCapabilities {
             instance_id: self.state.sources.instance().to_string(),
             versions: openape_cal_core::adapter::ADAPTER_MODEL_VERSIONS.to_vec(),
-            config_revision: u32::try_from(metadata.config_revision().get()).unwrap_or(u32::MAX),
+            config_revision: u32::try_from(tx.gate.revision().get()).unwrap_or(u32::MAX),
             sources,
             active_source: self.state.active_source.to_string(),
             connection_epoch: metadata.epoch().get(),

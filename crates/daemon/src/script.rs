@@ -124,6 +124,7 @@ struct Inner {
     host: ScriptHost,
     options: ScriptOptions,
     generation: u64,
+    epoch: Option<u64>,
     report: ScriptReport,
     started: Instant,
     last_report: Option<Instant>,
@@ -322,6 +323,7 @@ fn build_handle(
             host,
             options: options.clone(),
             generation,
+            epoch: None,
             report: ScriptReport::default(),
             started: Instant::now(),
             last_report: None,
@@ -391,7 +393,20 @@ async fn consume(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, reader: &mut
         };
         match tokio::time::timeout(wait, reader.recv()).await {
             Ok(Some(record)) => {
-                pending.push(record.event());
+                let event = record.event();
+                let boundary = (
+                    event.config_revision().get(),
+                    event.identity().epoch().get(),
+                );
+                if pending
+                    .boundary
+                    .is_some_and(|previous| previous != boundary)
+                {
+                    flush(state, handle, &mut pending).await;
+                    deadline = None;
+                }
+                pending.boundary = Some(boundary);
+                pending.push(event);
                 if deadline.is_none() {
                     deadline = Some(tokio::time::Instant::now() + window);
                 }
@@ -419,6 +434,7 @@ async fn consume(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, reader: &mut
 /// 攒一批事件的缓冲区。
 #[derive(Default)]
 struct BatchBuilder {
+    boundary: Option<(u64, u64)>,
     frames: Vec<RawFrameIn>,
     dtos: Vec<DtoIn>,
     signals: Vec<SignalIn>,
@@ -477,6 +493,9 @@ impl BatchBuilder {
 /// 把攒好的批次交给脚本宿主，并执行它发出的事务意图。
 async fn flush(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, pending: &mut BatchBuilder) {
     let batch = std::mem::take(pending);
+    let Some((generation, epoch)) = batch.boundary else {
+        return;
+    };
     let mut inner = handle.inner.lock().await;
     inner.report.batches += 1;
     let batch_no = inner.report.batches;
@@ -491,14 +510,17 @@ async fn flush(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, pending: &mut 
     if let Some(last) = batch.last_seq {
         inner.report.seq_last = Some(last);
     }
-    let generation = current_generation(state);
-    if generation != inner.generation {
+    if generation != inner.generation || inner.epoch != Some(epoch) {
         // 配置换过代：按新代次重新 init，旧状态不留（无状态路径）。
         let digest = format!("generation-{generation}");
         match inner.host.init(&digest, generation, 0) {
-            Ok(()) => inner.generation = generation,
+            Ok(()) => {
+                inner.generation = generation;
+                inner.epoch = Some(epoch);
+            }
             Err(error) => {
                 inner.report.last_detail = Some(error.to_string());
+                return;
             }
         }
     }
@@ -507,7 +529,7 @@ async fn flush(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, pending: &mut 
     let input = BatchIn {
         batch_no,
         generation: inner.generation,
-        epoch: 1,
+        epoch,
         time_us: batch.time_us,
         seq: batch.seq,
         frames: batch.frames,

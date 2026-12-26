@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use openape_cal_core::adapter::fields::FieldMap;
 use openape_cal_core::adapter::{
     AdapterEvent, ConfigRevision, ConnectionEpoch, CounterOverflow, DaemonInstanceId,
     DeviceTimestamp, EventData, EventIdentity, EventTime, Seq, SourceId, StreamMetadata,
@@ -284,6 +285,7 @@ struct IdentityCounters {
     epoch: ConnectionEpoch,
     next_seq: Option<u64>,
     revision: ConfigRevision,
+    fields: Arc<FieldMap>,
 }
 
 impl EventSequencer {
@@ -297,6 +299,7 @@ impl EventSequencer {
                     epoch: ConnectionEpoch::UNLINKED,
                     next_seq: Some(Seq::FIRST.get()),
                     revision: ConfigRevision::INITIAL,
+                    fields: Arc::default(),
                 }),
             }),
         }
@@ -345,6 +348,13 @@ impl EventSequencer {
         let mut counters = self.lock();
         counters.revision = counters.revision.checked_next()?;
         Ok(counters.revision)
+    }
+
+    /// 将已提交的字段表与代次作为一个快照发布。正在解码的帧保留原表。
+    pub fn publish_fields(&self, revision: ConfigRevision, fields: Arc<FieldMap>) {
+        let mut counters = self.lock();
+        counters.fields = fields;
+        counters.revision = revision;
     }
 
     /// 发放下一条事件的身份。序号在扇出之前分配；到顶即拒绝。
@@ -465,7 +475,7 @@ impl EventSink {
     ) -> bool {
         // 先取号再判代次：缺口必须拿到比随后那条数据更小的序号，否则流里会
         // 出现"序号 2 的记录排在序号 1 前面"——顺序是按序号读的。
-        let Ok(candidate) = self.sequencer.allocate() else {
+        let Ok(mut candidate) = self.sequencer.allocate() else {
             return false;
         };
         let epoch = candidate.epoch();
@@ -486,11 +496,47 @@ impl EventSink {
             let Ok(identity) = self.sequencer.allocate() else {
                 return false;
             };
-            self.push(identity, at, device, data, layout);
-            return true;
+            candidate = identity;
         }
         *last_epoch = Some(epoch);
-        self.push(candidate, at, device, data, layout);
+        let EventData::RawCan(frame) = &data else {
+            self.push(candidate, at, device, data, layout);
+            return true;
+        };
+        let (revision, fields) = {
+            let counters = self.sequencer.lock();
+            (counters.revision, Arc::clone(&counters.fields))
+        };
+        let id = frame.id();
+        let decoded = fields.decode(id, frame.extended(), frame.data());
+        self.stream
+            .push(candidate, at, revision, device, data, layout);
+        let emit = |data| {
+            let Ok(identity) = self.sequencer.allocate() else {
+                return false;
+            };
+            self.stream.push(identity, at, revision, None, data, None);
+            true
+        };
+        let Ok(values) = decoded else {
+            return emit(EventData::Gap(openape_cal_core::adapter::Gap::new(
+                openape_cal_core::adapter::GapReason::RejectedInput,
+                1,
+            )));
+        };
+        for value in values {
+            let key = openape_cal_core::MeasurementKey::can(id, value.id().to_string());
+            if !emit(EventData::Signal(
+                openape_cal_core::adapter::SignalValue::new(
+                    key.id(),
+                    value.raw_as_i64(),
+                    value.physical(),
+                    String::new(),
+                ),
+            )) {
+                return false;
+            }
+        }
         true
     }
 
@@ -838,6 +884,61 @@ mod tests {
             "只有实例标识能区分重启前后两段流"
         );
         assert_eq!(restarted.source(), &source, "来源不变");
+    }
+
+    #[tokio::test]
+    async fn queued_frames_keep_their_mapping_and_revision() {
+        use openape_cal_core::adapter::fields::{FieldSpec, FieldSpecInput};
+        let start = Instant::now();
+        let sequencer = EventSequencer::new(
+            DaemonInstanceId::new("mapped").expect("实例"),
+            SourceId::legacy_default(),
+        );
+        sequencer.connect().expect("连接");
+        let stream = Arc::new(EventStream::new(
+            8,
+            sequencer.metadata(),
+            start,
+            TimeOrigin::CaptureStart,
+        ));
+        let sink = EventSink::new(Arc::clone(&stream), sequencer.clone());
+        let mut reader = stream.subscribe();
+        let mut epoch = None;
+        for (revision, scale) in [(1, 0.5), (2, 2.0)] {
+            let field = FieldSpec::new(FieldSpecInput {
+                id: "rpm".into(),
+                can_id: 123,
+                extended: false,
+                frame_len: 2,
+                start_bit: 0,
+                width: 16,
+                endian: openape_cal_core::ByteOrder::Little,
+                signed: false,
+                scale: Some(scale),
+                offset: Some(1.0),
+                mux_id: None,
+                mux_value: None,
+            })
+            .expect("字段");
+            sequencer.publish_fields(
+                ConfigRevision::new(revision),
+                Arc::new(FieldMap::new(vec![field]).expect("映射")),
+            );
+            let raw = RawCanFrame::new(123, false, vec![0x34, 0x12], FrameFormat::Unknown);
+            assert!(sink.emit(&mut epoch, start, None, EventData::RawCan(raw), None));
+        }
+        stream.close();
+        for (revision, expected) in [(1, 2331.0), (2, 9321.0)] {
+            let raw = reader.recv().await.expect("原始帧");
+            assert_eq!(raw.event().config_revision().get(), revision);
+            let mapped = reader.recv().await.expect("映射值");
+            assert_eq!(mapped.event().config_revision().get(), revision);
+            let EventData::Signal(signal) = mapped.event().data() else {
+                panic!("缺少信号")
+            };
+            assert_eq!(signal.raw(), Some(4660));
+            assert!((signal.physical() - expected).abs() < f64::EPSILON);
+        }
     }
 
     #[tokio::test]
