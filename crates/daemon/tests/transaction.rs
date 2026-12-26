@@ -635,3 +635,286 @@ async fn rollback_failure_reports_the_only_unrestored_hex_address() {
 
     harness.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_simulation_restores_original_and_reconnects_without_replaying_writes() {
+    let mut ecu = SimEcu::new(SimEcuConfig::default_ids());
+    ecu.poke(0x1000, &[0x12, 0x34]);
+    let harness = start(ecu, "restore-reconnect").await;
+    let mut clients = connect_clients(&harness.url).await;
+    let mut adapter = p::adapter_client::AdapterClient::connect(harness.url.clone())
+        .await
+        .expect("能力");
+    let mut config = p::adapter_config_client::AdapterConfigClient::connect(harness.url.clone())
+        .await
+        .expect("配置");
+    let mut control = p::control_client::ControlClient::connect(harness.url.clone())
+        .await
+        .expect("连接");
+    let empty = p::Empty {};
+    let caps = adapter
+        .query_capabilities(empty)
+        .await
+        .expect("能力")
+        .into_inner();
+    assert_eq!(caps.active_source, "xcp-udp");
+    assert!(caps.sources.iter().any(|s| s.active
+        && s.source_id == "xcp-udp"
+        && s.capabilities.iter().any(|v| v == "dto_stream")));
+    let before = config.effective(empty).await.expect("配置").into_inner();
+    assert!(!before.digest.is_empty());
+    assert_eq!(read_hex(&mut clients.reader, "0x1000", 2).await, "1234");
+    let lease = clients
+        .lease_a
+        .acquire(actor("cli"))
+        .await
+        .expect("写权")
+        .into_inner();
+    for value in ["abcd", "1234"] {
+        clients
+            .writer
+            .write_memory(signed(raw_write("0x1000", value), &lease.token))
+            .await
+            .expect("受控写入");
+        assert_eq!(read_hex(&mut clients.reader, "0x1000", 2).await, value);
+    }
+    control.disconnect(empty).await.expect("断开");
+    assert!(
+        control
+            .connect_ecu(empty)
+            .await
+            .expect("重连")
+            .into_inner()
+            .linked
+    );
+    let after = adapter
+        .query_capabilities(empty)
+        .await
+        .expect("重连能力")
+        .into_inner();
+    assert!(after.connection_epoch > caps.connection_epoch);
+    assert_eq!(
+        config
+            .effective(empty)
+            .await
+            .expect("读回")
+            .into_inner()
+            .digest,
+        before.digest
+    );
+    assert!(
+        clients
+            .writer
+            .write_memory(signed(raw_write("0x1000", "ffff"), &lease.token))
+            .await
+            .is_err()
+    );
+    assert_eq!(read_hex(&mut clients.reader, "0x1000", 2).await, "1234");
+    assert_eq!(downloads(&harness.trace).len(), 2);
+    assert_eq!(
+        clients
+            .writer
+            .list_audit(empty)
+            .await
+            .expect("审计")
+            .into_inner()
+            .entries
+            .len(),
+        2
+    );
+    harness.stop().await;
+}
+
+fn interactive<T>(message: T, token: &str) -> Request<T> {
+    let mut request = Request::new(message);
+    request
+        .metadata_mut()
+        .insert("x-openape-interaction", token.parse().expect("交互令牌"));
+    request
+}
+
+fn batch_request(
+    writes: Vec<p::WriteRequest>,
+    interaction: &str,
+    lease: &str,
+    request_id: u64,
+) -> Request<p::BatchWriteRequest> {
+    let mut request = interactive(batch(writes), interaction);
+    request
+        .metadata_mut()
+        .insert("x-openape-lease", lease.parse().expect("写权令牌"));
+    request
+        .metadata_mut()
+        .insert("x-openape-request-id", request_id.into());
+    request
+}
+
+async fn interactive_read_hex(
+    reader: &mut SessionClient<Channel>,
+    interaction: &str,
+    address: &str,
+    len: u32,
+) -> String {
+    compact_hex(
+        &reader
+            .read_memory(interactive(
+                p::ReadRequest {
+                    address: address.into(),
+                    len,
+                },
+                interaction,
+            ))
+            .await
+            .expect("代读 ECU")
+            .into_inner()
+            .data_hex,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replayed_batch_write_downloads_once_audits_each_item_and_rejects_changed_params() {
+    let mut ecu = SimEcu::new(SimEcuConfig::default_ids());
+    ecu.poke(0x1000, &[0x10, 0x20]);
+    ecu.poke(0x1002, &[0x30, 0x40]);
+
+    let harness = start(ecu, "batch-replay").await;
+    let mut clients = connect_clients(&harness.url).await;
+    let mut interaction = p::interaction_client::InteractionClient::connect(harness.url.clone())
+        .await
+        .expect("连接交互");
+    let grant = interaction
+        .acquire(actor("cli"))
+        .await
+        .expect("申请交互会话")
+        .into_inner();
+    let lease = clients
+        .lease_a
+        .acquire(interactive(actor("cli"), &grant.token))
+        .await
+        .expect("申请同主写权")
+        .into_inner();
+    let holder = clients
+        .lease_a
+        .get_holder(Request::new(p::Empty {}))
+        .await
+        .expect("查询持权者")
+        .into_inner();
+    assert!(holder.actor.starts_with("cli:same@"));
+    assert_eq!(holder.actor, lease.holder.expect("写权持有者").actor);
+
+    let writes = vec![raw_write("0x1000", "aa bb"), raw_write("0x1002", "cc dd")];
+    for _ in 0..2 {
+        let result = clients
+            .calibration_a
+            .write_batch(batch_request(writes.clone(), &grant.token, &lease.token, 7))
+            .await
+            .expect("同号同参批写")
+            .into_inner();
+        assert!(result.committed);
+        assert!(result.failure.is_empty());
+        assert_eq!(result.written.len(), 2);
+    }
+    let operations = downloads(&harness.trace);
+    assert_eq!(
+        operations,
+        vec![(0x1000, vec![0xaa, 0xbb]), (0x1002, vec![0xcc, 0xdd]),],
+        "同号同参重放只能产生一份设备下载"
+    );
+    let audit = clients
+        .writer
+        .list_audit(Request::new(p::Empty {}))
+        .await
+        .expect("查询审计")
+        .into_inner();
+    assert_eq!(audit.entries.len(), 2, "批写逐项审计，重放不能重复留痕");
+    for (address, before, after) in [
+        ("0x00001000", "1020", "aabb"),
+        ("0x00001002", "3040", "ccdd"),
+    ] {
+        let entry = audit
+            .entries
+            .iter()
+            .find(|entry| entry.address == address)
+            .expect("逐项审计");
+        assert_eq!(compact_hex(&entry.before_hex), before);
+        assert_eq!(compact_hex(&entry.after_hex), after);
+        assert_eq!(entry.actor, holder.actor);
+    }
+
+    let conflict = clients
+        .calibration_b
+        .write_batch(batch_request(
+            vec![raw_write("0x1000", "ff ff"), raw_write("0x1002", "cc dd")],
+            &grant.token,
+            &lease.token,
+            7,
+        ))
+        .await
+        .expect_err("同号异参必须拒绝");
+    assert_eq!(conflict.code(), Code::AlreadyExists);
+    assert_eq!(
+        downloads(&harness.trace),
+        operations,
+        "同号异参拒绝后不能新增设备下载"
+    );
+    assert_eq!(
+        clients
+            .writer
+            .list_audit(Request::new(p::Empty {}))
+            .await
+            .expect("查询审计")
+            .into_inner()
+            .entries
+            .len(),
+        2,
+        "同号异参拒绝后不能新增审计"
+    );
+    assert_eq!(
+        interactive_read_hex(&mut clients.reader, &grant.token, "0x1000", 2).await,
+        "aabb"
+    );
+    assert_eq!(
+        interactive_read_hex(&mut clients.reader, &grant.token, "0x1002", 2).await,
+        "ccdd"
+    );
+
+    let restored = clients
+        .calibration_a
+        .write_batch(batch_request(
+            vec![raw_write("0x1000", "10 20"), raw_write("0x1002", "30 40")],
+            &grant.token,
+            &lease.token,
+            8,
+        ))
+        .await
+        .expect("恢复原值")
+        .into_inner();
+    assert!(restored.committed);
+    assert_eq!(
+        interactive_read_hex(&mut clients.reader, &grant.token, "0x1000", 2).await,
+        "1020"
+    );
+    assert_eq!(
+        interactive_read_hex(&mut clients.reader, &grant.token, "0x1002", 2).await,
+        "3040"
+    );
+    let audit = clients
+        .writer
+        .list_audit(Request::new(p::Empty {}))
+        .await
+        .expect("查询审计")
+        .into_inner();
+    assert_eq!(audit.entries.len(), 4);
+    assert!(audit.entries.iter().any(|entry| {
+        entry.address == "0x00001000"
+            && compact_hex(&entry.before_hex) == "aabb"
+            && compact_hex(&entry.after_hex) == "1020"
+    }));
+    assert!(audit.entries.iter().any(|entry| {
+        entry.address == "0x00001002"
+            && compact_hex(&entry.before_hex) == "ccdd"
+            && compact_hex(&entry.after_hex) == "3040"
+    }));
+
+    harness.stop().await;
+}

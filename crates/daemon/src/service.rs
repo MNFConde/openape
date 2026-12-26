@@ -480,6 +480,7 @@ impl OpenApeService {
         &self,
         token: Option<&openape_session::LeaseToken>,
         generation: u64,
+        expected_epoch: u64,
         intent: &openape_script::TxIntent,
     ) -> crate::script::IntentOutcome {
         use crate::script::IntentOutcome;
@@ -506,6 +507,12 @@ impl OpenApeService {
             );
         };
         let link = self.state.link().await;
+        if link.events().metadata().epoch().get() != expected_epoch {
+            return reject(
+                "stale_epoch",
+                "脚本意图来自已结束的连接，必须重新采集".to_owned(),
+            );
+        }
         // 3. 工程与地址范围。
         let active = self.state.project.read().await;
         if active.as_ref().is_some_and(|project| !project.valid) {
@@ -854,43 +861,48 @@ impl proto::write_server::Write for OpenApeService {
         &self,
         request: Request<proto::WriteRequest>,
     ) -> Result<Response<proto::WriteResponse>, Status> {
-        let token = crate::lease::token(&request);
-        let link = self.state.link().await;
-        let request = request.into_inner();
-        let context = self.state.write_context().cloned().ok_or_else(|| {
+        self.state
+            .interaction
+            .once("write_memory", request, |request| async move {
+                let token = crate::lease::token(&request);
+                let link = self.state.link().await;
+                let request = request.into_inner();
+                let context = self.state.write_context().cloned().ok_or_else(|| {
             Status::failed_precondition(
                 "daemon 没有写入上下文（未加载描述文件也没给 --state-dir），无法记录快照与审计",
             )
         })?;
-        let address = parse_address(&request.address)?;
-        let active = self.state.project.read().await;
-        if active.as_ref().is_some_and(|p| !p.valid) {
-            return Err(Status::failed_precondition(
-                "工程校验失败，请先修正描述文件",
-            ));
-        }
-        let tree = active
-            .as_ref()
-            .and_then(|p| p.tree.as_ref())
-            .or_else(|| self.state.tree().map(Arc::as_ref));
-        let (target, data) = resolve_target(tree, &request.symbol, address, &request)?;
-        if target.address() != address {
-            return Err(Status::invalid_argument(format!(
-                "符号 {} 在 {address} 上不存在：它记录的首地址是 {}",
-                target.symbol(),
-                target.address()
-            )));
-        }
+                let address = parse_address(&request.address)?;
+                let active = self.state.project.read().await;
+                if active.as_ref().is_some_and(|p| !p.valid) {
+                    return Err(Status::failed_precondition(
+                        "工程校验失败，请先修正描述文件",
+                    ));
+                }
+                let tree = active
+                    .as_ref()
+                    .and_then(|p| p.tree.as_ref())
+                    .or_else(|| self.state.tree().map(Arc::as_ref));
+                let (target, data) = resolve_target(tree, &request.symbol, address, &request)?;
+                if target.address() != address {
+                    return Err(Status::invalid_argument(format!(
+                        "符号 {} 在 {address} 上不存在：它记录的首地址是 {}",
+                        target.symbol(),
+                        target.address()
+                    )));
+                }
 
-        let mut guard = link.exclusive().await?;
-        let (_lease, actor) = self.authorize(token?).await?;
-        let written = guard
-            .write_one(&target, &data, &context.with_actor(actor))
+                let mut guard = link.exclusive().await?;
+                let (_lease, actor) = self.authorize(token?).await?;
+                let written = guard
+                    .write_one(&target, &data, &context.with_actor(actor))
+                    .await
+                    .map_err(to_status)?;
+                drop(guard);
+
+                Ok(Response::new(write_response(&link, written)))
+            })
             .await
-            .map_err(to_status)?;
-        drop(guard);
-
-        Ok(Response::new(write_response(&link, written)))
     }
 
     async fn get_cal_page(

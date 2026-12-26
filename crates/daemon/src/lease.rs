@@ -109,7 +109,7 @@ impl OpenApeService {
         let deadline = self
             .state
             .interaction
-            .write_deadline(interaction.as_deref(), now)
+            .write_deadline(interaction.as_deref(), &actor)
             .await?;
         let mut grant = if take_over {
             book.take_over(actor, now)

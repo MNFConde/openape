@@ -92,21 +92,19 @@ impl proto::adapter_server::Adapter for OpenApeService {
                 .map_err(|err| Status::invalid_argument(err.to_string()))?
         };
         // 能力按本进程实际在用的来源核。旧单源投影（default）不在能力表里，
-        // 它的事件流就是这些来源的合流；显式点名一个不在用的来源时按它自己
-        // 声明的能力核。
+        // 未接入的来源应当立即拒绝，避免订阅者无期限等待。
         let table = openape_assembly::capabilities::table();
         let active = self.active_sources(&event_source);
         let projected = requested_source == SourceId::legacy_default()
             || requested_source == event_source
             || active.contains(&requested_source);
-        let declared = if projected {
-            active.iter().map(|source| table.capabilities(source)).fold(
-                openape_cal_core::adapter::CapabilitySet::new(),
-                |set, caps| set.union(&caps),
-            )
-        } else {
-            table.capabilities(&requested_source)
-        };
+        if !projected {
+            return Err(Status::not_found("来源未接入，请重新查询当前能力"));
+        }
+        let declared = active.iter().map(|source| table.capabilities(source)).fold(
+            openape_cal_core::adapter::CapabilitySet::new(),
+            |set, caps| set.union(&caps),
+        );
         require_subset(&requested, &declared)
             .map_err(|gap| Status::failed_precondition(gap.to_string()))?;
         // 陈旧代次：请求来自重连之前，直接拒绝而不是让调用方等一条不会来的流。
@@ -138,6 +136,24 @@ impl proto::adapter_server::Adapter for OpenApeService {
                     ()=tx.closed()=>break,
                     next=reader.recv()=>match next{Some(item)=>item,None=>break},
                 };
+                let skipped = reader.take_skipped();
+                if skipped > 0 {
+                    let Some(next) = seq.checked_add(1) else {
+                        break;
+                    };
+                    seq = next;
+                    // 覆盖发生在过滤之前，无法推断其中有多少条匹配。
+                    let mut gap = to_proto(version, &record);
+                    gap.delivery_seq = seq;
+                    gap.seq = gap.seq.saturating_sub(skipped);
+                    gap.payload = Some(proto::adapter_event::Payload::Gap(proto::GapSample {
+                        reason: "upstream_lag_before_filter".into(),
+                        skipped,
+                    }));
+                    if !tx.send(gap) {
+                        break;
+                    }
+                }
                 if filter
                     .as_ref()
                     .is_some_and(|id| record.event().identity().source() != id)

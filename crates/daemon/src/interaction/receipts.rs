@@ -145,7 +145,21 @@ impl InteractionState {
                 .map(Response::new)
                 .map_err(|_| Status::internal("回执无法解析"));
         }
-        let result = run(req).await;
+        let result = match self.record("accepted", &actor, method, Some(id)) {
+            Ok(()) => run(req).await,
+            Err(status) => Err(status),
+        };
+        let completion = if result.is_ok() {
+            "rpc_ok"
+        } else {
+            "rpc_error"
+        };
+        let result = match self.record(completion, &actor, method, Some(id)) {
+            Ok(()) => result,
+            Err(_) => Err(Status::unknown(
+                "回执审计失败，须查询设备与事务记录，禁止重放",
+            )),
+        };
         let stored = result
             .as_ref()
             .map(|r| r.get_ref().encode_to_vec())

@@ -906,6 +906,8 @@ pub enum GapReason {
     RejectedInput,
     /// 消费者落后，被覆盖的份数只在统计里记，不在流里补造序号。
     SlowConsumer,
+    /// 订阅筛选前的广播缓冲发生覆盖，数量包含未必匹配的事件。
+    UpstreamLagBeforeFilter,
     /// 建链代次变化造成的界面断层。
     Discontinuity,
 }
@@ -916,6 +918,7 @@ impl GapReason {
         match self {
             Self::RejectedInput => "rejected_input",
             Self::SlowConsumer => "slow_consumer",
+            Self::UpstreamLagBeforeFilter => "upstream_lag_before_filter",
             Self::Discontinuity => "discontinuity",
         }
     }
@@ -925,6 +928,7 @@ impl GapReason {
         match label.trim() {
             "rejected_input" => Some(Self::RejectedInput),
             "slow_consumer" => Some(Self::SlowConsumer),
+            "upstream_lag_before_filter" => Some(Self::UpstreamLagBeforeFilter),
             "discontinuity" => Some(Self::Discontinuity),
             _ => None,
         }

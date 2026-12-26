@@ -108,15 +108,31 @@ async fn serve(session: &Session) -> Result<(), Fault> {
         }
     });
     let mut highest = None;
+    let mut mutations = std::collections::VecDeque::new();
     while let Some(line) = rx.recv().await {
         let line = line.map_err(daemon_fault)?;
         let input: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
         let id = input["request_id"].as_u64();
         let exit = input["op"] == "exit";
-        let reply = if id.is_none() || id <= highest {
+        // 编号变更交给 daemon 对照参数与回执，避免重发时误判为新操作。
+        let tracked = matches!(
+            input["op"].as_str(),
+            Some("apply" | "rollback" | "connect" | "disconnect")
+        );
+        let retry = tracked && id.is_some_and(|n| mutations.contains(&n));
+        let reply = if id.is_none() || (id <= highest && !retry) {
             json!({"request_id":id,"status":"error","code":"invalid_request_id","next_action":"使用递增的无符号整数 request_id，结果未知时先读回"})
         } else {
-            highest = id;
+            if tracked
+                && !retry
+                && let Some(n) = id
+            {
+                if mutations.len() == 256 {
+                    mutations.pop_front();
+                }
+                mutations.push_back(n);
+            }
+            highest = highest.max(id);
             if exit {
                 writeln!(
                     std::io::stdout(),

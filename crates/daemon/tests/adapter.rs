@@ -166,6 +166,16 @@ async fn a_new_service_declares_its_capabilities_and_negotiates() {
         .expect_err("没有共同版本要拒绝");
     assert!(no_common.message().contains("共同"), "{no_common}");
 
+    let mut absent = subscribe_request(vec![1], &["dto_stream"]);
+    absent.get_mut().source_id = "missing-source".into();
+    assert_eq!(
+        service
+            .subscribe_versioned(absent)
+            .await
+            .expect_err("未接入来源不能占用名额")
+            .code(),
+        Code::NotFound,
+    );
     // 未知标签点名、空选择拒绝、缺能力点名。
     let unknown = service
         .subscribe_versioned(subscribe_request(vec![1], &["nope"]))

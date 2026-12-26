@@ -175,6 +175,32 @@ async fn demo_calibration_write_reads_back_through_the_service() {
         .expect("演示模式可装配");
     let service = OpenApeService::new(state);
 
+    use proto::{adapter_config_server::AdapterConfig as _, adapter_server::Adapter as _};
+    let empty = || Request::new(proto::Empty {});
+    let caps = service
+        .query_capabilities(empty())
+        .await
+        .expect("虚拟总线能力")
+        .into_inner();
+    assert_eq!(caps.active_source, "xcp-udp");
+    assert!(caps.sources.iter().any(|s| s.active
+        && s.source_id == caps.active_source
+        && s.capabilities.iter().any(|v| v == "dto_stream")));
+    let config = service
+        .effective(empty())
+        .await
+        .expect("有效配置")
+        .into_inner();
+    assert!(!config.digest.is_empty());
+    assert_eq!(
+        service
+            .export(empty())
+            .await
+            .expect("导出配置")
+            .into_inner()
+            .toml,
+        config.toml
+    );
     let list = service
         .list_variables(Request::new(proto::Empty {}))
         .await
@@ -197,23 +223,25 @@ async fn demo_calibration_write_reads_back_through_the_service() {
         .into_inner();
     assert_eq!(before.data_hex, "00 00 c0 3f", "初始值为 1.5f32（小端）");
 
+    let request = signed(
+        &service,
+        proto::WriteRequest {
+            address: address.clone(),
+            symbol: "cal_kp".to_owned(),
+            value: Some(2.5),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut restore = Request::new(proto::WriteRequest {
+        value: Some(1.5),
+        ..request.get_ref().clone()
+    });
+    *restore.metadata_mut() = request.metadata().clone();
     let written = service
-        .write_memory(
-            signed(
-                &service,
-                proto::WriteRequest {
-                    address,
-                    len: 0,
-                    data_hex: String::new(),
-                    symbol: "cal_kp".to_owned(),
-                    actor: "demo-test".to_owned(),
-                    value: Some(2.5),
-                },
-            )
-            .await,
-        )
+        .write_memory(request)
         .await
-        .expect("按物理值写假标定页应成功")
+        .expect("模拟写入")
         .into_inner();
     assert_eq!(written.before_hex, before.data_hex);
     assert_eq!(written.after_hex, "00 00 20 40", "2.5f32（小端）");
@@ -227,6 +255,29 @@ async fn demo_calibration_write_reads_back_through_the_service() {
         .expect("写后可读回")
         .into_inner();
     assert_eq!(after.data_hex, written.after_hex, "读回须与写入一致");
+    let restored = service
+        .write_memory(restore)
+        .await
+        .expect("恢复原值")
+        .into_inner();
+    assert_eq!(restored.before_hex, after.data_hex);
+    assert_eq!(restored.after_hex, before.data_hex);
+    let check = service
+        .read_memory(Request::new(proto::ReadRequest { address, len: 4 }))
+        .await
+        .expect("独立读回")
+        .into_inner();
+    assert_eq!(check.data_hex, before.data_hex);
+    assert_eq!(
+        service
+            .list_audit(Request::new(proto::Empty {}))
+            .await
+            .expect("审计")
+            .into_inner()
+            .entries
+            .len(),
+        2
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1125,6 +1125,10 @@ impl proto::adapter_config_server::AdapterConfig for OpenApeService {
         &self,
         request: Request<proto::ConfigCommitRequest>,
     ) -> Result<Response<proto::ConfigCommitResult>, Status> {
+        let mut request = request;
+        if let Some(label) = self.state.interaction.actor_label(&request).await? {
+            request.get_mut().actor = label;
+        }
         self.state
             .interaction
             .once("apply", request, |request| async move {
@@ -1150,6 +1154,10 @@ impl proto::adapter_config_server::AdapterConfig for OpenApeService {
         &self,
         request: Request<proto::ConfigCommitRequest>,
     ) -> Result<Response<proto::ConfigCommitResult>, Status> {
+        let mut request = request;
+        if let Some(label) = self.state.interaction.actor_label(&request).await? {
+            request.get_mut().actor = label;
+        }
         self.state
             .interaction
             .once("rollback", request, |request| async move {

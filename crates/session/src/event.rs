@@ -146,6 +146,7 @@ impl EventStream {
     /// 新开一个消费者。只看到订阅之后的事件，不补历史。
     pub fn subscribe(&self) -> EventReader {
         EventReader {
+            skipped: 0,
             rx: self.tx.subscribe(),
             counters: Arc::clone(&self.counters),
             closed: Arc::clone(&self.closed),
@@ -223,6 +224,7 @@ impl EventStream {
 /// 一个事件消费者的取数端。丢弃即退订。
 #[derive(Debug)]
 pub struct EventReader {
+    skipped: u64,
     rx: broadcast::Receiver<EventRecord>,
     counters: Arc<Counters>,
     closed: Arc<AtomicBool>,
@@ -230,6 +232,11 @@ pub struct EventReader {
 }
 
 impl EventReader {
+    /// 取走本读者在筛选之前被覆盖的事件数，不改动其他订阅的统计。
+    pub fn take_skipped(&mut self) -> u64 {
+        std::mem::take(&mut self.skipped)
+    }
+
     /// 取一条事件。
     ///
     /// 落后超过缓冲容量时跳过被覆盖的最旧事件并记入丢弃——读者不自造缺口
@@ -255,6 +262,7 @@ impl EventReader {
                     return Some(record);
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    self.skipped = self.skipped.saturating_add(skipped);
                     self.counters.dropped.fetch_add(skipped, Ordering::Relaxed);
                 }
                 Err(broadcast::error::RecvError::Closed) => return None,
@@ -1017,6 +1025,8 @@ mod tests {
             );
         }
         assert_eq!(seen, vec![6, 7, 8, 9], "慢消费者丢掉最旧的一段");
+        assert_eq!(reader.take_skipped(), 6);
+        assert_eq!(reader.take_skipped(), 0);
         assert_eq!(stream.stats().dropped_slow_consumer, 6);
     }
 

@@ -216,13 +216,19 @@ async fn interaction(
 }
 
 /// 人工确认后终止独占会话并归还交互权。操作员随后仍须独立申请写权。
-pub async fn return_to_manual(port: u16) -> Result<(), String> {
+pub async fn return_to_manual(port: u16, owner: String) -> Result<(), String> {
     let mut client = interaction(port).await?;
+    let (_, session) = owner.rsplit_once('@').ok_or("缺少接管会话标识")?;
+    let mut request = tonic::Request::new(p::ActorRequest {
+        kind: "human".into(),
+        name: "desktop".into(),
+    });
+    request.metadata_mut().insert(
+        "x-openape-expected-session",
+        session.parse().map_err(|_| "接管会话标识无效")?,
+    );
     let grant = client
-        .take_over(p::ActorRequest {
-            kind: "human".into(),
-            name: "desktop".into(),
-        })
+        .take_over(request)
         .await
         .map_err(|e| e.message().to_owned())?
         .into_inner();

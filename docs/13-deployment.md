@@ -249,3 +249,9 @@ offset = 3.0
 上文 Tauri 壳作为历史对照保留。Windows MSVC 已能构建 daemon 和 GPUI 工作台，CI 已通过健康检查。当前 Windows 调试包包含 openape-ui-gpui.exe、openaped.exe、openape.exe、demo 目录、许可、版本、提交和校验清单。解包后保持相对位置，运行 `openape-ui-gpui.exe --demo` 进入演示。Linux 包独立提供 Web。连接与操作说明见 [桌面工作台](16-gui.md)。
 
 写入网关将 `/openape.v1.CalibrationView/` 与 Calibration、WriteLease 一起限制为标定权限。ReadValues 读取设备原值，Prepare 返回写请求但不写设备，二者都需要写权令牌。不要将其加入公共观测白名单。
+
+## 交互操作的恢复与核查
+
+代理须原样透传变更编号 `x-openape-request-id` 和桌面接管确认的 `x-openape-expected-session`。后者只用于比对公开会话 ID，身份和接管权限仍由网关验证。接管时若持有者已变，刷新状态后重新确认。
+
+状态目录的 `interaction.jsonl` 记录交互归属与带编号请求的 RPC 收尾。RPC 成功只说明服务端返回了业务结果，仍要核对是否提交、未恢复项和写审计。接管前先写 `takeover.pending`，排空在途操作后归档至 `takeover.jsonl`。若重启时仍有待核查记录，daemon 跳过自动建链并拒绝主动操作。先确认旧执行单元已经停止，按记录中的来源和在途操作对照快照、配置事务、写审计及独立读回。确认安全后由操作员停服、留存并移出待核查记录，再重新启动。未确认时禁止重发写操作。

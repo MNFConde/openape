@@ -280,6 +280,11 @@ async fn interaction_lease_blocks_anonymous_operations_and_human_takeover_resets
     let health = reader.health(empty).await.expect("健康检查").into_inner();
     assert!(health.ok);
     assert!(!health.version.is_empty());
+    let forged = lease
+        .acquire(interactive(actor("human"), &cli_token))
+        .await
+        .expect_err("交互方不得伪造人工写权署名");
+    assert_eq!(forged.code(), Code::PermissionDenied);
     let write_grant = lease
         .acquire(interactive(actor("cli"), &cli_token))
         .await
@@ -293,12 +298,62 @@ async fn interaction_lease_blocks_anonymous_operations_and_human_takeover_resets
             .actor
             .starts_with("cli:same@")
     );
-    let written = writer
-        .write_memory(interactive_signed(write(), &cli_token, &write_token))
-        .await
-        .expect("同主写入")
-        .into_inner();
-    assert_eq!(written.after_hex, "01 02");
+    let numbered = |write| {
+        let mut req = interactive_signed(write, &cli_token, &write_token);
+        req.metadata_mut()
+            .insert("x-openape-request-id", 17u64.into());
+        req
+    };
+    for _ in 0..2 {
+        let written = writer
+            .write_memory(numbered(write()))
+            .await
+            .expect("同号写入")
+            .into_inner();
+        assert_eq!(written.after_hex, "01 02");
+    }
+    let mut changed = write();
+    changed.data_hex = "0304".into();
+    assert_eq!(
+        writer
+            .write_memory(numbered(changed))
+            .await
+            .expect_err("同号异参")
+            .code(),
+        Code::AlreadyExists
+    );
+    assert_eq!(
+        writer
+            .list_audit(empty)
+            .await
+            .expect("审计")
+            .into_inner()
+            .entries
+            .len(),
+        1
+    );
+    let mut stale = Request::new(actor("human"));
+    stale.metadata_mut().insert(
+        "x-openape-expected-session",
+        "expired-session".parse().expect("标识"),
+    );
+    assert_eq!(
+        human_interaction
+            .take_over(stale)
+            .await
+            .expect_err("过期确认")
+            .code(),
+        Code::Aborted
+    );
+    assert_eq!(
+        cli_interaction
+            .get_holder(empty)
+            .await
+            .expect("旧持有者未被抢占")
+            .into_inner()
+            .actor,
+        cli_holder
+    );
     let human_grant = human_interaction
         .take_over(actor("human"))
         .await
@@ -385,6 +440,12 @@ async fn interaction_lease_blocks_anonymous_operations_and_human_takeover_resets
     slave.abort();
     let _ = task.await;
     let _ = slave.await;
+    let interactions = std::fs::read_to_string(dir.join("interaction.jsonl")).expect("交互审计");
+    assert_eq!(interactions.matches("rpc_ok").count(), 1);
+    assert!(interactions.contains(&cli_holder) && interactions.contains(&human_holder));
+    for secret in [&cli_token, &human_token, &write_token] {
+        assert!(!interactions.contains(secret));
+    }
     let audit = std::fs::read_to_string(dir.join("takeover.jsonl")).expect("接管审计");
     assert_eq!(audit.lines().count(), 1);
     assert!(!audit.contains(&cli_token) && !audit.contains(&human_token));

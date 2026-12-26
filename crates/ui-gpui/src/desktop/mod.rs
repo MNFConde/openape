@@ -136,14 +136,17 @@ impl WorkspaceModel {
             cx.notify();
             return;
         }
+        let owner = owner.clone();
         self.taking = true;
         self.takeover = None;
         self.access = Access::Unknown;
         cx.notify();
         let port = self.port;
         cx.spawn(async move |this, cx| {
-            let result =
-                tokio::spawn(openape_desktop_source::settings::return_to_manual(port)).await;
+            let result = tokio::spawn(openape_desktop_source::settings::return_to_manual(
+                port, owner,
+            ))
+            .await;
             let _ = this.update(cx, |model, cx| {
                 model.taking = false;
                 model.notice = match result {

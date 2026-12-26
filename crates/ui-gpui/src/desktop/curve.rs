@@ -305,7 +305,7 @@ fn padded_domain(minimum: f64, maximum: f64) -> (f64, f64) {
     (minimum - padding, maximum + padding)
 }
 
-fn curve_color(index: usize, dark: bool) -> Rgba {
+pub(super) fn curve_color(index: usize, dark: bool) -> Rgba {
     const DARK: [u32; 8] = [
         0x60A5FA, 0xFB7185, 0x4ADE80, 0xFBBF24, 0xC4B5FD, 0x22D3EE, 0xF472B6, 0xCBD5E1,
     ];

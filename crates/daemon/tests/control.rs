@@ -1,12 +1,13 @@
 //! 真实 UDP 回环，连接、重配、断开与重连全程共用同一服务。
 #![allow(clippy::expect_used)]
 use clap::Parser;
-use openape_daemon::{boot, service::OpenApeService};
+use openape_daemon::{boot, script, service::OpenApeService};
 use openape_diag::Metrics;
 use openape_proto::telemetry_server::Telemetry as _;
 use openape_proto::{
     self as p, configuration_server::Configuration as _, control_server::Control as _,
     recording_server::Recording as _, session_server::Session as _,
+    write_lease_server::WriteLease as _,
 };
 use openape_sim_ecu::{SimEcu, SimEcuConfig};
 use std::{sync::Arc, time::Duration};
@@ -192,5 +193,85 @@ async fn udp_link_switches_measurements_without_restarting_the_stream() {
     }
     task.abort();
     drop(s);
+    std::fs::remove_dir_all(dir).expect("清理");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_cancels_connect_waiting_for_first_ecu_reply_without_restoring_write_lease() {
+    const LIMIT: Duration = Duration::from_secs(2);
+    let ecu = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("ECU 回环端口");
+    let peer = ecu.local_addr().expect("ECU 地址");
+    let dir = std::env::temp_dir().join(format!("openape-control-cancel-{}", std::process::id()));
+    let args = boot::Args::parse_from(["openaped", "--state-dir", dir.to_str().expect("路径")]);
+    let state = boot::build_state(&args, Arc::new(Metrics::new()))
+        .await
+        .expect("启动");
+    let lease = script::grant_lease(&state, "human", "cancelled-connect")
+        .await
+        .expect("写权");
+    let service = OpenApeService::new(state);
+    service
+        .set_config(Request::new(p::ConfigDocument {
+            toml: format!("schema_version=1\nxcp_udp='{peer}'"),
+        }))
+        .await
+        .expect("离线配置");
+    assert!(
+        service
+            .get_holder(empty())
+            .await
+            .expect("断开前写权")
+            .into_inner()
+            .actor
+            .starts_with("human:cancelled-connect@")
+    );
+    let connecting = tokio::spawn({
+        let service = service.clone();
+        async move { service.connect_ecu(empty()).await }
+    });
+    let mut connect_packet = [0u8; 64];
+    let (bytes, _) = tokio::time::timeout(LIMIT, ecu.recv_from(&mut connect_packet))
+        .await
+        .expect("等待首次 CONNECT 超时")
+        .expect("收到 CONNECT");
+    assert_eq!(
+        &connect_packet[..bytes],
+        &[0xFF, 0x00],
+        "首次到达 ECU 的应是 CONNECT"
+    );
+    let report = tokio::time::timeout(LIMIT, service.disconnect(empty()))
+        .await
+        .expect("断开超时")
+        .expect("断开")
+        .into_inner();
+    assert!(!report.linked, "取消建链后不应保持连接");
+    let err = tokio::time::timeout(LIMIT, connecting)
+        .await
+        .expect("连接任务超时")
+        .expect("连接任务")
+        .expect_err("建链应被取消");
+    assert_eq!(err.code(), Code::Cancelled);
+    assert_eq!(err.message(), "已取消重连");
+    assert!(
+        service
+            .get_holder(empty())
+            .await
+            .expect("写权持有者")
+            .into_inner()
+            .actor
+            .is_empty(),
+        "disconnect 后写权不得恢复"
+    );
+    let mut release = Request::new(p::Empty {});
+    release
+        .metadata_mut()
+        .insert("x-openape-lease", lease.to_wire().parse().expect("令牌"));
+    assert!(
+        service.release(release).await.is_err(),
+        "旧写权令牌应已失效"
+    );
+    drop(ecu);
     std::fs::remove_dir_all(dir).expect("清理");
 }

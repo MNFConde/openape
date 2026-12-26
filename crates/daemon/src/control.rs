@@ -44,15 +44,19 @@ impl proto::control_server::Control for OpenApeService {
                     let mut attempt = 0u8;
                     let opened = loop {
                         if cancel.has_changed().unwrap_or(true){return Err(Status::cancelled("已取消重连"));}
-                        match crate::boot::open_link(
+                        let opening = crate::boot::open_link(
                             args,
                             state.dbc.clone(),
                             &config,
                             state.metrics().clone(),
                             registry.clone(),
-                        )
-                        .await
-                        {
+                        );
+                        let result = tokio::select! {
+                            biased;
+                            _ = cancel.changed() => return Err(Status::cancelled("已取消重连")),
+                            result = opening => result,
+                        };
+                        match result {
                             Ok(opened) => break opened,
                             Err(err) if attempt < policy.attempts() => {
                                 attempt += 1;

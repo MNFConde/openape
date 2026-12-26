@@ -36,6 +36,8 @@ pub(crate) struct InteractionState {
     receipts: Mutex<receipts::Receipts>,
     blocked: AtomicBool,
     dir: Option<PathBuf>,
+    journal: std::sync::Mutex<()>,
+    expiry: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 type Active = Arc<std::sync::Mutex<std::collections::BTreeMap<u64, String>>>;
@@ -63,6 +65,99 @@ impl InteractionState {
         );
         self.dir = Some(dir.to_owned());
     }
+    fn cancel_expiry(&self) {
+        if let Some(task) = self
+            .expiry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
+    }
+
+    // 授权仍由单调时钟裁决。定时任务只负责在客户端消失后记录过期，不续租。
+    fn watch_expiry(state: &Arc<AppState>, view: &openape_session::LeaseView) {
+        let weak = Arc::downgrade(state);
+        let actor = view.audit_label();
+        let mut deadline = view.expires_at();
+        state.interaction.cancel_expiry();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep_until(deadline.into()).await;
+                let Some(state) = weak.upgrade() else { break };
+                let gate = &state.interaction;
+                let book = gate.book.lock().await;
+                match book.status(Instant::now()) {
+                    LeaseState::Held(current) if current.audit_label() == actor => {
+                        deadline = current.expires_at();
+                    }
+                    LeaseState::Free => {
+                        if let Err(error) = gate.record("expired", &actor, "", None) {
+                            tracing::error!(%error, "交互到期审计未写入");
+                        }
+                        break;
+                    }
+                    LeaseState::Held(_) => break,
+                }
+            }
+        });
+        *state
+            .interaction
+            .expiry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task.abort_handle());
+    }
+
+    fn record(
+        &self,
+        action: &str,
+        actor: &str,
+        method: &str,
+        request_id: Option<u64>,
+    ) -> Result<(), Status> {
+        use std::io::Write;
+        let Some(dir) = &self.dir else { return Ok(()) };
+        let _writer = self
+            .journal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = serde_json::json!({
+            "time_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
+            "action": action, "actor": actor, "method": method, "request_id": request_id
+        });
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(dir.join("interaction.jsonl"))
+            .and_then(|mut file| {
+                writeln!(file, "{entry}")?;
+                file.sync_data()
+            })
+            .map_err(|_| Status::internal("无法同步交互审计，请核对状态目录"))
+    }
+
+    pub(crate) async fn actor_label<T>(
+        &self,
+        request: &Request<T>,
+    ) -> Result<Option<String>, Status> {
+        let Some(raw) = request.metadata().get(HEADER) else {
+            return Ok(None);
+        };
+        let text = raw
+            .to_str()
+            .map_err(|_| Status::permission_denied("交互凭据无效"))?;
+        self.check()?;
+        let mut book = self.book.lock().await;
+        let view = book
+            .authorize(
+                &LeaseToken::parse_wire(text).map_err(error)?,
+                Instant::now(),
+            )
+            .map_err(error)?;
+        Ok(Some(view.audit_label()))
+    }
+
     fn check(&self) -> Result<(), Status> {
         if self.blocked.load(Ordering::Acquire) {
             return Err(Status::failed_precondition(
@@ -108,16 +203,21 @@ impl InteractionState {
     pub(crate) async fn write_deadline(
         &self,
         raw: Option<&str>,
-        now: Instant,
+        actor: &Actor,
     ) -> Result<Option<Instant>, Status> {
         self.check()?;
         let mut book = self.book.lock().await;
+        let now = Instant::now();
         match raw {
-            Some(raw) => Ok(Some(
-                book.authorize(&LeaseToken::parse_wire(raw).map_err(error)?, now)
-                    .map_err(error)?
-                    .expires_at(),
-            )),
+            Some(raw) => {
+                let view = book
+                    .authorize(&LeaseToken::parse_wire(raw).map_err(error)?, now)
+                    .map_err(error)?;
+                if view.owner().actor() != actor {
+                    return Err(Status::permission_denied("写权署名与已验证的交互会话不符"));
+                }
+                Ok(Some(view.expires_at()))
+            }
             None if matches!(book.status(now), LeaseState::Free) => Ok(None),
             None => Err(Status::permission_denied("当前交互会话独占写权申请")),
         }
@@ -210,7 +310,12 @@ pub(crate) async fn guard(
     };
     let permit = match state.interaction.admit(raw, path).await {
         Ok(p) => p,
-        Err(err) => return err.into_http(),
+        Err(err) => {
+            if let Err(error) = state.interaction.record("denied", "unverified", path, None) {
+                return error.into_http();
+            }
+            return err.into_http();
+        }
     };
     // 客户端取消等待不应让接管与在途命令重叠。
     tokio::spawn(async move {
@@ -227,6 +332,12 @@ impl OpenApeService {
         req: Request<p::ActorRequest>,
         force: bool,
     ) -> Result<Response<p::LeaseGrant>, Status> {
+        let expected = req
+            .metadata()
+            .get("x-openape-expected-session")
+            .map(|v| v.to_str().map(str::to_owned))
+            .transpose()
+            .map_err(|_| Status::invalid_argument("接管会话标识无效"))?;
         let req = req.into_inner();
         let actor = Actor::parse(&req.kind, req.name).map_err(error)?;
         let gate = &self.state.interaction;
@@ -234,6 +345,15 @@ impl OpenApeService {
         let pending = if force {
             if actor.kind() != ActorKind::Human {
                 return Err(Status::permission_denied("仅人工可接管"));
+            }
+            // 与发放、释放和心跳共用权属锁，不能抢占确认之后的新会话。
+            let book = gate.book.lock().await;
+            gate.check()?;
+            let current = book.status(Instant::now());
+            if let Some(expected) = expected
+                && !matches!(&current, LeaseState::Held(view) if view.owner().session_id().to_wire() == expected)
+            {
+                return Err(Status::aborted("持有者已变化，请刷新后重新确认"));
             }
             let path = gate
                 .dir
@@ -244,6 +364,7 @@ impl OpenApeService {
                 .map_err(|_| Status::failed_precondition("无法登记接管"))?;
             use std::io::Write;
             gate.blocked.store(true, Ordering::Release);
+            drop(book);
             let operations = gate
                 .active
                 .lock()
@@ -253,6 +374,7 @@ impl OpenApeService {
                 "instance": self.state.sources.instance().to_string(),
                 "sources": self.state.sources.sources().iter().map(ToString::to_string).collect::<Vec<_>>(),
                 "human": actor.name(),
+                "previous": match current { LeaseState::Held(v) => Some(v.audit_label()), LeaseState::Free => None },
                 "operations": operations,
             });
             writeln!(file, "{record}")
@@ -270,6 +392,9 @@ impl OpenApeService {
         }
         let mut writes = self.state.leases.lock().await;
         let mut book = gate.book.lock().await;
+        if !force {
+            gate.check()?;
+        }
         let now = Instant::now();
         let grant = if let Some(path) = pending {
             let grant = book.take_over(actor, now).map_err(error)?;
@@ -296,6 +421,16 @@ impl OpenApeService {
             book.acquire(actor, now).map_err(error)?
         };
         *gate.receipts.lock().await = Default::default();
+        if let Err(status) = gate.record(
+            if force { "takeover" } else { "acquire" },
+            &grant.view().audit_label(),
+            "",
+            None,
+        ) {
+            let _ = book.release(grant.token(), Instant::now());
+            return Err(status);
+        }
+        InteractionState::watch_expiry(&self.state, grant.view());
         tracing::info!(actor=%grant.view().audit_label(),force,"获得独占交互权");
         Ok(Response::new(p::LeaseGrant {
             token: grant.token().to_wire(),
@@ -321,10 +456,9 @@ impl p::interaction_server::Interaction for OpenApeService {
     async fn heartbeat(&self, req: Request<p::Empty>) -> Result<Response<p::LeaseHolder>, Status> {
         let gate = &self.state.interaction;
         gate.check()?;
-        let view = gate
-            .book
-            .lock()
-            .await
+        let mut book = gate.book.lock().await;
+        gate.check()?;
+        let view = book
             .renew(&credential(&req)?, Instant::now())
             .map_err(error)?;
         Ok(Response::new(holder(&view)))
@@ -334,13 +468,12 @@ impl p::interaction_server::Interaction for OpenApeService {
         let gate = &self.state.interaction;
         let _exclusive = gate.flight.write().await;
         let mut writes = self.state.leases.lock().await;
-        let actor = gate
-            .book
-            .lock()
-            .await
-            .release(&token, Instant::now())
-            .map_err(error)?;
+        let mut book = gate.book.lock().await;
+        gate.check()?;
+        let actor = book.release(&token, Instant::now()).map_err(error)?;
         *writes = WriteLeaseBook::default();
+        gate.cancel_expiry();
+        gate.record("release", &actor.audit_label(), "", None)?;
         tracing::info!(actor=%actor.audit_label(),"释放独占交互权");
         Ok(Response::new(p::Empty {}))
     }

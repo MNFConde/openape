@@ -129,6 +129,7 @@ struct Inner {
     report: ScriptReport,
     started: Instant,
     last_report: Option<Instant>,
+    reports: Option<tokio::sync::watch::Sender<String>>,
     tick_us: u64,
 }
 
@@ -210,7 +211,7 @@ impl Inner {
     ///
     /// `force` 用于流关闭时的收尾：最后一拍必须落下去，不能被节流吞掉。
     fn write_report(&mut self, force: bool) {
-        let Some(path) = self.options.report.clone() else {
+        let Some(reports) = &self.reports else {
             return;
         };
         if !force
@@ -220,19 +221,34 @@ impl Inner {
             return;
         }
         self.last_report = Some(Instant::now());
-        let json = self.report_json();
-        let tmp = path.with_extension("tmp");
-        if let Some(parent) = path.parent()
-            && let Err(error) = std::fs::create_dir_all(parent)
-        {
-            tracing::warn!(%error, "建脚本报告目录失败");
-            return;
-        }
-        match std::fs::write(&tmp, json.as_bytes()).and_then(|()| std::fs::rename(&tmp, &path)) {
-            Ok(()) => {}
-            Err(error) => tracing::warn!(%error, path = %path.display(), "写脚本报告失败"),
-        }
+        reports.send_replace(self.report_json());
     }
+}
+
+// 一个写任务顺序替换报告。慢盘只合并过时的诊断快照，不占用脚本批处理线程。
+fn report_writer(path: PathBuf) -> tokio::sync::watch::Sender<String> {
+    let (tx, mut rx) = tokio::sync::watch::channel(String::new());
+    tokio::spawn(async move {
+        let tmp = path.with_extension("tmp");
+        while rx.changed().await.is_ok() {
+            let json = rx.borrow_and_update().clone();
+            if let Some(parent) = path.parent()
+                && let Err(error) = tokio::fs::create_dir_all(parent).await
+            {
+                tracing::warn!(%error, "建脚本报告目录失败");
+                continue;
+            }
+            let result = async {
+                tokio::fs::write(&tmp, json).await?;
+                tokio::fs::rename(&tmp, &path).await
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::warn!(%error, path = %path.display(), "写脚本报告失败");
+            }
+        }
+    });
+    tx
 }
 
 /// 把脚本运行时挂到状态上并起喂流任务。
@@ -328,6 +344,7 @@ fn build_handle(
             report: ScriptReport::default(),
             started: Instant::now(),
             last_report: None,
+            reports: options.report.clone().map(report_writer),
             tick_us: options.tick_us,
         }),
     }))
@@ -565,8 +582,9 @@ async fn flush(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, pending: &mut 
                         inner.report.intents_skipped += 1;
                         continue;
                     }
-                    let outcome =
-                        execute_intent(state, token.as_ref(), inner.generation, intent).await;
+                    let outcome = OpenApeService::new(Arc::clone(state))
+                        .execute_script_intent(token.as_ref(), inner.generation, epoch, intent)
+                        .await;
                     match &outcome {
                         IntentOutcome::Executed { .. } => inner.report.intents_executed += 1,
                         IntentOutcome::Rejected { detail, .. } => {
@@ -610,8 +628,9 @@ pub async fn execute_intent(
     intent: &TxIntent,
 ) -> IntentOutcome {
     let service = OpenApeService::new(Arc::clone(state));
+    let epoch = state.link().await.events().metadata().epoch().get();
     service
-        .execute_script_intent(token, generation, intent)
+        .execute_script_intent(token, generation, epoch, intent)
         .await
 }
 

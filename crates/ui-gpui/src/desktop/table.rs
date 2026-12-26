@@ -209,18 +209,17 @@ impl TableDelegate for MeasurementTable {
         let Some((id, _)) = model.data.table().row(row_ix) else {
             return div().into_any_element();
         };
-        let selected = model.is_selected(id);
+        let selected = model.selected().iter().position(|key| key == id);
         let theme = cx.theme();
 
         let cell = div().w_full().min_w_0();
         let cell = match col_ix {
-            0 => cell
-                .text_color(if selected {
-                    theme.accent
-                } else {
-                    theme.muted_foreground
-                })
-                .child(if selected { "●" } else { "○" }),
+            0 => match selected {
+                Some(index) => cell
+                    .text_color(super::curve::curve_color(index, theme.is_dark()))
+                    .child("●"),
+                None => cell.text_color(theme.muted_foreground).child("○"),
+            },
             _ => cell
                 .truncate()
                 .child(self.cell_label(row_ix, col_ix, cx).unwrap_or_default()),
