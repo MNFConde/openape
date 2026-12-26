@@ -72,6 +72,12 @@ CASES = (
     ("M9-06.03", "recording", "unknown_channel_names_the_available_ones"),
     ("M9-06.03", "recording", "missing_file_is_not_found"),
 )
+RECOVERY = {
+    "demo_calibration_write_reads_back_through_the_service": dict(
+        before="00 00 c0 3f", written="00 00 20 40", restored="00 00 c0 3f", audits=2),
+    "udp_simulation_restores_original_and_reconnects_without_replaying_writes": dict(
+        before="1234", written="abcd", restored="1234", audits=2, downloads=2, reconnected=True),
+}
 TARGETS = sorted({target for _, target, _ in CASES})
 GUIDE = "session-guide"
 SUMMARY = dict(request_ids=list(range(1, 10)), revisions=[0, 1, 2],
@@ -110,7 +116,8 @@ def plan(root, platform, commit, package_hash):
              layer="package" if target in (GUIDE, "runtime_e2e") else "integration",
              simulation=SIMULATION.get(target, "software"),
              input_sha256=inputs[target], manifest_sha256=package_hash,
-             attachment=f"{target}-{name}.log")
+             attachment=f"{target}-{name}.log",
+             **({"recovery": RECOVERY[name]} if name in RECOVERY else {}))
         for step, target, name in (*CASES, ("M9-04", GUIDE, "guide_and_reacquire"))
     ]
 
@@ -167,6 +174,16 @@ def guide(package, platform, daemon):
             proc.wait(timeout=10)
 
 
+def recovery_evidence(case, log):
+    if case["expected"] not in RECOVERY:
+        return {}
+    entries = re.findall(r"^OPENAPE_RECOVERY (.+)$", log, re.M)
+    require(len(entries) == 1)
+    measured = json.loads(entries[0])
+    require(json.dumps(measured, sort_keys=True) == json.dumps(RECOVERY[case["expected"]], sort_keys=True))
+    return {"observed": measured}
+
+
 def run(root, platform, commit):
     package = (root / platform).resolve()
     daemon = package / executable(platform, "openaped")
@@ -184,12 +201,15 @@ def run(root, platform, commit):
             path.write_bytes(guide(package, platform, daemon))
         else:
             binary = root / ("tests-" + platform) / executable(platform, target)
-            with path.open("xb") as output:
-                subprocess.run([binary, "--exact", row["expected"], "--color", "never"],
-                               env=dict(os.environ, OPENAPE_TEST_DAEMON=str(daemon),
+            with path.open("xb") as output, tempfile.TemporaryDirectory(dir=root.resolve()) as scratch:
+                display = ["--show-output"] if row["expected"] in RECOVERY else []
+                subprocess.run([binary, "--exact", row["expected"], "--color", "never", *display],
+                               env=dict(os.environ, TMPDIR=scratch, TMP=scratch, TEMP=scratch,
+                                        OPENAPE_TEST_DAEMON=str(daemon),
                                         OPENAPE_TEST_WORKER=str(worker),
                                         OPENAPE_TEST_CLI=str(package / executable(platform, "openape"))),
                                stdout=output, stderr=subprocess.STDOUT, timeout=180, check=True)
+        row.update(recovery_evidence(row, path.read_text(encoding="utf8")))
         row.update(status="passed", elapsed=time.monotonic() - start, exit_code=0, sha256=digest(path))
     (directory / "results.json").write_text(json.dumps(cases, indent=2))
     return verify(root, platform, commit, manifest)
@@ -213,8 +233,10 @@ def verify(root, platform, commit, package_hash):
         require(isinstance(row, dict))
         elapsed = row.get("elapsed")
         require(type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0)
-        require(row == dict(case, elapsed=elapsed, status="passed", exit_code=0, sha256=digest(path)))
+        expected_hash = digest(path)
         log = path.read_text(encoding="utf8")
+        require(row == dict(case, elapsed=elapsed, status="passed", exit_code=0, sha256=expected_hash,
+                            **recovery_evidence(case, log)))
         if case["target"] == GUIDE:
             require(log == json.dumps(SUMMARY, sort_keys=True))
         else:

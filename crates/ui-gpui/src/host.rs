@@ -50,38 +50,69 @@ impl Host {
             .map(PathBuf::from)
             .or_else(|| find_daemon(dir))
             .ok_or_else(|| io::Error::other("找不到 openaped.exe，请检查安装目录"))?;
-        let port = match free_port(preferred, 8) {
-            Some(port) => port,
-            None => std::net::TcpListener::bind(("127.0.0.1", 0))?
-                .local_addr()?
-                .port(),
+        let mut attempted = Vec::new();
+        let mut next_port = || -> io::Result<u16> {
+            for port in (preferred..=u16::MAX).take(8) {
+                if !attempted.contains(&port) && free_port(port, 1).is_some() {
+                    attempted.push(port);
+                    return Ok(port);
+                }
+            }
+            // 持有重复分配的临时端口直到选出一个新端口，避免又回到失败地址。
+            let mut held = Vec::new();
+            loop {
+                let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+                let port = listener.local_addr()?.port();
+                if !attempted.contains(&port) {
+                    attempted.push(port);
+                    return Ok(port);
+                }
+                held.push(listener);
+            }
         };
-        let address = format!("127.0.0.1:{port}");
-        let log = std::env::temp_dir()
-            .join("openape")
-            .join(format!("daemon-{port}.log"));
+        let log_path = |port| {
+            std::env::temp_dir()
+                .join("openape")
+                .join(format!("daemon-{port}.log"))
+        };
+        let mut port = next_port()?;
+        let mut address = format!("127.0.0.1:{port}");
         let spec = DaemonSpec {
             program,
             address: address.clone(),
             ui_dir: None,
             passthrough: args,
-            log,
+            log: log_path(port),
         };
         let mut supervisor = Supervisor::new(DaemonLauncher { spec }, Policy::default());
         supervisor.start()?;
         let deadline = Instant::now() + Duration::from_secs(15);
+        let mut prepared = 0;
         loop {
-            if wait_healthy(&address, Duration::ZERO, Duration::ZERO).is_ok() {
-                break;
-            } else if supervisor.tick(Instant::now()) == Beat::GaveUp || Instant::now() >= deadline
-            {
+            let beat = supervisor.tick(Instant::now());
+            if beat == Beat::GaveUp || Instant::now() >= deadline {
                 supervisor.stop();
                 return Err(io::Error::other(format!(
                     "daemon 启动失败，请查看 %TEMP%\\openape\\daemon-{port}.log"
                 )));
-            } else {
-                std::thread::sleep(Duration::from_millis(100));
             }
+            // 首次就绪前端口还没有交给工作台。探测与实际绑定之间可能发生抢占，
+            // 每次退避只换一次地址，沿用原重启预算。就绪后的重启保持原端口。
+            if beat == Beat::Waiting && supervisor.restarts() != prepared {
+                prepared = supervisor.restarts();
+                if let Some(launcher) = supervisor.pending_launcher() {
+                    port = next_port()?;
+                    address = format!("127.0.0.1:{port}");
+                    launcher.spec.address.clone_from(&address);
+                    launcher.spec.log = log_path(port);
+                }
+            } else if beat == Beat::Healthy
+                && wait_healthy(&address, Duration::ZERO, Duration::ZERO).is_ok()
+                && supervisor.tick(Instant::now()) == Beat::Healthy
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
         let guard = Arc::new(Mutex::new(supervisor));
         let worker = guard.clone();

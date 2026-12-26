@@ -65,6 +65,7 @@ WSL 交叉 build 两种 D3D11 后端时，分别将 GPUI_SHADERS_DIR 指向相�
 
 ## 临时探针台账
 - 2026-12-26：tmp/collect26.py 校验指定 CI run、下载双端回归产物并生成 RESULTS 可用的 jobs.json；tmp/candidate26.sh 编排候选 prepare、golden、diagnostics 与双端 soak；tmp/cases26.py 补 diagnostics 用例与模拟类型；tmp/release26c.sh、tmp/quiet26.sh 与 tmp/fixed26.sh 跑双端 script_link 链路复测，tmp/fixed26win.sh 封装 Windows 侧调用。
+- 2026-12-26：tmp/portprobe26/run.sh 配合 Windows 首次退出替身和真实 GPUI，验证就绪前换端口。
 - 2026-12-26：tmp/oldintent26/repro.py 复现 8d74027 的 Windows 审计目录碰撞，对照并行与串行；tmp/matrix26.py 与 tmp/rec26/ 的 Recorder 客户端用于对比四档采集负载。
 - 2026-12-26：tmp/session26probe.py 独立空目录运行 Linux 原包双 CLI，核互斥、释放、强退到期和心跳，脱敏结果见 tmp/session26probe.json。
 - 2026-12-26：tmp/rc26.sh、tmp/long26.sh、tmp/release26.sh 编排双端候选与链路复测，tmp/save26.sh 预扫提交消息，tmp/gate26.sh 复跑本地检查。

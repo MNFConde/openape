@@ -169,6 +169,11 @@ impl<L: Launcher> Supervisor<L> {
         self.child = None;
     }
 
+    /// 仅在已退出且仍有重启预算时允许调整下次启动参数。
+    pub fn pending_launcher(&mut self) -> Option<&mut L> {
+        self.next_start.map(|_| &mut self.launcher)
+    }
+
     /// 已经重起过几次。
     pub fn restarts(&self) -> u8 {
         self.restarts
@@ -381,6 +386,23 @@ mod tests {
         // 放弃之后不再重起。
         now += Duration::from_millis(150);
         assert_eq!(sup.tick(now), Beat::GaveUp);
+    }
+
+    #[test]
+    fn changing_a_pending_launch_preserves_backoff_and_budget() {
+        let mut sup = Supervisor::new(FakeLauncher::new(vec![Some(1), Some(2)]), policy());
+        sup.start().expect("启动");
+        assert!(sup.pending_launcher().is_none());
+        let now = Instant::now();
+        assert_eq!(sup.tick(now), Beat::Waiting);
+        *sup.pending_launcher().expect("允许切换") = FakeLauncher::new(vec![None]);
+        assert_eq!(sup.tick(now), Beat::Waiting);
+        assert_eq!(sup.tick(now + policy().backoff), Beat::Restarted);
+        assert!(sup.pending_launcher().is_none());
+        assert_eq!(sup.tick(now + policy().backoff), Beat::Healthy);
+        assert_eq!(sup.restarts(), 1);
+        sup.stop();
+        assert!(sup.pending_launcher().is_none());
     }
 
     #[test]

@@ -663,20 +663,24 @@ async fn udp_simulation_restores_original_and_reconnects_without_replaying_write
         && s.capabilities.iter().any(|v| v == "dto_stream")));
     let before = config.effective(empty).await.expect("配置").into_inner();
     assert!(!before.digest.is_empty());
-    assert_eq!(read_hex(&mut clients.reader, "0x1000", 2).await, "1234");
+    let original = read_hex(&mut clients.reader, "0x1000", 2).await;
+    assert_eq!(original, "1234");
     let lease = clients
         .lease_a
         .acquire(actor("cli"))
         .await
         .expect("写权")
         .into_inner();
+    let mut readings = Vec::new();
     for value in ["abcd", "1234"] {
         clients
             .writer
             .write_memory(signed(raw_write("0x1000", value), &lease.token))
             .await
             .expect("受控写入");
-        assert_eq!(read_hex(&mut clients.reader, "0x1000", 2).await, value);
+        let observed = read_hex(&mut clients.reader, "0x1000", 2).await;
+        assert_eq!(observed, value);
+        readings.push(observed);
     }
     control.disconnect(empty).await.expect("断开");
     assert!(
@@ -709,20 +713,27 @@ async fn udp_simulation_restores_original_and_reconnects_without_replaying_write
             .await
             .is_err()
     );
-    assert_eq!(read_hex(&mut clients.reader, "0x1000", 2).await, "1234");
-    assert_eq!(downloads(&harness.trace).len(), 2);
-    assert_eq!(
-        clients
-            .writer
-            .list_audit(empty)
-            .await
-            .expect("审计")
-            .into_inner()
-            .entries
-            .len(),
-        2
-    );
+    let restored = read_hex(&mut clients.reader, "0x1000", 2).await;
+    assert_eq!(restored, "1234");
+    let writes = downloads(&harness.trace).len();
+    assert_eq!(writes, 2);
+    let audits = clients
+        .writer
+        .list_audit(empty)
+        .await
+        .expect("审计")
+        .into_inner()
+        .entries
+        .len();
+    assert_eq!(audits, 2);
     harness.stop().await;
+    println!(
+        "OPENAPE_RECOVERY {}",
+        serde_json::json!({
+            "before": original, "written": readings[0], "restored": restored,
+            "audits": audits, "downloads": writes, "reconnected": after.connection_epoch > caps.connection_epoch,
+        })
+    );
 }
 
 fn interactive<T>(message: T, token: &str) -> Request<T> {

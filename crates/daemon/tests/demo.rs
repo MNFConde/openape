@@ -169,7 +169,7 @@ async fn demo_project_catalog_and_configuration_use_existing_services() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn demo_calibration_write_reads_back_through_the_service() {
-    let (args, _dir) = demo_args("write");
+    let (args, dir) = demo_args("write");
     let state = boot::build_state(&args, Arc::new(Metrics::new()))
         .await
         .expect("演示模式可装配");
@@ -268,15 +268,22 @@ async fn demo_calibration_write_reads_back_through_the_service() {
         .expect("独立读回")
         .into_inner();
     assert_eq!(check.data_hex, before.data_hex);
-    assert_eq!(
-        service
-            .list_audit(Request::new(proto::Empty {}))
-            .await
-            .expect("审计")
-            .into_inner()
-            .entries
-            .len(),
-        2
+    let audits = service
+        .list_audit(empty())
+        .await
+        .expect("审计")
+        .into_inner()
+        .entries
+        .len();
+    assert_eq!(audits, 2);
+    drop(service);
+    std::fs::remove_dir_all(&dir).expect("清理演示夹具");
+    println!(
+        "OPENAPE_RECOVERY {}",
+        serde_json::json!({
+            "before": before.data_hex, "written": after.data_hex,
+            "restored": check.data_hex, "audits": audits,
+        })
     );
 }
 

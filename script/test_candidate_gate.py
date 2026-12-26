@@ -106,11 +106,23 @@ class CandidateGateTests(unittest.TestCase):
             (directory / "plan.json").write_text(json.dumps(cases))
             for row in cases:
                 path = directory / row["attachment"]
-                path.write_text(f"running 1 test\ntest {row['expected']} ... ok\n"
-                                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n")
+                lines = [
+                    "running 1 test",
+                    f"test {row['expected']} ... ok",
+                ]
+                extra = {}
+                if row["expected"] in diagnostics.RECOVERY:
+                    observed = diagnostics.RECOVERY[row["expected"]]
+                    lines.append("OPENAPE_RECOVERY " + json.dumps(observed))
+                    extra["observed"] = observed
+                lines.append(
+                    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+                )
+                path.write_text("\n".join(lines) + "\n")
                 if row["target"] == diagnostics.GUIDE:
                     path.write_bytes(json.dumps(diagnostics.SUMMARY, sort_keys=True).encode())
-                row.update(status="passed", elapsed=1, exit_code=0, sha256=self.sha256(path))
+                row.update(status="passed", elapsed=1, exit_code=0,
+                           sha256=self.sha256(path), **extra)
             (directory / "results.json").write_text(json.dumps(cases))
 
     def test_diagnostics_reject_bad_identity_missing_and_untrusted_evidence(self):
@@ -138,6 +150,38 @@ class CandidateGateTests(unittest.TestCase):
         rows[0]["sha256"] = self.sha256(path)
         results.write_text(json.dumps(rows))
         self.assertEqual(gate.evaluate(data, base_dir=self.base)[1], 1)
+
+    def test_diagnostics_reject_tampered_recovery_observation(self):
+        data = self.manifest()
+        directory = self.base / "diagnostics-linux"
+        results = directory / "results.json"
+        rows = json.loads(results.read_text())
+        row = next(
+            row for row in rows
+            if row["expected"] in diagnostics.RECOVERY
+            and "restored" in diagnostics.RECOVERY[row["expected"]]
+        )
+        path = directory / row["attachment"]
+        observed = dict(row["observed"])
+        if isinstance(observed["restored"], bool):
+            observed["restored"] = not observed["restored"]
+        else:
+            observed["restored"] = "tampered"
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for index, line in enumerate(lines):
+            if line.startswith("OPENAPE_RECOVERY "):
+                lines[index] = "OPENAPE_RECOVERY " + json.dumps(observed)
+                break
+        else:
+            self.fail("恢复用例缺少 OPENAPE_RECOVERY 日志行")
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        row["observed"] = observed
+        row["sha256"] = self.sha256(path)
+        results.write_text(json.dumps(rows))
+
+        report, code = gate.evaluate(data, base_dir=self.base)
+        self.assertEqual(code, 1)
+        self.assertIn("invalid_diagnostics", failure_codes(report))
 
     @staticmethod
     def sha256(path: Path) -> str:
