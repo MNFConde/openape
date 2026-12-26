@@ -1401,7 +1401,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openape-bus"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "openape-diag",
@@ -1411,7 +1411,7 @@ dependencies = [
 
 [[package]]
 name = "openape-cal-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1421,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "openape-diag"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1431,14 +1431,14 @@ dependencies = [
 
 [[package]]
 name = "openape-format-dbc"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "openape-sim-ecu"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "openape-bus",
  "openape-cal-core",
@@ -1451,7 +1451,7 @@ dependencies = [
 
 [[package]]
 name = "openape-xcp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "openape-bus",
@@ -1465,7 +1465,7 @@ dependencies = [
 
 [[package]]
 name = "openape-xcp-proto"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "orbclient"

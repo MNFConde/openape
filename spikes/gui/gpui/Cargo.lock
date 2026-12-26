@@ -4685,7 +4685,7 @@ dependencies = [
 
 [[package]]
 name = "openape-bus"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "openape-diag",
@@ -4695,7 +4695,7 @@ dependencies = [
 
 [[package]]
 name = "openape-cal-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4705,7 +4705,7 @@ dependencies = [
 
 [[package]]
 name = "openape-diag"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4715,7 +4715,7 @@ dependencies = [
 
 [[package]]
 name = "openape-format-dbc"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -4735,7 +4735,7 @@ dependencies = [
 
 [[package]]
 name = "openape-sim-ecu"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "openape-bus",
  "openape-cal-core",
@@ -4748,7 +4748,7 @@ dependencies = [
 
 [[package]]
 name = "openape-xcp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "openape-bus",
@@ -4762,7 +4762,7 @@ dependencies = [
 
 [[package]]
 name = "openape-xcp-proto"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "openssl-probe"
