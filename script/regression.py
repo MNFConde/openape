@@ -118,7 +118,7 @@ SCENARIOS: tuple[Scenario, ...] = (
     Scenario(
         id="udp-loopback",
         requirement="M5-37 两端共跑 · UDP 回环",
-        description="模拟 ECU 与 XCP-on-UDP 回环测试",
+        description="模拟 ECU 确定性场景与 XCP-on-UDP 回环测试",
         required_on=("linux", "windows"),
         commands=(
             _cargo_test(
@@ -127,6 +127,8 @@ SCENARIOS: tuple[Scenario, ...] = (
                 "--lib",
                 "--test",
                 "udp_eth",
+                "--test",
+                "deterministic_scenarios",
                 "--",
                 "--nocapture",
             ),
@@ -152,13 +154,19 @@ SCENARIOS: tuple[Scenario, ...] = (
     Scenario(
         id="cli-daemon",
         requirement="M5-37 两端共跑 · CLI/daemon 集成",
-        description="不依赖硬件通道的 CLI 与 daemon 集成测试",
+        description="不依赖硬件通道的 CLI、daemon 与脚本宿主集成测试",
         required_on=("linux", "windows"),
         commands=(
             _cargo_test(
                 "-p",
                 "openape-daemon",
                 "--lib",
+                "--test",
+                "adapter",
+                "--test",
+                "config_tx",
+                "--test",
+                "script_intent",
                 "--test",
                 "recording",
                 "--test", "runtime_e2e",
@@ -176,6 +184,14 @@ SCENARIOS: tuple[Scenario, ...] = (
                 "--lib",
                 "--test",
                 "probe_source",
+                "--",
+                "--nocapture",
+            ),
+            _cargo_test(
+                "-p",
+                "openape-script",
+                "--test",
+                "lifecycle",
                 "--",
                 "--nocapture",
             ),

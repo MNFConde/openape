@@ -424,6 +424,7 @@ async fn consume(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, reader: &mut
                     deadline = None;
                 }
                 pending.boundary = Some(boundary);
+                pending.gap = pending.gap.saturating_add(reader.take_skipped());
                 pending.push(event);
                 if deadline.is_none() {
                     deadline = Some(tokio::time::Instant::now() + window);
@@ -481,11 +482,6 @@ impl BatchBuilder {
 
     fn push(&mut self, event: &AdapterEvent) {
         let seq = event.identity().seq().get();
-        if let Some(previous) = self.last_seq
-            && seq > previous + 1
-        {
-            self.gap += seq - previous - 1;
-        }
         self.first_seq.get_or_insert(seq);
         self.last_seq = Some(seq);
         self.seen += 1;
@@ -545,6 +541,9 @@ async fn flush(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, pending: &mut 
                 return;
             }
         }
+    }
+    if batch.gap > 0 {
+        inner.host.input_gap();
     }
     let units_in = (batch.frames.len() + batch.dtos.len() + batch.signals.len()) as u64;
     inner.report.units_in += units_in;

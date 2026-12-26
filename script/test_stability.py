@@ -9,6 +9,7 @@ import os
 import signal
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -29,29 +30,81 @@ class PacedLines:
         for line in self.lines:
             time.sleep(self.delay)
             yield line
-        self.state["returncode"] = self.state["expected_returncode"]
+        self.state["exit_event"].wait()
+        if self.state["returncode"] is None:
+            self.state["returncode"] = self.state["expected_returncode"]
 
 
 class FakeProcess:
     def __init__(self, lines, returncode=0, pid=4242, delay=0.025):
         self.pid = pid
-        self.state = {"returncode": None, "expected_returncode": returncode}
+        self.exit_event = threading.Event()
+        self.state = {
+            "returncode": None,
+            "expected_returncode": returncode,
+            "exit_event": self.exit_event,
+        }
         self.stdout = PacedLines(lines, self.state, delay)
         self.returncode = None
+        self.daemon_metric_calls = 0
+
+    def release_exit(self):
+        self.exit_event.set()
+
+    def note_daemon_metric(self, release_after):
+        self.daemon_metric_calls += 1
+        if self.daemon_metric_calls == release_after:
+            self.release_exit()
+
+    def synchronized_metric_reader(self, reader, release_after=1):
+        daemon_pid = next(
+            (
+                int(line.split()[1])
+                for line in self.stdout.lines
+                if line.startswith("SOAK_START ")
+            ),
+            9001,
+        )
+
+        def read(pid, platform):
+            try:
+                return reader(pid, platform)
+            finally:
+                if pid == daemon_pid:
+                    self.note_daemon_metric(release_after)
+
+        return read
+
+    def synchronized_info_reader(self, reader, release_after=1):
+        calls = 0
+
+        def read(pid, platform):
+            nonlocal calls
+            try:
+                return reader(pid, platform)
+            finally:
+                calls += 1
+                if calls == release_after:
+                    self.release_exit()
+
+        return read
 
     def poll(self):
+        if self.exit_event.is_set() and self.state["returncode"] is None:
+            self.state["returncode"] = self.state["expected_returncode"]
         self.returncode = self.state["returncode"]
         return self.returncode
 
     def wait(self, timeout=None):
-        self.returncode = self.state["returncode"]
-        return self.returncode
+        return self.poll()
 
     def kill(self):
         self.state["returncode"] = self.state["expected_returncode"] = -9
+        self.exit_event.set()
 
     def terminate(self):
         self.state["returncode"] = self.state["expected_returncode"] = -15
+        self.exit_event.set()
 
 
 def child_info(pid, parent_pid, token=71, alive=True):
@@ -209,7 +262,7 @@ class StabilityTests(unittest.TestCase):
             interval=0.01,
             commit="abc123",
             platform="linux",
-            metric_reader=reader,
+            metric_reader=process.synchronized_metric_reader(reader, release_after=2),
             process_info_reader=self.process_reader_for(process),
             popen=launch,
             output_stream=emitted,
@@ -238,13 +291,15 @@ class StabilityTests(unittest.TestCase):
 
     def test_thresholds_require_both_metrics_and_evaluate_resource_growth(self):
         count = 0
+        active_process = {}
 
-        def reader(_pid, _platform):
+        def reader(pid, _platform):
             nonlocal count
             count += 1
-            return {"rss_bytes": 1000 + count * 100, "handles": 10 + count}
-
-        active_process = {}
+            result = {"rss_bytes": 1000 + count * 100, "handles": 10 + count}
+            if pid == 9001:
+                active_process["value"].note_daemon_metric(2)
+            return result
 
         def launch(_argv, **_kwargs):
             process = FakeProcess(
@@ -305,7 +360,9 @@ class StabilityTests(unittest.TestCase):
             interval=0.01,
             commit="abc123",
             platform="linux",
-            metric_reader=lambda _pid, _platform: {"rss_bytes": 1, "handles": 1},
+            metric_reader=process.synchronized_metric_reader(
+                lambda _pid, _platform: {"rss_bytes": 1, "handles": 1}
+            ),
             process_info_reader=self.process_reader_for(process),
             popen=lambda _argv, **_kwargs: process,
             output_stream=io.StringIO(),
@@ -333,7 +390,9 @@ class StabilityTests(unittest.TestCase):
                 commit="abc123",
                 platform="windows",
                 metric_reader=reader,
-                process_info_reader=lambda pid, _platform: child_info(pid, 777),
+                process_info_reader=process.synchronized_info_reader(
+                    lambda pid, _platform: child_info(pid, 777)
+                ),
                 popen=lambda _argv, **_kwargs: process,
                 output_stream=io.StringIO(),
                 timeout=2,
@@ -361,7 +420,9 @@ class StabilityTests(unittest.TestCase):
             interval=1,
             commit="abc123",
             platform="windows",
-            metric_reader=lambda _pid, _platform: {"rss_bytes": 1000, "handles": 10},
+            metric_reader=process.synchronized_metric_reader(
+                lambda _pid, _platform: {"rss_bytes": 1000, "handles": 10}
+            ),
             process_info_reader=self.process_reader_for(process),
             popen=launch,
             output_stream=io.StringIO(),
@@ -390,7 +451,9 @@ class StabilityTests(unittest.TestCase):
             commit="abc123",
             platform="linux",
             metric_reader=reader,
-            process_info_reader=lambda pid, _platform: child_info(pid, 9999),
+            process_info_reader=process.synchronized_info_reader(
+                lambda pid, _platform: child_info(pid, 9999)
+            ),
             popen=lambda _argv, **_kwargs: process,
             output_stream=io.StringIO(),
             timeout=2,
@@ -413,8 +476,10 @@ class StabilityTests(unittest.TestCase):
                 interval=1,
                 commit="abc123",
                 platform="linux",
-                metric_reader=lambda _pid, _platform: {"rss_bytes": 1000, "handles": 10},
-                process_info_reader=broken_info,
+                metric_reader=process.synchronized_metric_reader(
+                    lambda _pid, _platform: {"rss_bytes": 1000, "handles": 10}
+                ),
+                process_info_reader=process.synchronized_info_reader(broken_info),
                 popen=lambda _argv, **_kwargs: process,
                 output_stream=io.StringIO(),
                 timeout=2,
@@ -455,7 +520,9 @@ class StabilityTests(unittest.TestCase):
             commit="abc123",
             platform="linux",
             metric_reader=reader,
-            process_info_reader=process_info,
+            process_info_reader=process.synchronized_info_reader(
+                process_info, release_after=2
+            ),
             popen=lambda _argv, **_kwargs: process,
             output_stream=io.StringIO(),
             timeout=2,
@@ -477,7 +544,9 @@ class StabilityTests(unittest.TestCase):
                 interval=1,
                 commit="abc123",
                 platform="windows",
-                metric_reader=lambda _pid, _platform: {"rss_bytes": 1000, "handles": 10},
+                metric_reader=process.synchronized_metric_reader(
+                    lambda _pid, _platform: {"rss_bytes": 1000, "handles": 10}
+                ),
                 process_info_reader=lambda _pid, _platform: identity,
                 popen=lambda _argv, **_kwargs: process,
                 output_stream=io.StringIO(),
@@ -507,7 +576,9 @@ class StabilityTests(unittest.TestCase):
             interval=1,
             commit="abc123",
             platform="linux",
-            metric_reader=lambda _pid, _platform: {"rss_bytes": 1000, "handles": 10},
+            metric_reader=process.synchronized_metric_reader(
+                lambda _pid, _platform: {"rss_bytes": 1000, "handles": 10}
+            ),
             process_info_reader=process_info,
             popen=lambda _argv, **_kwargs: process,
             output_stream=io.StringIO(),
@@ -592,7 +663,9 @@ class StabilityTests(unittest.TestCase):
             interval=1,
             commit="abc123",
             platform="linux",
-            metric_reader=lambda _pid, _platform: {"rss_bytes": 1000, "handles": 10},
+            metric_reader=process.synchronized_metric_reader(
+                lambda _pid, _platform: {"rss_bytes": 1000, "handles": 10}
+            ),
             process_info_reader=self.process_reader_for(process),
             popen=lambda _argv, **_kwargs: process,
             output_stream=io.StringIO(),
@@ -625,7 +698,7 @@ class StabilityTests(unittest.TestCase):
             interval=1,
             commit="abc123",
             platform="linux",
-            metric_reader=reader,
+            metric_reader=process.synchronized_metric_reader(reader),
             process_info_reader=self.process_reader_for(process),
             popen=lambda _argv, **_kwargs: process,
             output_stream=io.StringIO(),

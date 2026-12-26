@@ -525,6 +525,14 @@ impl ScriptHost {
         self.epoch
     }
 
+    /// 广播读者发生覆盖时，连续的本地批号也不能证明脚本状态连续。
+    pub fn input_gap(&mut self) {
+        if self.config.stateful && !self.paused {
+            self.paused = true;
+            self.counters.gaps += 1;
+        }
+    }
+
     /// 有状态路径是否暂停在缺批上。
     pub fn paused(&self) -> bool {
         self.paused

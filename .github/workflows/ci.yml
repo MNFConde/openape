@@ -375,7 +375,8 @@ jobs:
           cargo build --release --locked -p openape-daemon -p openape-cli -p openape-script "${extra[@]}"
           python script/qualify.py prepare --release --root tmp/rc --commit "$GITHUB_SHA"
           python script/package_release.py --bin-dir target/release --out "tmp/rc/$platform" --installation-report "tmp/rc/installation-$platform.json"
-          tar -C tmp/rc -czf "tmp/rc-$platform.tar.gz" "$platform" "tests-$platform" "installation-$platform.json"
+          python script/qualify.py diagnostics --root tmp/rc --commit "$GITHUB_SHA"
+          tar -C tmp/rc -czf "tmp/rc-$platform.tar.gz" "diagnostics-$platform" "$platform" "tests-$platform" "installation-$platform.json"
       - if: (inputs.candidate || inputs.release_packages) && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:

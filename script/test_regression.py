@@ -111,6 +111,20 @@ def invoke_main(argv):
     return code, stdout.getvalue(), stderr.getvalue()
 
 
+def selected_test_targets(scenario, package):
+    targets = set()
+    for command in scenario.commands:
+        argv = command.argv
+        if len(argv) < 2 or argv[0] != "cargo" or argv[1] != "test":
+            continue
+        if package not in argv:
+            continue
+        for index, value in enumerate(argv[:-1]):
+            if value == "--test":
+                targets.add(argv[index + 1])
+    return targets
+
+
 class MatrixTests(unittest.TestCase):
     def test_clean_checkout_builds_web_before_daemon_stream(self):
         ids = [scenario.id for scenario in regression.required_scenarios("linux")]
@@ -136,6 +150,33 @@ class MatrixTests(unittest.TestCase):
             self.assertIn(scenario.case_mode, ("tests", "check"))
             for command in scenario.commands:
                 self.assertTrue(command.argv)
+
+    def test_dual_platform_hardware_free_targets_use_existing_scenarios(self):
+        expected = {
+            "cli-daemon": {
+                "openape-daemon": {"adapter", "config_tx", "script_intent"},
+                "openape-script": {"lifecycle"},
+            },
+            "udp-loopback": {
+                "openape-sim-ecu": {"deterministic_scenarios"},
+            },
+        }
+        for platform in regression.PLATFORMS:
+            scenarios = {
+                scenario.id: scenario
+                for scenario in regression.required_scenarios(platform)
+            }
+            for scenario_id, packages in expected.items():
+                scenario = scenarios[scenario_id]
+                for package, targets in packages.items():
+                    selected = selected_test_targets(scenario, package)
+                    self.assertTrue(
+                        targets <= selected,
+                        f"{platform}/{scenario_id}/{package} 缺少 {targets - selected}",
+                    )
+                for command in scenario.commands:
+                    self.assertNotIn("--ignored", command.argv)
+                    self.assertNotIn("--skip", command.argv)
 
     def test_platform_aliases_and_unknown_platform(self):
         self.assertEqual(regression.normalize_platform("linux2"), "linux")

@@ -152,7 +152,7 @@ def measure_round(index, args, with_script):
     sim_reader = None
     report_path = Path(args.out) / f"report-{index}-{'script' if with_script else 'native'}.json"
     try:
-        sim = spawn([str(args.sim), "127.0.0.1:0"])
+        sim = spawn([str(args.sim), "127.0.0.1:0", *(["--fixed-rate"] if args.fixed_rate else [])])
         sim_reader = Reader(sim)
         ready = sim_reader.line(10)
         if not ready.startswith("READY "):
@@ -253,6 +253,7 @@ def main():
     parser.add_argument("--daemon", required=True)
     parser.add_argument("--cli", required=True)
     parser.add_argument("--sim", required=True)
+    parser.add_argument("--fixed-rate", action="store_true", help="按计划节拍发送，落后最多补 32 拍")
     parser.add_argument("--worker", required=True)
     parser.add_argument("--script", required=True)
     parser.add_argument("--lease", default="")
@@ -286,6 +287,7 @@ def main():
     summary = {
         "frames_per_tick": frames_per_tick,
         "rounds": args.rounds,
+        "fixed_rate": args.fixed_rate,
         "native": {
             "sim_sent": [row["sim_sent"] for row in native],
             "daemon_received": [row["daemon_received"] for row in native],

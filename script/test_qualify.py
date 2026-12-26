@@ -44,7 +44,7 @@ class QualificationTests(unittest.TestCase):
 
     def test_cross_build_uses_target_executable_type(self):
         lines = []
-        for name in ("runtime_e2e", "demo", "openaped"):
+        for name in [*qualify.diagnostics.TARGETS, "openaped"]:
             exe = self.root / (name + ".exe")
             exe.write_bytes(b"test")
             lines.append(json.dumps({"reason": "compiler-artifact", "target": {"name": name},

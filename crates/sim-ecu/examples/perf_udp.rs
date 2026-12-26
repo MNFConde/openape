@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openape_diag::Metrics;
-use openape_sim_ecu::{SimEcu, SimEcuConfig, serve_udp};
+use openape_sim_ecu::{SimEcu, SimEcuConfig, serve_udp_scheduled};
 use openape_xcp_proto::HeaderMode;
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -43,6 +43,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = std::io::stdout().flush();
         }
     });
-    serve_udp(ecu, socket, metrics, HeaderMode::Headerless).await?;
+    let fixed_rate = std::env::args().nth(2).as_deref() == Some("--fixed-rate");
+    serve_udp_scheduled(ecu, socket, metrics, HeaderMode::Headerless, fixed_rate).await?;
     Ok(())
 }

@@ -511,3 +511,23 @@ fn rollback_with_open_intents_disables_pending_review() {
         .expect_err("停用后必须拒收");
     assert_eq!(error.code(), Code::Busy);
 }
+
+#[test]
+fn upstream_loss_pauses_stateful_scripts_even_when_local_batch_ids_are_contiguous() {
+    for stateful in [true, false] {
+        let mut host = host_with(HostConfig {
+            stateful,
+            ..HostConfig::default()
+        });
+        host.load(SCRIPT_A, &LoadOptions::default()).expect("编译");
+        host.init("cfg", 0, 0).expect("初始化");
+        host.submit(BatchIn::empty(1, 0, 1, 1_000)).expect("首批");
+        assert!(matches!(host.service()[0], StepOutcome::Committed { .. }));
+        host.input_gap();
+        host.submit(BatchIn::empty(2, 0, 1, 2_000)).expect("第二批");
+        let outcome = host.service();
+        assert_eq!(matches!(outcome[0], StepOutcome::Paused { .. }), stateful);
+        assert_eq!(host.paused(), stateful);
+        assert!(host.counters().balanced());
+    }
+}

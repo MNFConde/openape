@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 import check_golden
+import diagnostics
 import package_release
 import regression
 
@@ -719,6 +720,14 @@ def evaluate(
         manifest.get("packages"), base, commit
     )
     failures.extend(package_failures)
+    diagnostics_counts = {}
+    for platform in PLATFORMS:
+        try:
+            diagnostics_counts[platform] = diagnostics.verify(
+                base, platform, commit, manifest_hashes[platform])
+        except (OSError, ValueError, KeyError, OverflowError) as error:
+            failures.append(_failure("invalid_diagnostics", f"{platform} 诊断证据无效 {error}",
+                                     platform=platform))
 
     regression_reports, regression_load_failures = _regression_reports(
         manifest.get("regression_reports"), base
@@ -787,6 +796,7 @@ def evaluate(
         "kind": "candidate-summary",
         "status": status,
         "eligible_for_m10": status == "passed",
+        "diagnostic_cases": diagnostics_counts,
         "commit": commit or None,
         "jobs": jobs,
         "execution": "local-dual" if local else "hosted",

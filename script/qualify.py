@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 import candidate_gate
+import diagnostics
 import stability
 
 RECONNECT = "one_hundred_demo_reconnects_close_the_previous_stream"
@@ -30,8 +31,13 @@ def proof(root, path):
 def prepare(root, release):
     command = ["cargo", "test", "--no-run", "--locked", "--message-format=json",
                "-p", "openape-daemon", "--test", "runtime_e2e", "--test", "demo"]
+    names = ["runtime_e2e", "demo"]
     if release:
-        command.append("--release")
+        command.extend(["--release", "-p", "openape-session", "-p", "openape-script"])
+        for target in diagnostics.TARGETS:
+            if target not in names:
+                names.append(target)
+                command.extend(["--test", target])
     result = subprocess.check_output(command, text=True, encoding="utf-8")
     targets = {}
     for line in result.splitlines():
@@ -42,7 +48,7 @@ def prepare(root, release):
     platform = "windows" if windows else "linux"
     binaries = root / ("tests-" + platform)
     binaries.mkdir()
-    for name in ("runtime_e2e", "demo", "openaped"):
+    for name in [*names, "openaped"]:
         shutil.copy2(targets[name], binaries / (name + (".exe" if windows else "")))
     return binaries, platform
 
@@ -121,7 +127,7 @@ def manifest(commit):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["prepare", "soak", "desktop", "gate"])
+    parser.add_argument("action", choices=["prepare", "diagnostics", "soak", "desktop", "gate"])
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--seconds", type=int, default=28800)
@@ -138,6 +144,9 @@ def main():
             raise ValueError("测试程序与当前检出提交不匹配")
         binaries, platform = prepare(root, args.release)
         write(binaries / "build.json", dict(commit=args.commit, platform=platform))
+    elif args.action == "diagnostics":
+        candidate_gate.package_release.verify_package(root / platform, platform, smoke=False)
+        diagnostics.run(root, platform, args.commit)
     elif args.action == "soak":
         if json.loads((binaries / "build.json").read_text()) != dict(commit=args.commit, platform=platform):
             raise ValueError("测试程序来自其他提交或平台")

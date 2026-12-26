@@ -4,6 +4,8 @@
 
 | 脚本 | 用途 | 门禁挂点 |
 |---|---|---|
+| [diagnostics.py](diagnostics.py) | 通过 qualify.py diagnostics 在 release prepare 和打包后执行固定软件诊断，gate 逐平台复算测试程序和原包清单摘要、用例和日志。 | M9-06 软件子集，非硬件证明 |
+| [test_diagnostics.py](test_diagnostics.py) | `diagnostics.py` 纯标准库单测：随包指南回执脱敏、版本恢复与失败分支 | 同下方 Python 单测入口 |
 | [qualify.py](qualify.py) | 同一 --root 和 --commit 下，prepare 固定测试程序，soak 执行资源与重连测试，desktop 验 Windows 包，gate 汇总工作流前置任务和实测证据。gate --local-dual 以本机双端原包实测替代缺席或跳过的两项专用作业，--commit 须为完整 SHA，RESULTS 仍须提供同提交其余 CI 结果。正式包用 prepare --release，短测用 soak --seconds 30。[单测](test_qualify.py) | M8-01、03、06 |
 | [stability.py](stability.py) | 给定 --test-bin 指向 runtime_e2e 和 --seconds、--interval、--output，默认仅试测。--max-rss-growth-mb 与 --max-handle-growth 同时给出才执行资源门。[单测](test_stability.py) | M8-01 |
 | [candidate_gate.py](candidate_gate.py) | --manifest 读取候选清单，--expected-commit 及 --output 绑定提交并保存结果。[单测](test_candidate_gate.py) 检查跨提交、缺项、指标和包校验。 | M8-06 |
@@ -62,6 +64,8 @@ WSL 交叉 build 两种 D3D11 后端时，分别将 GPUI_SHADERS_DIR 指向相�
 在 Windows 工作区根目录，依次对 egui 和 gpui 执行 `python script/gui_spike.py egui test --release`、`python script/gui_spike.py egui build --release`，将候选名替换为 gpui 即可构建另一套。交叉构建时两者都追加 `--target x86_64-pc-windows-gnu`，按上节准备着色器。原生 Windows 构建在 PowerShell 中执行 `& ./script/gui_bench/Invoke-Mixed.ps1 -Target ''`，Windows GNU 交叉产物则省略 -Target。默认输出 tmp/gui-mixed，不覆盖已有回调记录，另跑请传 -OutputDirectory。保持窗口可见、前台不操作，最后运行 `python script/gui_mixed.py tmp/gui-mixed`。短验可用 -Rounds 1 和 --rounds 1。
 
 ## 临时探针台账
+- 2026-12-26：tmp/collect26.py 校验指定 CI run、下载双端回归产物并生成 RESULTS 可用的 jobs.json；tmp/candidate26.sh 编排候选 prepare、golden、diagnostics 与双端 soak；tmp/cases26.py 补 diagnostics 用例与模拟类型；tmp/release26c.sh、tmp/quiet26.sh 与 tmp/fixed26.sh 跑双端 script_link 链路复测，tmp/fixed26win.sh 封装 Windows 侧调用。
+- 2026-12-26：tmp/rc26.sh、tmp/long26.sh、tmp/release26.sh 编排双端候选与链路复测，tmp/save26.sh 预扫提交消息，tmp/gate26.sh 复跑本地检查。
 - 2026-12-26：tmp/experience.py 按随包指南驱动真实 CLI，tmp/run-m9-win-link.sh 与 tmp/runlink26.sh 调用双端 script_link.py，tmp/check26.sh 编排本机门禁。
 
 > 单/双次使用的诊断代码记一行（日期/内容/用途/次数）；跨会话累计 3 次的探针升级固化进本目录。写探针前先查本表。

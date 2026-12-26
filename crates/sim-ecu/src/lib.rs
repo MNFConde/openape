@@ -719,10 +719,21 @@ pub async fn serve_with_metrics(
 /// XCPlite 这类默认带 CTR 头的对端用 `Headered`；头的编解码在
 /// `xcp-proto` 一处，两侧共用。
 pub async fn serve_udp(
+    ecu: SimEcu,
+    socket: Arc<tokio::net::UdpSocket>,
+    metrics: Arc<Metrics>,
+    mode: HeaderMode,
+) -> Result<(), Fault> {
+    serve_udp_scheduled(ecu, socket, metrics, mode, false).await
+}
+
+/// 性能夹具可选固定节拍。以计划时间为基准补发最多 32 拍，避免长期暂停后无限追赶。
+pub async fn serve_udp_scheduled(
     mut ecu: SimEcu,
     socket: Arc<tokio::net::UdpSocket>,
     metrics: Arc<Metrics>,
     mode: HeaderMode,
+    fixed_rate: bool,
 ) -> Result<(), Fault> {
     let config = ecu.config.clone();
     let mut rng = Lcg::new(config.jitter_seed);
@@ -774,9 +785,27 @@ pub async fn serve_udp(
                         }
                     }
                 }
-                next_tick = tokio::time::Instant::now() + next_delay(&config, &mut rng);
+                let now = tokio::time::Instant::now();
+                let delay = next_delay(&config, &mut rng);
+                next_tick = udp_deadline(next_tick, now, delay, fixed_rate);
             }
         }
+    }
+}
+
+fn udp_deadline(
+    planned: tokio::time::Instant,
+    now: tokio::time::Instant,
+    delay: Duration,
+    fixed_rate: bool,
+) -> tokio::time::Instant {
+    if fixed_rate
+        && !delay.is_zero()
+        && now.saturating_duration_since(planned) <= delay.saturating_mul(32)
+    {
+        planned + delay
+    } else {
+        now + delay
     }
 }
 
@@ -935,6 +964,19 @@ mod tests {
         assert!(
             high <= Duration::from_millis(25).as_nanos(),
             "不该越过 period + jitter"
+        );
+    }
+
+    #[test]
+    fn fixed_rate_only_catches_up_within_the_burst_budget() {
+        let tick = Duration::from_millis(1);
+        let planned = tokio::time::Instant::now();
+        let late = planned + tick * 32;
+        assert_eq!(udp_deadline(planned, late, tick, true), planned + tick);
+        assert_eq!(udp_deadline(planned, late, tick, false), late + tick);
+        assert_eq!(
+            udp_deadline(planned, late + tick, tick, true),
+            late + tick * 2
         );
     }
 

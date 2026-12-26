@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 import candidate_gate as gate
+import diagnostics
 import package_release as release
 import regression
 
@@ -89,6 +90,54 @@ class CandidateGateTests(unittest.TestCase):
             platform: self.sha256(path / "SHA256SUMS")
             for platform, path in self.packages.items()
         }
+
+        self.make_diagnostics(self.base)
+
+    def make_diagnostics(self, base):
+        for platform in gate.PLATFORMS:
+            tests = base / ("tests-" + platform)
+            tests.mkdir()
+            (tests / "build.json").write_text(json.dumps(dict(commit=self.commit, platform=platform)))
+            for target in diagnostics.TARGETS:
+                (tests / diagnostics.executable(platform, target)).write_bytes(target.encode())
+            cases = diagnostics.plan(base, platform, self.commit, self.manifest_hashes[platform])
+            directory = base / ("diagnostics-" + platform)
+            directory.mkdir()
+            (directory / "plan.json").write_text(json.dumps(cases))
+            for row in cases:
+                path = directory / row["attachment"]
+                path.write_text(f"running 1 test\ntest {row['expected']} ... ok\n"
+                                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n")
+                if row["target"] == diagnostics.GUIDE:
+                    path.write_bytes(json.dumps(diagnostics.SUMMARY, sort_keys=True).encode())
+                row.update(status="passed", elapsed=1, exit_code=0, sha256=self.sha256(path))
+            (directory / "results.json").write_text(json.dumps(cases))
+
+    def test_diagnostics_reject_bad_identity_missing_and_untrusted_evidence(self):
+        data = self.manifest()
+        directory = self.base / "diagnostics-linux"
+        results = directory / "results.json"
+        original = results.read_text()
+        for changes in (dict(elapsed=float("nan")), dict(attachment="../outside"),
+                        dict(platform="windows"), dict(simulation="vendor"), dict(input_sha256="0" * 64),
+                        dict(manifest_sha256="1" * 64), dict(status="skipped"),
+                        dict(commit="2" * 40), dict(exit_code=1)):
+            with self.subTest(changes=changes):
+                rows = json.loads(original)
+                rows[0].update(changes)
+                results.write_text(json.dumps(rows))
+                report, code = gate.evaluate(data, base_dir=self.base)
+                self.assertEqual(code, 1)
+                self.assertIn("invalid_diagnostics", [f["code"] for f in report["failures"]])
+        rows = json.loads(original)
+        for changed in (rows[:-1], [rows[1], *rows[1:]]):
+            results.write_text(json.dumps(changed))
+            self.assertEqual(gate.evaluate(data, base_dir=self.base)[1], 1)
+        path = directory / rows[0]["attachment"]
+        path.write_text("passed")
+        rows[0]["sha256"] = self.sha256(path)
+        results.write_text(json.dumps(rows))
+        self.assertEqual(gate.evaluate(data, base_dir=self.base)[1], 1)
 
     @staticmethod
     def sha256(path: Path) -> str:
@@ -388,6 +437,7 @@ class CandidateGateTests(unittest.TestCase):
     def test_paths_are_relative_to_manifest_and_cli_writes_summary(self):
         manifest_dir = self.base / "candidate"
         manifest_dir.mkdir()
+        self.make_diagnostics(manifest_dir)
         regression_dir = manifest_dir / "regression"
         regression_dir.mkdir()
         for index, report in enumerate(regression_reports(self.commit)):
