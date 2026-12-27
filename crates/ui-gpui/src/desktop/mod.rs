@@ -11,18 +11,29 @@ use gpui::component::{
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use openape_desktop_source::subscribe;
+use openape_desktop_source::{recording::live::Recorder, subscribe};
 use openape_workbench::{Access, Status, Workbench};
 use std::{num::NonZeroUsize, time::Duration};
 
 const HISTORY_POINTS: usize = 1024;
+
+fn recording_root() -> Result<std::path::PathBuf, String> {
+    std::env::var_os("OPENAPE_RECORDINGS")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|v| std::path::PathBuf::from(v).join("OpenAPE/recordings"))
+        })
+        .ok_or_else(|| "无法定位录制目录".into())
+}
 
 struct WorkspaceModel {
     access: Access,
     takeover: Option<String>,
     taking: bool,
     data: Workbench,
-    playback: Option<openape_desktop_source::recording::Playback>,
+    playback: Option<Vec<openape_desktop_source::recording::Playback>>,
+    recording: Option<Recorder>,
     saving: bool,
     notice: String,
     port: u16,
@@ -40,6 +51,7 @@ impl WorkspaceModel {
             data: Workbench::new(NonZeroUsize::new(HISTORY_POINTS).unwrap_or(NonZeroUsize::MIN)),
             port,
             playback: None,
+            recording: None,
             saving: false,
             notice: String::new(),
             restart,
@@ -78,6 +90,7 @@ impl WorkspaceModel {
                     }
                     if this
                         .update(cx, |model, cx| {
+                            model.finish_recording(cx);
                             model.data.reset_stream();
                             model.snapshot = Default::default();
                             cx.notify();
@@ -92,7 +105,13 @@ impl WorkspaceModel {
                 if this
                     .update(cx, |model, cx| {
                         for event in events.drain(..) {
+                            if let Some(rec) = model.recording.as_mut() {
+                                rec.observe(&event);
+                            }
                             model.data.apply(event);
+                        }
+                        if model.recording.as_ref().is_some_and(Recorder::finished) {
+                            model.finish_recording(cx);
                         }
                         cx.notify();
                     })
@@ -158,11 +177,62 @@ impl WorkspaceModel {
         .detach();
     }
 
+    fn finish_recording(&mut self, cx: &mut Context<Self>) {
+        let Some(rec) = self.recording.take() else {
+            return;
+        };
+        self.saving = true;
+        self.notice = "正在校验分段…".into();
+        let task = tokio::task::spawn_blocking(move || rec.finish());
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = this.update(cx, |m, cx| {
+                m.saving = false;
+                m.notice = match result {
+                    Ok(done) => {
+                        let c = done.counts;
+                        if !done.last.is_empty() {
+                            m.playback = Some(done.last);
+                        }
+                        format!(
+                            "末段回放 · 接收 {} 写入 {} 暂停 {} 丢弃 {} · {}",
+                            c.received,
+                            c.written,
+                            c.paused,
+                            c.dropped,
+                            done.dir.display()
+                        )
+                    }
+                    Err(e) => format!("录制未完成 · {e}"),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn toggle_recording(&mut self, cx: &mut Context<Self>) {
+        if self.recording.is_some() {
+            self.finish_recording(cx);
+            return;
+        }
+        if self.saving || self.playback.is_some() || self.access.restriction().is_some() {
+            return;
+        }
+        match recording_root().and_then(|root| Recorder::start(root, self.selected())) {
+            Ok(rec) => {
+                self.recording = Some(rec);
+                self.notice = format!("录制中 · {} 路", self.selected().len());
+            }
+            Err(e) => self.notice = e,
+        }
+        cx.notify();
+    }
     fn capture_window(&mut self, cx: &mut Context<Self>) {
         if self.playback.is_none() && self.access.restriction().is_some() {
             return;
         }
-        if self.saving {
+        if self.saving || self.recording.is_some() {
             return;
         }
         if self.playback.take().is_some() {
@@ -170,29 +240,38 @@ impl WorkspaceModel {
             cx.notify();
             return;
         }
-        let [id] = self.selected() else {
-            self.notice = "录制窗口请只选一路信号".into();
+        let mut tracks = Vec::new();
+        for id in self.selected() {
+            let Some(history) = self.data.curve(id).filter(|v| !v.is_empty()) else {
+                self.notice = format!("{id} 暂无样本，请等待采集后再录制");
+                cx.notify();
+                return;
+            };
+            tracks.push((
+                id.clone(),
+                history
+                    .iter()
+                    .map(|v| (v.time_us, v.value))
+                    .collect::<Vec<_>>(),
+            ));
+        }
+        if tracks.is_empty() {
+            self.notice = "请先选择要录制的信号".into();
             cx.notify();
             return;
-        };
-        let id = id.clone();
-        let Some(history) = self.data.curve(&id) else {
-            return;
-        };
-        let points: Vec<_> = history.iter().map(|v| (v.time_us, v.value)).collect();
+        }
         self.saving = true;
         self.notice = "正在保存并重开 MF4…".into();
         cx.notify();
         let task = tokio::task::spawn_blocking(move || {
-            let root = std::env::var_os("OPENAPE_RECORDINGS")
-                .map(std::path::PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("LOCALAPPDATA")
-                        .map(|v| std::path::PathBuf::from(v).join("OpenAPE/recordings"))
-                })
-                .ok_or("无法定位录制目录")?;
-            openape_desktop_source::recording::save_window(&root, &id, &points)
-                .map_err(|e| e.to_string())
+            let root = recording_root()?;
+            if let [(id, points)] = tracks.as_slice() {
+                openape_desktop_source::recording::save_window(&root, id, points)
+                    .map(|track| vec![track])
+            } else {
+                openape_desktop_source::recording::save_tracks(&root, &tracks)
+            }
+            .map_err(|e| e.to_string())
         });
         cx.spawn(async move |this, cx| {
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
@@ -202,8 +281,11 @@ impl WorkspaceModel {
                     Ok(playback) => {
                         model.notice = format!(
                             "已重开 {} 点 · {}",
-                            playback.points.len(),
-                            playback.path.display()
+                            playback
+                                .iter()
+                                .map(|track| track.points.len())
+                                .sum::<usize>(),
+                            playback[0].path.display()
                         );
                         model.playback = Some(playback);
                     }
@@ -439,6 +521,65 @@ impl Render for Workspace {
                             }),
                         ))
                     }),
+            )
+            .child(
+                h_flex()
+                    .px_4()
+                    .gap_2()
+                    .child(
+                        Button::new("preview-pause")
+                            .label(if data.preview_paused() {
+                                "恢复预览"
+                            } else {
+                                "暂停预览"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.model.update(cx, |m, cx| {
+                                    m.data.set_preview_paused(!m.data.preview_paused());
+                                    cx.notify();
+                                });
+                            })),
+                    )
+                    .when(self.model.read(cx).playback.is_none(), |row| {
+                        row.child(
+                            Button::new("live-record")
+                                .label(if self.model.read(cx).recording.is_some() {
+                                    "停止录制"
+                                } else {
+                                    "开始录制"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.model.update(cx, |m, cx| m.toggle_recording(cx));
+                                })),
+                        )
+                    })
+                    .when_some(
+                        self.model.read(cx).recording.as_ref().map(Recorder::paused),
+                        |row, paused| {
+                            row.child(
+                                Button::new("pause-record")
+                                    .label(if paused {
+                                        "继续录制"
+                                    } else {
+                                        "暂停录制"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.model.update(cx, |m, cx| {
+                                            if let Some(rec) = m.recording.as_mut() {
+                                                rec.toggle_pause();
+                                                m.notice = if rec.paused() {
+                                                    "录制已暂停，仍在接收"
+                                                } else {
+                                                    "录制中"
+                                                }
+                                                .into();
+                                                cx.notify();
+                                            }
+                                        });
+                                    })),
+                            )
+                        },
+                    ),
             )
             .child(div().flex_1().min_h_0().child(self.area.clone()))
             .child(

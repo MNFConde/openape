@@ -1,6 +1,33 @@
-//! 将单路有界观测窗口存为 MF4 并独立重开。调用方在后台线程执行文件操作。
+//! 将观测窗口存为 MF4 并独立重开。多路按每路独立文件加有序清单保存。
+//! 调用方在后台线程执行文件操作。
+pub mod live;
 use openape_format_mf4::{ChannelSpec, Reader, Writer};
-use std::path::{Path, PathBuf};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const MANIFEST_FILE: &str = "manifest.json";
+const MANIFEST_SCHEMA_VERSION: u32 = 1;
+static CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+type BoxError = Box<dyn std::error::Error>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrackManifest {
+    #[serde(alias = "version")]
+    schema_version: u32,
+    tracks: Vec<TrackEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrackEntry {
+    id: String,
+    #[serde(alias = "file")]
+    path: String,
+}
 
 /// 仅返回重新解析的物理量，不伪造设备原始值。
 #[derive(Debug)]
@@ -19,31 +46,168 @@ pub fn save_window(
     id: &str,
     points: &[(u64, f64)],
 ) -> Result<Playback, Box<dyn std::error::Error>> {
-    if points.is_empty()
-        || id.is_empty()
-        || id == "time"
-        || points.iter().any(|(_, v)| !v.is_finite())
-        || points.windows(2).any(|pair| pair[0].0 > pair[1].0)
-    {
-        return Err("无有效录制数据或时间倒退".into());
+    validate_track_id(id)?;
+    validate_track_points(points)?;
+    let dir = create_capture_dir(root)?;
+    let result: Result<Playback, BoxError> = {
+        let path = dir.join("window.mf4");
+        write_checked_track(&path, id, points)
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
-    std::fs::create_dir_all(root)?;
-    let dir = root.join(format!("capture-{stamp}-{}", std::process::id()));
-    std::fs::create_dir(&dir)?;
-    let path = dir.join("window.mf4");
-    let mut writer = Writer::create(&path, &[ChannelSpec::new(id)])?;
+    result
+}
+
+/// 将多路异步采样分别保存为同一录制的独立 MF4，并写有序清单。
+pub fn save_tracks(
+    root: &Path,
+    tracks: &[(String, Vec<(u64, f64)>)],
+) -> Result<Vec<Playback>, Box<dyn std::error::Error>> {
+    if tracks.is_empty() {
+        return Err("没有可保存的录制通道".into());
+    }
+    let mut ids = HashSet::new();
+    for (id, points) in tracks {
+        validate_track_id(id)?;
+        validate_track_points(points)?;
+        if !ids.insert(id.as_str()) {
+            return Err(format!("录制通道 ID 冲突：{id}").into());
+        }
+    }
+
+    let dir = create_capture_dir(root)?;
+    let result: Result<Vec<Playback>, BoxError> = (|| {
+        let mut entries = Vec::with_capacity(tracks.len());
+        let mut playbacks = Vec::with_capacity(tracks.len());
+        for (index, (id, points)) in tracks.iter().enumerate() {
+            let path = format!("track-{index}.mf4");
+            let playback = write_checked_track(&dir.join(&path), id, points)?;
+            playbacks.push(playback);
+            entries.push(TrackEntry {
+                id: id.clone(),
+                path,
+            });
+        }
+        let manifest = TrackManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            tracks: entries,
+        };
+        std::fs::write(
+            dir.join(MANIFEST_FILE),
+            serde_json::to_vec_pretty(&manifest)?,
+        )?;
+        Ok(playbacks)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    result
+}
+
+fn write_checked_track(path: &Path, id: &str, points: &[(u64, f64)]) -> Result<Playback, BoxError> {
+    let mut writer = Writer::create(path, &[ChannelSpec::new(id)])?;
     for &(time, value) in points {
         writer.write_row(time as f64 / 1_000_000.0, &[value])?;
     }
     writer.finish()?;
-    let playback = reopen(&path)?;
+    let playback = reopen(path)?;
     if playback.id != id || playback.points != points {
         return Err(format!("重开数据不一致：{}", path.display()).into());
     }
     Ok(playback)
+}
+
+fn create_capture_dir(root: &Path) -> Result<PathBuf, BoxError> {
+    std::fs::create_dir_all(root)?;
+    loop {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let sequence = CAPTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let dir = root.join(format!("capture-{stamp}-{}-{sequence}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn validate_track_id(id: &str) -> Result<(), BoxError> {
+    if id.is_empty() || id == "time" {
+        return Err("录制通道 ID 为空或保留".into());
+    }
+    Ok(())
+}
+
+fn validate_track_points(points: &[(u64, f64)]) -> Result<(), BoxError> {
+    if points.is_empty()
+        || points.iter().any(|(_, value)| !value.is_finite())
+        || points.windows(2).any(|pair| pair[0].0 > pair[1].0)
+    {
+        return Err("录制数据为空、含非有限值或时间倒退".into());
+    }
+    Ok(())
+}
+
+fn checked_child_path(dir: &Path, canonical_dir: &Path, name: &str) -> Result<PathBuf, BoxError> {
+    if name.is_empty() || name.chars().any(|ch| matches!(ch, '/' | '\\' | ':' | '\0')) {
+        return Err(format!("录制清单路径非法：{name}").into());
+    }
+    let mut components = Path::new(name).components();
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        return Err(format!("录制清单路径非法：{name}").into());
+    }
+    let path = dir.join(name);
+    let metadata = std::fs::symlink_metadata(&path)?;
+    if !metadata.file_type().is_file() {
+        return Err(format!("录制清单路径不是普通文件：{}", path.display()).into());
+    }
+    let canonical_path = path.canonicalize()?;
+    if !canonical_path.starts_with(canonical_dir) {
+        return Err(format!("录制清单路径逃逸目录：{}", path.display()).into());
+    }
+    Ok(path)
+}
+
+/// 按清单顺序重开同目录下的多路 MF4；拒绝越界路径、重复项和非有限值。
+pub fn reopen_tracks(dir: &Path) -> Result<Vec<Playback>, Box<dyn std::error::Error>> {
+    let metadata = std::fs::metadata(dir)?;
+    if !metadata.is_dir() {
+        return Err(format!("录制目录无效：{}", dir.display()).into());
+    }
+    let canonical_dir = dir.canonicalize()?;
+    let manifest_path = checked_child_path(dir, &canonical_dir, MANIFEST_FILE)?;
+    let manifest: TrackManifest = serde_json::from_slice(&std::fs::read(manifest_path)?)?;
+    if manifest.schema_version != MANIFEST_SCHEMA_VERSION {
+        return Err(format!("不支持的录制清单版本：{}", manifest.schema_version).into());
+    }
+    if manifest.tracks.is_empty() {
+        return Err("录制清单为空".into());
+    }
+
+    let mut ids = HashSet::new();
+    let mut paths = HashSet::new();
+    paths.insert(MANIFEST_FILE.to_ascii_lowercase());
+    let mut playbacks = Vec::with_capacity(manifest.tracks.len());
+    for entry in manifest.tracks {
+        validate_track_id(&entry.id)?;
+        if !ids.insert(entry.id.clone()) {
+            return Err(format!("录制清单通道 ID 冲突：{}", entry.id).into());
+        }
+        if !paths.insert(entry.path.to_ascii_lowercase()) {
+            return Err(format!("录制清单路径冲突：{}", entry.path).into());
+        }
+        let path = checked_child_path(dir, &canonical_dir, &entry.path)?;
+        let playback = reopen(&path)?;
+        if playback.id != entry.id {
+            return Err(format!("录制清单与 MF4 通道冲突：{}", path.display()).into());
+        }
+        validate_track_points(&playback.points)?;
+        playbacks.push(playback);
+    }
+    Ok(playbacks)
 }
 
 /// 只接受窗口录制使用的单数据列布局。
@@ -69,6 +233,14 @@ pub fn reopen(path: &Path) -> Result<Playback, Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_root(name: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("openape-recording-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
     #[test]
     fn physical_window_round_trips_without_overwriting_previous_capture()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -96,6 +268,154 @@ mod tests {
             std::fs::remove_dir(file.parent().ok_or("缺少目录")?)?;
         }
         std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn async_tracks_round_trip_in_manifest_order_without_interpolation() -> Result<(), BoxError> {
+        let root = test_root("multi-roundtrip");
+        let tracks = vec![
+            ("xcp:rpm".to_owned(), vec![(100_123, 1.25), (400_456, 3.5)]),
+            ("can:00000100:EngineSpeed".to_owned(), vec![(250_789, 2.5)]),
+            (
+                "xcp:flags".to_owned(),
+                vec![(100_123, 0.0), (100_123, 1.0), (900_000, 2.0)],
+            ),
+        ];
+        let saved = save_tracks(&root, &tracks)?;
+        assert_eq!(saved.len(), tracks.len());
+        for (playback, (id, points)) in saved.iter().zip(&tracks) {
+            assert_eq!(&playback.id, id);
+            assert_eq!(&playback.points, points);
+        }
+        let dir = saved[0].path.parent().ok_or("缺少录制目录")?;
+        assert_eq!(saved[1].path.parent(), Some(dir));
+        assert_eq!(saved[2].path.parent(), Some(dir));
+
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join(MANIFEST_FILE))?)?;
+        assert_eq!(
+            manifest["tracks"].as_array().map(Vec::len),
+            Some(tracks.len())
+        );
+
+        let reopened = reopen_tracks(dir)?;
+        assert_eq!(reopened.len(), tracks.len());
+        for ((playback, (id, points)), saved) in reopened.iter().zip(&tracks).zip(&saved) {
+            assert_eq!(&playback.id, id);
+            assert_eq!(&playback.points, points);
+            assert_eq!(playback.path, saved.path);
+        }
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn tracks_reject_conflicts_invalid_values_and_bad_times() -> Result<(), BoxError> {
+        let root = test_root("multi-reject");
+        let valid = vec![(10, 1.0)];
+        assert!(save_tracks(&root, &[]).is_err());
+        assert!(save_tracks(&root, &[("".to_owned(), valid.clone())]).is_err());
+        assert!(save_tracks(&root, &[("time".to_owned(), valid.clone())]).is_err());
+        assert!(save_tracks(&root, &[("a".to_owned(), Vec::new())]).is_err());
+        assert!(save_tracks(&root, &[("a".to_owned(), vec![(0, f64::NAN)])]).is_err());
+        assert!(save_tracks(&root, &[("a".to_owned(), vec![(0, f64::INFINITY)])]).is_err());
+        assert!(save_tracks(&root, &[("a".to_owned(), vec![(2, 0.0), (1, 0.0)])]).is_err());
+        assert!(
+            save_tracks(
+                &root,
+                &[
+                    ("a".to_owned(), valid.clone()),
+                    ("a".to_owned(), vec![(20, 2.0)])
+                ]
+            )
+            .is_err()
+        );
+        assert!(!root.exists(), "无效输入不应创建录制目录");
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_tracks_rejects_escape_conflicts_and_non_finite_data() -> Result<(), BoxError> {
+        let root = test_root("multi-safety");
+        let tracks = vec![
+            ("a".to_owned(), vec![(1, 1.0)]),
+            ("b".to_owned(), vec![(2, 2.0)]),
+        ];
+        let saved = save_tracks(&root, &tracks)?;
+        let dir = saved[0].path.parent().ok_or("缺少录制目录")?;
+        let manifest_path = dir.join(MANIFEST_FILE);
+        let original = std::fs::read(&manifest_path)?;
+
+        for bad_path in [
+            "../outside.mf4",
+            "/tmp/outside.mf4",
+            "nested/track-0.mf4",
+            "..\\outside.mf4",
+            "C:\\outside.mf4",
+            "manifest.json",
+            ".",
+            "..",
+        ] {
+            let mut manifest: serde_json::Value = serde_json::from_slice(&original)?;
+            manifest["tracks"][0]["path"] = serde_json::Value::String(bad_path.to_owned());
+            std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+            assert!(reopen_tracks(dir).is_err(), "应拒绝越界路径 {bad_path:?}");
+        }
+
+        let mut duplicate_id: serde_json::Value = serde_json::from_slice(&original)?;
+        duplicate_id["tracks"][1]["id"] = duplicate_id["tracks"][0]["id"].clone();
+        std::fs::write(&manifest_path, serde_json::to_vec(&duplicate_id)?)?;
+        assert!(reopen_tracks(dir).is_err());
+
+        let mut duplicate_path: serde_json::Value = serde_json::from_slice(&original)?;
+        duplicate_path["tracks"][1]["path"] = duplicate_path["tracks"][0]["path"].clone();
+        std::fs::write(&manifest_path, serde_json::to_vec(&duplicate_path)?)?;
+        assert!(reopen_tracks(dir).is_err());
+
+        let mut case_conflict: serde_json::Value = serde_json::from_slice(&original)?;
+        let first_path = case_conflict["tracks"][0]["path"]
+            .as_str()
+            .ok_or("缺少 path")?
+            .to_ascii_uppercase();
+        case_conflict["tracks"][1]["path"] = serde_json::Value::String(first_path);
+        std::fs::write(&manifest_path, serde_json::to_vec(&case_conflict)?)?;
+        assert!(reopen_tracks(dir).is_err());
+
+        let mut wrong_id: serde_json::Value = serde_json::from_slice(&original)?;
+        wrong_id["tracks"][0]["id"] = serde_json::Value::String("other".to_owned());
+        std::fs::write(&manifest_path, serde_json::to_vec(&wrong_id)?)?;
+        assert!(reopen_tracks(dir).is_err());
+
+        let mut empty_tracks: serde_json::Value = serde_json::from_slice(&original)?;
+        empty_tracks["tracks"] = serde_json::Value::Array(Vec::new());
+        std::fs::write(&manifest_path, serde_json::to_vec(&empty_tracks)?)?;
+        assert!(reopen_tracks(dir).is_err());
+
+        let mut wrong_schema: serde_json::Value = serde_json::from_slice(&original)?;
+        wrong_schema["schema_version"] = serde_json::Value::from(2_u64);
+        std::fs::write(&manifest_path, serde_json::to_vec(&wrong_schema)?)?;
+        assert!(reopen_tracks(dir).is_err());
+
+        std::fs::write(&manifest_path, &original)?;
+        assert_eq!(reopen_tracks(dir)?.len(), tracks.len());
+
+        let non_finite_dir = root.join("non-finite");
+        std::fs::create_dir_all(&non_finite_dir)?;
+        let mut writer =
+            Writer::create(&non_finite_dir.join("bad.mf4"), &[ChannelSpec::new("bad")])?;
+        writer.write_row(0.0, &[f64::NAN])?;
+        writer.finish()?;
+        std::fs::write(
+            non_finite_dir.join(MANIFEST_FILE),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": MANIFEST_SCHEMA_VERSION,
+                "tracks": [{"id": "bad", "path": "bad.mf4"}]
+            }))?,
+        )?;
+        assert!(reopen_tracks(&non_finite_dir).is_err());
+
+        std::fs::remove_dir_all(&root)?;
         Ok(())
     }
 }

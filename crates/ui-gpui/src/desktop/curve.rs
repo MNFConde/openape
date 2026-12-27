@@ -38,12 +38,19 @@ pub(super) struct CurvePanel {
     hover_source: Option<usize>,
     hover_fraction: Option<f32>,
     drag: Option<DragState>,
+    cursors: [Option<u64>; 2],
 }
 
 impl CurvePanel {
     pub(super) fn new(model: Entity<WorkspaceModel>, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let model_observer = cx.observe(&model, |this, _, cx| {
+            if this.model.read(cx).playback.is_none() {
+                this.cursors = [None; 2];
+            } else {
+                cx.notify();
+                return;
+            }
             if this.model.read(cx).selected().is_empty() {
                 this.viewport.reset();
                 this.shared_axis = false;
@@ -62,12 +69,14 @@ impl CurvePanel {
             hover_source: None,
             hover_fraction: None,
             drag: None,
+            cursors: [None; 2],
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct DragState {
+    cursor: Option<usize>,
     source: usize,
     last_x: f32,
     last_y: f32,
@@ -268,6 +277,7 @@ struct ChartColors {
 
 #[derive(Clone, Copy)]
 struct ChartView {
+    cursors: [Option<u64>; 2],
     time_window: TimeWindow,
     viewport: Viewport,
     hover: Option<f32>,
@@ -339,35 +349,42 @@ impl Render for CurvePanel {
         let pixels = ((f32::from(window.viewport_size().width) - 520.0).max(1.0) as usize)
             .clamp(1, MAX_DOWNSAMPLE_BUCKETS);
         let view = cx.entity();
-        let playback = {
-            let model = self.model.read(cx);
-            model
-                .playback
-                .as_ref()
-                .map(|playback| (playback.id.clone(), playback.points.clone()))
-        };
-        if let Some((playback_id, playback_points)) = playback {
-            let window = playback_points
-                .first()
-                .zip(playback_points.last())
-                .map(|(first, last)| self.viewport.time_window(first.0, last.0))
-                .unwrap_or_else(|| TimeWindow::empty(0));
-            let points = visible_slice(&playback_points, window, pixels);
-            let domain = value_range(&points)
-                .map(|(minimum, maximum)| padded_domain(minimum, maximum))
-                .unwrap_or((-1.0, 1.0));
+        if let Some(tracks) = self.model.read(cx).playback.as_ref() {
+            let start = tracks
+                .iter()
+                .filter_map(|t| t.points.first().map(|v| v.0))
+                .min()
+                .unwrap_or_default();
+            let end = tracks
+                .iter()
+                .filter_map(|t| t.points.last().map(|v| v.0))
+                .max()
+                .unwrap_or(start);
+            let window = self.viewport.time_window(start, end);
             let hover = (self.hover_source == Some(PLAYBACK_SOURCE))
                 .then_some(self.hover_fraction)
                 .flatten();
+            let series = tracks
+                .iter()
+                .enumerate()
+                .map(|(color_index, track)| {
+                    let points = visible_slice(&track.points, window, pixels);
+                    let domain = value_range(&points)
+                        .map(|(lo, hi)| padded_domain(lo, hi))
+                        .unwrap_or((-1., 1.));
+                    ChartSeries {
+                        color_index,
+                        points,
+                        domain,
+                    }
+                })
+                .collect();
             let chart = chart_canvas(
                 view.clone(),
                 PLAYBACK_SOURCE,
-                vec![ChartSeries {
-                    color_index: 0,
-                    points,
-                    domain,
-                }],
+                series,
                 ChartView {
+                    cursors: self.cursors,
                     time_window: window,
                     viewport: self.viewport,
                     hover,
@@ -379,11 +396,37 @@ impl Render for CurvePanel {
                     },
                 },
             );
-            let playback_hover = hover.map(|fraction| {
-                let time_us = window.time_at(f64::from(fraction));
-                (time_us, sample_at(&playback_points, time_us))
-            });
-            let name = format!("MF4 回放 · {} · {} 点", playback_id, playback_points.len());
+            let name = format!("MF4 回放 · {} 路 · Ctrl 拖动 A，Alt 拖动 B", tracks.len());
+            let pointer = hover.map(|x| window.time_at(f64::from(x)));
+            let mut readouts = v_flex()
+                .id("mf4-readouts")
+                .max_h(px(146.))
+                .overflow_y_scroll();
+            if let [Some(a), Some(b)] = self.cursors {
+                readouts = readouts.child(format!(
+                    "A {a} µs    B {b} µs    Δt {} µs",
+                    i128::from(b) - i128::from(a)
+                ));
+            }
+            for (index, t) in tracks.iter().enumerate() {
+                let at = |time: Option<u64>| {
+                    time.filter(|us| t.points.last().is_some_and(|p| *us <= p.0))
+                        .and_then(|us| sample_at(&t.points, us))
+                        .map_or_else(|| "—".to_string(), |(_, v)| format_number(v))
+                };
+                readouts = readouts.child(
+                    div()
+                        .text_xs()
+                        .text_color(curve_color(index, theme.is_dark()))
+                        .child(format!(
+                            "{}    指针 {}    A {}    B {}",
+                            t.id,
+                            at(pointer),
+                            at(self.cursors[0]),
+                            at(self.cursors[1])
+                        )),
+                );
+            }
             return v_flex()
                 .size_full()
                 .p_3()
@@ -406,9 +449,7 @@ impl Render for CurvePanel {
                             theme.muted_foreground,
                         )),
                 )
-                .children(playback_hover.map(|(time_us, sample)| {
-                    playback_readout(&playback_id, time_us, sample, readout_colors)
-                }))
+                .child(readouts)
                 .child(
                     v_flex()
                         .flex_1()
@@ -638,6 +679,7 @@ impl Render for CurvePanel {
                 0,
                 shared_series,
                 ChartView {
+                    cursors: [None; 2],
                     time_window: visible_window,
                     viewport: self.viewport,
                     hover: hover_info.as_ref().and(self.hover_fraction),
@@ -783,6 +825,7 @@ fn curve_lane(
             domain: auto_domain,
         }],
         ChartView {
+            cursors: [None; 2],
             time_window: window,
             viewport: options.viewport,
             hover: options.hover,
@@ -1073,51 +1116,6 @@ fn hover_value(row: &HoverRow) -> String {
     }
 }
 
-fn playback_readout(
-    id: &str,
-    time_us: u64,
-    sample: Option<(u64, f64)>,
-    colors: ReadoutColors,
-) -> AnyElement {
-    let detail = match sample {
-        Some((sample_time, value)) => {
-            format!("{id}: {} @ {sample_time} µs", format_number(value))
-        }
-        None => format!("{id}: 缺测"),
-    };
-    h_flex()
-        .w_full()
-        .items_center()
-        .gap_2()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .border_1()
-        .border_color(colors.border)
-        .bg(colors.muted.opacity(0.32))
-        .text_xs()
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(format!("指针 {time_us} µs")),
-        )
-        .child(
-            h_flex()
-                .min_w_0()
-                .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .size_2()
-                        .flex_none()
-                        .rounded_md()
-                        .bg(curve_color(0, colors.dark)),
-                )
-                .child(div().min_w_0().truncate().child(detail)),
-        )
-        .into_any_element()
-}
-
 fn zoom_label(viewport: Viewport) -> String {
     if viewport.time_zoom <= 1.0001 && viewport.value_zoom <= 1.0001 {
         "自动".to_owned()
@@ -1366,6 +1364,19 @@ fn paint_curve_chart(
         }
     }
 
+    for (index, time) in view.cursors.into_iter().enumerate() {
+        if let Some(us) =
+            time.filter(|t| (view.time_window.start_us..=view.time_window.end_us).contains(t))
+        {
+            let x = plot.left() + plot.size.width * view.time_window.fraction_of(us) as f32;
+            let mut line = PathBuilder::stroke(px(2.));
+            line.move_to(point(x, plot.top()));
+            line.line_to(point(x, plot.bottom()));
+            if let Ok(path) = line.build() {
+                window.paint_path(path, curve_color(index, view.colors.dark));
+            }
+        }
+    }
     if let Some(fraction) = view.hover {
         let x = plot.left() + plot.size.width * fraction.clamp(0.0, 1.0);
         let mut crosshair = PathBuilder::stroke(px(1.));
@@ -1441,7 +1452,7 @@ fn chart_canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |bounds, hitbox, window, cx| {
             paint_curve_chart(bounds, &series, chart_view, window, cx);
-            register_chart_events(view, source, bounds, hitbox, window);
+            register_chart_events(view, source, bounds, hitbox, window, chart_view.time_window);
         },
     )
     .size_full()
@@ -1454,6 +1465,7 @@ fn register_chart_events(
     bounds: Bounds<Pixels>,
     hitbox: Hitbox,
     window: &mut Window,
+    time_window: TimeWindow,
 ) {
     let plot = plot_bounds(bounds);
 
@@ -1472,7 +1484,20 @@ fn register_chart_events(
         down_view.update(cx, |this, cx| {
             let x = x as f32;
             let y = y as f32;
+            let cursor = if source != PLAYBACK_SOURCE {
+                None
+            } else if event.modifiers.control {
+                Some(0)
+            } else if event.modifiers.alt {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(i) = cursor {
+                this.cursors[i] = Some(time_window.time_at(f64::from(x)));
+            }
             this.drag = Some(DragState {
+                cursor,
                 source,
                 last_x: x,
                 last_y: y,
@@ -1518,7 +1543,9 @@ fn register_chart_events(
                 {
                     let dx = raw.0 - f64::from(drag.last_x);
                     let dy = raw.1 - f64::from(drag.last_y);
-                    if shift {
+                    if let Some(i) = drag.cursor {
+                        this.cursors[i] = Some(time_window.time_at(raw.0));
+                    } else if shift {
                         this.viewport.pan_value(dy);
                     } else {
                         this.viewport.pan_time(dx);
@@ -1526,6 +1553,7 @@ fn register_chart_events(
                     let x = raw.0 as f32;
                     let y = raw.1 as f32;
                     this.drag = Some(DragState {
+                        cursor: drag.cursor,
                         source,
                         last_x: x,
                         last_y: y,

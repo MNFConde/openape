@@ -59,6 +59,13 @@ pub struct Workbench {
     capacity: NonZeroUsize,
     index: HashMap<String, usize>,
     rows: Vec<(String, VecDeque<Point>)>,
+    frozen: Option<FrozenView>,
+}
+
+/// 暂停预览时冻结的表格与曲线快照，底层仍继续接收数据。
+struct FrozenView {
+    index: HashMap<String, usize>,
+    rows: Vec<(String, VecDeque<Point>)>,
 }
 
 /// 只读流生命周期。
@@ -117,6 +124,7 @@ impl Workbench {
             capacity,
             index: HashMap::new(),
             rows: Vec::new(),
+            frozen: None,
         }
     }
 
@@ -184,26 +192,61 @@ impl Workbench {
 
     /// 表格只访问可见行。
     pub fn table(&self) -> Table<'_> {
-        Table(self)
+        Table(self.visible_rows())
     }
 
     /// 取单路历史。未出现的信号没有曲线。
     pub fn curve(&self, id: &str) -> Option<&VecDeque<Point>> {
-        self.index.get(id).map(|&i| &self.rows[i].1)
+        self.visible_index()
+            .get(id)
+            .map(|&i| &self.visible_rows()[i].1)
+    }
+
+    /// 暂停后表格与曲线停留在暂停时的内容，恢复直接显示最新数据。
+    pub fn set_preview_paused(&mut self, paused: bool) {
+        if paused {
+            if self.frozen.is_none() {
+                self.frozen = Some(FrozenView {
+                    index: self.index.clone(),
+                    rows: self.rows.clone(),
+                });
+            }
+        } else {
+            self.frozen = None;
+        }
+    }
+
+    /// 当前预览是否处于暂停状态。
+    pub fn preview_paused(&self) -> bool {
+        self.frozen.is_some()
+    }
+
+    fn visible_rows(&self) -> &[(String, VecDeque<Point>)] {
+        match &self.frozen {
+            Some(frozen) => &frozen.rows,
+            None => &self.rows,
+        }
+    }
+
+    fn visible_index(&self) -> &HashMap<String, usize> {
+        match &self.frozen {
+            Some(frozen) => &frozen.index,
+            None => &self.index,
+        }
     }
 }
 
 /// 表格投影，无需复制采样历史。
-pub struct Table<'a>(&'a Workbench);
+pub struct Table<'a>(&'a [(String, VecDeque<Point>)]);
 impl<'a> Table<'a> {
     /// 有样本的信号数。
     pub fn row_count(&self) -> usize {
-        self.0.rows.len()
+        self.0.len()
     }
 
     /// 行号越界时返回空。
     pub fn row(&self, index: usize) -> Option<(&'a str, Point)> {
-        let (id, history) = self.0.rows.get(index)?;
+        let (id, history) = self.0.get(index)?;
         Some((id, *history.back()?))
     }
 }
@@ -295,6 +338,47 @@ mod tests {
         assert_eq!(t.row(0), Some(("can:0", point(10_001))));
         assert_eq!(t.row(9999), Some(("can:9999", point(1))));
         assert_eq!(t.row(10_000), None);
+    }
+
+    #[test]
+    fn preview_pause_freezes_views_while_accepting_counts() {
+        let mut w = Workbench::new(NonZeroUsize::new(8).unwrap());
+        w.apply(Event::Value("a".into(), point(1)));
+        assert!(w.toggle("a"));
+        w.set_preview_paused(true);
+        assert!(w.preview_paused());
+        w.set_preview_paused(true);
+        w.apply(Event::Value("a".into(), point(2)));
+        w.apply(Event::Value("b".into(), point(3)));
+        w.apply(Event::DaqReceived);
+        w.apply(Event::Value("a".into(), point(0)));
+        assert_eq!(w.counts(), (1, 1));
+        assert_eq!(w.table().row_count(), 1);
+        assert_eq!(w.table().row(0), Some(("a", point(1))));
+        assert_eq!(w.curve("a").unwrap(), &[point(1)]);
+        assert!(w.curve("b").is_none());
+        w.set_preview_paused(false);
+        assert!(!w.preview_paused());
+        assert_eq!(w.table().row_count(), 2);
+        assert_eq!(w.table().row(0), Some(("a", point(2))));
+        assert_eq!(w.table().row(1), Some(("b", point(3))));
+        assert_eq!(w.curve("a").unwrap(), &[point(1), point(2)]);
+        assert_eq!(w.curve("b").unwrap(), &[point(3)]);
+    }
+
+    #[test]
+    fn reset_stream_clears_preview_freeze() {
+        let mut w = Workbench::new(NonZeroUsize::MIN);
+        w.apply(Event::Value("a".into(), point(1)));
+        w.set_preview_paused(true);
+        assert!(w.preview_paused());
+        w.reset_stream();
+        assert!(!w.preview_paused());
+        assert_eq!(w.table().row_count(), 0);
+        assert!(w.curve("a").is_none());
+        w.apply(Event::Value("a".into(), point(5)));
+        assert_eq!(w.table().row(0), Some(("a", point(5))));
+        assert_eq!(w.curve("a").unwrap(), &[point(5)]);
     }
 }
 
