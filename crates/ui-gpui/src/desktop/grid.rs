@@ -677,7 +677,9 @@ impl Grid {
             }
             let rows = values.len() / width;
             let original = RefCell::new(values.iter().map(|value| value.to_string()).collect());
-            let cells = values
+            let cells = editor
+                .staged_values(name)
+                .unwrap_or(values)
                 .iter()
                 .map(|value| RefCell::new(value.to_string()))
                 .collect();

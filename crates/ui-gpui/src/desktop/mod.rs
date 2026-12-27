@@ -1,3 +1,4 @@
+mod channels;
 mod curve;
 mod editor;
 mod grid;
@@ -29,6 +30,9 @@ fn recording_root() -> Result<std::path::PathBuf, String> {
 }
 
 struct WorkspaceModel {
+    channel: channels::Channel,
+    links: [String; 2],
+    secondary: Option<Entity<WorkspaceModel>>,
     access: Access,
     takeover: Option<String>,
     taking: bool,
@@ -42,12 +46,21 @@ struct WorkspaceModel {
     port: u16,
     _stream: Option<Task<()>>,
     restart: tokio::sync::watch::Receiver<()>,
+    catalog_ids: Vec<String>,
     snapshot: openape_desktop_source::settings::Snapshot,
 }
 
 impl WorkspaceModel {
-    fn new(port: u16, restart: tokio::sync::watch::Receiver<()>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        port: u16,
+        restart: tokio::sync::watch::Receiver<()>,
+        channel: channels::Channel,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut model = Self {
+            channel,
+            links: Default::default(),
+            secondary: None,
             access: Access::Unknown,
             takeover: None,
             taking: false,
@@ -60,6 +73,7 @@ impl WorkspaceModel {
             saving: false,
             notice: String::new(),
             restart,
+            catalog_ids: Vec::new(),
             snapshot: Default::default(),
             _stream: None,
         };
@@ -78,59 +92,6 @@ impl WorkspaceModel {
         }).detach();
         model.subscribe(cx);
         model
-    }
-
-    fn subscribe(&mut self, cx: &mut Context<Self>) {
-        let port = self.port;
-        let mut restart = self.restart.clone();
-        restart.borrow_and_update();
-        self.reset_stream();
-        let mut rx = subscribe(port, Vec::new());
-        let stream = cx.spawn(async move |this, cx| {
-            let mut events = Vec::new();
-            loop {
-                if rx.recv_many(&mut events, 4096).await == 0 {
-                    if restart.changed().await.is_err() {
-                        break;
-                    }
-                    if this
-                        .update(cx, |model, cx| {
-                            model.finish_recording(cx);
-                            model.reset_stream();
-                            model.snapshot = Default::default();
-                            cx.notify();
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                    rx = subscribe(port, Vec::new());
-                    continue;
-                }
-                if this
-                    .update(cx, |model, cx| {
-                        for event in events.drain(..) {
-                            if let Some(rec) = model.recording.as_mut() {
-                                rec.observe(&event);
-                            }
-                            model.data.apply(event);
-                        }
-                        if model.recording.as_ref().is_some_and(Recorder::finished) {
-                            model.finish_recording(cx);
-                        }
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-            }
-        });
-
-        self._stream = Some(stream);
     }
 
     fn selected(&self) -> &[String] {
@@ -154,8 +115,13 @@ impl WorkspaceModel {
     fn set_signal_filter(&mut self, query: &str) {
         self.signal_filter = query.trim().to_owned();
     }
-    fn reset_stream(&mut self) {
-        self.data.reset_stream();
+    fn reset_stream(&mut self, channel: &channels::Channel) {
+        if let Some((source, index)) = channel.identity() {
+            self.data.reset_source(source);
+            self.links[index] = "等待数据".into();
+        } else {
+            self.data.reset_stream();
+        }
         self.filter_cache.get_mut().invalidate();
     }
 
@@ -231,7 +197,7 @@ impl WorkspaceModel {
             self.finish_recording(cx);
             return;
         }
-        if self.saving || self.playback.is_some() || self.access.restriction().is_some() {
+        if self.saving || self.playback.is_some() || self.recording_blocked(cx) {
             return;
         }
         match recording_root().and_then(|root| Recorder::start(root, self.selected())) {
@@ -244,7 +210,7 @@ impl WorkspaceModel {
         cx.notify();
     }
     fn capture_window(&mut self, cx: &mut Context<Self>) {
-        if self.playback.is_none() && self.access.restriction().is_some() {
+        if self.playback.is_none() && self.recording_blocked(cx) {
             return;
         }
         if self.saving || self.recording.is_some() {
@@ -320,6 +286,9 @@ impl WorkspaceModel {
             return self.notice.clone();
         }
 
+        if self.secondary.is_some() {
+            return format!("A {} · B {}", self.links[0], self.links[1]);
+        }
         match self.data.status() {
             Status::Waiting => format!("等待数据 · 127.0.0.1:{}", self.port),
             Status::Live => "接收中".into(),
@@ -334,6 +303,8 @@ struct Workspace {
     area: Entity<DockArea>,
     settings: Entity<settings::Settings>,
     form: Entity<editor::Form>,
+    second_settings: Option<Entity<settings::Settings>>,
+    second_form: Option<Entity<editor::Form>>,
     pages: Entity<pagination::Pages>,
     _shortcut: Subscription,
     _model_observer: Subscription,
@@ -341,7 +312,33 @@ struct Workspace {
 
 impl Workspace {
     fn new(host: crate::host::Host, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let model = cx.new(|cx| WorkspaceModel::new(host.port, host.restart, cx));
+        let extra = channels::secondary_port(host.port);
+        let primary = if matches!(extra, Ok(Some(_))) {
+            channels::Channel::Primary
+        } else {
+            channels::Channel::Single
+        };
+        let model = cx.new(|cx| WorkspaceModel::new(host.port, host.restart, primary, cx));
+        let second_form = match extra {
+            Ok(Some(port)) => {
+                let (_, restart) = tokio::sync::watch::channel(());
+                let second = cx.new(|cx| {
+                    WorkspaceModel::new(
+                        port,
+                        restart,
+                        channels::Channel::Secondary(model.downgrade()),
+                        cx,
+                    )
+                });
+                model.update(cx, |m, _| m.secondary = Some(second.clone()));
+                Some(cx.new(|cx| editor::Form::new(second, window, cx)))
+            }
+            Ok(None) => None,
+            Err(reason) => {
+                model.update(cx, |m, _| m.notice = reason);
+                None
+            }
+        };
         let config = host
             .project
             .map(|project| {
@@ -354,6 +351,9 @@ impl Workspace {
             })
             .unwrap_or_default();
         let settings = cx.new(|cx| settings::Settings::new(model.clone(), config, window, cx));
+        let second_settings = model.read(cx).secondary.clone().map(|second| {
+            cx.new(|cx| settings::Settings::new(second, Default::default(), window, cx))
+        });
         let form = cx.new(|cx| editor::Form::new(model.clone(), window, cx));
         let pages = cx.new(|cx| pagination::Pages::new(model.clone(), window, cx));
         let shortcut_form = form.clone();
@@ -386,6 +386,8 @@ impl Workspace {
             area,
             settings,
             form,
+            second_settings,
+            second_form,
             pages,
             _shortcut: shortcut,
             _model_observer: model_observer,
@@ -449,11 +451,27 @@ impl Render for Workspace {
                     )
                     .child(
                         gpui::component::button::Button::new("editor")
-                            .label("标定  F4")
+                            .label(if self.second_form.is_some() {
+                                "A 标定 F4"
+                            } else {
+                                "标定  F4"
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 editor::Form::show(this.form.clone(), window, cx)
                             })),
                     )
+                    .when_some(self.second_settings.clone(), |row, panel| {
+                        row.child(Button::new("settings-b").label("B 配置").on_click(
+                            move |_, window, cx| {
+                                settings::Settings::show(panel.clone(), window, cx)
+                            },
+                        ))
+                    })
+                    .when_some(self.second_form.clone(), |row, form| {
+                        row.child(Button::new("editor-b").label("B 标定").on_click(
+                            move |_, window, cx| editor::Form::show(form.clone(), window, cx),
+                        ))
+                    })
                     .child(
                         gpui::component::button::Button::new("settings")
                             .label("连接与配置")

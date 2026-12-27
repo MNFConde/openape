@@ -463,4 +463,282 @@ mod tests {
             "消费者丢帧不混进总线丢帧口径"
         );
     }
+
+    fn sample_payload(n: usize) -> Vec<u8> {
+        (n as u64).to_le_bytes().to_vec()
+    }
+
+    fn sample_number(sample: &DaqSample) -> usize {
+        usize::try_from(u64::from_le_bytes(
+            sample
+                .payload
+                .as_slice()
+                .try_into()
+                .expect("测试载荷固定为 8 字节"),
+        ))
+        .expect("测试序号在 usize 内")
+    }
+
+    fn effective_capacity(configured: usize) -> usize {
+        if configured == 0 {
+            DEFAULT_CAPACITY
+        } else {
+            configured
+        }
+    }
+
+    #[tokio::test]
+    async fn single_reader_delivery_balances_at_capacity_one_two_and_default() {
+        for configured in [1, 2, 0] {
+            let capacity = effective_capacity(configured);
+            let total = capacity + 4;
+            let stream = DaqStream::new(configured);
+            let mut reader = stream.subscribe();
+
+            for n in 0..total {
+                assert!(stream.push(0, sample_payload(n)));
+            }
+            let full = stream.stats();
+            assert_eq!(full.backlog, capacity, "缓冲必须恰好封顶");
+            assert_eq!(full.dropped_slow_consumer, 0, "消费者取数前丢弃尚未被观察");
+            assert_eq!(full.produced, total as u64);
+
+            let first = reader.recv().await.expect("最新一段的最旧一条");
+            assert_eq!(sample_number(&first), total - capacity);
+            assert_eq!(
+                stream.stats().dropped_slow_consumer,
+                (total - capacity) as u64,
+                "首次取数时一次记清被覆盖的份数"
+            );
+            assert_ring_accounting(stream.stats());
+
+            for _ in 1..capacity {
+                let _ = reader.recv().await.expect("缓冲里还有");
+                assert_ring_accounting(stream.stats());
+            }
+
+            let drained = stream.stats();
+            assert_eq!(drained.produced, total as u64);
+            assert_eq!(drained.delivered, capacity as u64);
+            assert_eq!(drained.dropped_slow_consumer, (total - capacity) as u64);
+            assert_eq!(drained.backlog, 0, "排空后背压额度归零");
+            assert_eq!(
+                drained.dropped_slow_consumer,
+                drained.produced - drained.delivered
+            );
+            assert_ring_accounting(drained);
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_and_slow_readers_reconcile_for_capacity_one_two_and_default() {
+        for configured in [1, 2, 0, DEFAULT_CAPACITY] {
+            let capacity = effective_capacity(configured);
+            let total = capacity + 5;
+            let stream = DaqStream::new(configured);
+            let mut fast_a = stream.subscribe();
+            let mut fast_b = stream.subscribe();
+            let mut slow = stream.subscribe();
+
+            for n in 0..total {
+                assert!(stream.push(0, sample_payload(n)), "有读者时应接走");
+                for fast in [&mut fast_a, &mut fast_b] {
+                    let sample = fast.recv().await.expect("快读者逐条取");
+                    assert_eq!(sample.pid, 0);
+                    assert_eq!(
+                        sample_number(&sample),
+                        n,
+                        "快读者不能漏样或错序: configured={configured}"
+                    );
+                }
+                assert!(
+                    stream.stats().backlog <= capacity,
+                    "背压队列不能越过配置容量: configured={configured}"
+                );
+            }
+
+            let full = stream.stats();
+            assert_eq!(full.produced, total as u64);
+            assert_eq!(
+                full.delivered,
+                (2 * total) as u64,
+                "只有两个快读者交付，慢读者尚未取数"
+            );
+            assert_eq!(full.dropped_slow_consumer, 0, "慢读者未取数前不结算丢弃");
+            assert_eq!(full.backlog, capacity, "慢读者未读时缓冲恰好占满");
+            assert_eq!(full.rejected, 0);
+
+            let mut slow_seen = Vec::with_capacity(capacity);
+            for _ in 0..capacity {
+                let sample = slow.recv().await.expect("慢读者仍能拿到最新一段");
+                slow_seen.push(sample_number(&sample));
+            }
+            assert_eq!(
+                slow_seen,
+                (total - capacity..total).collect::<Vec<_>>(),
+                "慢读者只保留最新一段: configured={configured}"
+            );
+
+            let drained = stream.stats();
+            assert_eq!(drained.produced, total as u64);
+            assert_eq!(
+                drained.delivered,
+                (2 * total + capacity) as u64,
+                "两个快读者各取全量，慢读者取最新一段"
+            );
+            assert_eq!(
+                drained.dropped_slow_consumer,
+                (total - capacity) as u64,
+                "慢读者被覆盖的份数一次记账"
+            );
+            assert_eq!(
+                drained.delivered + drained.dropped_slow_consumer,
+                3 * total as u64,
+                "三名全程读者把每条样本各自结算为交付或丢弃"
+            );
+            assert_eq!(drained.backlog, 0, "排空后背压额度归零");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_slow_reader_returns_backpressure_quota_without_touching_fast_reader() {
+        for configured in [1, 2, 0] {
+            let capacity = effective_capacity(configured);
+            let total = capacity + 4;
+            let stream = DaqStream::new(configured);
+            let mut fast = stream.subscribe();
+            let slow = stream.subscribe();
+
+            for n in 0..total {
+                assert!(stream.push(0, sample_payload(n)));
+                let sample = fast.recv().await.expect("快读者持续取数");
+                assert_eq!(sample_number(&sample), n);
+            }
+            let full = stream.stats();
+            assert_eq!(full.delivered, total as u64);
+            assert_eq!(full.dropped_slow_consumer, 0);
+            assert_eq!(full.backlog, capacity);
+
+            drop(slow);
+            let cancelled = stream.stats();
+            assert_eq!(
+                cancelled.backlog, 0,
+                "取消慢读者后未读占用立即释放: configured={configured}"
+            );
+            assert_eq!(cancelled.delivered, total as u64, "取消不追加交付");
+            assert_eq!(cancelled.dropped_slow_consumer, 0, "未观察到丢弃就不记丢");
+
+            for n in total..total + 3 {
+                assert!(stream.push(0, sample_payload(n)));
+                let sample = fast.recv().await.expect("快读者不受取消影响");
+                assert_eq!(sample_number(&sample), n);
+                assert_eq!(stream.stats().backlog, 0, "仅剩快读者时不再积压");
+            }
+            let drained = stream.stats();
+            assert_eq!(drained.produced, (total + 3) as u64);
+            assert_eq!(drained.delivered, (total + 3) as u64);
+            assert_eq!(drained.dropped_slow_consumer, 0);
+            assert_eq!(drained.backlog, 0, "背压额度保持归零");
+        }
+    }
+
+    #[tokio::test]
+    async fn aborting_a_blocked_reader_task_releases_its_subscription() {
+        let stream = DaqStream::new(2);
+        let mut fast = stream.subscribe();
+        let mut blocked = stream.subscribe();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let waiting = tokio::spawn(async move {
+            let _ = started.send(());
+            blocked.recv().await
+        });
+        ready.await.expect("读者任务已启动");
+        waiting.abort();
+        assert!(
+            waiting
+                .await
+                .expect_err("读者任务必须被取消")
+                .is_cancelled(),
+            "abort 后任务应处于取消状态"
+        );
+
+        for n in 0..5 {
+            assert!(stream.push(0, sample_payload(n)), "快读者仍在");
+            let sample = fast.recv().await.expect("快读者仍可用");
+            assert_eq!(sample_number(&sample), n);
+            assert_eq!(stream.stats().backlog, 0, "取消的读者不留未读占用");
+        }
+        let stats = stream.stats();
+        assert_eq!(stats.produced, 5);
+        assert_eq!(stats.delivered, 5, "被取消的任务没有交付");
+        assert_eq!(stats.dropped_slow_consumer, 0);
+        assert_eq!(stats.backlog, 0, "取消后额度归零且无残留");
+    }
+
+    #[tokio::test]
+    async fn closing_the_stream_settles_each_reader_window_and_zeroes_backlog() {
+        for configured in [1, 2, 0] {
+            let capacity = effective_capacity(configured);
+            let total = capacity + 3;
+            let stream = DaqStream::new(configured);
+            let mut fast = stream.subscribe();
+            let mut slow = stream.subscribe();
+
+            for n in 0..total {
+                assert!(stream.push(0, sample_payload(n)));
+                let sample = fast.recv().await.expect("快读者逐条取");
+                assert_eq!(sample_number(&sample), n);
+            }
+            assert_eq!(stream.stats().backlog, capacity);
+
+            stream.close();
+
+            let fast_end = tokio::time::timeout(Duration::from_secs(1), fast.recv())
+                .await
+                .expect("关闭必须唤醒快读者");
+            assert!(fast_end.is_none(), "快读者已取完，关闭后直接结束");
+
+            let mut slow_seen = Vec::with_capacity(capacity);
+            for _ in 0..capacity {
+                let sample = tokio::time::timeout(Duration::from_secs(1), slow.recv())
+                    .await
+                    .expect("关闭后尾帧仍要送达")
+                    .expect("尾帧");
+                slow_seen.push(sample_number(&sample));
+            }
+            assert_eq!(
+                slow_seen,
+                (total - capacity..total).collect::<Vec<_>>(),
+                "关闭前已发布的尾帧要按序交付"
+            );
+            let slow_end = tokio::time::timeout(Duration::from_secs(1), slow.recv())
+                .await
+                .expect("尾帧排空后必须结束");
+            assert!(slow_end.is_none(), "关闭后不再返回新样本");
+
+            let drained = stream.stats();
+            assert_eq!(drained.produced, total as u64);
+            assert_eq!(drained.delivered, (total + capacity) as u64);
+            assert_eq!(drained.dropped_slow_consumer, (total - capacity) as u64);
+            assert_eq!(
+                drained.delivered + drained.dropped_slow_consumer,
+                2 * total as u64,
+                "两名全程读者的交付与丢弃合计等于各自窗口样本数之和"
+            );
+            assert_eq!(drained.backlog, 0, "关闭排空后额度归零");
+
+            let mut future = stream.subscribe();
+            let ended = tokio::time::timeout(Duration::from_secs(1), future.recv())
+                .await
+                .expect("关闭必须唤醒后续订阅者");
+            assert!(ended.is_none(), "关闭后的新订阅立即结束");
+            assert!(!stream.push(0, sample_payload(99)), "关闭后不能再产出");
+            let after_close = stream.stats();
+            assert_eq!(
+                after_close.produced, total as u64,
+                "关闭后拒收不增加产出，额度保持归零"
+            );
+            assert_eq!(after_close.backlog, 0);
+        }
+    }
 }

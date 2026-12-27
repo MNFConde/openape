@@ -1,10 +1,15 @@
 //! 工况页只保留对共享历史的有序引用。
 use crate::Workbench;
+use std::collections::HashSet;
+
+const MAX_PAGE_CALIBRATIONS: usize = 256;
 
 pub(super) struct Page {
     name: String,
     pub(super) signals: Vec<String>,
     pub(super) shared: Vec<String>,
+    calibrations_a: Vec<String>,
+    calibrations_b: Vec<String>,
 }
 
 impl Page {
@@ -13,8 +18,41 @@ impl Page {
             name: name.to_owned(),
             signals: Vec::new(),
             shared: Vec::new(),
+            calibrations_a: Vec::new(),
+            calibrations_b: Vec::new(),
         }
     }
+
+    fn calibrations(&self, channel: &str) -> &[String] {
+        match channel {
+            "A" => &self.calibrations_a,
+            "B" => &self.calibrations_b,
+            _ => &[],
+        }
+    }
+}
+
+fn validate_calibration_symbols(symbols: &[String]) -> Result<(), String> {
+    if symbols.len() > MAX_PAGE_CALIBRATIONS {
+        return Err(format!(
+            "单页单通道最多 {MAX_PAGE_CALIBRATIONS} 个标定量符号，当前 {} 个",
+            symbols.len()
+        ));
+    }
+    let mut seen = HashSet::new();
+    for symbol in symbols {
+        if symbol.is_empty()
+            || symbol.chars().any(|ch| {
+                ch.is_whitespace() || ch.is_control() || matches!(ch, '=' | ',' | ';' | '，' | '；')
+            })
+        {
+            return Err(format!("标定量符号无效：{symbol:?}"));
+        }
+        if !seen.insert(symbol.as_str()) {
+            return Err(format!("标定量符号重复：{symbol}"));
+        }
+    }
+    Ok(())
 }
 
 impl Workbench {
@@ -160,6 +198,30 @@ impl Workbench {
         &self.pages[self.active].shared
     }
 
+    /// 当前页指定通道（A/B）的有序标定量符号；未知通道返回空。
+    pub fn page_calibrations(&self, channel: &str) -> &[String] {
+        self.pages[self.active].calibrations(channel)
+    }
+
+    /// 替换当前页指定通道的有序标定量符号，校验通过后一次生效。
+    pub fn set_page_calibrations(
+        &mut self,
+        channel: &str,
+        symbols: Vec<String>,
+    ) -> Result<(), String> {
+        if !matches!(channel, "A" | "B") {
+            return Err(format!("标定通道必须是 A 或 B：{channel}"));
+        }
+        validate_calibration_symbols(&symbols)?;
+        let page = &mut self.pages[self.active];
+        if channel == "A" {
+            page.calibrations_a = symbols;
+        } else {
+            page.calibrations_b = symbols;
+        }
+        Ok(())
+    }
+
     /// 切换当前页一条选中信号的共轴归属；未选中的信号不进入共享组。
     pub fn toggle_shared(&mut self, id: &str) -> bool {
         let page = &mut self.pages[self.active];
@@ -190,6 +252,17 @@ impl Workbench {
             .map(|p| (p.name.as_str(), p.shared.as_slice()))
     }
 
+    /// 各工况按显示顺序导出 A/B 两通道标定量符号。
+    pub fn page_calibration_members(&self) -> impl Iterator<Item = (&str, &[String], &[String])> {
+        self.pages.iter().map(|p| {
+            (
+                p.name.as_str(),
+                p.calibrations_a.as_slice(),
+                p.calibrations_b.as_slice(),
+            )
+        })
+    }
+
     /// 工程可在首次采样前恢复引用，整个布局校验后才生效。
     pub fn restore_pages(
         &mut self,
@@ -203,10 +276,27 @@ impl Workbench {
     pub fn restore_pages_with_shared(
         &mut self,
         entries: Vec<(String, Vec<String>)>,
-        mut shared: Vec<Vec<String>>,
+        shared: Vec<Vec<String>>,
         active: usize,
     ) -> Result<(), String> {
-        use std::collections::HashSet;
+        self.restore_pages_with_shared_and_calibrations(
+            entries,
+            shared,
+            Vec::new(),
+            Vec::new(),
+            active,
+        )
+    }
+
+    /// 校验选量、共轴组及两通道标定量后整体恢复；空列表表示该页默认空配置。
+    pub fn restore_pages_with_shared_and_calibrations(
+        &mut self,
+        entries: Vec<(String, Vec<String>)>,
+        mut shared: Vec<Vec<String>>,
+        mut calibrations_a: Vec<Vec<String>>,
+        mut calibrations_b: Vec<Vec<String>>,
+        active: usize,
+    ) -> Result<(), String> {
         if active >= entries.len() {
             return Err("当前工况页不存在".into());
         }
@@ -219,8 +309,26 @@ impl Workbench {
                 shared.len()
             ));
         }
+        if calibrations_a.is_empty() {
+            calibrations_a = vec![Vec::new(); entries.len()];
+        } else if calibrations_a.len() != entries.len() {
+            return Err(format!(
+                "通道 A 标定量组数量与工况页不一致：{} 页，{} 组",
+                entries.len(),
+                calibrations_a.len()
+            ));
+        }
+        if calibrations_b.is_empty() {
+            calibrations_b = vec![Vec::new(); entries.len()];
+        } else if calibrations_b.len() != entries.len() {
+            return Err(format!(
+                "通道 B 标定量组数量与工况页不一致：{} 页，{} 组",
+                entries.len(),
+                calibrations_b.len()
+            ));
+        }
         let mut names = HashSet::new();
-        for ((name, ids), axis) in entries.iter().zip(&shared) {
+        for (index, ((name, ids), axis)) in entries.iter().zip(&shared).enumerate() {
             if name.trim().is_empty() || name.trim() != name || !names.insert(name) {
                 return Err(format!("工况名称无效或重复：{name}"));
             }
@@ -240,14 +348,20 @@ impl Workbench {
                     return Err(format!("工况 {name} 的共轴成员 {id} 未选中"));
                 }
             }
+            validate_calibration_symbols(&calibrations_a[index])
+                .map_err(|error| format!("工况 {name} 通道 A {error}"))?;
+            validate_calibration_symbols(&calibrations_b[index])
+                .map_err(|error| format!("工况 {name} 通道 B {error}"))?;
         }
         self.pages = entries
             .into_iter()
-            .zip(shared)
-            .map(|((name, signals), shared)| Page {
+            .enumerate()
+            .map(|(index, (name, signals))| Page {
                 name,
                 signals,
-                shared,
+                shared: std::mem::take(&mut shared[index]),
+                calibrations_a: std::mem::take(&mut calibrations_a[index]),
+                calibrations_b: std::mem::take(&mut calibrations_b[index]),
             })
             .collect();
         self.active = active;
@@ -610,5 +724,131 @@ mod tests {
         w.restore_pages(vec![("旧页".into(), vec!["can:a".into()])], 0)
             .unwrap();
         assert!(w.shared_members().is_empty());
+    }
+
+    #[test]
+    fn page_calibrations_keep_channel_order_limits_and_validation() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        seed(&mut w, &["A/speed", "B/speed"]);
+        assert!(w.page_calibrations("A").is_empty());
+        assert!(w.page_calibrations("B").is_empty());
+        assert!(w.page_calibrations("C").is_empty());
+
+        w.set_page_calibrations("A", vec!["torque".into(), "speed".into()])
+            .unwrap();
+        w.set_page_calibrations("B", vec!["rpm".into()]).unwrap();
+        assert_eq!(w.page_calibrations("A"), ["torque", "speed"]);
+        assert_eq!(w.page_calibrations("B"), ["rpm"]);
+        assert!(w.selected().is_empty());
+        assert_eq!(w.table().row_count(), 2);
+        assert_eq!(w.counts(), (0, 0));
+        assert_eq!(w.curve("A/speed").unwrap().len(), 1);
+
+        let before_a = w.page_calibrations("A").to_vec();
+        let before_b = w.page_calibrations("B").to_vec();
+        assert!(w.set_page_calibrations("C", vec!["x".into()]).is_err());
+        assert!(w.set_page_calibrations("A", vec!["".into()]).is_err());
+        assert!(w.set_page_calibrations("A", vec!["a b".into()]).is_err());
+        assert!(w.set_page_calibrations("A", vec!["a=b".into()]).is_err());
+        assert!(
+            w.set_page_calibrations("A", vec!["dup".into(), "dup".into()])
+                .is_err()
+        );
+        assert_eq!(w.page_calibrations("A"), before_a.as_slice());
+        assert_eq!(w.page_calibrations("B"), before_b.as_slice());
+
+        let max: Vec<String> = (0..256).map(|index| format!("cal_{index}")).collect();
+        w.set_page_calibrations("A", max.clone()).unwrap();
+        assert_eq!(w.page_calibrations("A").len(), 256);
+        let mut over = max;
+        over.push("one_too_many".into());
+        assert!(w.set_page_calibrations("A", over).is_err());
+        assert_eq!(w.page_calibrations("A").len(), 256);
+
+        w.set_page_calibrations("A", Vec::new()).unwrap();
+        assert!(w.page_calibrations("A").is_empty());
+        assert_eq!(w.page_calibrations("B"), ["rpm"]);
+    }
+
+    #[test]
+    fn page_calibrations_are_page_local_and_keep_live_history() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        seed(&mut w, &["A/rpm", "B/rpm", "can:rpm"]);
+        assert!(w.toggle("A/rpm"));
+        assert!(w.add_page("高速"));
+        w.set_page_calibrations("A", vec!["speed".into()]).unwrap();
+        w.set_page_calibrations("B", vec!["torque".into(), "speed".into()])
+            .unwrap();
+        assert!(w.show_page(0));
+        assert!(w.page_calibrations("A").is_empty());
+        w.set_page_calibrations("A", vec!["speed".into()]).unwrap();
+        w.set_page_calibrations("B", vec!["speed".into()]).unwrap();
+        assert_eq!(w.table().row_count(), 3);
+        assert_eq!(w.counts(), (0, 0));
+        assert_eq!(w.curve("A/rpm").unwrap().len(), 1);
+        assert_eq!(w.selected(), ["A/rpm"]);
+
+        assert!(w.move_page(1));
+        assert_eq!(w.page_names().collect::<Vec<_>>(), ["高速", "工况 1"]);
+        assert_eq!(w.page_calibrations("A"), ["speed"]);
+        assert_eq!(w.page_calibrations("B"), ["speed"]);
+        assert!(w.show_page(0));
+        assert_eq!(w.page_calibrations("B"), ["torque", "speed"]);
+        w.reset_stream();
+        assert_eq!(w.page_calibrations("A"), ["speed"]);
+        assert_eq!(w.page_calibrations("B"), ["torque", "speed"]);
+    }
+
+    #[test]
+    fn calibration_restore_is_atomic_and_legacy_restore_clears_it() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        seed(&mut w, &["A/rpm"]);
+        w.set_page_calibrations("A", vec!["old_a".into()]).unwrap();
+        w.set_page_calibrations("B", vec!["old_b".into()]).unwrap();
+        assert!(
+            w.restore_pages_with_shared_and_calibrations(
+                vec![("甲".into(), vec!["A/rpm".into()]), ("乙".into(), vec![]),],
+                vec![Vec::new(), Vec::new()],
+                vec![vec!["new_a".into()], vec!["dup".into()]],
+                vec![Vec::new(), vec!["dup".into(), "dup".into()]],
+                1,
+            )
+            .is_err()
+        );
+        assert_eq!(w.page_names().collect::<Vec<_>>(), ["工况 1"]);
+        assert_eq!(w.page_calibrations("A"), ["old_a"]);
+        assert_eq!(w.page_calibrations("B"), ["old_b"]);
+        assert!(
+            w.restore_pages_with_shared_and_calibrations(
+                vec![("甲".into(), vec![])],
+                Vec::new(),
+                vec![Vec::new(), Vec::new()],
+                Vec::new(),
+                0,
+            )
+            .is_err()
+        );
+        assert_eq!(w.page_calibrations("A"), ["old_a"]);
+        assert_eq!(w.page_calibrations("B"), ["old_b"]);
+
+        w.restore_pages_with_shared_and_calibrations(
+            vec![
+                ("甲".into(), vec!["A/rpm".into()]),
+                ("乙".into(), vec!["B/rpm".into()]),
+            ],
+            vec![Vec::new(), Vec::new()],
+            vec![vec!["speed".into()], Vec::new()],
+            vec![Vec::new(), vec!["torque".into(), "speed".into()]],
+            1,
+        )
+        .unwrap();
+        assert_eq!(w.page_names().collect::<Vec<_>>(), ["甲", "乙"]);
+        assert_eq!(w.page_calibrations("B"), ["torque", "speed"]);
+        assert!(w.page_calibrations("A").is_empty());
+
+        w.restore_pages(vec![("旧页".into(), vec!["A/rpm".into()])], 0)
+            .unwrap();
+        assert!(w.page_calibrations("A").is_empty());
+        assert!(w.page_calibrations("B").is_empty());
     }
 }

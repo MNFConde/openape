@@ -1,0 +1,734 @@
+use super::*;
+use openape_proto::interaction_server::Interaction as _;
+use openape_session::LeaseErrorCode;
+use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
+use tokio::sync::{Barrier, Notify, Semaphore};
+use tonic::Code;
+
+static DIR_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn temp_dir(name: &str) -> PathBuf {
+    let serial = DIR_SERIAL.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "openape-interaction-{name}-{}-{serial}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("创建交互测试目录");
+    dir
+}
+
+fn human(name: &str) -> Actor {
+    Actor::new(ActorKind::Human, name).expect("人工署名")
+}
+
+fn numbered<T>(message: T, token: &LeaseToken, id: u64) -> Request<T> {
+    let mut request = Request::new(message);
+    request
+        .metadata_mut()
+        .insert(HEADER, token.to_wire().parse().expect("交互令牌"));
+    request
+        .metadata_mut()
+        .insert("x-openape-request-id", id.into());
+    request
+}
+
+fn small_request() -> p::ReadRequest {
+    p::ReadRequest {
+        address: "0x1000".into(),
+        len: 2,
+    }
+}
+
+fn small_response() -> p::ReadResponse {
+    p::ReadResponse {
+        channel: "ch".into(),
+        address: "0x1000".into(),
+        len: 2,
+        data_hex: "00".into(),
+    }
+}
+
+fn large_response() -> p::ReadResponse {
+    p::ReadResponse {
+        data_hex: "a".repeat(600_000),
+        ..Default::default()
+    }
+}
+
+async fn interaction_token(state: &InteractionState, actor: Actor) -> LeaseToken {
+    let mut book = state.book.lock().await;
+    let grant = book.acquire(actor, Instant::now()).expect("申请交互租约");
+    grant.token().clone()
+}
+
+#[tokio::test]
+async fn interaction_lease_expiry_boundary_allows_no_grace() {
+    let state = InteractionState::default();
+    let actor = Actor::cli("operator").expect("署名");
+    let start = Instant::now();
+    let (token, expires) = {
+        let mut book = state.book.lock().await;
+        let grant = book.acquire(actor, start).expect("申请交互租约");
+        (grant.token().clone(), grant.expires_at())
+    };
+    assert_eq!(expires, start + DEFAULT_LEASE_TTL);
+    let before = expires - Duration::from_nanos(1);
+    let after = expires + Duration::from_nanos(1);
+    {
+        let mut book = state.book.lock().await;
+        assert!(matches!(book.status(before), LeaseState::Held(_)));
+        assert_eq!(book.status(expires), LeaseState::Free);
+        assert_eq!(book.status(after), LeaseState::Free);
+        assert_eq!(
+            book.authorize(&token, before)
+                .expect("到期前有效")
+                .expires_at(),
+            expires
+        );
+        assert_eq!(
+            book.authorize(&token, expires)
+                .expect_err("到期时刻即失效")
+                .code(),
+            LeaseErrorCode::Expired
+        );
+        assert_eq!(
+            book.authorize(&token, after)
+                .expect_err("到期后失效")
+                .code(),
+            LeaseErrorCode::Expired
+        );
+    }
+    {
+        let mut book = state.book.lock().await;
+        assert_eq!(
+            book.renew(&token, expires)
+                .expect_err("到期不可续租")
+                .code(),
+            LeaseErrorCode::Expired
+        );
+        assert_eq!(
+            book.release(&token, after)
+                .expect_err("过期不可释放")
+                .code(),
+            LeaseErrorCode::Expired
+        );
+        let next = book
+            .acquire(human("next"), after)
+            .expect("到期后可重新申请");
+        assert_ne!(next.token(), &token);
+        assert_eq!(book.status(after), LeaseState::Held(next.view().clone()));
+        assert_eq!(
+            book.authorize(&token, after)
+                .expect_err("旧令牌不可复活")
+                .code(),
+            LeaseErrorCode::Expired
+        );
+    }
+}
+
+#[tokio::test]
+async fn interaction_methods_reject_expired_token_and_admit_new_session() {
+    let state = InteractionState::default();
+    let actor = Actor::cli("old").expect("署名");
+    let token = interaction_token(&state, actor.clone()).await;
+    let wire = token.to_wire();
+
+    assert!(state.admit(Some(wire.as_str()), "active").await.is_ok());
+    let denied = state
+        .admit(None, "anonymous")
+        .await
+        .err()
+        .expect("有效租约独占");
+    assert_eq!(denied.code(), Code::PermissionDenied);
+    assert!(
+        state
+            .write_session(Some(wire.as_str()), &human("other"))
+            .await
+            .is_err()
+    );
+    assert!(
+        state
+            .write_session(Some(wire.as_str()), &actor)
+            .await
+            .expect("同主")
+            .is_some()
+    );
+    assert!(state.write_session(None, &actor).await.is_err());
+
+    let app = Arc::new(AppState::idle(Arc::new(openape_diag::Metrics::new())));
+    let service = OpenApeService::new(app.clone());
+    let past = Instant::now() - DEFAULT_LEASE_TTL - Duration::from_secs(1);
+    let old_token = {
+        let mut book = app.interaction.book.lock().await;
+        book.acquire(actor.clone(), past)
+            .expect("过期租约")
+            .token()
+            .clone()
+    };
+    let old_wire = old_token.to_wire();
+    let mut heartbeat = Request::new(p::Empty {});
+    heartbeat
+        .metadata_mut()
+        .insert(HEADER, old_wire.parse().expect("令牌"));
+    let error = service
+        .heartbeat(heartbeat)
+        .await
+        .expect_err("过期不可续租");
+    assert_eq!(error.code(), Code::PermissionDenied);
+    assert_eq!(
+        error.metadata().get("x-openape-reason").expect("原因"),
+        "lease_expired"
+    );
+    let mut release = Request::new(p::Empty {});
+    release
+        .metadata_mut()
+        .insert(HEADER, old_wire.parse().expect("令牌"));
+    let error = service.release(release).await.expect_err("过期不可释放");
+    assert_eq!(error.code(), Code::PermissionDenied);
+    assert_eq!(
+        error.metadata().get("x-openape-reason").expect("原因"),
+        "lease_expired"
+    );
+    assert!(
+        app.interaction
+            .admit(Some(old_wire.as_str()), "old")
+            .await
+            .is_err()
+    );
+    assert!(app.interaction.admit(None, "after-expiry").await.is_ok());
+    assert!(
+        app.interaction
+            .write_session(Some(old_wire.as_str()), &actor)
+            .await
+            .is_err()
+    );
+    assert!(
+        app.interaction
+            .write_session(None, &actor)
+            .await
+            .expect("过期后空闲")
+            .is_none()
+    );
+    let holder = service
+        .get_holder(Request::new(p::Empty {}))
+        .await
+        .expect("查询")
+        .into_inner();
+    assert!(holder.actor.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_acquires_grant_one_holder() {
+    let state = Arc::new(AppState::idle(Arc::new(openape_diag::Metrics::new())));
+    let service = OpenApeService::new(state.clone());
+    let barrier = Arc::new(Barrier::new(8));
+    let mut tasks = Vec::new();
+    for index in 0..8 {
+        let service = service.clone();
+        let barrier = barrier.clone();
+        tasks.push(tokio::spawn(async move {
+            let request = Request::new(p::ActorRequest {
+                kind: "cli".into(),
+                name: format!("client-{index}"),
+            });
+            barrier.wait().await;
+            service.acquire(request).await
+        }));
+    }
+    let mut winners = Vec::new();
+    let mut denied = Vec::new();
+    for task in tasks {
+        match task.await.expect("任务") {
+            Ok(response) => winners.push(response.into_inner()),
+            Err(status) => denied.push(status),
+        }
+    }
+    assert_eq!(winners.len(), 1, "并发申请只能有一个持有者");
+    assert_eq!(denied.len(), 7);
+    for status in denied {
+        assert_eq!(status.code(), Code::AlreadyExists);
+        assert_eq!(
+            status.metadata().get("x-openape-reason").expect("原因"),
+            "lease_held"
+        );
+    }
+    let holder = state.interaction.book.lock().await.status(Instant::now());
+    let LeaseState::Held(view) = holder else {
+        panic!("应有持有者");
+    };
+    assert_eq!(
+        view.audit_label().as_str(),
+        winners[0].holder.as_ref().expect("持有者").actor.as_str()
+    );
+    state.interaction.cancel_expiry();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn takeover_drains_in_flight_operation_and_blocks_new_requests() {
+    let dir = temp_dir("takeover");
+    let mut state = AppState::idle(Arc::new(openape_diag::Metrics::new()));
+    state.interaction.bind(&dir);
+    let state = Arc::new(state);
+    let service = OpenApeService::new(state.clone());
+    let permit = state
+        .interaction
+        .admit(None, "in-flight-batch")
+        .await
+        .expect("在途操作");
+
+    let takeover = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .take_over(Request::new(p::ActorRequest {
+                    kind: "human".into(),
+                    name: "operator".into(),
+                }))
+                .await
+        })
+    };
+    for _ in 0..100_000 {
+        if state.interaction.blocked.load(Ordering::Acquire) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        state.interaction.blocked.load(Ordering::Acquire),
+        "接管应进入待核查"
+    );
+    assert!(!takeover.is_finished(), "有在途操作时不得完成接管");
+    let blocked = state
+        .interaction
+        .admit(None, "new-operation")
+        .await
+        .err()
+        .expect("接管中拒绝新操作");
+    assert_eq!(blocked.code(), Code::FailedPrecondition);
+    let heartbeat = service
+        .heartbeat(Request::new(p::Empty {}))
+        .await
+        .expect_err("接管中拒绝心跳");
+    assert_eq!(heartbeat.code(), Code::FailedPrecondition);
+
+    drop(permit);
+    let response = tokio::time::timeout(Duration::from_secs(5), takeover)
+        .await
+        .expect("接管不应死锁")
+        .expect("任务")
+        .expect("接管成功")
+        .into_inner();
+    assert!(!state.interaction.blocked.load(Ordering::Acquire));
+    assert!(!dir.join("takeover.pending").exists());
+    let record = std::fs::read_to_string(dir.join("takeover.jsonl")).expect("接管审计");
+    assert!(record.contains("in-flight-batch"));
+    let holder = response.holder.expect("持有者");
+    assert!(holder.actor.starts_with("human:operator@"));
+    let denied = state
+        .interaction
+        .admit(None, "anonymous")
+        .await
+        .err()
+        .expect("新持有者独占");
+    assert_eq!(denied.code(), Code::PermissionDenied);
+    assert!(
+        state
+            .interaction
+            .admit(Some(response.token.as_str()), "with-token")
+            .await
+            .is_ok()
+    );
+    state.interaction.cancel_expiry();
+    std::fs::remove_dir_all(dir).expect("清理");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_and_release_race_leaves_no_holder_or_deadlock() {
+    let state = Arc::new(AppState::idle(Arc::new(openape_diag::Metrics::new())));
+    let service = OpenApeService::new(state.clone());
+    let grant = service
+        .acquire(Request::new(p::ActorRequest {
+            kind: "cli".into(),
+            name: "racer".into(),
+        }))
+        .await
+        .expect("申请")
+        .into_inner();
+    let token = grant.token;
+    let barrier = Arc::new(Barrier::new(2));
+    let heartbeat = {
+        let service = service.clone();
+        let barrier = barrier.clone();
+        let token = token.clone();
+        tokio::spawn(async move {
+            let mut request = Request::new(p::Empty {});
+            request
+                .metadata_mut()
+                .insert(HEADER, token.parse().expect("令牌"));
+            barrier.wait().await;
+            service.heartbeat(request).await
+        })
+    };
+    let release = {
+        let service = service.clone();
+        let barrier = barrier.clone();
+        let token = token.clone();
+        tokio::spawn(async move {
+            let mut request = Request::new(p::Empty {});
+            request
+                .metadata_mut()
+                .insert(HEADER, token.parse().expect("令牌"));
+            barrier.wait().await;
+            service.release(request).await
+        })
+    };
+    let heartbeat = heartbeat.await.expect("任务");
+    release.await.expect("任务").expect("释放应成功");
+    if let Err(status) = heartbeat {
+        assert_eq!(status.code(), Code::PermissionDenied);
+        assert_eq!(
+            status.metadata().get("x-openape-reason").expect("原因"),
+            "lease_released"
+        );
+    }
+    let holder = service
+        .get_holder(Request::new(p::Empty {}))
+        .await
+        .expect("查询持有者")
+        .into_inner();
+    assert!(holder.actor.is_empty(), "释放后不得复活");
+    assert!(matches!(
+        state.interaction.book.lock().await.status(Instant::now()),
+        LeaseState::Free
+    ));
+    let mut stale = Request::new(p::Empty {});
+    stale
+        .metadata_mut()
+        .insert(HEADER, token.parse().expect("令牌"));
+    let error = service.heartbeat(stale).await.expect_err("旧令牌不可续期");
+    assert_eq!(
+        error.metadata().get("x-openape-reason").expect("原因"),
+        "lease_released"
+    );
+    state.interaction.cancel_expiry();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_same_id_requests_share_one_device_call_and_reject_changed_body() {
+    let state = Arc::new(InteractionState::default());
+    let actor = Actor::cli("caller").expect("署名");
+    let token = interaction_token(state.as_ref(), actor).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(Notify::new());
+    let second_ready = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    let first = {
+        let state = state.clone();
+        let token = token.clone();
+        let calls = calls.clone();
+        let started = started.clone();
+        let release = release.clone();
+        tokio::spawn(async move {
+            let request = numbered(small_request(), &token, 9);
+            state
+                .once("read_memory", request, move |_| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(Response::new(p::ReadResponse {
+                        channel: "ch".into(),
+                        address: "0x1000".into(),
+                        len: 2,
+                        data_hex: "aabb".into(),
+                    }))
+                })
+                .await
+        })
+    };
+    started.notified().await;
+    let second = {
+        let state = state.clone();
+        let token = token.clone();
+        let calls = calls.clone();
+        let second_ready = second_ready.clone();
+        tokio::spawn(async move {
+            let request = numbered(small_request(), &token, 9);
+            let calls_inner = calls;
+            second_ready.notify_one();
+            state
+                .once("read_memory", request, move |_| async move {
+                    calls_inner.fetch_add(1, Ordering::SeqCst);
+                    Ok(Response::new(p::ReadResponse {
+                        data_hex: "ffff".into(),
+                        ..Default::default()
+                    }))
+                })
+                .await
+        })
+    };
+    second_ready.notified().await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "同号同参在途不得重复调用");
+    assert!(!second.is_finished(), "跟随者应等待首个请求完成");
+    release.notify_one();
+    let first = first
+        .await
+        .expect("任务")
+        .expect("首个请求成功")
+        .into_inner();
+    let second = second
+        .await
+        .expect("任务")
+        .expect("跟随者成功")
+        .into_inner();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(first.data_hex, "aabb");
+    assert_eq!(second.data_hex, "aabb");
+
+    let changed = numbered(
+        p::ReadRequest {
+            address: "0x1000".into(),
+            len: 4,
+        },
+        &token,
+        9,
+    );
+    let calls_changed = calls.clone();
+    let error = state
+        .once("read_memory", changed, move |_| async move {
+            calls_changed.fetch_add(1, Ordering::SeqCst);
+            Ok(Response::new(p::ReadResponse::default()))
+        })
+        .await
+        .expect_err("同号异参");
+    assert_eq!(error.code(), Code::AlreadyExists);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_flight_capacity_rejects_the_257th_request_without_calling_device() {
+    let state = Arc::new(InteractionState::default());
+    let actor = Actor::cli("capacity").expect("署名");
+    let token = interaction_token(state.as_ref(), actor).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Semaphore::new(0));
+    let mut tasks = Vec::new();
+    for id in 1..=256u64 {
+        let state = state.clone();
+        let token = token.clone();
+        let calls = calls.clone();
+        let on_entry = entered.clone();
+        let release = release.clone();
+        tasks.push(tokio::spawn(async move {
+            let request = numbered(p::Empty {}, &token, id);
+            state
+                .once("write_memory", request, move |_| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    on_entry.notify_one();
+                    let _permit = release.acquire().await.expect("等待放行");
+                    Ok(Response::new(p::Empty {}))
+                })
+                .await
+        }));
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap_or_else(|_| panic!("请求 {id} 未按序入场"));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 256);
+    let rejected_calls = Arc::new(AtomicUsize::new(0));
+    let calls_rejected = rejected_calls.clone();
+    let error = state
+        .once(
+            "write_memory",
+            numbered(p::Empty {}, &token, 257),
+            move |_| async move {
+                calls_rejected.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(p::Empty {}))
+            },
+        )
+        .await
+        .expect_err("在途满表拒绝新请求");
+    assert_eq!(error.code(), Code::ResourceExhausted);
+    assert_eq!(rejected_calls.load(Ordering::SeqCst), 0);
+    release.add_permits(256);
+    for task in tasks {
+        task.await.expect("任务").expect("在途请求成功");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 256);
+}
+
+#[tokio::test]
+async fn evicted_receipt_retry_never_calls_device_again() {
+    let state = InteractionState::default();
+    let actor = Actor::cli("batch").expect("署名");
+    let token = interaction_token(&state, actor).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    for id in 1..=256u64 {
+        let request = numbered(small_request(), &token, id);
+        let calls_inner = calls.clone();
+        let reply = state
+            .once("read_memory", request, move |_| async move {
+                calls_inner.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(small_response()))
+            })
+            .await
+            .expect("首轮请求成功")
+            .into_inner();
+        assert_eq!(reply.data_hex, "00");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 256);
+
+    let calls_inner = calls.clone();
+    state
+        .once(
+            "read_memory",
+            numbered(small_request(), &token, 257),
+            move |_| async move {
+                calls_inner.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(small_response()))
+            },
+        )
+        .await
+        .expect("满表后淘汰旧项");
+    assert_eq!(calls.load(Ordering::SeqCst), 257);
+
+    let calls_retry = calls.clone();
+    let error = state
+        .once(
+            "read_memory",
+            numbered(small_request(), &token, 1),
+            move |_| async move {
+                calls_retry.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(small_response()))
+            },
+        )
+        .await
+        .expect_err("淘汰后不可重放");
+    assert_eq!(error.code(), Code::OutOfRange);
+    assert_eq!(calls.load(Ordering::SeqCst), 257);
+
+    let calls_cache = calls.clone();
+    let replay = state
+        .once(
+            "read_memory",
+            numbered(small_request(), &token, 2),
+            move |_| async move {
+                calls_cache.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(p::ReadResponse {
+                    data_hex: "ff".into(),
+                    ..Default::default()
+                }))
+            },
+        )
+        .await
+        .expect("命中缓存")
+        .into_inner();
+    assert_eq!(replay.data_hex, "00");
+    assert_eq!(calls.load(Ordering::SeqCst), 257);
+}
+
+#[tokio::test]
+async fn byte_budget_eviction_retry_does_not_call_device() {
+    let state = InteractionState::default();
+    let actor = Actor::cli("big").expect("署名");
+    let token = interaction_token(&state, actor).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    for id in 1..=2u64 {
+        let calls_inner = calls.clone();
+        let reply = state
+            .once(
+                "read_memory",
+                numbered(small_request(), &token, id),
+                move |_| async move {
+                    calls_inner.fetch_add(1, Ordering::SeqCst);
+                    Ok(Response::new(large_response()))
+                },
+            )
+            .await
+            .expect("大回执请求成功")
+            .into_inner();
+        assert_eq!(reply.data_hex.len(), 600_000);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let calls_retry = calls.clone();
+    let error = state
+        .once(
+            "read_memory",
+            numbered(small_request(), &token, 1),
+            move |_| async move {
+                calls_retry.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(large_response()))
+            },
+        )
+        .await
+        .expect_err("字节超限淘汰后禁止重放");
+    assert_eq!(error.code(), Code::OutOfRange);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let calls_cache = calls.clone();
+    let replay = state
+        .once(
+            "read_memory",
+            numbered(small_request(), &token, 2),
+            move |_| async move {
+                calls_cache.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(p::ReadResponse::default()))
+            },
+        )
+        .await
+        .expect("命中缓存")
+        .into_inner();
+    assert_eq!(replay.data_hex.len(), 600_000);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn oversized_receipt_is_reported_to_retry_without_replaying_device() {
+    let state = InteractionState::default();
+    let actor = Actor::cli("oversized").expect("署名");
+    let token = interaction_token(&state, actor).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let calls_first = calls.clone();
+    let first = state
+        .once(
+            "read_memory",
+            numbered(small_request(), &token, 1),
+            move |_| async move {
+                calls_first.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(p::ReadResponse {
+                    data_hex: "a".repeat(1024 * 1024 + 1),
+                    ..Default::default()
+                }))
+            },
+        )
+        .await
+        .expect("首个调用仍返回业务结果")
+        .into_inner();
+    assert_eq!(first.data_hex.len(), 1024 * 1024 + 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let calls_retry = calls.clone();
+    let error = state
+        .once(
+            "read_memory",
+            numbered(small_request(), &token, 1),
+            move |_| async move {
+                calls_retry.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(p::ReadResponse::default()))
+            },
+        )
+        .await
+        .expect_err("超限回执不得重放");
+    assert_eq!(error.code(), Code::OutOfRange);
+    assert!(error.message().contains("回执过大"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

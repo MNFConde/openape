@@ -228,6 +228,31 @@ impl Workbench {
         self.frozen.is_some()
     }
 
+    /// 清理指定来源的历史与索引，保留工况页及其他来源。
+    pub fn reset_source(&mut self, prefix: &str) {
+        if !matches!(prefix, "A/" | "B/") {
+            return;
+        }
+        Self::retain_source(&mut self.index, &mut self.rows, prefix);
+        if let Some(frozen) = &mut self.frozen {
+            Self::retain_source(&mut frozen.index, &mut frozen.rows, prefix);
+        }
+    }
+
+    fn retain_source(
+        index: &mut HashMap<String, usize>,
+        rows: &mut Vec<(String, VecDeque<Point>)>,
+        prefix: &str,
+    ) {
+        rows.retain(|(id, _)| !id.starts_with(prefix));
+        index.clear();
+        index.extend(
+            rows.iter()
+                .enumerate()
+                .map(|(i, (id, _))| (id.to_owned(), i)),
+        );
+    }
+
     fn visible_rows(&self) -> &[(String, VecDeque<Point>)] {
         match &self.frozen {
             Some(frozen) => &frozen.rows,
@@ -386,6 +411,91 @@ mod tests {
         w.apply(Event::Value("a".into(), point(5)));
         assert_eq!(w.table().row(0), Some(("a", point(5))));
         assert_eq!(w.curve("a").unwrap(), &[point(5)]);
+    }
+
+    #[test]
+    fn reset_source_clears_only_a_or_b_rows_and_rebuilds_index() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        for id in ["A/rpm", "B/rpm", "can:rpm"] {
+            w.apply(Event::Value(id.into(), point(1)));
+        }
+        w.apply(Event::DaqReceived);
+        w.apply(Event::Value("A/rpm".into(), point(0)));
+        w.restore_pages_with_shared(
+            vec![
+                (
+                    "甲".into(),
+                    vec!["A/rpm".into(), "A/未采样".into(), "B/rpm".into()],
+                ),
+                ("乙".into(), vec!["A/未采样".into(), "can:rpm".into()]),
+            ],
+            vec![
+                vec!["A/rpm".into(), "A/未采样".into()],
+                vec!["A/未采样".into()],
+            ],
+            0,
+        )
+        .unwrap();
+
+        for prefix in ["", "A", "can:", "C/"] {
+            w.reset_source(prefix);
+        }
+        assert_eq!(w.table().row_count(), 3);
+
+        w.reset_source("A/");
+
+        assert_eq!(w.table().row_count(), 2);
+        assert_eq!(w.table().row(0), Some(("B/rpm", point(1))));
+        assert_eq!(w.table().row(1), Some(("can:rpm", point(1))));
+        assert!(w.curve("A/rpm").is_none());
+        assert!(w.curve("A/未采样").is_none());
+        assert_eq!(w.curve("B/rpm").unwrap(), &[point(1)]);
+        assert_eq!(w.counts(), (1, 1));
+        assert_eq!(w.selected(), ["A/rpm", "A/未采样", "B/rpm"]);
+        assert_eq!(w.shared_members(), ["A/rpm", "A/未采样"]);
+        assert_eq!(w.page_names().collect::<Vec<_>>(), ["甲", "乙"]);
+
+        assert!(w.push("B/rpm", point(2)));
+        assert!(w.push("A/rpm", point(3)));
+        assert_eq!(w.curve("B/rpm").unwrap(), &[point(1), point(2)]);
+        assert_eq!(w.curve("A/rpm").unwrap(), &[point(3)]);
+        assert_eq!(w.table().row(0), Some(("B/rpm", point(2))));
+        assert_eq!(w.table().row(2), Some(("A/rpm", point(3))));
+    }
+
+    #[test]
+    fn reset_source_cleans_paused_snapshot_and_live_history() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        w.apply(Event::Value("A/rpm".into(), point(1)));
+        w.apply(Event::Value("B/rpm".into(), point(1)));
+        w.apply(Event::Value("can:rpm".into(), point(1)));
+        assert!(w.toggle("A/rpm"));
+        assert!(w.toggle("B/rpm"));
+        assert!(w.toggle_shared("A/rpm"));
+        w.set_preview_paused(true);
+        w.apply(Event::Value("A/rpm".into(), point(2)));
+        w.apply(Event::Value("B/rpm".into(), point(2)));
+        w.apply(Event::DaqReceived);
+
+        w.reset_source("B/");
+
+        assert!(w.preview_paused());
+        assert_eq!(w.table().row_count(), 2);
+        assert_eq!(w.table().row(0), Some(("A/rpm", point(1))));
+        assert_eq!(w.table().row(1), Some(("can:rpm", point(1))));
+        assert!(w.curve("B/rpm").is_none());
+        assert_eq!(w.curve("A/rpm").unwrap(), &[point(1)]);
+        assert_eq!(w.curve("can:rpm").unwrap(), &[point(1)]);
+        assert_eq!(w.counts(), (1, 0));
+        assert_eq!(w.selected(), ["A/rpm", "B/rpm"]);
+        assert_eq!(w.shared_members(), ["A/rpm"]);
+
+        w.set_preview_paused(false);
+        assert_eq!(w.table().row_count(), 2);
+        assert_eq!(w.table().row(0), Some(("A/rpm", point(2))));
+        assert_eq!(w.table().row(1), Some(("can:rpm", point(1))));
+        assert!(w.curve("B/rpm").is_none());
+        assert_eq!(w.curve("A/rpm").unwrap(), &[point(1), point(2)]);
     }
 }
 

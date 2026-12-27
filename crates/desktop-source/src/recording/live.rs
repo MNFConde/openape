@@ -39,6 +39,11 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    /// 根据开始录制时固定的信号集合判断通道是否参与本次录制。
+    pub fn includes_prefix(&self, prefix: &str) -> bool {
+        self.index.keys().any(|id| id.starts_with(prefix))
+    }
+
     /// 固定选量并启动后台写入。
     pub fn start(root: PathBuf, ids: &[String]) -> Result<Self, String> {
         if ids.is_empty() {

@@ -3,11 +3,13 @@ param(
     [Parameter(Mandatory = $true)][ValidateNotNullOrEmpty()][string]$BinDir,
     [string]$OutputDirectory = '',
     [switch]$VerifyEditor,
-    [switch]$VerifyWorkspace
+    [switch]$VerifyWorkspace,
+    [switch]$VerifyAdvanced
 )
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 if ($VerifyEditor) { $VerifyWorkspace = $true }
+if ($VerifyAdvanced) { $VerifyWorkspace = $true }
 $script:utf8 = New-Object System.Text.UTF8Encoding($false)
 $script:log = $null; $script:listener = $null; $script:ui = $null; $script:win = [IntPtr]::Zero
 $script:daemonPath = $null; $script:occupied = $null; $script:tracked = @(); $script:saved = @{}
@@ -204,6 +206,9 @@ function Get-CurvePaletteHits([string]$ImagePath) {
         $minX = @([int]::MaxValue, [int]::MaxValue, [int]::MaxValue, [int]::MaxValue,
             [int]::MaxValue, [int]::MaxValue, [int]::MaxValue, [int]::MaxValue)
         $maxX = @(-1, -1, -1, -1, -1, -1, -1, -1)
+        $minY = @([int]::MaxValue, [int]::MaxValue, [int]::MaxValue, [int]::MaxValue,
+            [int]::MaxValue, [int]::MaxValue, [int]::MaxValue, [int]::MaxValue)
+        $maxY = @(-1, -1, -1, -1, -1, -1, -1, -1)
         $seen = New-Object 'object[]' 8
         for ($index = 0; $index -lt 8; $index++) { $seen[$index] = New-Object 'bool[]' ($width - $left) }
         for ($y = $top; $y -lt $height; $y += 2) {
@@ -215,6 +220,8 @@ function Get-CurvePaletteHits([string]$ImagePath) {
                     $hits[$colorIndex] += 1
                     if ($x -lt $minX[$colorIndex]) { $minX[$colorIndex] = $x }
                     if ($x -gt $maxX[$colorIndex]) { $maxX[$colorIndex] = $x }
+                    if ($y -lt $minY[$colorIndex]) { $minY[$colorIndex] = $y }
+                    if ($y -gt $maxY[$colorIndex]) { $maxY[$colorIndex] = $y }
                     $column = $x - $left
                     if (-not $seen[$colorIndex][$column]) {
                         $seen[$colorIndex][$column] = $true
@@ -237,11 +244,245 @@ function Get-CurvePaletteHits([string]$ImagePath) {
         }
         return [pscustomobject]@{
             Hits = $hits; Columns = $columns; Spans = $spans
+            MinY = $minY; MaxY = $maxY
             Plotted = $plotted; Total = $total; Covered = $covered
         }
     } finally {
         $bitmap.Dispose()
     }
+}
+function Assert-AdvancedWindow($UiRecord, $DaemonRecord, [IntPtr]$Window) {
+    Assert-VerifiedWindow $UiRecord $DaemonRecord $Window
+    $size = [SmokeWindow]::ClientSize($Window)
+    $width = if ($size.Length -eq 2) { [int]$size[0] } else { 0 }
+    $height = if ($size.Length -eq 2) { [int]$size[1] } else { 0 }
+    if ($width -ne 1650 -or $height -ne 1025) {
+        throw "VerifyAdvanced requires an isolated 1650x1025 client window, got ${width}x${height}"
+    }
+}
+function Click-AdvancedWindow($UiRecord, $DaemonRecord, [IntPtr]$Window, [int]$X, [int]$Y) {
+    Assert-AdvancedWindow $UiRecord $DaemonRecord $Window
+    if (-not [SmokeWindow]::Click($Window, $X, $Y)) { throw "Advanced click ($X,$Y) failed for verified UI PID $($UiRecord.Id)" }
+    Start-Sleep -Milliseconds 400
+}
+function Key-AdvancedWindow($UiRecord, $DaemonRecord, [IntPtr]$Window, [int]$Key) {
+    Assert-AdvancedWindow $UiRecord $DaemonRecord $Window
+    if (-not [SmokeWindow]::Key($Window, $Key)) { throw "Advanced key $Key failed for verified UI PID $($UiRecord.Id)" }
+    Start-Sleep -Milliseconds 150
+}
+function Capture-AdvancedWindow($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$Path) {
+    Assert-AdvancedWindow $UiRecord $DaemonRecord $Window
+    [void](FrameColors $Window $Path)
+}
+function Assert-CurvePalette([string]$ImagePath, [int[]]$Expected, [string]$Phase) {
+    $palette = Get-CurvePaletteHits $ImagePath
+    $other = @()
+    for ($index = 0; $index -lt 8; $index++) {
+        if ($Expected -notcontains $index -and $palette.Plotted[$index]) { $other += $index }
+    }
+    foreach ($index in $Expected) {
+        if (-not $palette.Plotted[$index]) {
+            throw "$Phase expected curve color $index, columns $($palette.Columns -join '/') and spans $($palette.Spans -join '/')"
+        }
+    }
+    if ($other.Count -ne 0) {
+        throw "$Phase rendered unexpected curve colors $($other -join ','); columns $($palette.Columns -join '/')"
+    }
+    return $palette
+}
+function Assert-CurveSeparation($Palette, [string]$Phase) {
+    if (-not ($Palette.MaxY[0] -lt $Palette.MinY[1] -or $Palette.MaxY[1] -lt $Palette.MinY[0])) {
+        throw "$Phase expected separate vertical lanes, color0 y=$($Palette.MinY[0])..$($Palette.MaxY[0]), color1 y=$($Palette.MinY[1])..$($Palette.MaxY[1])"
+    }
+}
+function Get-ImageRegionHash([string]$ImagePath, [int]$X, [int]$Y, [int]$Width, [int]$Height) {
+    $bitmap = [Drawing.Bitmap]::FromFile($ImagePath)
+    try {
+        if ($X -lt 0 -or $Y -lt 0 -or $Width -le 0 -or $Height -le 0 -or
+            $X + $Width -gt $bitmap.Width -or $Y + $Height -gt $bitmap.Height) {
+            throw "Image region $X,$Y ${Width}x$Height is outside $($bitmap.Width)x$($bitmap.Height)"
+        }
+        $rectangle = [Drawing.Rectangle]::new($X, $Y, $Width, $Height)
+        $crop = $bitmap.Clone($rectangle, $bitmap.PixelFormat)
+        try {
+            $stream = New-Object IO.MemoryStream
+            try {
+                $crop.Save($stream, [Drawing.Imaging.ImageFormat]::Png)
+                $sha = [System.Security.Cryptography.SHA256]::Create()
+                try {
+                    return ([BitConverter]::ToString($sha.ComputeHash($stream.ToArray()))).Replace('-', '')
+                } finally {
+                    $sha.Dispose()
+                }
+            } finally {
+                $stream.Dispose()
+            }
+        } finally {
+            $crop.Dispose()
+        }
+    } finally {
+        $bitmap.Dispose()
+    }
+}
+function Get-AdvancedMetrics([string]$CliPath, [int]$Port, [string]$Phase) {
+    $metrics = Invoke-OpenApeJson $CliPath $Port 'metrics'
+    $frames = [int64](JsonField $metrics 'daq_frames_total')
+    $dropped = [int64](JsonField $metrics 'dropped_frames_total')
+    if ($dropped -ne 0) { throw "$Phase dropped $dropped DAQ frames" }
+    return [pscustomobject]@{ Frames = $frames; Dropped = $dropped }
+}
+function Read-LeUInt32([byte[]]$Bytes, [int64]$Offset) {
+    if ($Offset -lt 0 -or $Offset + 4 -gt $Bytes.Length) { throw "MF4 uint32 read out of range at $Offset" }
+    return [BitConverter]::ToUInt32($Bytes, [int]$Offset)
+}
+function Read-LeUInt64([byte[]]$Bytes, [int64]$Offset) {
+    if ($Offset -lt 0 -or $Offset + 8 -gt $Bytes.Length) { throw "MF4 uint64 read out of range at $Offset" }
+    return [BitConverter]::ToUInt64($Bytes, [int]$Offset)
+}
+function Read-LeDouble([byte[]]$Bytes, [int64]$Offset) {
+    if ($Offset -lt 0 -or $Offset + 8 -gt $Bytes.Length) { throw "MF4 double read out of range at $Offset" }
+    return [BitConverter]::ToDouble($Bytes, [int]$Offset)
+}
+function Get-Mf4Block([byte[]]$Bytes, [int64]$Offset, [string]$Expected) {
+    if ($Offset -lt 0 -or $Offset + 24 -gt $Bytes.Length) { throw "MF4 block header out of range at $Offset" }
+    $signature = [Text.Encoding]::ASCII.GetString($Bytes, [int]$Offset, 4)
+    if ($signature -cne $Expected) { throw "MF4 expected $Expected at $Offset, got $signature" }
+    $length = [int64](Read-LeUInt64 $Bytes ($Offset + 8))
+    $links = [int64](Read-LeUInt64 $Bytes ($Offset + 16))
+    if ($length -lt 24 -or $links -gt 1024) { throw "MF4 invalid $Expected header at $Offset" }
+    $header = [int64](24 + 8 * $links)
+    if ($header -gt $length -or $Offset + $length -gt $Bytes.Length) { throw "MF4 invalid $Expected size at $Offset" }
+    return [pscustomobject]@{
+        Offset = $Offset; Length = $length; Links = [int]$links
+        DataOffset = [int64]($Offset + $header); DataLength = [int64]($length - $header)
+    }
+}
+function Get-Mf4Link($Block, [byte[]]$Bytes, [int]$Index) {
+    if ($Index -lt 0 -or $Index -ge $Block.Links) { throw "MF4 link $Index missing from block at $($Block.Offset)" }
+    return [int64](Read-LeUInt64 $Bytes ($Block.Offset + 24 + [int64]8 * $Index))
+}
+function Read-Mf4Track([string]$Path, [string]$ExpectedId) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Missing MF4 file: $Path" }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -lt 64) { throw "MF4 file is too small: $Path" }
+    $hd = Get-Mf4Block $bytes 64 '##HD'
+    if ($hd.Links -lt 1) { throw "MF4 HD has no data group: $Path" }
+    $dgOffset = Get-Mf4Link $hd $bytes 0
+    if ($dgOffset -eq 0) { throw "MF4 HD has no data group: $Path" }
+    $dg = Get-Mf4Block $bytes $dgOffset '##DG'
+    if ($dg.Links -lt 3) { throw "MF4 DG has missing links: $Path" }
+    $cgOffset = Get-Mf4Link $dg $bytes 1
+    $dtOffset = Get-Mf4Link $dg $bytes 2
+    if ($cgOffset -eq 0 -or $dtOffset -eq 0) { throw "MF4 DG has no channel group or data: $Path" }
+    $cg = Get-Mf4Block $bytes $cgOffset '##CG'
+    if ($cg.Links -lt 2) { throw "MF4 CG has no channel: $Path" }
+    $cnOffset = Get-Mf4Link $cg $bytes 1
+    if ($cnOffset -eq 0) { throw "MF4 CG has no channel: $Path" }
+    $channels = @(); $visits = 0
+    while ($cnOffset -ne 0) {
+        $visits += 1
+        if ($visits -gt 64) { throw "MF4 channel chain is too long: $Path" }
+        $cn = Get-Mf4Block $bytes $cnOffset '##CN'
+        if ($cn.Links -lt 3) { throw "MF4 CN has no name link: $Path" }
+        $txOffset = Get-Mf4Link $cn $bytes 2
+        if ($txOffset -eq 0) { throw "MF4 CN has no name: $Path" }
+        $tx = Get-Mf4Block $bytes $txOffset '##TX'
+        $rawName = [Text.Encoding]::UTF8.GetString($bytes, [int]$tx.DataOffset, [int]$tx.DataLength)
+        $name = $rawName.TrimEnd([char[]]@([char]0))
+        if ([string]::IsNullOrEmpty($name)) { throw "MF4 channel has an empty name: $Path" }
+        $dataType = [int]$bytes[[int]$cn.DataOffset + 2]
+        $bitOffset = [int]$bytes[[int]$cn.DataOffset + 3]
+        $byteOffset = Read-LeUInt32 $bytes ($cn.DataOffset + 4)
+        $bitCount = Read-LeUInt32 $bytes ($cn.DataOffset + 8)
+        if ($dataType -ne 4 -or $bitOffset -ne 0 -or $bitCount -ne 64) {
+            throw "MF4 channel $name is not a 64-bit little-endian float in $Path"
+        }
+        $channels += [pscustomobject]@{ Name = $name; ByteOffset = [int64]$byteOffset }
+        $cnOffset = Get-Mf4Link $cn $bytes 0
+    }
+    $timeChannels = @($channels | Where-Object { $_.Name -ceq 'time' })
+    $valueChannels = @($channels | Where-Object { $_.Name -ceq $ExpectedId })
+    if ($timeChannels.Count -ne 1 -or $valueChannels.Count -ne 1 -or $channels.Count -ne 2) {
+        $names = @($channels | ForEach-Object { $_.Name }) -join ','
+        throw "MF4 expected channels time,$ExpectedId but found $names in $Path"
+    }
+    $rowWidth = [int64]0
+    foreach ($channel in $channels) {
+        if ($channel.ByteOffset -lt 0 -or $channel.ByteOffset + 8 -gt 65536) { throw "MF4 channel offset is invalid in $Path" }
+        if ($channel.ByteOffset + 8 -gt $rowWidth) { $rowWidth = $channel.ByteOffset + 8 }
+    }
+    $dt = Get-Mf4Block $bytes $dtOffset '##DT'
+    if ($dt.DataLength -le 0 -or ($dt.DataLength % $rowWidth) -ne 0) { throw "MF4 DT data length $($dt.DataLength) does not match row width $rowWidth in $Path" }
+    $rows = [int64]($dt.DataLength / $rowWidth)
+    if ($rows -gt 1000000) { throw "MF4 contains an unreasonable row count $rows in $Path" }
+    $times = @(); $values = @()
+    $timeOffset = $timeChannels[0].ByteOffset
+    $valueOffset = $valueChannels[0].ByteOffset
+    for ($index = 0; $index -lt $rows; $index++) {
+        $row = $dt.DataOffset + [int64]$index * $rowWidth
+        $times += Read-LeDouble $bytes ($row + $timeOffset)
+        $values += Read-LeDouble $bytes ($row + $valueOffset)
+    }
+    return [pscustomobject]@{
+        Channel = $ExpectedId; Samples = $rows; Times = $times; Values = $values
+    }
+}
+function Assert-AdvancedMf4([string]$Path, [string]$ExpectedId, [double]$MinimumValue, [double]$MaximumValue) {
+    $track = Read-Mf4Track $Path $ExpectedId
+    if ($track.Samples -lt 20) { throw "MF4 $ExpectedId has only $($track.Samples) samples in $Path" }
+    $firstTime = [double]0; $lastTime = [double]0
+    $minimum = [double]::PositiveInfinity; $maximum = [double]::NegativeInfinity
+    for ($index = 0; $index -lt $track.Samples; $index++) {
+        $time = [double]$track.Times[$index]; $value = [double]$track.Values[$index]
+        if ([double]::IsNaN($time) -or [double]::IsInfinity($time) -or [double]::IsNaN($value) -or [double]::IsInfinity($value)) {
+            throw "MF4 $ExpectedId contains a non-finite value at row $index in $Path"
+        }
+        if ($index -eq 0) { $firstTime = $time } else { if ($time -lt $lastTime) { throw "MF4 $ExpectedId time moved backwards at row $index in $Path" } }
+        if ($value -lt $MinimumValue -or $value -gt $MaximumValue) {
+            throw "MF4 $ExpectedId value $value at row $index is outside $MinimumValue..$MaximumValue in $Path"
+        }
+        if ($value -lt $minimum) { $minimum = $value }
+        if ($value -gt $maximum) { $maximum = $value }
+        $lastTime = $time
+    }
+    if ($lastTime -le $firstTime -or ($lastTime - $firstTime) -lt 0.1) { throw "MF4 $ExpectedId has no meaningful time span in $Path" }
+    if ($maximum - $minimum -le 1.0) { throw "MF4 $ExpectedId is constant in $Path" }
+    return [pscustomobject]@{
+        Channel = $ExpectedId; Samples = $track.Samples; MinimumValue = $minimum
+        MaximumValue = $maximum; FirstTime = $firstTime; LastTime = $lastTime
+    }
+}
+function Assert-AdvancedManifest([string]$CaptureDir) {
+    $manifestPath = Join-Path $CaptureDir 'manifest.json'
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "Missing recording manifest: $manifestPath" }
+    try { $manifest = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw "Invalid recording manifest $manifestPath`: $($_.Exception.Message)" }
+    $topKeys = @($manifest.PSObject.Properties | ForEach-Object { $_.Name })
+    if ($topKeys.Count -ne 2 -or $topKeys -cnotcontains 'schema_version' -or $topKeys -cnotcontains 'tracks') {
+        throw "Recording manifest has unexpected fields: $($topKeys -join ',')"
+    }
+    $schema = JsonProperty $manifest 'schema_version'
+    if ($null -eq $schema -or $schema -is [string] -or ([string]$schema) -cne '1') {
+        throw "Recording manifest schema_version is $schema, expected 1"
+    }
+    $tracks = @(JsonProperty $manifest 'tracks')
+    if ($tracks.Count -ne 2) { throw "Recording manifest expected 2 tracks, got $($tracks.Count)" }
+    $expected = @(
+        [pscustomobject]@{ Id = 'xcp:obs_flags'; Path = 'track-0.mf4' },
+        [pscustomobject]@{ Id = 'xcp:obs_rpm'; Path = 'track-1.mf4' }
+    )
+    for ($index = 0; $index -lt 2; $index++) {
+        $entry = $tracks[$index]
+        $keys = @($entry.PSObject.Properties | ForEach-Object { $_.Name })
+        if ($keys.Count -ne 2 -or $keys -cnotcontains 'id' -or $keys -cnotcontains 'path') {
+            throw "Recording manifest track $index has unexpected fields: $($keys -join ',')"
+        }
+        $id = JsonField $entry 'id'; $path = JsonField $entry 'path'
+        if ($id -cne $expected[$index].Id -or $path -cne $expected[$index].Path) {
+            throw "Recording manifest track $index mismatch: id=$id path=$path"
+        }
+    }
+    return [pscustomobject]@{ Path = $manifestPath; Tracks = $expected }
 }
 function Start-VerifiedUi([string]$Name, [string]$UiPath, [string]$UiArgs, [string]$Prefix) {
     $saved = @{}
@@ -500,6 +741,232 @@ function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$State
     Assert-EditorWindow $UiRecord $DaemonRecord $Window
     Log -Level PASS -Message "VerifyEditor screenshots: $editorPath, $readPath, $confirmPath, $resultPath"
 }
+function Verify-Advanced([string]$UiPath, [string]$CliPath, [string]$Prefix) {
+    $advancedState = "$Prefix.advanced-state"
+    if (Test-Path -LiteralPath $advancedState) { throw "VerifyAdvanced state directory already exists: $advancedState" }
+    [void](New-Item -ItemType Directory -Path $advancedState)
+    Log "VerifyAdvanced state directory $advancedState"
+    $advancedArgs = '--demo --state-dir "{0}"' -f $advancedState
+    $previous = $env:OPENAPE_RECORDINGS
+    $env:OPENAPE_RECORDINGS = $advancedState
+    try {
+        $advanced = Start-VerifiedUi 'VerifyAdvanced demo' $UiPath $advancedArgs "$Prefix.advanced"
+    } finally {
+        $env:OPENAPE_RECORDINGS = $previous
+    }
+    try {
+        Assert-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window
+        $project = Invoke-OpenApeJson $CliPath $advanced.Port 'project'
+        $ids = @(JsonItems (JsonProperty $project 'measurements') | ForEach-Object { [string]$_.id })
+        foreach ($expected in @('xcp:obs_flags', 'xcp:obs_rpm')) {
+            if ($ids -notcontains $expected) { throw "VerifyAdvanced demo project is missing $expected" }
+        }
+        $deadline = [DateTime]::UtcNow.AddSeconds(20); $frames = [int64]0
+        do {
+            $progress = Get-AdvancedMetrics $CliPath $advanced.Port 'VerifyAdvanced warmup'
+            $frames = $progress.Frames
+            if ($frames -ge 300) { break }
+            Assert-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window
+            Start-Sleep -Milliseconds 150
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if ($frames -lt 300) { throw "VerifyAdvanced demo produced only $frames DAQ frames during warmup" }
+        Start-Sleep -Milliseconds 400
+
+        $size = [SmokeWindow]::ClientSize($advanced.Window)
+        if ($size.Length -ne 2) { throw 'VerifyAdvanced GetClientRect failed' }
+        $scale = ([double]$size[0]) / 1320.0
+        $toolbarY = [int][Math]::Round(69.0 * $scale)
+        $rowX = [int][Math]::Round(160.0 * $scale)
+        $firstRowY = [int][Math]::Round(242.0 * $scale)
+        $secondRowY = [int][Math]::Round(274.0 * $scale)
+        $pauseX = [int][Math]::Round(476.0 * $scale)
+        $previousX = [int][Math]::Round(47.0 * $scale)
+        $nextX = [int][Math]::Round(213.0 * $scale)
+        $newPageX = [int][Math]::Round(298.0 * $scale)
+        $copyPageX = [int][Math]::Round(490.0 * $scale)
+        $movePageX = [int][Math]::Round(595.0 * $scale)
+        $shareX = [int][Math]::Round(1226.0 * $scale)
+        $firstShareY = [int][Math]::Round(192.0 * $scale)
+        $secondShareY = [int][Math]::Round(486.0 * $scale)
+        $unshareX = [int][Math]::Round(720.0 * $scale)
+        $unshareY = [int][Math]::Round(212.0 * $scale)
+
+        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $rowX $firstRowY
+        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $rowX $secondRowY
+        Start-Sleep -Milliseconds 700
+        $independentPath = "$Prefix.advanced-independent.png"
+        Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $independentPath
+        $independentPalette = Assert-CurvePalette $independentPath @(0, 1) 'VerifyAdvanced initial curves'
+        Assert-CurveSeparation $independentPalette 'VerifyAdvanced initial curves'
+        Log -Level PASS -Message "VerifyAdvanced selected dashboard demo channels: two independent curves, screenshot $independentPath"
+
+        $beforePause = Get-AdvancedMetrics $CliPath $advanced.Port 'VerifyAdvanced before pause'
+        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $pauseX $toolbarY
+        $pausedOne = "$Prefix.advanced-paused-1.png"; $pausedTwo = "$Prefix.advanced-paused-2.png"
+        Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $pausedOne
+        Start-Sleep -Milliseconds 900
+        Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $pausedTwo
+        $afterPause = Get-AdvancedMetrics $CliPath $advanced.Port 'VerifyAdvanced paused'
+        if ($afterPause.Frames -le $beforePause.Frames + 10) {
+            throw "VerifyAdvanced preview pause stopped DAQ reception: before=$($beforePause.Frames) after=$($afterPause.Frames)"
+        }
+        $regionY = [int][Math]::Round(118.0 * $scale)
+        $statusHeight = [int][Math]::Round(36.0 * $scale)
+        $regionHeight = [int]$size[1] - $statusHeight - $regionY
+        $pausedHashOne = Get-ImageRegionHash $pausedOne 0 $regionY ([int]$size[0]) $regionHeight
+        $pausedHashTwo = Get-ImageRegionHash $pausedTwo 0 $regionY ([int]$size[0]) $regionHeight
+        if ($pausedHashOne -ne $pausedHashTwo) {
+            throw "VerifyAdvanced paused preview changed while DAQ continued: $pausedHashOne != $pausedHashTwo"
+        }
+        $pausedPalette = Assert-CurvePalette $pausedTwo @(0, 1) 'VerifyAdvanced paused curves'
+        Assert-CurveSeparation $pausedPalette 'VerifyAdvanced paused curves'
+        Log -Level PASS -Message "VerifyAdvanced preview paused: content frozen while frames advanced $($beforePause.Frames)->$($afterPause.Frames); screenshots $pausedOne, $pausedTwo"
+
+        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $pauseX $toolbarY
+        $resumedOne = "$Prefix.advanced-resumed-1.png"; $resumedTwo = "$Prefix.advanced-resumed-2.png"
+        Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $resumedOne
+        Start-Sleep -Milliseconds 500
+        Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $resumedTwo
+        $afterResume = Get-AdvancedMetrics $CliPath $advanced.Port 'VerifyAdvanced resumed'
+        if ($afterResume.Frames -le $afterPause.Frames + 10) {
+            throw "VerifyAdvanced resumed preview did not continue receiving frames: $($afterPause.Frames)->$($afterResume.Frames)"
+        }
+        $resumedHashOne = Get-ImageRegionHash $resumedOne 0 $regionY ([int]$size[0]) $regionHeight
+        $resumedHashTwo = Get-ImageRegionHash $resumedTwo 0 $regionY ([int]$size[0]) $regionHeight
+        if ($resumedHashOne -eq $pausedHashTwo) { throw 'VerifyAdvanced preview resume did not replace the frozen snapshot' }
+        if ($resumedHashTwo -eq $resumedHashOne) { throw 'VerifyAdvanced resumed preview did not keep updating' }
+        $resumedPalette = Assert-CurvePalette $resumedTwo @(0, 1) 'VerifyAdvanced resumed curves'
+        Assert-CurveSeparation $resumedPalette 'VerifyAdvanced resumed curves'
+        Log -Level PASS -Message "VerifyAdvanced preview resumed and updated: frames $($afterPause.Frames)->$($afterResume.Frames); screenshots $resumedOne, $resumedTwo"
+
+        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $shareX $firstShareY
+        $sharedOnePath = "$Prefix.advanced-shared-one.png"
+        Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $sharedOnePath
+        $sharedOnePalette = Assert-CurvePalette $sharedOnePath @(0, 1) 'VerifyAdvanced one shared curve'
+        Assert-CurveSeparation $sharedOnePalette 'VerifyAdvanced one shared curve'
+        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $shareX $secondShareY
+        $sharedPath = "$Prefix.advanced-shared.png"
+        Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $sharedPath
+        $sharedPalette = Assert-CurvePalette $sharedPath @(0, 1) 'VerifyAdvanced shared curves'
+        $sharedGap = [Math]::Max($sharedPalette.MinY[1] - $sharedPalette.MaxY[0], $sharedPalette.MinY[0] - $sharedPalette.MaxY[1])
+        if ($sharedGap -gt 8) { throw "VerifyAdvanced shared curves did not share one chart: vertical gap $sharedGap, color0 y=$($sharedPalette.MinY[0])..$($sharedPalette.MaxY[0]), color1 y=$($sharedPalette.MinY[1])..$($sharedPalette.MaxY[1])" }
+        if ((Get-FileHash $sharedPath).Hash -eq (Get-FileHash $sharedOnePath).Hash) { throw 'VerifyAdvanced adding second curve to shared axis had no visual effect' }
+        Log -Level PASS -Message "VerifyAdvanced shared both curves: overlap y=$($sharedPalette.MinY[0])..$($sharedPalette.MaxY[0]); screenshots $sharedOnePath, $sharedPath"
+
+        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $unshareX $unshareY
+        $unsharedOnePath = "$Prefix.advanced-unshared-one.png"
+        Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $unsharedOnePath
+        $unsharedOnePalette = Assert-CurvePalette $unsharedOnePath @(0, 1) 'VerifyAdvanced one unshared curve'
+        Assert-CurveSeparation $unsharedOnePalette 'VerifyAdvanced one unshared curve'
+        if ((Get-FileHash $unsharedOnePath).Hash -eq (Get-FileHash $sharedPath).Hash) { throw 'VerifyAdvanced first unshare had no visual effect' }
+        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $unshareX $unshareY
+        $unsharedPath = "$Prefix.advanced-unshared.png"
+        Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $unsharedPath
+        $unsharedPalette = Assert-CurvePalette $unsharedPath @(0, 1) 'VerifyAdvanced unshared curves'
+        Assert-CurveSeparation $unsharedPalette 'VerifyAdvanced unshared curves'
+        if (-not ($unsharedPalette.MaxY[0] -lt $unsharedPalette.MinY[1])) {
+            throw "VerifyAdvanced exiting shared axis did not restore independent order: color0 y=$($unsharedPalette.MinY[0])..$($unsharedPalette.MaxY[0]), color1 y=$($unsharedPalette.MinY[1])..$($unsharedPalette.MaxY[1])"
+        }
+        if ((Get-FileHash $unsharedPath).Hash -eq (Get-FileHash $unsharedOnePath).Hash) { throw 'VerifyAdvanced second unshare had no visual effect' }
+        Log -Level PASS -Message "VerifyAdvanced exited shared axis back to independent lanes; screenshots $unsharedOnePath, $unsharedPath"
+
+        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $newPageX $toolbarY
+        $newPagePath = "$Prefix.advanced-page2-empty.png"
+        Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $newPagePath
+        $newPagePalette = Get-CurvePaletteHits $newPagePath
+        if ($newPagePalette.Total -ne 0) { throw "VerifyAdvanced new page should be empty, found $($newPagePalette.Total) curve pixels" }
+        Log -Level PASS -Message "VerifyAdvanced created empty page 2; screenshot $newPagePath"
+
+        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $previousX $toolbarY
+        $copySourcePath = "$Prefix.advanced-copy-source.png"
+        Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $copySourcePath
+        $copySourcePalette = Assert-CurvePalette $copySourcePath @(0, 1) 'VerifyAdvanced copy source page'
+        Assert-CurveSeparation $copySourcePalette 'VerifyAdvanced copy source page'
+        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $copyPageX $toolbarY
+        $copyDestPath = "$Prefix.advanced-copy-page2.png"
+        Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $copyDestPath
+        $copyDestPalette = Assert-CurvePalette $copyDestPath @(0, 1) 'VerifyAdvanced copy target page'
+        Assert-CurveSeparation $copyDestPalette 'VerifyAdvanced copy target page'
+        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $previousX $toolbarY
+        $copyRetainedPath = "$Prefix.advanced-copy-retained.png"
+        Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $copyRetainedPath
+        $copyRetainedPalette = Assert-CurvePalette $copyRetainedPath @(0, 1) 'VerifyAdvanced copy source retained'
+        Assert-CurveSeparation $copyRetainedPalette 'VerifyAdvanced copy source retained'
+        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $movePageX $toolbarY
+        $moveDestPath = "$Prefix.advanced-move-page2.png"
+        Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $moveDestPath
+        $moveDestPalette = Assert-CurvePalette $moveDestPath @(0, 1) 'VerifyAdvanced move target page'
+        Assert-CurveSeparation $moveDestPalette 'VerifyAdvanced move target page'
+        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $previousX $toolbarY
+        $moveSourcePath = "$Prefix.advanced-move-source-empty.png"
+        Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $moveSourcePath
+        $moveSourcePalette = Get-CurvePaletteHits $moveSourcePath
+        if ($moveSourcePalette.Total -ne 0) { throw "VerifyAdvanced move should empty the source page, found $($moveSourcePalette.Total) curve pixels" }
+        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $nextX $toolbarY
+        $finalLivePath = "$Prefix.advanced-live-before-save.png"
+        Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $finalLivePath
+        $finalLivePalette = Assert-CurvePalette $finalLivePath @(0, 1) 'VerifyAdvanced final live page'
+        Assert-CurveSeparation $finalLivePalette 'VerifyAdvanced final live page'
+        Log -Level PASS -Message "VerifyAdvanced new page, copy-to-next deduplication, move-to-next and empty source verified; screenshots $newPagePath, $copySourcePath, $copyDestPath, $copyRetainedPath, $moveDestPath, $moveSourcePath, $finalLivePath"
+
+        $existingCaptures = @(Get-ChildItem -LiteralPath $advancedState -Directory -Filter 'capture-*' -ErrorAction SilentlyContinue)
+        if ($existingCaptures.Count -ne 0) { throw "VerifyAdvanced expected no capture directory before dual F6, found $($existingCaptures.Count)" }
+        Key-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window 0x75
+        $captureDir = $null; $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        do {
+            $captures = @(Get-ChildItem -LiteralPath $advancedState -Directory -Filter 'capture-*' -ErrorAction SilentlyContinue)
+            if ($captures.Count -gt 1) { throw "VerifyAdvanced single F6 created $($captures.Count) capture directories" }
+            if ($captures.Count -eq 1) {
+                $manifestCandidate = Join-Path $captures[0].FullName 'manifest.json'
+                $track0Candidate = Join-Path $captures[0].FullName 'track-0.mf4'
+                $track1Candidate = Join-Path $captures[0].FullName 'track-1.mf4'
+                if ((Test-Path -LiteralPath $manifestCandidate -PathType Leaf) -and
+                    (Test-Path -LiteralPath $track0Candidate -PathType Leaf) -and
+                    (Test-Path -LiteralPath $track1Candidate -PathType Leaf)) {
+                    $captureDir = $captures[0].FullName; break
+                }
+            }
+            Assert-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window
+            Start-Sleep -Milliseconds 200
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if (-not $captureDir) { throw 'VerifyAdvanced dual F6 did not write manifest.json with both MF4 tracks' }
+        $captureFiles = @(Get-ChildItem -LiteralPath $captureDir -Force)
+        $captureNames = @($captureFiles | ForEach-Object { $_.Name })
+        if ($captureFiles.Count -ne 3) { throw "VerifyAdvanced capture directory has $($captureFiles.Count) entries: $($captureNames -join ',')" }
+        foreach ($expectedName in @('manifest.json', 'track-0.mf4', 'track-1.mf4')) {
+            if ($captureNames -cnotcontains $expectedName) { throw "VerifyAdvanced capture directory is missing $expectedName" }
+        }
+        $manifest = Assert-AdvancedManifest $captureDir
+        $flagsTrack = Assert-AdvancedMf4 (Join-Path $captureDir $manifest.Tracks[0].Path) $manifest.Tracks[0].Id 100.0 1000.0
+        $rpmTrack = Assert-AdvancedMf4 (Join-Path $captureDir $manifest.Tracks[1].Path) $manifest.Tracks[1].Id 800.0 6000.0
+        Log -Level PASS -Message ("VerifyAdvanced dual F6 manifest and MF4 data verified: {0} samples values={1}..{2}; {3} samples values={4}..{5}; directory {6}" -f `
+            $flagsTrack.Samples, $flagsTrack.MinimumValue, $flagsTrack.MaximumValue,
+            $rpmTrack.Samples, $rpmTrack.MinimumValue, $rpmTrack.MaximumValue, $captureDir)
+
+        Start-Sleep -Milliseconds 800
+        $offlinePath = "$Prefix.advanced-offline.png"
+        Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $offlinePath
+        $offlinePalette = Assert-CurvePalette $offlinePath @(0, 1) 'VerifyAdvanced dual MF4 playback'
+        $offlineGap = [Math]::Max($offlinePalette.MinY[1] - $offlinePalette.MaxY[0], $offlinePalette.MinY[0] - $offlinePalette.MaxY[1])
+        if ($offlineGap -gt 8) { throw "VerifyAdvanced MF4 playback did not draw both channels in one chart: vertical gap $offlineGap, color0 y=$($offlinePalette.MinY[0])..$($offlinePalette.MaxY[0]), color1 y=$($offlinePalette.MinY[1])..$($offlinePalette.MaxY[1])" }
+        if ((Get-FileHash $offlinePath).Hash -eq (Get-FileHash $finalLivePath).Hash) { throw 'VerifyAdvanced dual MF4 playback had no visual effect' }
+        Log -Level PASS -Message "VerifyAdvanced reopened both MF4 channels in playback: screenshot $offlinePath"
+
+        Key-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window 0x75
+        Start-Sleep -Milliseconds 600
+        $liveAgainPath = "$Prefix.advanced-live-again.png"
+        Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $liveAgainPath
+        $liveAgainPalette = Assert-CurvePalette $liveAgainPath @(0, 1) 'VerifyAdvanced returned live'
+        Assert-CurveSeparation $liveAgainPalette 'VerifyAdvanced returned live'
+        if ((Get-FileHash $liveAgainPath).Hash -eq (Get-FileHash $offlinePath).Hash) { throw 'VerifyAdvanced returning to live view had no visual effect' }
+        $capturesAfterReturn = @(Get-ChildItem -LiteralPath $advancedState -Directory -Filter 'capture-*' -ErrorAction SilentlyContinue)
+        if ($capturesAfterReturn.Count -ne 1) { throw "VerifyAdvanced returning from playback created $($capturesAfterReturn.Count) capture directories" }
+        Log -Level PASS -Message "VerifyAdvanced returned from multi-track playback to live view: screenshot $liveAgainPath"
+        Log -Level PASS -Message "VerifyAdvanced screenshots: $independentPath, $pausedOne, $pausedTwo, $resumedOne, $resumedTwo, $sharedOnePath, $sharedPath, $unsharedOnePath, $unsharedPath, $newPagePath, $copySourcePath, $copyDestPath, $copyRetainedPath, $moveDestPath, $moveSourcePath, $finalLivePath, $offlinePath, $liveAgainPath"
+    } finally {
+        Stop-VerifiedUi $advanced
+    }
+}
 function FrameColors([IntPtr]$Window, [string]$Path) {
     [SmokeWindow]::DpiAware(); $size = [SmokeWindow]::ClientSize($Window); if ($size.Length -ne 2) { throw 'GetClientRect failed' }
     $width = [int]$size[0]; $height = [int]$size[1]; if ($width -le 0 -or $height -le 0) { throw "Invalid client size $width x $height" }
@@ -608,6 +1075,7 @@ try {
     if ($children.Count -or $alive.Count) { throw 'Sidecar remained after the UI window closed' }
     $script:ui.Dispose(); $script:ui = $null; $script:win = [IntPtr]::Zero
     if ($VerifyWorkspace) { Verify-Workspace $uiPath $cliPath $prefix $replayPath $dbcPath $a2lPath }
+    if ($VerifyAdvanced) { Verify-Advanced $uiPath $cliPath $prefix }
     if (-not $script:listener.Server.IsBound -or ([Net.IPEndPoint]$script:listener.LocalEndpoint).Port -ne $script:occupied) { throw 'Occupied-port listener was affected' }
     $client = New-Object Net.Sockets.TcpClient
     try { $client.Connect('127.0.0.1', $script:occupied) } catch { throw 'Occupied port no longer accepts connections' } finally { $client.Close() }

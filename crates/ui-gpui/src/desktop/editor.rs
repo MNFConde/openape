@@ -50,9 +50,20 @@ impl Form {
     pub fn show(form: Entity<Self>, window: &mut Window, cx: &mut App) {
         if !window.has_active_dialog(cx) {
             form.update(cx, |form, _| form.confirmation = None);
+            let model = form.read(cx).model.read(cx);
+            let title = model.channel.identity().map_or_else(
+                || "标定 · 物理值".to_owned(),
+                |(source, _)| {
+                    format!(
+                        "标定 · {} 端口 {} · 仅写入本通道",
+                        source.trim_end_matches('/'),
+                        model.port
+                    )
+                },
+            );
             window.open_dialog(cx, move |dialog, _, _| {
                 dialog
-                    .title("标定 · 物理值")
+                    .title(title.clone())
                     .width(px(760.))
                     .overlay_closable(false)
                     .child(form.clone())
@@ -98,7 +109,10 @@ impl Form {
         };
         let commit = matches!(action, Action::Commit(_));
         let commit_text = if let Action::Commit(text) = &action {
-            Some(text.clone())
+            self.grid
+                .as_ref()
+                .and_then(|grid| grid.text(cx).ok())
+                .or_else(|| Some(text.clone()))
         } else {
             None
         };
@@ -160,8 +174,53 @@ impl Form {
         .detach();
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.as_ref() else {
+    fn page_symbols(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirmation = None;
+        let (owner, channel) = match &self.model.read(cx).channel {
+            super::channels::Channel::Secondary(target) => {
+                let Some(owner) = target.upgrade() else {
+                    return;
+                };
+                (owner, "B")
+            }
+            _ => (self.model.clone(), "A"),
+        };
+        let data = &owner.read(cx).data;
+        let page = data
+            .page_names()
+            .nth(data.active_page())
+            .unwrap_or_default()
+            .to_owned();
+        if save {
+            let text = self.names.read(cx).value().to_string();
+            let symbols = if text.trim().is_empty() {
+                Ok(Vec::new())
+            } else {
+                manual_symbols(&text)
+            };
+            self.report = match symbols.and_then(|symbols| {
+                owner.update(cx, |model, cx| {
+                    model.data.set_page_calibrations(channel, symbols)?;
+                    cx.notify();
+                    Ok(())
+                })
+            }) {
+                Ok(()) => {
+                    format!("已更新「{page}」通道 {channel} 的标定选量。导出工程可保留分页。")
+                }
+                Err(reason) => reason,
+            };
+        } else {
+            let names = data.page_calibrations(channel).join(" ");
+            self.names
+                .update(cx, |input, cx| input.set_value(names, window, cx));
+            self.report = format!("已载入「{page}」通道 {channel} 的标定选量，尚未读取设备。");
+        }
+        cx.notify();
+    }
+
+    fn submit(&mut self, stage_only: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_mut() else {
             return;
         };
         let text = match &self.grid {
@@ -179,6 +238,22 @@ impl Form {
         if text.trim().is_empty() {
             return;
         }
+        let count = match editor.stage(&text) {
+            Ok(n) => n,
+            Err(error) => {
+                self.confirmation = None;
+                self.report = error;
+                cx.notify();
+                return;
+            }
+        };
+        if stage_only || count == 0 {
+            self.confirmation = None;
+            self.report = format!("已暂存 {count} 项，尚未写入。可读取其他标定量继续编辑。");
+            cx.notify();
+            return;
+        }
+        let text = editor.staged_text();
         if self.confirmation.as_ref() == Some(&text) {
             self.run(Action::Commit(text), window, cx);
         } else {
@@ -296,7 +371,18 @@ impl Render for Form {
                             this.report = "已清空手工选量；当前暂存草稿未变。".into();
                             cx.notify();
                         })),
-                ),
+                )
+                .child(Button::new("save-page-symbols").xsmall().label("保存本页选量").on_click(cx.listener(|this, _, w, cx| this.page_symbols(true, w, cx))))
+                .child(Button::new("load-page-symbols").xsmall().label("载入本页选量").on_click(cx.listener(|this, _, w, cx| this.page_symbols(false, w, cx))))
+                .child(Button::new("stage").xsmall().label("加入批次").on_click(cx.listener(|this, _, w, cx| this.submit(true, w, cx))))
+                .child(Button::new("clear-stage").xsmall().label("清空批次").on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(editor) = this.editor.as_mut() {
+                        editor.clear_staged();
+                        this.confirmation = None;
+                        this.report = "批次已清空。当前编辑仍保留，核对时将重新加入。".into();
+                        cx.notify();
+                    }
+                }))),
             );
         if !self.available.is_empty() {
             let mut catalog = h_flex()
@@ -334,7 +420,7 @@ impl Render for Form {
                 } else {
                     "核对批次"
                 })
-                .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
+                .on_click(cx.listener(|this, _, w, cx| this.submit(false, w, cx))),
         )
         .child(
             div()

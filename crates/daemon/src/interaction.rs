@@ -24,6 +24,8 @@ use tokio::sync::{Mutex, RwLock};
 use tonic::{Request, Response, Status};
 
 mod receipts;
+#[cfg(test)]
+mod tests;
 const HEADER: &str = "x-openape-interaction";
 
 #[derive(Debug, Default)]

@@ -4,7 +4,7 @@ use openape_workbench::Workbench;
 use serde::{Deserialize, Serialize};
 use std::{num::NonZeroUsize, path::Path};
 
-/// 保存页名、有序选量及显式共轴组，不保存采集历史。
+/// 保存页名、有序选量、显式共轴组及各通道标定量符号，不保存采集历史。
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
@@ -12,6 +12,10 @@ pub struct Layout {
     pages: Vec<(String, Vec<String>)>,
     #[serde(default, alias = "shared_members")]
     shared: Vec<Vec<String>>,
+    #[serde(default)]
+    calibrations_a: Vec<Vec<String>>,
+    #[serde(default)]
+    calibrations_b: Vec<Vec<String>>,
 }
 impl Layout {
     /// 对当前工作台取轻量快照。
@@ -25,6 +29,14 @@ impl Layout {
             shared: data
                 .page_shared_members()
                 .map(|(_, s)| s.to_vec())
+                .collect(),
+            calibrations_a: data
+                .page_calibration_members()
+                .map(|(_, a, _)| a.to_vec())
+                .collect(),
+            calibrations_b: data
+                .page_calibration_members()
+                .map(|(_, _, b)| b.to_vec())
                 .collect(),
         }
     }
@@ -40,8 +52,16 @@ impl Layout {
                 active,
                 pages,
                 shared,
+                calibrations_a,
+                calibrations_b,
             } = layout;
-            model.restore_pages_with_shared(pages, shared, active)?;
+            model.restore_pages_with_shared_and_calibrations(
+                pages,
+                shared,
+                calibrations_a,
+                calibrations_b,
+                active,
+            )?;
         }
         Ok(Self::capture(&model))
     }
@@ -51,8 +71,16 @@ impl Layout {
             active,
             pages,
             shared,
+            calibrations_a,
+            calibrations_b,
         } = self;
-        data.restore_pages_with_shared(pages, shared, active)
+        data.restore_pages_with_shared_and_calibrations(
+            pages,
+            shared,
+            calibrations_a,
+            calibrations_b,
+            active,
+        )
     }
     /// 合并 UI 部分并内嵌依赖。
     pub fn pack(&self, config: &str, base: &Path) -> Result<PortableProject, String> {
@@ -184,10 +212,14 @@ pages = [["旧页", ["a", "b"]]]
 "#;
         let parsed = Layout::parse(legacy).unwrap();
         assert_eq!(parsed.shared, vec![Vec::<String>::new()]);
+        assert_eq!(parsed.calibrations_a, vec![Vec::<String>::new()]);
+        assert_eq!(parsed.calibrations_b, vec![Vec::<String>::new()]);
         let mut old = Workbench::new(NonZeroUsize::MIN);
         parsed.restore(&mut old).unwrap();
         assert_eq!(old.selected(), ["a", "b"]);
         assert!(old.shared_members().is_empty());
+        assert!(old.page_calibrations("A").is_empty());
+        assert!(old.page_calibrations("B").is_empty());
     }
 
     #[test]
@@ -204,16 +236,22 @@ pages = [["旧页", ["a", "b"]]]
                 active: 0,
                 pages: vec![("新页".into(), vec!["a".into()])],
                 shared: vec![vec![], vec![]],
+                calibrations_a: Vec::new(),
+                calibrations_b: Vec::new(),
             },
             Layout {
                 active: 0,
                 pages: vec![("新页".into(), vec!["a".into()])],
                 shared: vec![vec!["b".into()]],
+                calibrations_a: Vec::new(),
+                calibrations_b: Vec::new(),
             },
             Layout {
                 active: 0,
                 pages: vec![("新页".into(), vec!["a".into(), "b".into()])],
                 shared: vec![vec!["a".into(), "a".into()]],
+                calibrations_a: Vec::new(),
+                calibrations_b: Vec::new(),
             },
         ];
         for layout in invalid {
@@ -247,5 +285,156 @@ shared = [["missing"]]
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn page_calibrations_round_trip_and_legacy_layout_defaults_empty() {
+        let mut data = Workbench::new(NonZeroUsize::MIN);
+        data.restore_pages_with_shared_and_calibrations(
+            vec![
+                ("低速".into(), vec!["a".into(), "b".into()]),
+                ("高速".into(), vec!["b".into()]),
+            ],
+            vec![vec!["a".into()], Vec::new()],
+            vec![vec!["cal_a".into(), "cal_b".into()], Vec::new()],
+            vec![Vec::new(), vec!["cal_c".into(), "cal_a".into()]],
+            1,
+        )
+        .unwrap();
+        let pack = Layout::capture(&data)
+            .pack("schema_version=1", Path::new("."))
+            .unwrap();
+        let config = PortableProject::decode(&pack.encode().unwrap())
+            .unwrap()
+            .config;
+        assert!(config.contains("calibrations_a"));
+        assert!(config.contains("calibrations_b"));
+        let mut restored = Workbench::new(NonZeroUsize::MIN);
+        Layout::parse(&config)
+            .unwrap()
+            .restore(&mut restored)
+            .unwrap();
+        assert_eq!(restored.active_page(), 1);
+        assert!(restored.page_calibrations("A").is_empty());
+        assert_eq!(restored.page_calibrations("B"), ["cal_c", "cal_a"]);
+        assert!(restored.show_page(0));
+        assert_eq!(restored.page_calibrations("A"), ["cal_a", "cal_b"]);
+        assert!(restored.page_calibrations("B").is_empty());
+
+        let legacy = r#"
+schema_version = 1
+[workbench]
+active = 0
+pages = [["旧页", ["a", "b"]], ["第二页", ["b"]]]
+"#;
+        let parsed = Layout::parse(legacy).unwrap();
+        assert_eq!(
+            parsed.calibrations_a,
+            vec![Vec::<String>::new(), Vec::<String>::new()]
+        );
+        assert_eq!(
+            parsed.calibrations_b,
+            vec![Vec::<String>::new(), Vec::<String>::new()]
+        );
+        let mut old = Workbench::new(NonZeroUsize::MIN);
+        parsed.restore(&mut old).unwrap();
+        assert!(old.page_calibrations("A").is_empty());
+        assert!(old.page_calibrations("B").is_empty());
+        assert!(old.show_page(1));
+        assert!(old.page_calibrations("A").is_empty());
+    }
+
+    #[test]
+    fn invalid_calibration_layout_is_rejected_before_atomic_restore() {
+        let mut data = Workbench::new(NonZeroUsize::MIN);
+        data.restore_pages_with_shared_and_calibrations(
+            vec![("旧页".into(), vec!["a".into()])],
+            vec![Vec::new()],
+            vec![vec!["old_a".into()]],
+            vec![vec!["old_b".into()]],
+            0,
+        )
+        .unwrap();
+        let too_many: Vec<String> = (0..257).map(|index| format!("cal_{index}")).collect();
+        let invalid = [
+            Layout {
+                active: 0,
+                pages: vec![("新页".into(), vec!["a".into()])],
+                shared: Vec::new(),
+                calibrations_a: vec![Vec::new(), Vec::new()],
+                calibrations_b: vec![Vec::new()],
+            },
+            Layout {
+                active: 0,
+                pages: vec![("新页".into(), vec!["a".into()])],
+                shared: Vec::new(),
+                calibrations_a: vec![vec!["a".into(), "a".into()]],
+                calibrations_b: vec![Vec::new()],
+            },
+            Layout {
+                active: 0,
+                pages: vec![("新页".into(), vec!["a".into()])],
+                shared: Vec::new(),
+                calibrations_a: vec![too_many],
+                calibrations_b: vec![Vec::new()],
+            },
+            Layout {
+                active: 0,
+                pages: vec![("新页".into(), vec!["a".into()])],
+                shared: Vec::new(),
+                calibrations_a: vec![vec!["bad=symbol".into()]],
+                calibrations_b: vec![Vec::new()],
+            },
+        ];
+        for layout in invalid {
+            assert!(layout.restore(&mut data).is_err());
+            assert_eq!(data.page_names().collect::<Vec<_>>(), ["旧页"]);
+            assert_eq!(data.selected(), ["a"]);
+            assert_eq!(data.page_calibrations("A"), ["old_a"]);
+            assert_eq!(data.page_calibrations("B"), ["old_b"]);
+        }
+        assert!(
+            Layout::parse(
+                r#"
+schema_version = 1
+[workbench]
+active = 0
+pages = [["新页", ["a"]]]
+calibrations_a = [["dup", "dup"]]
+calibrations_b = [[]]
+"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn calibration_layout_restore_keeps_live_history() {
+        use openape_workbench::{Event, Point, Raw};
+
+        let mut data = Workbench::new(NonZeroUsize::MIN);
+        data.apply(Event::Value(
+            "a".into(),
+            Point {
+                time_us: 1,
+                raw: Raw::Can(1),
+                value: 2.0,
+            },
+        ));
+        data.apply(Event::DaqReceived);
+        Layout {
+            active: 0,
+            pages: vec![("新页".into(), vec!["a".into()])],
+            shared: Vec::new(),
+            calibrations_a: vec![vec!["cal_a".into()]],
+            calibrations_b: vec![vec!["cal_b".into()]],
+        }
+        .restore(&mut data)
+        .unwrap();
+        assert_eq!(data.table().row_count(), 1);
+        assert_eq!(data.curve("a").unwrap().len(), 1);
+        assert_eq!(data.counts(), (1, 0));
+        assert_eq!(data.page_calibrations("A"), ["cal_a"]);
+        assert_eq!(data.page_calibrations("B"), ["cal_b"]);
     }
 }

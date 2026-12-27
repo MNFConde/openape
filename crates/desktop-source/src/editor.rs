@@ -37,11 +37,12 @@ pub enum Action {
     Commit(String),
 }
 
-/// 标定编辑状态。持有本机端口、写权令牌和最近读取的原始形状与值。
+/// 标定编辑状态。持有本机端口、写权令牌、首次读取的原始形状与值，以及有序暂存修改。
 pub struct Editor {
     port: u16,
     token: Option<String>,
     drafts: HashMap<String, p::CalibrationValues>,
+    staged: Vec<p::CalibrationValues>,
 }
 
 impl Editor {
@@ -51,14 +52,88 @@ impl Editor {
             port,
             token: None,
             drafts: HashMap::new(),
+            staged: Vec::new(),
         }
     }
 
-    /// 最近成功读取的维度与物理值，按工程顺序排列元素。
+    /// 最近成功读取的维度与物理值。已暂存项与设备不一致时拒绝整批重读。
     pub fn draft(&self, symbol: &str) -> Option<(&[u32], &[f64])> {
         self.drafts
             .get(symbol)
             .map(|v| (v.shape.as_slice(), v.values.as_slice()))
+    }
+
+    /// 读取已暂存的编辑值，供重开网格时叠加在设备基线上。
+    pub fn staged_values(&self, symbol: &str) -> Option<&[f64]> {
+        self.staged
+            .iter()
+            .find(|value| value.symbol == symbol)
+            .map(|value| value.values.as_slice())
+    }
+
+    /// 原子校验并暂存输入中的修改，返回暂存后的总项数。
+    ///
+    /// 暂存按符号首次进入的顺序排列；重复符号原位更新。输入中恢复为原始值的符号会撤销暂存。
+    pub fn stage(&mut self, input: &str) -> Result<usize, String> {
+        let edits = parse_edits(input, &self.drafts)?;
+        let mut projected = self.staged.len();
+        for edit in &edits {
+            let exists = self
+                .staged
+                .iter()
+                .any(|staged| staged.symbol == edit.symbol);
+            match (exists, edit.changed) {
+                (true, false) => projected -= 1,
+                (false, true) => projected += 1,
+                _ => {}
+            }
+        }
+        if projected > MAX_BATCH_ITEMS {
+            return Err(format!("一次最多暂存 {MAX_BATCH_ITEMS} 项"));
+        }
+        for edit in edits {
+            if let Some(index) = self
+                .staged
+                .iter()
+                .position(|staged| staged.symbol == edit.symbol)
+            {
+                if edit.changed {
+                    self.staged[index] = edit.values;
+                } else {
+                    self.staged.remove(index);
+                }
+            } else if edit.changed {
+                self.staged.push(edit.values);
+            }
+        }
+        Ok(self.staged.len())
+    }
+
+    /// 按首次暂存顺序渲染全部暂存修改，供预览、二次确认和既有提交入口使用。
+    pub fn staged_text(&self) -> String {
+        self.staged
+            .iter()
+            .map(render_values)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// 移除指定符号的暂存修改；原先存在时返回 `true`。
+    pub fn unstage(&mut self, symbol: &str) -> bool {
+        let Some(index) = self
+            .staged
+            .iter()
+            .position(|staged| staged.symbol == symbol)
+        else {
+            return false;
+        };
+        self.staged.remove(index);
+        true
+    }
+
+    /// 丢弃全部暂存修改，不影响首次读取基线。
+    pub fn clear_staged(&mut self) {
+        self.staged.clear();
     }
 
     /// 在本机生成确认清单，不发送请求。未改动的整项不进入批次；超长时给出逐项差分摘要。
@@ -73,7 +148,7 @@ impl Editor {
         match tokio::time::timeout(ACTION_TIMEOUT, self.execute(action)).await {
             Ok(result) => result,
             Err(_) if commit => {
-                self.drafts.clear();
+                self.clear_edits();
                 Err(
                     "写入结果未知：批次可能已下发，旧草稿已作废；禁止直接重试，请重新读取并核对设备状态与审计"
                         .to_owned(),
@@ -125,7 +200,7 @@ impl Editor {
             return Err("daemon 返回了空写权令牌".to_owned());
         }
         self.token = Some(grant.token);
-        self.drafts.clear();
+        self.clear_edits();
         Ok(match grant.holder {
             Some(holder) => format!("已取得写权: {}", render_holder(&holder)),
             None => "已取得写权".to_owned(),
@@ -141,7 +216,7 @@ impl Editor {
             .await
             .map_err(|error| error.to_string())?;
         self.token = None;
-        self.drafts.clear();
+        self.clear_edits();
         Ok("已释放写权".to_owned())
     }
 
@@ -178,12 +253,29 @@ impl Editor {
         let mut lines = Vec::with_capacity(values.len());
         let mut next_drafts = HashMap::with_capacity(values.len());
         for value in values {
-            lines.push(render_values(&value));
+            lines.push(render_values(
+                self.staged
+                    .iter()
+                    .find(|item| item.symbol == value.symbol)
+                    .unwrap_or(&value),
+            ));
             if next_drafts.insert(value.symbol.clone(), value).is_some() {
                 return Err("读取响应包含重复符号，已保留原草稿".into());
             }
         }
-        self.drafts = next_drafts;
+        for staged in &self.staged {
+            if let Some(value) = next_drafts.get(&staged.symbol)
+                && self.drafts.get(&staged.symbol) != Some(value)
+            {
+                return Err(format!(
+                    "{} 的设备值或定义已改变，请清除暂存后重读",
+                    staged.symbol
+                ));
+            }
+        }
+        for (symbol, value) in next_drafts {
+            self.drafts.insert(symbol, value);
+        }
         Ok(lines.join("\n"))
     }
 
@@ -208,7 +300,7 @@ impl Editor {
         }
         let batch = signed(p::BatchWriteRequest { writes }, &token)?;
         // 批次一旦发出，结果可能未知或已部分写入，不能再复用这批旧草稿。
-        self.drafts.clear();
+        self.clear_edits();
         let result = CalibrationClient::new(channel)
             .write_batch(batch)
             .await
@@ -217,6 +309,11 @@ impl Editor {
             })?
             .into_inner();
         render_commit(result)
+    }
+
+    fn clear_edits(&mut self) {
+        self.drafts.clear();
+        self.staged.clear();
     }
 
     fn require_lease(&self) -> Result<String, String> {
@@ -264,12 +361,18 @@ fn parse_symbols(input: &str) -> Result<Vec<String>, String> {
     Ok(symbols)
 }
 
-fn parse_commit(
+struct ParsedEdit {
+    symbol: String,
+    values: p::CalibrationValues,
+    changed: bool,
+}
+
+fn parse_edits(
     input: &str,
     drafts: &HashMap<String, p::CalibrationValues>,
-) -> Result<Vec<p::CalibrationValues>, String> {
+) -> Result<Vec<ParsedEdit>, String> {
     let mut seen = HashSet::new();
-    let mut values = Vec::new();
+    let mut edits = Vec::new();
     for (index, line) in input.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -311,15 +414,28 @@ fn parse_commit(
                 edited.len()
             ));
         }
-        if edited == original.values {
-            continue;
-        }
-        values.push(p::CalibrationValues {
+        let changed = edited != original.values;
+        edits.push(ParsedEdit {
             symbol: symbol.to_owned(),
-            shape: original.shape.clone(),
-            values: edited,
+            values: p::CalibrationValues {
+                symbol: symbol.to_owned(),
+                shape: original.shape.clone(),
+                values: edited,
+            },
+            changed,
         });
     }
+    Ok(edits)
+}
+
+fn parse_commit(
+    input: &str,
+    drafts: &HashMap<String, p::CalibrationValues>,
+) -> Result<Vec<p::CalibrationValues>, String> {
+    let values = parse_edits(input, drafts)?
+        .into_iter()
+        .filter_map(|edit| edit.changed.then_some(edit.values))
+        .collect::<Vec<_>>();
     if values.is_empty() {
         return Err("没有已修改的标定值".to_owned());
     }

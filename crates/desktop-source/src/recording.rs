@@ -1,14 +1,23 @@
 //! 将观测窗口存为 MF4 并独立重开。多路按每路独立文件加有序清单保存。
 //! 调用方在后台线程执行文件操作。
 pub mod live;
+mod playback;
 use openape_format_mf4::{ChannelSpec, Reader, Writer};
+pub use playback::{list_segments, open_playback};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MANIFEST_FILE: &str = "manifest.json";
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
+const INCOMPLETE_MARKER: &str = "incomplete";
+const MAX_TRACKS: usize = 4096;
+/// 单个录制清单允许的最大字节数。
+pub const MAX_MANIFEST_BYTES: u64 = 1 << 20;
+/// 单份外部 MF4 回放文件允许的最大字节数。
+pub const MAX_MF4_BYTES: u64 = 512 << 20;
 static CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 type BoxError = Box<dyn std::error::Error>;
@@ -27,6 +36,11 @@ struct TrackEntry {
     id: String,
     #[serde(alias = "file")]
     path: String,
+}
+
+struct ValidatedTrack {
+    id: String,
+    path: PathBuf,
 }
 
 /// 仅返回重新解析的物理量，不伪造设备原始值。
@@ -171,26 +185,101 @@ fn checked_child_path(dir: &Path, canonical_dir: &Path, name: &str) -> Result<Pa
     Ok(path)
 }
 
-/// 按清单顺序重开同目录下的多路 MF4；拒绝越界路径、重复项和非有限值。
-pub fn reopen_tracks(dir: &Path) -> Result<Vec<Playback>, Box<dyn std::error::Error>> {
+fn is_mf4_name(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mf4"))
+}
+
+fn read_limited(path: &Path, limit: u64, label: &str) -> Result<Vec<u8>, BoxError> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(format!("{label}不是普通文件：{}", path.display()).into());
+    }
+    if metadata.len() > limit {
+        return Err(format!("{label}过大：{} 字节，上限 {limit}", metadata.len()).into());
+    }
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    let mut limited = file.take(limit.saturating_add(1));
+    limited.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("{label}过大：{} 字节，上限 {limit}", bytes.len()).into());
+    }
+    Ok(bytes)
+}
+
+fn check_mf4_file(path: &Path) -> Result<(), BoxError> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(format!("录制数据不是普通文件：{}", path.display()).into());
+    }
+    if metadata.len() == 0 {
+        return Err(format!("录制数据为空：{}", path.display()).into());
+    }
+    if metadata.len() > MAX_MF4_BYTES {
+        return Err(format!(
+            "录制数据过大：{} 字节，上限 {MAX_MF4_BYTES}：{}",
+            metadata.len(),
+            path.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn marker_present(dir: &Path, canonical_dir: &Path) -> Result<bool, BoxError> {
+    let marker = dir.join(INCOMPLETE_MARKER);
+    match std::fs::symlink_metadata(&marker) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(format!("录制标记不能是符号链接：{}", marker.display()).into());
+            }
+            if !metadata.file_type().is_file() {
+                return Err(format!("录制标记不是普通文件：{}", marker.display()).into());
+            }
+            let canonical = marker.canonicalize()?;
+            if !canonical.starts_with(canonical_dir) {
+                return Err(format!("录制标记逃逸目录：{}", marker.display()).into());
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn validate_segment_manifest(dir: &Path) -> Result<Vec<ValidatedTrack>, BoxError> {
     let metadata = std::fs::metadata(dir)?;
     if !metadata.is_dir() {
         return Err(format!("录制目录无效：{}", dir.display()).into());
     }
     let canonical_dir = dir.canonicalize()?;
+    if marker_present(dir, &canonical_dir)? {
+        return Err(format!("录制分段未完成：{}", dir.display()).into());
+    }
     let manifest_path = checked_child_path(dir, &canonical_dir, MANIFEST_FILE)?;
-    let manifest: TrackManifest = serde_json::from_slice(&std::fs::read(manifest_path)?)?;
+    let bytes = read_limited(&manifest_path, MAX_MANIFEST_BYTES, "录制清单")?;
+    let manifest: TrackManifest = serde_json::from_slice(&bytes)?;
     if manifest.schema_version != MANIFEST_SCHEMA_VERSION {
         return Err(format!("不支持的录制清单版本：{}", manifest.schema_version).into());
     }
     if manifest.tracks.is_empty() {
         return Err("录制清单为空".into());
     }
+    if manifest.tracks.len() > MAX_TRACKS {
+        return Err(format!(
+            "录制清单通道过多：{}，上限 {MAX_TRACKS}",
+            manifest.tracks.len()
+        )
+        .into());
+    }
 
     let mut ids = HashSet::new();
     let mut paths = HashSet::new();
     paths.insert(MANIFEST_FILE.to_ascii_lowercase());
-    let mut playbacks = Vec::with_capacity(manifest.tracks.len());
+    paths.insert(INCOMPLETE_MARKER.to_ascii_lowercase());
+    let mut tracks = Vec::with_capacity(manifest.tracks.len());
     for entry in manifest.tracks {
         validate_track_id(&entry.id)?;
         if !ids.insert(entry.id.clone()) {
@@ -199,10 +288,29 @@ pub fn reopen_tracks(dir: &Path) -> Result<Vec<Playback>, Box<dyn std::error::Er
         if !paths.insert(entry.path.to_ascii_lowercase()) {
             return Err(format!("录制清单路径冲突：{}", entry.path).into());
         }
+        if !is_mf4_name(Path::new(&entry.path)) {
+            return Err(format!("录制清单路径不是 MF4：{}", entry.path).into());
+        }
         let path = checked_child_path(dir, &canonical_dir, &entry.path)?;
-        let playback = reopen(&path)?;
-        if playback.id != entry.id {
-            return Err(format!("录制清单与 MF4 通道冲突：{}", path.display()).into());
+        tracks.push(ValidatedTrack { id: entry.id, path });
+    }
+    Ok(tracks)
+}
+
+fn open_checked(path: &Path) -> Result<Playback, BoxError> {
+    check_mf4_file(path)?;
+    reopen(path)
+}
+
+/// 按清单顺序重开同目录下的多路 MF4；拒绝越界路径、重复项和非有限值。
+pub fn reopen_tracks(dir: &Path) -> Result<Vec<Playback>, Box<dyn std::error::Error>> {
+    let tracks = validate_segment_manifest(dir)?;
+    let mut playbacks = Vec::with_capacity(tracks.len());
+    for track in tracks {
+        let playback = open_checked(&track.path)?;
+        if playback.id != track.id {
+            let path = track.path.display();
+            return Err(format!("录制清单与 MF4 通道冲突：{path}").into());
         }
         validate_track_points(&playback.points)?;
         playbacks.push(playback);

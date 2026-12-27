@@ -86,15 +86,26 @@ SIMULATION = {"demo": "virtual-bus", "transaction": "udp-sim-ecu",
               "runtime_e2e": "udp-sim-ecu", "native_xcp": "native-fake",
               "lease": "udp-sim-ecu", "control": "udp-probe",
               "script_intent": "udp-sim-ecu", "mixed": "replay"}
+GUIDE_OPS = (
+    "capabilities",
+    "effective",
+    "check",
+    "probe",
+    "apply",
+    "effective",
+    "rollback",
+    "effective",
+    "exit",
+)
 
 
 def executable(platform, name):
     return name + (".exe" if platform == "windows" else "")
 
 
-def require(condition):
+def require(condition, message="诊断证据与预期不符"):
     if not condition:
-        raise ValueError("诊断证据与预期不符")
+        raise ValueError(message)
 
 
 def digest(path):
@@ -106,10 +117,18 @@ def digest(path):
 def plan(root, platform, commit, package_hash):
     tests = root / ("tests-" + platform)
     build = tests / "build.json"
-    require(not tests.is_symlink() and not build.is_symlink())
-    require(json.loads(build.read_bytes()) == dict(commit=commit, platform=platform))
+    require(tests.is_dir() and not tests.is_symlink(), "测试夹具目录无效")
+    require(build.is_file() and not build.is_symlink(), "缺少测试构建清单")
+    require(json.loads(build.read_bytes()) == dict(commit=commit, platform=platform),
+            "测试夹具与提交或平台不匹配")
     inputs = {t: digest(tests / executable(platform, t)) for t in TARGETS}
     inputs[GUIDE] = package_hash
+    steps = (*CASES, ("M9-04", GUIDE, "guide_and_reacquire"))
+    identifiers = [f"{step}/{target}/{name}" for step, target, name in steps]
+    attachments = [f"{target}-{name}.log" for _, target, name in steps]
+    require(len(identifiers) == len(set(identifiers)), "诊断用例重复")
+    require(len(attachments) == len(set(attachments)), "诊断附件重复")
+    require(GUIDE not in TARGETS, "随包指南与测试夹具重名")
     return [
         dict(schema_version=1, case_id=f"{step}/{target}/{name}/{platform}",
              commit=commit, platform=platform, target=target, expected=name,
@@ -118,7 +137,7 @@ def plan(root, platform, commit, package_hash):
              input_sha256=inputs[target], manifest_sha256=package_hash,
              attachment=f"{target}-{name}.log",
              **({"recovery": RECOVERY[name]} if name in RECOVERY else {}))
-        for step, target, name in (*CASES, ("M9-04", GUIDE, "guide_and_reacquire"))
+        for step, target, name in steps
     ]
 
 
@@ -128,23 +147,67 @@ def redact(rows):
     require([r.get("status") for r in rows] == ["ok"] * 3 + ["error"] + ["ok"] * 5)
     require(rows[3].get("code") == SUMMARY["probe"] and rows[8].get("result") == "exit")
     results = [r.get("result") for r in rows]
-    require(all(isinstance(results[i], dict) for i in (1, 4, 5, 6, 7)))
+    require(all(isinstance(results[i], dict) for i in range(8)))
     require(all(results[i].get("committed") is True for i in (4, 6)))
+    require(results[3].get("ok") is False)
     require([results[i].get("config_revision") for i in (1, 5, 7)] == SUMMARY["revisions"])
     original, changed, restored = (results[i].get("digest") for i in (1, 5, 7))
     require(original and changed and original != changed and original == restored)
+    require(results[2].get("digest") == original and results[2].get("valid") is True)
+    require(all(isinstance(results[i].get("config"), dict) for i in (4, 6)))
+    require(results[4].get("digest") == changed and results[4]["config"].get("digest") == changed)
+    require(results[6].get("digest") == original and results[6]["config"].get("digest") == original)
+    require(results[4]["config"].get("config_revision") == SUMMARY["revisions"][1])
+    require(results[6]["config"].get("config_revision") == SUMMARY["revisions"][2])
     return {k: v for k, v in SUMMARY.items() if k != "reacquired"}
 
 
-def guide(package, platform, daemon):
+def guide_commands(text):
+    commands = [line for line in text.splitlines() if line.startswith("{")]
+    require(len(commands) == len(GUIDE_OPS), "随包指南请求数量不符")
+    for request_id, (line, op) in enumerate(zip(commands, GUIDE_OPS), 1):
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise ValueError("随包指南请求不是合法 JSON") from error
+        require(isinstance(item, dict) and type(item.get("request_id")) is int
+                and item["request_id"] == request_id, "随包指南请求编号不符")
+        require(item.get("op") == op, "随包指南操作顺序不符")
+    return commands
+
+
+def discover_guide(package, platform, address):
+    cli = package / executable(platform, "openape")
+    require(cli.is_file() and not cli.is_symlink(), "随包 CLI 缺失")
+    env = dict(os.environ, COLUMNS="200")
+
+    def run(*arguments):
+        result = subprocess.run(
+            [cli, *arguments], encoding="utf8", capture_output=True,
+            timeout=30, check=False, env=env,
+        )
+        require(result.returncode == 0, "随包 CLI 指引不可用")
+        return result.stdout
+
+    top = run("--help")
+    require(re.search(r"\bsession\s+--guide\b", top), "顶层帮助未提示 session --guide")
+    session_help = run("session", "--help")
+    require("--guide" in session_help, "session 帮助未列出 --guide")
     skill = package / "skills/openape-session/SKILL.md"
-    commands = [line for line in skill.read_text(encoding="utf8").splitlines() if line.startswith("{")]
-    require(len(commands) == 9)
+    require(skill.is_file() and not skill.is_symlink(), "随包指南文件缺失")
+    expected = skill.read_text(encoding="utf8")
+    output = run(f"--via-daemon=http://{address}", "session", "--guide")
+    require(output == expected, "CLI 指南与随包指南不一致")
+    return guide_commands(output)
+
+
+def guide(package, platform, daemon):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         address = sock.getsockname()
     addr = f"127.0.0.1:{address[1]}"
     cli = [package / executable(platform, "openape"), "--via-daemon=http://" + addr, "session"]
+    commands = discover_guide(package, platform, addr)
     with tempfile.TemporaryDirectory(dir=package.parent) as state:
         proc = subprocess.Popen([daemon, "--listen", addr, "--state-dir", state],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -175,17 +238,46 @@ def guide(package, platform, daemon):
 
 
 def recovery_evidence(case, log):
+    entries = [line for line in log.splitlines() if line.startswith("OPENAPE_RECOVERY")]
     if case["expected"] not in RECOVERY:
+        require(not entries, "非恢复用例包含恢复证据")
         return {}
-    entries = re.findall(r"^OPENAPE_RECOVERY (.+)$", log, re.M)
-    require(len(entries) == 1)
-    measured = json.loads(entries[0])
+    require(len(entries) == 1 and entries[0].startswith("OPENAPE_RECOVERY "), "恢复证据条数不符")
+    try:
+        measured = json.loads(entries[0][len("OPENAPE_RECOVERY "):])
+    except json.JSONDecodeError as error:
+        raise ValueError("恢复实测记录不是合法 JSON") from error
     require(json.dumps(measured, sort_keys=True) == json.dumps(RECOVERY[case["expected"]], sort_keys=True))
     return {"observed": measured}
 
 
+def test_log_ok(case, log):
+    expected = case["expected"]
+    lines = log.splitlines()
+    require(lines.count("running 1 test") == 1, "缺少或重复测试运行头")
+    require(re.findall(r"^test (.+) \.\.\. .*?$", log, re.M) == [expected], "测试名与预期不符")
+    require(lines.count(f"test {expected} ... ok") == 1, "测试通过行缺失或重复")
+    results = [line for line in lines if line.startswith("test result: ")]
+    require(len(results) == 1, "测试结果行缺失或重复")
+    require(re.fullmatch(
+        r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
+        r"\d+ filtered out(?:; finished in \d+(?:\.\d+)?s)?",
+        results[0],
+    ), "测试存在跳过、失败或数量不符")
+    require(
+        lines.index("running 1 test") < lines.index(f"test {expected} ... ok")
+        < lines.index(results[0]),
+        "测试输出顺序异常",
+    )
+
+
 def run(root, platform, commit):
-    package = (root / platform).resolve()
+    raw_package = root / platform
+    require(raw_package.is_dir() and not raw_package.is_symlink(), "候选包目录无效")
+    package = raw_package.resolve()
+    commit_file = package / "COMMIT"
+    require(commit_file.is_file() and not commit_file.is_symlink(), "候选包缺少 COMMIT")
+    require(commit_file.read_text(encoding="utf8").strip() == commit, "候选包提交不匹配")
     daemon = package / executable(platform, "openaped")
     worker = package / executable(platform, "openape-script-worker")
     manifest = digest(package / "SHA256SUMS")
@@ -201,6 +293,7 @@ def run(root, platform, commit):
             path.write_bytes(guide(package, platform, daemon))
         else:
             binary = root / ("tests-" + platform) / executable(platform, target)
+            require(digest(binary) == row["input_sha256"], "测试夹具摘要与预期结果不匹配")
             # Windows 的 WSL 共享目录不支持系统文件锁。临时状态使用执行端本地卷。
             with path.open("xb") as output, tempfile.TemporaryDirectory(prefix="openape-diag-") as scratch:
                 display = ["--show-output"] if row["expected"] in RECOVERY else []
@@ -212,6 +305,7 @@ def run(root, platform, commit):
                                stdout=output, stderr=subprocess.STDOUT, timeout=180, check=True)
         row.update(recovery_evidence(row, path.read_text(encoding="utf8")))
         row.update(status="passed", elapsed=time.monotonic() - start, exit_code=0, sha256=digest(path))
+    require(digest(package / "SHA256SUMS") == manifest, "诊断期间候选包摘要发生变化")
     (directory / "results.json").write_text(json.dumps(cases, indent=2))
     return verify(root, platform, commit, manifest)
 
@@ -232,17 +326,16 @@ def verify(root, platform, commit, package_hash):
     for case, row in zip(cases, rows):
         path = directory / case["attachment"]
         require(isinstance(row, dict))
+        require(path.parent == directory and not path.is_symlink())
         elapsed = row.get("elapsed")
         require(type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0)
         expected_hash = digest(path)
         log = path.read_text(encoding="utf8")
+        observed = recovery_evidence(case, log)
         require(row == dict(case, elapsed=elapsed, status="passed", exit_code=0, sha256=expected_hash,
-                            **recovery_evidence(case, log)))
+                            **observed))
         if case["target"] == GUIDE:
             require(log == json.dumps(SUMMARY, sort_keys=True))
         else:
-            require(re.findall(r"^test (.+) \.\.\. .*?$", log, re.M) == [case["expected"]])
-            require(log.splitlines().count(f"test {case['expected']} ... ok") == 1)
-            require(len(re.findall(r"^test result: .*", log, re.M)) == 1)
-            require(re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out\b", log, re.M))
+            test_log_ok(case, log)
     return len(cases)

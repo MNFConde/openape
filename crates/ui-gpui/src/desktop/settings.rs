@@ -83,11 +83,15 @@ impl Settings {
 
     pub fn show(panel: Entity<Self>, window: &mut Window, cx: &mut App) {
         if !window.has_active_dialog(cx) {
+            let title = format!(
+                "工程与连接 · 本机端口 {}",
+                panel.read(cx).model.read(cx).port
+            );
             let cancel_panel = panel.clone();
             window.open_dialog(cx, move |dialog, _, _| {
                 let cancel_panel = cancel_panel.clone();
                 dialog
-                    .title("工程与连接")
+                    .title(title.clone())
                     .width(px(920.))
                     .overlay_closable(false)
                     .on_ok(|_, _, _| false)
@@ -331,6 +335,11 @@ impl Settings {
             return;
         }
         if !matches!(action, Action::Inspect) {
+            if self.model.read(cx).recording_uses_channel(cx) {
+                self.message = "请先停止包含本通道的录制，再修改连接与采集配置。".into();
+                cx.notify();
+                return;
+            }
             self.directory = EventDirectory::default();
             self.list = 0;
         }
@@ -364,7 +373,7 @@ impl Settings {
                         }
                         panel.message = snapshot.summary.clone();
                         panel.model.update(cx, |model, cx| {
-                            model.snapshot = snapshot;
+                            model.install_snapshot(snapshot, cx);
                             if resubscribe {
                                 model.subscribe(cx);
                             }
@@ -391,6 +400,11 @@ impl Settings {
         }
         if let Some(reason) = self.model.read(cx).access.restriction() {
             self.message = reason;
+            cx.notify();
+            return;
+        }
+        if target.is_some() && self.model.read(cx).recording_uses_channel(cx) {
+            self.message = "请先停止包含本通道的录制，再切换 DAQ 事件。".into();
             cx.notify();
             return;
         }
@@ -558,7 +572,21 @@ impl Render for Settings {
                 }),
             ));
         }
-        let mut ids: Vec<_> = self.model.read(cx).snapshot.signals.keys().collect();
+        actions = actions.child(
+            Button::new("resubscribe")
+                .label("重新订阅")
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.model.read(cx).recording_uses_channel(cx) {
+                        this.message = "请先停止包含本通道的录制。".into();
+                    } else {
+                        this.model.update(cx, |model, cx| model.subscribe(cx));
+                        this.message = "已重新发起本通道的订阅，请核对接收状态。".into();
+                    }
+                    cx.notify();
+                })),
+        );
+        let mut ids: Vec<_> = self.model.read(cx).catalog_ids.iter().collect();
         ids.sort_unstable();
         let sample = ids
             .into_iter()
@@ -635,7 +663,7 @@ impl Render for Settings {
         );
 
         v_flex().px_4().py_2().gap_2().text_sm()
-            .child(self.project_controls(cx))
+            .when(!matches!(self.model.read(cx).channel, channels::Channel::Secondary(_)), |column| column.child(self.project_controls(cx)))
             .child(actions)
             .child(div().child(self.message.clone()))
             .child(config_section)

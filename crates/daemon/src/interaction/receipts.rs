@@ -201,4 +201,111 @@ mod tests {
         assert!(receipts.start(258, [0; 32]).is_ok());
         assert!(receipts.used <= BUDGET);
     }
+
+    #[test]
+    fn capacity_counts_in_flight_and_evicts_oldest_completed_first() {
+        let mut receipts = Receipts::default();
+        for id in 1..=CAPACITY as u64 {
+            assert!(matches!(receipts.start(id, [1; 32]), Ok(Ticket::Run)));
+        }
+        assert_eq!(receipts.entries.len(), CAPACITY);
+        assert_eq!(receipts.used, CAPACITY * BASE);
+
+        let full = receipts
+            .start(CAPACITY as u64 + 1, [1; 32])
+            .err()
+            .expect("在途请求占满容量时不可淘汰");
+        assert_eq!(full.code(), tonic::Code::ResourceExhausted);
+
+        receipts.finish(1, Ok(vec![9]));
+        assert!(matches!(
+            receipts.start(CAPACITY as u64 + 1, [1; 32]),
+            Ok(Ticket::Run)
+        ));
+        assert!(!receipts.entries.contains_key(&1));
+        assert_eq!(receipts.entries.len(), CAPACITY);
+
+        let evicted = receipts
+            .start(1, [1; 32])
+            .err()
+            .expect("已淘汰编号不得重跑");
+        assert_eq!(evicted.code(), tonic::Code::OutOfRange);
+        assert_eq!(receipts.entries.len(), CAPACITY);
+
+        for id in 2..=CAPACITY as u64 + 1 {
+            receipts.finish(id, Ok(vec![0]));
+        }
+        assert!(matches!(
+            receipts.start(CAPACITY as u64 + 2, [1; 32]),
+            Ok(Ticket::Run)
+        ));
+        assert!(!receipts.entries.contains_key(&2));
+        assert!(receipts.entries.contains_key(&(CAPACITY as u64 + 2)));
+        assert_eq!(receipts.entries.len(), CAPACITY);
+        assert!(receipts.used <= BUDGET);
+    }
+
+    #[test]
+    fn byte_budget_evicts_completed_entries_and_quarantines_oversized_replies() {
+        let mut receipts = Receipts::default();
+        let max_reply = BUDGET - BASE;
+        assert!(matches!(receipts.start(1, [1; 32]), Ok(Ticket::Run)));
+        receipts.finish(1, Ok(vec![0; max_reply]));
+        assert_eq!(receipts.used, BUDGET);
+        {
+            let entry = receipts.entries.get(&1).expect("保留回执");
+            let stored = entry.reply.borrow();
+            assert_eq!(
+                stored
+                    .as_ref()
+                    .expect("已完成")
+                    .as_ref()
+                    .expect("成功")
+                    .len(),
+                max_reply
+            );
+        }
+
+        assert!(matches!(receipts.start(2, [2; 32]), Ok(Ticket::Run)));
+        assert!(!receipts.entries.contains_key(&1));
+        assert_eq!(receipts.used, BASE);
+        receipts.finish(2, Ok(vec![1; 64]));
+        assert_eq!(receipts.used, BASE + 64);
+
+        let mut oversized = Receipts::default();
+        assert!(matches!(oversized.start(1, [1; 32]), Ok(Ticket::Run)));
+        oversized.finish(1, Ok(vec![0; max_reply + 1]));
+        {
+            let entry = oversized.entries.get(&1).expect("超限状态仍保留");
+            assert_eq!(entry.bytes, BASE);
+            let stored = entry.reply.borrow();
+            let error = stored
+                .as_ref()
+                .expect("已完成")
+                .as_ref()
+                .expect_err("超限转错误");
+            assert_eq!(error.code(), tonic::Code::OutOfRange);
+        }
+        assert_eq!(oversized.used, BASE);
+        assert!(matches!(oversized.start(2, [2; 32]), Ok(Ticket::Run)));
+        assert_eq!(oversized.entries.len(), 2);
+        assert!(matches!(oversized.start(1, [1; 32]), Ok(Ticket::Follow(_))));
+
+        let mut occupied = Receipts::default();
+        assert!(matches!(occupied.start(1, [1; 32]), Ok(Ticket::Run)));
+        assert!(matches!(occupied.start(2, [2; 32]), Ok(Ticket::Run)));
+        occupied.finish(1, Ok(vec![0; max_reply]));
+        {
+            let entry = occupied.entries.get(&1).expect("在途占用下超限");
+            assert_eq!(entry.bytes, BASE);
+            let stored = entry.reply.borrow();
+            let error = stored
+                .as_ref()
+                .expect("已完成")
+                .as_ref()
+                .expect_err("无法腾挪时转错误");
+            assert_eq!(error.code(), tonic::Code::OutOfRange);
+        }
+        assert!(occupied.used <= BUDGET);
+    }
 }

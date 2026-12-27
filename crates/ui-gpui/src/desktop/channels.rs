@@ -1,0 +1,203 @@
+//! 每个端口只有一个订阅。标定租约和写命令跟随端口，只有只读投影汇入同一表格。
+use super::*;
+use openape_workbench::Event;
+
+#[derive(Clone)]
+pub(super) enum Channel {
+    Single,
+    Primary,
+    Secondary(WeakEntity<WorkspaceModel>),
+}
+
+impl Channel {
+    pub(super) fn identity(&self) -> Option<(&'static str, usize)> {
+        match self {
+            Self::Single => None,
+            Self::Primary => Some(("A/", 0)),
+            Self::Secondary(_) => Some(("B/", 1)),
+        }
+    }
+}
+
+// 额外端口必须显式配置。本机没有第二个服务时绝不代为启动或重定向到 A。
+pub(super) fn secondary_port(primary: u16) -> Result<Option<u16>, String> {
+    let Some(value) = std::env::var_os("OPENAPE_SECONDARY_PORT") else {
+        return Ok(None);
+    };
+    let port = value
+        .to_str()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&p| p != 0 && p != primary)
+        .ok_or_else(|| "第二通道端口无效或与主通道重复，已禁用 B".to_owned())?;
+    Ok(Some(port))
+}
+
+impl WorkspaceModel {
+    pub(super) fn install_snapshot(
+        &mut self,
+        snapshot: openape_desktop_source::settings::Snapshot,
+        cx: &mut Context<Self>,
+    ) {
+        self.catalog_ids = snapshot.signals.keys().cloned().collect();
+        match &self.channel {
+            Channel::Single => self.snapshot = snapshot,
+            Channel::Primary => self.replace_details("A/", snapshot),
+            Channel::Secondary(target) => {
+                let _ = target.update(cx, |model, cx| {
+                    model.replace_details("B/", snapshot);
+                    cx.notify();
+                });
+            }
+        }
+    }
+
+    fn replace_details(
+        &mut self,
+        prefix: &str,
+        snapshot: openape_desktop_source::settings::Snapshot,
+    ) {
+        self.snapshot
+            .signals
+            .retain(|id, _| !id.starts_with(prefix));
+        self.snapshot.signals.extend(
+            snapshot
+                .signals
+                .into_iter()
+                .map(|(id, details)| (format!("{prefix}{id}"), details)),
+        );
+    }
+
+    pub(super) fn recording_uses_channel(&self, cx: &App) -> bool {
+        match &self.channel {
+            Channel::Single => self.recording.is_some(),
+            Channel::Primary => self
+                .recording
+                .as_ref()
+                .is_some_and(|r| r.includes_prefix("A/")),
+            Channel::Secondary(target) => target.upgrade().is_some_and(|model| {
+                model
+                    .read(cx)
+                    .recording
+                    .as_ref()
+                    .is_some_and(|r| r.includes_prefix("B/"))
+            }),
+        }
+    }
+
+    pub(super) fn recording_blocked(&self, cx: &App) -> bool {
+        let Some(second) = &self.secondary else {
+            return self.access.restriction().is_some();
+        };
+        self.selected().iter().any(|id| {
+            if id.starts_with("B/") {
+                second.read(cx).access.restriction().is_some()
+            } else if id.starts_with("A/") {
+                self.access.restriction().is_some()
+            } else {
+                true
+            }
+        })
+    }
+    pub(super) fn subscribe(&mut self, cx: &mut Context<Self>) {
+        let port = self.port;
+        let channel = self.channel.clone();
+        let target = match &channel {
+            Channel::Secondary(target) => target.clone(),
+            _ => cx.weak_entity(),
+        };
+        let mut restart = self.restart.clone();
+        restart.borrow_and_update();
+        if !matches!(channel, Channel::Secondary(_)) {
+            self.reset_stream(&channel);
+        }
+        let mut rx = subscribe(port, Vec::new());
+        let stream = cx.spawn(async move |_, cx| {
+            let mut events = Vec::new();
+            if matches!(channel, Channel::Secondary(_))
+                && target
+                    .update(cx, |m, cx| {
+                        m.reset_stream(&channel);
+                        cx.notify();
+                    })
+                    .is_err()
+            {
+                return;
+            }
+            loop {
+                if rx.recv_many(&mut events, 4096).await == 0 {
+                    if restart.changed().await.is_err() {
+                        break;
+                    }
+                    if target
+                        .update(cx, |model, cx| {
+                            if let Some((prefix, _)) = channel.identity() {
+                                if model
+                                    .recording
+                                    .as_ref()
+                                    .is_some_and(|r| r.includes_prefix(prefix))
+                                {
+                                    model.finish_recording(cx);
+                                }
+                                model.replace_details(prefix, Default::default());
+                            } else {
+                                model.finish_recording(cx);
+                                model.snapshot = Default::default();
+                            }
+                            model.catalog_ids.clear();
+                            model.reset_stream(&channel);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    rx = subscribe(port, Vec::new());
+                    continue;
+                }
+                if target
+                    .update(cx, |model, cx| {
+                        for event in events.drain(..) {
+                            model.receive(&channel, event);
+                        }
+                        if model.recording.as_ref().is_some_and(Recorder::finished) {
+                            model.finish_recording(cx);
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+            }
+        });
+        self._stream = Some(stream);
+    }
+    fn receive(&mut self, channel: &Channel, mut event: Event) {
+        if let Some((prefix, index)) = channel.identity() {
+            match &mut event {
+                Event::Value(id, _) => {
+                    id.insert_str(0, prefix);
+                    if self.links[index] != "接收中" {
+                        self.links[index] = "接收中".into();
+                    }
+                }
+                Event::DaqReceived => {}
+                Event::End => {
+                    self.links[index] = "订阅结束".into();
+                    return;
+                }
+                Event::Failed(reason) => {
+                    self.links[index] = format!("连接失败 · {reason}");
+                    return;
+                }
+            }
+        }
+        if let Some(rec) = self.recording.as_mut() {
+            rec.observe(&event);
+        }
+        self.data.apply(event);
+    }
+}
