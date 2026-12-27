@@ -180,6 +180,28 @@ impl Session {
         Ok(layout)
     }
 
+    /// 查询当前 ECU 的事件目录，调用方须持有命令接收权。
+    pub async fn daq_events(&mut self) -> Result<Vec<openape_xcp::connection::DaqEvent>, Fault> {
+        self.connection.daq_events().await
+    }
+
+    pub(crate) fn supports_list_switch(&self) -> bool {
+        self.connection.supports_list_switch()
+    }
+
+    pub(crate) async fn change_list(
+        &mut self,
+        index: u16,
+        spec: DaqListSpec,
+        first: u8,
+    ) -> Result<(), Fault> {
+        self.connection.switch_list(index, &spec, first).await?;
+        if let Some(active) = self.daq.as_mut() {
+            active.lists[usize::from(index)] = spec;
+        }
+        Ok(())
+    }
+
     /// 最近一次成功配置的 DAQ 布局。
     ///
     /// 无活动配置、断链后或运行时重配无法恢复时返回 `None`。运行时改采集

@@ -7,6 +7,7 @@
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fmt::Write as _,
     fs::{self, OpenOptions},
     io::{Read as _, Write as _},
@@ -30,6 +31,17 @@ pub const MAX_PACKAGE_BYTES: u64 = 128 << 20;
 pub const MAX_MANIFEST_BYTES: usize = 1 << 20;
 /// 依赖文件数量上限。
 pub const MAX_DEPENDENCIES: usize = 64;
+/// 便携包内依赖文件目录。
+pub const DEPENDENCY_DIR: &str = "dependencies";
+/// 工程配置中的依赖引用键，与 daemon 命令行参数同名。
+///
+/// daemon 的 TOML 启动配置只承载连接、XCP 与适配参数，顶层未知键保持容忍；
+/// 工程文件引用放在工程配置顶层，打包时改写成包内相对路径。
+pub const DEPENDENCY_FIELDS: [(&str, DependencyKind); 3] = [
+    ("a2l", DependencyKind::A2l),
+    ("dbc", DependencyKind::Dbc),
+    ("elf", DependencyKind::Elf),
+];
 const MAGIC: &[u8; 8] = b"OPENAPE\0";
 const HEADER_LEN: usize = 12;
 
@@ -210,6 +222,104 @@ impl PortableProject {
     pub fn import(package: &Path, empty_project: &Path) -> Result<Self, String> {
         import(package, empty_project)
     }
+
+    /// 从工程目录打包：读取 `project.toml` 中的 A2L/DBC/ELF 引用并内嵌，
+    /// 把配置里的引用改写成包内相对路径。
+    pub fn pack_dir(project_dir: &Path) -> Result<Self, String> {
+        pack_dir(project_dir)
+    }
+
+    /// 用给定工程配置文本与路径解析基准打包；不写回源目录。
+    pub fn pack_config(config: &str, base_dir: &Path) -> Result<Self, String> {
+        pack_config(config, base_dir)
+    }
+
+    /// 写入空工程目录，并把配置中的依赖相对引用重定向为提取后的绝对路径；
+    /// 返回配置已重定向的工程副本。
+    pub fn materialize_redirected(&self, empty_project: &Path) -> Result<Self, String> {
+        materialize_redirected(self, empty_project)
+    }
+
+    /// 读取便携包并提取到空工程目录，重定向依赖相对路径；返回提取后的工程。
+    pub fn import_redirected(package: &Path, empty_project: &Path) -> Result<Self, String> {
+        import_redirected(package, empty_project)
+    }
+}
+
+/// 从工程目录读取 `project.toml` 并打包 A2L/DBC/ELF 引用。
+pub fn pack_dir(project_dir: &Path) -> Result<PortableProject, String> {
+    let config = read_config_file(&project_dir.join(CONFIG_FILE))?;
+    pack_config(&config, project_dir)
+}
+
+/// 把工程配置里的 A2L/DBC/ELF 引用文件按类型内嵌到 `dependencies/`。
+///
+/// 相对引用以 `base_dir` 为基准解析；绝对引用只用于读取源文件，写入包内的
+/// 引用一律改写为 `/` 分隔的相对路径。配置中没有这三项引用时，配置文本原样
+/// 保留。
+pub fn pack_config(config: &str, base_dir: &Path) -> Result<PortableProject, String> {
+    if config.trim().is_empty() {
+        return Err("工程配置文本为空".into());
+    }
+    check_size("工程配置", config.len() as u64, MAX_CONFIG_BYTES)?;
+    let mut table = parse_config(config)?;
+    let mut files = Vec::new();
+    let mut used = BTreeSet::new();
+    let mut changed = false;
+    for (key, kind) in DEPENDENCY_FIELDS {
+        let Some(value) = table.get(key) else {
+            continue;
+        };
+        let referenced = match value {
+            toml::Value::String(path) => path.clone(),
+            other => {
+                return Err(format!(
+                    "工程配置 {key} 必须是字符串路径，实测 {}",
+                    toml_type(other)
+                ));
+            }
+        };
+        if referenced.is_empty() {
+            return Err(format!("工程配置 {key} 的路径为空"));
+        }
+        let source = if Path::new(&referenced).is_absolute() {
+            PathBuf::from(&referenced)
+        } else {
+            base_dir.join(&referenced)
+        };
+        let bytes = read_dependency(&source, kind, key)?;
+        let relative = dependency_destination(kind, &source, &mut used)?;
+        files.push(PortableFile::new(relative.clone(), kind, bytes));
+        if relative != referenced {
+            table.insert(key.to_owned(), toml::Value::String(relative));
+            changed = true;
+        }
+    }
+    let config = if changed {
+        toml::to_string(&table).map_err(|error| format!("工程配置序列化失败：{error}"))?
+    } else {
+        config.to_owned()
+    };
+    PortableProject::new(config, files)
+}
+
+/// 写入空工程目录，并把配置中的依赖相对引用重定向为提取后的绝对路径。
+pub fn materialize_redirected(
+    project: &PortableProject,
+    empty_project: &Path,
+) -> Result<PortableProject, String> {
+    project.validate()?;
+    let root = absolute_target(empty_project)?;
+    let config = redirected_config(project, &root)?;
+    let redirected = PortableProject::new(config, project.files.clone())?;
+    materialize(&redirected, empty_project)?;
+    Ok(redirected)
+}
+
+/// 读取便携包并提取到空工程目录，把依赖相对路径重定向到提取后的绝对路径。
+pub fn import_redirected(package: &Path, empty_project: &Path) -> Result<PortableProject, String> {
+    let project = read_package(package)?;
+    materialize_redirected(&project, empty_project)
 }
 
 /// 将工程编码为便携包字节；不写磁盘。
@@ -473,6 +583,149 @@ pub fn materialize(project: &PortableProject, empty_project: &Path) -> Result<()
         let _ = fs::remove_dir_all(&staging);
     }
     result
+}
+
+pub(crate) fn read_config_file(path: &Path) -> Result<String, String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("读取工程配置 {} 失败：{error}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(format!("工程配置 {} 必须是普通文件", path.display()));
+    }
+    if metadata.len() > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "工程配置过大：{} 字节，上限 {MAX_CONFIG_BYTES}",
+            metadata.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("读取工程配置 {} 失败：{error}", path.display()))?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "工程配置过大：{} 字节，上限 {MAX_CONFIG_BYTES}",
+            bytes.len()
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("工程配置 {} 不是有效 UTF-8 文本", path.display()))
+}
+
+fn read_dependency(path: &Path, kind: DependencyKind, key: &str) -> Result<Vec<u8>, String> {
+    let label = format!("工程配置 {key} 引用的依赖 {}", path.display());
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| format!("读取{label}失败：{error}"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(format!("{label} 必须是普通文件"));
+    }
+    let max = kind.max_bytes();
+    if metadata.len() == 0 {
+        return Err(format!("{label} 为空"));
+    }
+    if metadata.len() > max {
+        return Err(format!("{label} 过大：{} 字节，上限 {max}", metadata.len()));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(max + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("读取{label}失败：{error}"))?;
+    if bytes.is_empty() {
+        return Err(format!("{label} 为空"));
+    }
+    if bytes.len() as u64 > max {
+        return Err(format!("{label} 过大：{} 字节，上限 {max}", bytes.len()));
+    }
+    Ok(bytes)
+}
+
+fn dependency_destination(
+    kind: DependencyKind,
+    source: &Path,
+    used: &mut BTreeSet<String>,
+) -> Result<String, String> {
+    let file_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("依赖路径 {} 缺少有效文件名", source.display()))?;
+    let mut relative = format!("{DEPENDENCY_DIR}/{file_name}");
+    if used.contains(&relative) {
+        relative = format!("{DEPENDENCY_DIR}/{}-{file_name}", kind.as_str());
+    }
+    validate_relative_path(&relative)?;
+    if !used.insert(relative.clone()) {
+        return Err(format!("依赖文件名冲突：{}", source.display()));
+    }
+    Ok(relative)
+}
+
+fn parse_config(config: &str) -> Result<toml::Table, String> {
+    toml::from_str(config).map_err(|error| format!("工程配置 TOML 无效：{error}"))
+}
+
+fn toml_type(value: &toml::Value) -> &'static str {
+    match value {
+        toml::Value::String(_) => "字符串",
+        toml::Value::Integer(_) => "整数",
+        toml::Value::Float(_) => "浮点数",
+        toml::Value::Boolean(_) => "布尔值",
+        toml::Value::Datetime(_) => "日期时间",
+        toml::Value::Array(_) => "数组",
+        toml::Value::Table(_) => "表",
+    }
+}
+
+fn redirected_config(project: &PortableProject, root: &Path) -> Result<String, String> {
+    let mut table = parse_config(&project.config)?;
+    let mut changed = false;
+    for (key, kind) in DEPENDENCY_FIELDS {
+        let Some(value) = table.get(key) else {
+            continue;
+        };
+        let relative = match value {
+            toml::Value::String(path) => path.clone(),
+            other => {
+                return Err(format!(
+                    "工程配置 {key} 必须是字符串路径，实测 {}",
+                    toml_type(other)
+                ));
+            }
+        };
+        if relative.is_empty() {
+            return Err(format!("工程配置 {key} 的路径为空"));
+        }
+        validate_relative_path(&relative)
+            .map_err(|error| format!("工程配置 {key} 必须是包内相对路径：{error}"))?;
+        let embedded = project
+            .file(&relative)
+            .ok_or_else(|| format!("工程配置 {key} 引用的 {relative} 不在便携包内"))?;
+        if embedded.kind != kind {
+            return Err(format!(
+                "工程配置 {key} 引用的 {relative} 在包内类型为 {}，应为 {}",
+                embedded.kind.as_str(),
+                kind.as_str()
+            ));
+        }
+        let target = join_relative(root, &relative);
+        let target = target
+            .to_str()
+            .ok_or_else(|| format!("提取路径 {} 不是有效 UTF-8", target.display()))?;
+        table.insert(key.to_owned(), toml::Value::String(target.to_owned()));
+        changed = true;
+    }
+    if changed {
+        toml::to_string(&table).map_err(|error| format!("工程配置序列化失败：{error}"))
+    } else {
+        Ok(project.config.clone())
+    }
+}
+
+fn absolute_target(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .map_err(|error| format!("无法解析目标工程绝对路径 {}：{error}", path.display()))
+    }
 }
 
 fn as_object<'a>(value: &'a Value, label: &str) -> Result<&'a Map<String, Value>, String> {
@@ -799,6 +1052,201 @@ mod tests {
                 .contains("真实目录")
         );
         assert!(fs::read_dir(&real_dir).unwrap().next().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn toml_string(path: &Path) -> String {
+        let text = path.to_str().unwrap().replace('\\', "\\\\");
+        format!("\"{}\"", text.replace('"', "\\\""))
+    }
+
+    #[test]
+    fn packs_config_dependencies_and_rewrites_references() {
+        let root = temp_dir("pack-deps");
+        let dir = root.join("project");
+        fs::create_dir_all(dir.join("inputs")).unwrap();
+        fs::write(dir.join("inputs/ecu.a2l"), b"ASAP2").unwrap();
+        fs::write(dir.join("inputs/car.dbc"), b"VERSION \"\"\n").unwrap();
+        fs::write(dir.join("ecu.elf"), [0, 127, 128, 255]).unwrap();
+        let absolute_elf = dir.join("ecu.elf");
+        let config = format!(
+            "schema_version = 1\na2l = \"inputs/ecu.a2l\"\ndbc = \"inputs/car.dbc\"\nelf = {}\n\n[adapter]\nsource_id = \"a2l\"\n",
+            toml_string(&absolute_elf)
+        );
+        fs::write(dir.join(CONFIG_FILE), &config).unwrap();
+
+        let packed = PortableProject::pack_dir(&dir).unwrap();
+        assert_eq!(packed.files.len(), 3);
+        assert_eq!(
+            packed.file("dependencies/ecu.a2l").unwrap().kind,
+            DependencyKind::A2l
+        );
+        assert_eq!(
+            packed.file("dependencies/car.dbc").unwrap().bytes,
+            b"VERSION \"\"\n"
+        );
+        assert_eq!(
+            packed.file("dependencies/ecu.elf").unwrap().bytes,
+            [0, 127, 128, 255]
+        );
+        let table: toml::Table = toml::from_str(&packed.config).unwrap();
+        assert_eq!(
+            table.get("a2l").and_then(toml::Value::as_str),
+            Some("dependencies/ecu.a2l")
+        );
+        assert_eq!(
+            table.get("dbc").and_then(toml::Value::as_str),
+            Some("dependencies/car.dbc")
+        );
+        assert_eq!(
+            table.get("elf").and_then(toml::Value::as_str),
+            Some("dependencies/ecu.elf")
+        );
+        assert!(!packed.config.contains(dir.to_str().unwrap()));
+        assert_eq!(
+            table
+                .get("schema_version")
+                .and_then(toml::Value::as_integer),
+            Some(1)
+        );
+        let adapter = table
+            .get("adapter")
+            .and_then(toml::Value::as_table)
+            .unwrap();
+        assert_eq!(
+            adapter.get("source_id").and_then(toml::Value::as_str),
+            Some("a2l")
+        );
+        assert_eq!(decode(&encode(&packed).unwrap()).unwrap(), packed);
+
+        let plain = "schema_version = 1\n# 保留原样\n";
+        let untouched = pack_config(plain, &dir).unwrap();
+        assert_eq!(untouched.config, plain);
+        assert!(untouched.files.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn extraction_redirects_dependency_paths_to_extracted_files() {
+        let root = temp_dir("redirect");
+        let dir = root.join("project");
+        fs::create_dir_all(dir.join("deps")).unwrap();
+        fs::write(dir.join("deps/ecu.a2l"), b"ASAP2").unwrap();
+        fs::write(dir.join("deps/car.dbc"), b"VERSION \"\"\n").unwrap();
+        fs::write(dir.join("deps/ecu.elf"), [0, 127, 128, 255]).unwrap();
+        fs::write(
+            dir.join(CONFIG_FILE),
+            "schema_version = 1\na2l = \"deps/ecu.a2l\"\ndbc = \"deps/car.dbc\"\nelf = \"deps/ecu.elf\"\n",
+        )
+        .unwrap();
+
+        let packed = PortableProject::pack_dir(&dir).unwrap();
+        let package = root.join("project.openape");
+        packed.export(&package).unwrap();
+        let target = root.join("imported");
+        let imported = import_redirected(&package, &target).unwrap();
+
+        let table: toml::Table = toml::from_str(&imported.config).unwrap();
+        for (key, name) in [("a2l", "ecu.a2l"), ("dbc", "car.dbc"), ("elf", "ecu.elf")] {
+            let value = table.get(key).and_then(toml::Value::as_str).unwrap();
+            let expected = target.join("dependencies").join(name);
+            assert_eq!(Path::new(value), expected, "{key}");
+            assert!(expected.is_file(), "{key} 应已提取到磁盘");
+        }
+        assert_eq!(
+            fs::read_to_string(target.join(CONFIG_FILE)).unwrap(),
+            imported.config
+        );
+        let original = read_package(&package).unwrap();
+        let original_table: toml::Table = toml::from_str(&original.config).unwrap();
+        assert_eq!(
+            original_table.get("a2l").and_then(toml::Value::as_str),
+            Some("dependencies/ecu.a2l")
+        );
+        assert_eq!(
+            fs::read(target.join("dependencies/ecu.elf")).unwrap(),
+            [0, 127, 128, 255]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_bad_dependency_references_without_writing_target() {
+        let root = temp_dir("dep-errors");
+        let missing =
+            pack_config("schema_version = 1\na2l = \"missing.a2l\"\n", &root).unwrap_err();
+        assert!(missing.contains("读取"), "{missing}");
+        let wrong_type = pack_config("schema_version = 1\ndbc = 7\n", &root).unwrap_err();
+        assert!(wrong_type.contains("必须是字符串"), "{wrong_type}");
+        let bad_toml = pack_config("schema_version = [", &root).unwrap_err();
+        assert!(bad_toml.contains("TOML"), "{bad_toml}");
+
+        let unembedded = PortableProject::new(
+            "schema_version = 1\na2l = \"dependencies/gone.a2l\"\n",
+            vec![],
+        )
+        .unwrap();
+        let target = root.join("out");
+        let error = materialize_redirected(&unembedded, &target).unwrap_err();
+        assert!(error.contains("不在便携包内"), "{error}");
+        assert!(!target.exists());
+
+        let mismatched = PortableProject::new(
+            "schema_version = 1\na2l = \"dependencies/ecu.elf\"\n",
+            vec![PortableFile::new(
+                "dependencies/ecu.elf",
+                DependencyKind::Elf,
+                [1, 2],
+            )],
+        )
+        .unwrap();
+        let target = root.join("out2");
+        let error = materialize_redirected(&mismatched, &target).unwrap_err();
+        assert!(error.contains("类型"), "{error}");
+        assert!(!target.exists());
+
+        let escape = PortableProject::new(
+            "schema_version = 1\na2l = \"../outside.a2l\"\n",
+            vec![PortableFile::new(
+                "dependencies/ecu.a2l",
+                DependencyKind::A2l,
+                b"ASAP2",
+            )],
+        )
+        .unwrap();
+        let target = root.join("out3");
+        let error = materialize_redirected(&escape, &target).unwrap_err();
+        assert!(error.contains("相对路径"), "{error}");
+        assert!(!target.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn disambiguates_duplicate_dependency_file_names() {
+        let root = temp_dir("name-clash");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        fs::write(root.join("a/same.bin"), b"a").unwrap();
+        fs::write(root.join("b/same.bin"), b"b").unwrap();
+        let packed = pack_config(
+            "schema_version = 1\na2l = \"a/same.bin\"\ndbc = \"b/same.bin\"\n",
+            &root,
+        )
+        .unwrap();
+        let table: toml::Table = toml::from_str(&packed.config).unwrap();
+        assert_eq!(
+            table.get("a2l").and_then(toml::Value::as_str),
+            Some("dependencies/same.bin")
+        );
+        assert_eq!(
+            table.get("dbc").and_then(toml::Value::as_str),
+            Some("dependencies/dbc-same.bin")
+        );
+        assert_eq!(packed.file("dependencies/same.bin").unwrap().bytes, b"a");
+        assert_eq!(
+            packed.file("dependencies/dbc-same.bin").unwrap().bytes,
+            b"b"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

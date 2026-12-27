@@ -750,3 +750,26 @@ service Interaction {
   rpc GetHolder(Empty) returns (LeaseHolder);
   rpc TakeOver(ActorRequest) returns (LeaseGrant);
 }
+
+// 事件切换不改变选量与 PID 布局，单独保留旧版 SetCapture 的整表语义。
+service DaqEvents {
+  rpc Query(Empty) returns (EventDirectory);
+  rpc Switch(EventSwitch) returns (SessionReport);
+}
+message EventOption {
+  uint32 index = 1;
+  string name = 2;
+  uint32 properties = 3;
+  uint32 max_lists = 4;
+}
+message EventDirectory {
+  repeated EventOption events = 1;
+  repeated uint32 list_events = 2;
+  bytes layout_token = 3;
+}
+message EventSwitch {
+  uint32 list_index = 1;
+  uint32 event = 2;
+  string name = 3;
+  bytes layout_token = 4;
+}

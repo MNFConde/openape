@@ -109,6 +109,25 @@ pub trait XcpConnection: Send + Sync {
     /// 事件号配 DAQ。
     async fn daq_events(&mut self) -> Result<Vec<DaqEvent>, Fault>;
 
+    /// 是否能独立停止并改配一条列表，默认原生驱动不支持。
+    fn supports_list_switch(&self) -> bool {
+        false
+    }
+
+    /// 只改变指定列表的事件，保留 ODT 与其余列表。失败由会话恢复。
+    async fn switch_list(
+        &mut self,
+        _index: u16,
+        _spec: &DaqListSpec,
+        _first: u8,
+    ) -> Result<(), Fault> {
+        Err(fault(
+            seq::DAQ,
+            Severity::Error,
+            "该驱动不支持独立切换 DAQ 事件",
+        ))
+    }
+
     /// 配置并启动 DAQ，返回把 DTO 切回信号的布局。
     ///
     /// 走完 FREE_DAQ → 分配 → 写条目 → 设模式 → 启停，成功后从站开始按事件

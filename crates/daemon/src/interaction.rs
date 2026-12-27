@@ -277,6 +277,8 @@ fn active(path: &str) -> Option<bool> {
         | "Control/ConnectEcu"
         | "Control/Disconnect"
         | "Control/SetCapture"
+        | "DaqEvents/Query"
+        | "DaqEvents/Switch"
         | "WriteLease/Acquire"
         | "WriteLease/TakeOver"
         | "WriteLease/Release"

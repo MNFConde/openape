@@ -533,6 +533,36 @@ impl XcpConnection for CanXcpMaster {
         Ok(())
     }
 
+    fn supports_list_switch(&self) -> bool {
+        true
+    }
+
+    async fn switch_list(
+        &mut self,
+        daq_list: u16,
+        spec: &DaqListSpec,
+        first: u8,
+    ) -> Result<(), Fault> {
+        self.transact(&Command::StartStopDaqList { mode: 0, daq_list })
+            .await?;
+        self.transact(&Command::SetDaqListMode {
+            mode: if spec.timestamp { 0x10 } else { 0 },
+            daq_list,
+            event: spec.event,
+            prescaler: spec.prescaler,
+            priority: 0,
+        })
+        .await?;
+        if self.start_list(daq_list).await? != first {
+            return Err(connection::fault(
+                seq::DAQ,
+                Severity::Error,
+                "事件切换后首个 PID 改变",
+            ));
+        }
+        Ok(())
+    }
+
     async fn daq_events(&mut self) -> Result<Vec<DaqEvent>, Fault> {
         // max_cto 先拷出来：session 借着 self，upload 又要 &mut self。
         let max_cto = self.require_session()?.max_cto;
@@ -598,8 +628,24 @@ impl CanXcpMaster {
     ) -> Result<String, Fault> {
         match summary.name_length {
             Some(name_len) => {
-                let bytes = self.transact(&Command::Upload { len: name_len }).await?;
-                Ok(String::from_utf8_lossy(&bytes).into_owned())
+                // 经典 CAN 的响应还要为 PID 留出一字节，长名称连续 UPLOAD。
+                let cap = Self::upload_name_cap(max_cto);
+                if cap == 0 {
+                    return Err(unsupported_event_query());
+                }
+                let mut bytes = Vec::with_capacity(name_len.into());
+                while bytes.len() < usize::from(name_len) {
+                    let len = cap.min(name_len - bytes.len() as u8);
+                    let block = self.transact(&Command::Upload { len }).await?;
+                    bytes.extend_from_slice(
+                        block
+                            .get(..usize::from(len))
+                            .ok_or_else(unsupported_event_query)?,
+                    );
+                }
+                Ok(String::from_utf8_lossy(&bytes)
+                    .trim_end_matches('\0')
+                    .to_owned())
             }
             None => {
                 let bytes = self

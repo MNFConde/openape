@@ -67,7 +67,7 @@ impl WorkspaceModel {
         let port = self.port;
         let mut restart = self.restart.clone();
         restart.borrow_and_update();
-        self.data = Workbench::new(NonZeroUsize::new(HISTORY_POINTS).unwrap_or(NonZeroUsize::MIN));
+        self.data.reset_stream();
         let mut rx = subscribe(port, Vec::new());
         let stream = cx.spawn(async move |this, cx| {
             let mut events = Vec::new();
@@ -78,9 +78,7 @@ impl WorkspaceModel {
                     }
                     if this
                         .update(cx, |model, cx| {
-                            model.data = Workbench::new(
-                                NonZeroUsize::new(HISTORY_POINTS).unwrap_or(NonZeroUsize::MIN),
-                            );
+                            model.data.reset_stream();
                             model.snapshot = Default::default();
                             cx.notify();
                         })
@@ -238,7 +236,6 @@ struct Workspace {
     model: Entity<WorkspaceModel>,
     area: Entity<DockArea>,
     settings: Entity<settings::Settings>,
-    expanded: bool,
     form: Entity<editor::Form>,
     _shortcut: Subscription,
     _model_observer: Subscription,
@@ -247,7 +244,18 @@ struct Workspace {
 impl Workspace {
     fn new(host: crate::host::Host, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = cx.new(|cx| WorkspaceModel::new(host.port, host.restart, cx));
-        let settings = cx.new(|cx| settings::Settings::new(model.clone(), window, cx));
+        let config = host
+            .project
+            .map(|project| {
+                model.update(cx, |model, _| {
+                    if let Err(e) = project.layout.restore(&mut model.data) {
+                        model.notice = e;
+                    }
+                });
+                project.config
+            })
+            .unwrap_or_default();
+        let settings = cx.new(|cx| settings::Settings::new(model.clone(), config, window, cx));
         let form = cx.new(|cx| editor::Form::new(model.clone(), window, cx));
         let shortcut_form = form.clone();
         let recording = model.clone();
@@ -278,7 +286,6 @@ impl Workspace {
             model,
             area,
             settings,
-            expanded: false,
             form,
             _shortcut: shortcut,
             _model_observer: model_observer,
@@ -349,14 +356,9 @@ impl Render for Workspace {
                     )
                     .child(
                         gpui::component::button::Button::new("settings")
-                            .label(if self.expanded {
-                                "收起配置"
-                            } else {
-                                "连接与配置"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.expanded = !this.expanded;
-                                cx.notify();
+                            .label("连接与配置")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                settings::Settings::show(this.settings.clone(), window, cx);
                             })),
                     ),
             )
@@ -413,7 +415,6 @@ impl Render for Workspace {
                         ))
                     }),
             )
-            .when(self.expanded, |root| root.child(self.settings.clone()))
             .child(div().flex_1().min_h_0().child(self.area.clone()))
             .child(
                 h_flex()

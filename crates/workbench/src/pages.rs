@@ -84,6 +84,55 @@ impl Workbench {
     }
 }
 
+impl Workbench {
+    /// 各工况按显示顺序导出，只取对象引用。
+    pub fn page_members(&self) -> impl Iterator<Item = (&str, &[String])> {
+        self.pages
+            .iter()
+            .map(|p| (p.name.as_str(), p.signals.as_slice()))
+    }
+
+    /// 工程可在首次采样前恢复引用，整个布局校验后才生效。
+    pub fn restore_pages(
+        &mut self,
+        entries: Vec<(String, Vec<String>)>,
+        active: usize,
+    ) -> Result<(), String> {
+        use std::collections::HashSet;
+        if active >= entries.len() {
+            return Err("当前工况页不存在".into());
+        }
+        let mut names = HashSet::new();
+        for (name, ids) in &entries {
+            if name.trim().is_empty() || name.trim() != name || !names.insert(name) {
+                return Err(format!("工况名称无效或重复：{name}"));
+            }
+            let mut members = HashSet::new();
+            if ids
+                .iter()
+                .any(|id| id.trim().is_empty() || !members.insert(id))
+            {
+                return Err(format!("工况 {name} 含空白或重复信号"));
+            }
+        }
+        self.pages = entries
+            .into_iter()
+            .map(|(name, signals)| Page { name, signals })
+            .collect();
+        self.active = active;
+        Ok(())
+    }
+
+    /// 连接变化时清空旧代次数据，保留工况与引用。
+    pub fn reset_stream(&mut self) {
+        self.index.clear();
+        self.rows.clear();
+        self.status = crate::Status::Waiting;
+        self.daq = 0;
+        self.rejected = 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

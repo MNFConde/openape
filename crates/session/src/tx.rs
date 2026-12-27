@@ -35,6 +35,60 @@ impl<'a> Exclusive<'a> {
         })
     }
 
+    /// 验证用户看到的原事件号和目标名称，只切换目标列表。
+    pub async fn switch_event(
+        &mut self,
+        index: u16,
+        previous: u16,
+        target: u16,
+        name: &str,
+    ) -> Result<(), Fault> {
+        if !self.session.supports_list_switch() || name.trim().is_empty() {
+            return Err(reconfigure_fault("缺少事件名称或驱动不支持逐列表切换"));
+        }
+        let lists = self
+            .session
+            .active_lists()
+            .ok_or_else(|| reconfigure_fault("尚未启动 DAQ"))?;
+        let old = lists
+            .get(usize::from(index))
+            .ok_or_else(|| reconfigure_fault("列表不存在"))?
+            .clone();
+        if old.event != previous {
+            return Err(reconfigure_fault("当前事件已改变，请刷新"));
+        }
+        let occupied = lists.iter().filter(|l| l.event == target).count();
+        let first = self
+            .session
+            .active_daq()
+            .and_then(|l| l.absolute_pid(index, 0))
+            .ok_or_else(|| reconfigure_fault("无法确认列表 PID"))?;
+        let events = self.session.daq_events().await?;
+        let event = events
+            .iter()
+            .find(|e| e.index == target && e.name == name)
+            .ok_or_else(|| reconfigure_fault("目标事件与 ECU 目录不符"))?;
+        if previous == target {
+            return Ok(());
+        }
+        if event.properties & 4 == 0 || occupied >= usize::from(event.max_daq_lists) {
+            return Err(reconfigure_fault("目标事件不支持 DAQ 或列表已满"));
+        }
+        let mut new = old.clone();
+        new.event = target;
+        if let Err(primary) = self.session.change_list(index, new, first).await {
+            if let Err(recovery) = self.session.change_list(index, old, first).await {
+                self.disarm_capture().await;
+                return Err(append_hint(
+                    primary,
+                    format!("原事件恢复失败，采集已停止：{recovery}"),
+                ));
+            }
+            return Err(append_hint(primary, "已恢复原事件"));
+        }
+        Ok(())
+    }
+
     /// 在独占事务内替换活动 DAQ，并把新布局交给原采集泵。
     ///
     /// 新配置先做无副作用的合法性校验，校验失败不会动从站或旧采集。配置

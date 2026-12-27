@@ -243,3 +243,73 @@ pub async fn return_to_manual(port: u16, owner: String) -> Result<(), String> {
         .map_err(|e| e.message().to_owned())?;
     Ok(())
 }
+
+/// 事件切换只使用查询得到的同代列表和名称。
+#[derive(Clone, Default)]
+pub struct EventDirectory {
+    /// 当前列表绑定的事件号。
+    pub lists: Vec<u32>,
+    /// 可用于 DAQ 的事件号、名称和列表上限。
+    pub options: Vec<(u32, String, u32)>,
+    token: Vec<u8>,
+}
+
+impl EventDirectory {
+    /// 显式查询或切换后刷新，绝不自动重发切换请求。
+    pub async fn fetch(port: u16, change: Option<(Self, usize, u32)>) -> Result<Self, String> {
+        let endpoint =
+            Endpoint::from_shared(format!("http://127.0.0.1:{port}")).map_err(|e| e.to_string())?;
+        let channel = endpoint
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(10))
+            .connect()
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut client = p::daq_events_client::DaqEventsClient::new(channel);
+        let switched = change.is_some();
+        if let Some((directory, list, event)) = change {
+            let (_, name, limit) = directory
+                .options
+                .iter()
+                .find(|(id, _, _)| *id == event)
+                .ok_or("事件不可用")?;
+            let current = directory.lists.get(list).ok_or("列表不存在")?;
+            if *current == event {
+                return Ok(directory);
+            }
+            if directory.lists.iter().filter(|&&id| id == event).count() >= *limit as usize {
+                return Err("目标事件列表已满".into());
+            }
+            client
+                .switch(p::EventSwitch {
+                    list_index: list as u32,
+                    event,
+                    name: name.clone(),
+                    layout_token: directory.token,
+                })
+                .await
+                .map_err(|e| format!("请查询后核对事件。{}", e.message()))?;
+        }
+        let reply = client
+            .query(p::Empty {})
+            .await
+            .map_err(|e| {
+                if switched {
+                    format!("已切换，目录刷新失败。{}", e.message())
+                } else {
+                    e.message().to_owned()
+                }
+            })?
+            .into_inner();
+        Ok(Self {
+            lists: reply.list_events,
+            token: reply.layout_token,
+            options: reply
+                .events
+                .into_iter()
+                .filter(|e| e.properties & 4 != 0 && !e.name.is_empty() && e.max_lists > 0)
+                .map(|e| (e.index, e.name, e.max_lists))
+                .collect(),
+        })
+    }
+}

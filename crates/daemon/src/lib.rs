@@ -11,6 +11,7 @@ pub mod boot;
 pub mod config;
 mod configuration;
 mod control;
+mod daq_events;
 mod editor;
 mod interaction;
 mod lease;

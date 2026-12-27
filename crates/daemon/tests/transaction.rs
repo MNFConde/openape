@@ -49,6 +49,10 @@ struct Clients {
 }
 
 async fn start(ecu: SimEcu, case: &str) -> Harness {
+    start_with_samples(ecu, case, Vec::new()).await
+}
+
+async fn start_with_samples(ecu: SimEcu, case: &str, samples: Vec<boot::SampleSpec>) -> Harness {
     let socket = Arc::new(
         UdpSocket::bind("127.0.0.1:0")
             .await
@@ -65,13 +69,14 @@ async fn start(ecu: SimEcu, case: &str) -> Harness {
         std::env::temp_dir().join(format!("openape-transaction-{}-{case}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let state_dir = dir.to_string_lossy().into_owned();
-    let args = boot::Args::parse_from([
+    let mut args = boot::Args::parse_from([
         "openaped",
         "--xcp-udp",
         endpoint.as_str(),
         "--state-dir",
         state_dir.as_str(),
     ]);
+    args.samples = samples;
     let state = boot::build_state(&args, Arc::new(Metrics::new()))
         .await
         .expect("启动 daemon");
@@ -1018,6 +1023,71 @@ async fn mixed_calibrations_commit_once_and_read_back_individually() {
         assert_eq!(
             read_hex(&mut clients.reader, &request.address, request.len).await,
             request.data_hex
+        );
+    }
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn named_event_switch_does_not_rebuild_daq_or_accept_stale_layout() {
+    let harness = start_with_samples(
+        SimEcu::new(SimEcuConfig::default_ids()),
+        "switch",
+        vec![boot::SampleSpec {
+            address: 0x2000,
+            len: 2,
+        }],
+    )
+    .await;
+    let mut client = p::daq_events_client::DaqEventsClient::connect(harness.url.clone())
+        .await
+        .expect("连接");
+    let directory = client.query(p::Empty {}).await.expect("查询").into_inner();
+    assert_eq!(directory.list_events, [0]);
+    assert_eq!(
+        directory
+            .events
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        ["sim-tick", "sim-slow"]
+    );
+    harness.trace.lock().expect("轨迹").clear();
+    let mut request = p::EventSwitch {
+        list_index: 0,
+        event: 1,
+        name: "wrong".into(),
+        layout_token: directory.layout_token,
+    };
+    client.switch(request.clone()).await.expect_err("名称错配");
+    assert!(
+        !harness
+            .trace
+            .lock()
+            .expect("轨迹")
+            .iter()
+            .any(|cmd| matches!(
+                cmd,
+                Command::StartStopDaqList { .. } | Command::SetDaqListMode { .. }
+            ))
+    );
+    request.name = "sim-slow".into();
+    client.switch(request.clone()).await.expect("切换");
+    assert_eq!(
+        client.switch(request).await.expect_err("旧布局").code(),
+        Code::FailedPrecondition
+    );
+    let next = client.query(p::Empty {}).await.expect("刷新").into_inner();
+    assert_eq!(next.list_events, [1]);
+    {
+        let commands = harness.trace.lock().expect("轨迹");
+        assert!(!commands.iter().any(|cmd| matches!(cmd, Command::FreeDaq)));
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|cmd| matches!(cmd, Command::SetDaqListMode { event: 1, .. }))
+                .count(),
+            1
         );
     }
     harness.stop().await;

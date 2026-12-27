@@ -3,29 +3,300 @@ use gpui::{
     component::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
-        chart::LineChart,
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
-        h_flex, v_flex,
+        h_flex,
+        plot::{PlotLabel, label::Text as PlotText},
+        v_flex,
     },
     *,
 };
+use openape_workbench::{Point as SamplePoint, Workbench};
+use std::collections::VecDeque;
+
+const LANE_HEIGHT: f32 = 204.0;
+const PLOT_LEFT: f32 = 64.0;
+const PLOT_RIGHT: f32 = 8.0;
+const PLOT_TOP: f32 = 6.0;
+const PLOT_BOTTOM: f32 = 18.0;
+const TIME_ZOOM_MIN: f64 = 1.0;
+const TIME_ZOOM_MAX: f64 = 64.0;
+const VALUE_ZOOM_MIN: f64 = 1.0;
+const VALUE_ZOOM_MAX: f64 = 64.0;
+const ZOOM_STEP: f64 = 1.35;
+const MAX_DOWNSAMPLE_BUCKETS: usize = 1024;
+const HOVER_LIST_MAX_HEIGHT: f32 = 104.0;
+const PLAYBACK_SOURCE: usize = usize::MAX;
+const AXIS_TICKS: usize = 3;
+const TIME_TICKS: usize = 4;
 
 pub(super) struct CurvePanel {
     model: Entity<WorkspaceModel>,
     focus: FocusHandle,
     _model_observer: Subscription,
+    viewport: Viewport,
+    shared_axis: bool,
+    hover_source: Option<usize>,
+    hover_fraction: Option<f32>,
+    drag: Option<DragState>,
 }
 
 impl CurvePanel {
     pub(super) fn new(model: Entity<WorkspaceModel>, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
-        let model_observer = cx.observe(&model, |_, _, cx| cx.notify());
+        let model_observer = cx.observe(&model, |this, _, cx| {
+            if this.model.read(cx).selected().is_empty() {
+                this.viewport.reset();
+                this.shared_axis = false;
+                this.hover_source = None;
+                this.hover_fraction = None;
+                this.drag = None;
+            }
+            cx.notify();
+        });
         Self {
             model,
             focus,
             _model_observer: model_observer,
+            viewport: Viewport::default(),
+            shared_axis: false,
+            hover_source: None,
+            hover_fraction: None,
+            drag: None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DragState {
+    source: usize,
+    last_x: f32,
+    last_y: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Viewport {
+    time_zoom: f64,
+    time_center: f64,
+    value_zoom: f64,
+    value_center: f64,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            time_zoom: TIME_ZOOM_MIN,
+            time_center: 0.5,
+            value_zoom: VALUE_ZOOM_MIN,
+            value_center: 0.5,
+        }
+    }
+}
+
+impl Viewport {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn zoom_time(&mut self, factor: f64, anchor: f64) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let anchor = anchor.clamp(0.0, 1.0);
+        let anchor_normalized =
+            self.time_center + (anchor - 0.5) / self.time_zoom.clamp(TIME_ZOOM_MIN, TIME_ZOOM_MAX);
+        let next_zoom = (self.time_zoom * factor).clamp(TIME_ZOOM_MIN, TIME_ZOOM_MAX);
+        self.time_zoom = next_zoom;
+        self.time_center =
+            clamp_view_center(anchor_normalized - (anchor - 0.5) / next_zoom, next_zoom);
+    }
+
+    fn zoom_value(&mut self, factor: f64, anchor: f64) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let anchor = anchor.clamp(0.0, 1.0);
+        let anchor_normalized = self.value_center
+            + (0.5 - anchor) / self.value_zoom.clamp(VALUE_ZOOM_MIN, VALUE_ZOOM_MAX);
+        let next_zoom = (self.value_zoom * factor).clamp(VALUE_ZOOM_MIN, VALUE_ZOOM_MAX);
+        self.value_zoom = next_zoom;
+        self.value_center =
+            clamp_view_center(anchor_normalized - (0.5 - anchor) / next_zoom, next_zoom);
+    }
+
+    fn pan_time(&mut self, delta_fraction: f64) {
+        if self.time_zoom <= TIME_ZOOM_MIN {
+            self.time_center = 0.5;
+            return;
+        }
+        self.time_center = clamp_view_center(
+            self.time_center - delta_fraction / self.time_zoom,
+            self.time_zoom,
+        );
+    }
+
+    fn pan_value(&mut self, delta_fraction: f64) {
+        if self.value_zoom <= VALUE_ZOOM_MIN {
+            self.value_center = 0.5;
+            return;
+        }
+        self.value_center = clamp_view_center(
+            self.value_center + delta_fraction / self.value_zoom,
+            self.value_zoom,
+        );
+    }
+
+    fn time_window(&self, full_start: u64, full_end: u64) -> TimeWindow {
+        if full_end <= full_start {
+            return TimeWindow {
+                start_us: full_start,
+                end_us: full_start,
+            };
+        }
+        let zoom = self.time_zoom.clamp(TIME_ZOOM_MIN, TIME_ZOOM_MAX);
+        if zoom <= TIME_ZOOM_MIN {
+            return TimeWindow {
+                start_us: full_start,
+                end_us: full_end,
+            };
+        }
+        let full_span = full_end - full_start;
+        let visible_span = ((full_span as f64) / zoom)
+            .round()
+            .clamp(1.0, full_span as f64) as u64;
+        let center = clamp_view_center(self.time_center, zoom);
+        let center_offset = ((full_span as f64) * center).round() as u64;
+        let max_start = full_end.saturating_sub(visible_span);
+        let start = full_start
+            .saturating_add(center_offset)
+            .saturating_sub(visible_span / 2)
+            .min(max_start);
+        TimeWindow {
+            start_us: start,
+            end_us: start.saturating_add(visible_span).min(full_end),
+        }
+    }
+
+    fn value_window(&self, auto_min: f64, auto_max: f64) -> (f64, f64) {
+        let (minimum, maximum) = if auto_min <= auto_max {
+            (auto_min, auto_max)
+        } else {
+            (auto_max, auto_min)
+        };
+        let span = maximum - minimum;
+        if !span.is_finite() || span <= 0.0 {
+            return (minimum - 1.0, maximum + 1.0);
+        }
+        let zoom = self.value_zoom.clamp(VALUE_ZOOM_MIN, VALUE_ZOOM_MAX);
+        if zoom <= VALUE_ZOOM_MIN {
+            return (minimum, maximum);
+        }
+        let visible_span = span / zoom;
+        let center = minimum + span * clamp_view_center(self.value_center, zoom);
+        let start = (center - visible_span / 2.0).clamp(minimum, maximum - visible_span);
+        (start, start + visible_span)
+    }
+}
+
+fn clamp_view_center(center: f64, zoom: f64) -> f64 {
+    let half = (0.5 / zoom.max(1.0)).min(0.5);
+    center.clamp(half, 1.0 - half)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TimeWindow {
+    start_us: u64,
+    end_us: u64,
+}
+
+impl TimeWindow {
+    fn empty(at: u64) -> Self {
+        Self {
+            start_us: at,
+            end_us: at,
+        }
+    }
+
+    fn span_us(self) -> u64 {
+        self.end_us.saturating_sub(self.start_us)
+    }
+
+    fn fraction_of(self, time_us: u64) -> f64 {
+        if self.end_us <= self.start_us {
+            return 0.0;
+        }
+        let offset = time_us.saturating_sub(self.start_us);
+        ((offset as f64) / (self.span_us() as f64)).clamp(0.0, 1.0)
+    }
+
+    fn time_at(self, fraction: f64) -> u64 {
+        let offset = (self.span_us() as f64 * fraction.clamp(0.0, 1.0)).round() as u64;
+        self.start_us.saturating_add(offset).min(self.end_us)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SignalMeta {
+    unit: String,
+    period_us: u32,
+}
+
+#[derive(Clone, Debug)]
+struct PreparedSeries {
+    id: String,
+    index: usize,
+    unit: String,
+    visible: Vec<(u64, f64)>,
+    full_range: Option<(f64, f64)>,
+    latest: Option<SamplePoint>,
+    total_points: usize,
+}
+
+#[derive(Clone, Debug)]
+struct ChartSeries {
+    color_index: usize,
+    points: Vec<(u64, f64)>,
+    domain: (f64, f64),
+}
+
+#[derive(Clone, Copy)]
+struct ChartColors {
+    border: Hsla,
+    grid: Hsla,
+    muted: Hsla,
+    dark: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ChartView {
+    time_window: TimeWindow,
+    viewport: Viewport,
+    hover: Option<f32>,
+    colors: ChartColors,
+}
+
+#[derive(Clone, Copy)]
+struct PlotOptions {
+    pixels: usize,
+    full_range: Option<(u64, u64)>,
+    viewport: Viewport,
+    hover: Option<f32>,
+}
+
+#[derive(Clone, Copy)]
+struct ReadoutColors {
+    dark: bool,
+    border: Hsla,
+    muted: Hsla,
+    foreground: Hsla,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct HoverRow {
+    id: String,
+    color_index: usize,
+    unit: String,
+    sample: Option<SamplePoint>,
+    stale: bool,
 }
 
 impl BasePanel for CurvePanel {
@@ -59,16 +330,67 @@ impl Focusable for CurvePanel {
 impl Render for CurvePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let pixels = (f32::from(window.viewport_size().width) - 520.0).max(1.0) as usize;
-        if let Some(playback) = self.model.read(cx).playback.as_ref() {
-            let points = openape_workbench::downsample::envelope(&playback.points, pixels);
-            let name = format!("MF4 回放 · {} · {} 点", playback.id, playback.points.len());
+        let readout_colors = ReadoutColors {
+            dark: theme.is_dark(),
+            border: theme.border,
+            muted: theme.muted,
+            foreground: theme.muted_foreground,
+        };
+        let pixels = ((f32::from(window.viewport_size().width) - 520.0).max(1.0) as usize)
+            .clamp(1, MAX_DOWNSAMPLE_BUCKETS);
+        let view = cx.entity();
+        let playback = {
+            let model = self.model.read(cx);
+            model
+                .playback
+                .as_ref()
+                .map(|playback| (playback.id.clone(), playback.points.clone()))
+        };
+        if let Some((playback_id, playback_points)) = playback {
+            let window = playback_points
+                .first()
+                .zip(playback_points.last())
+                .map(|(first, last)| self.viewport.time_window(first.0, last.0))
+                .unwrap_or_else(|| TimeWindow::empty(0));
+            let points = visible_slice(&playback_points, window, pixels);
+            let domain = value_range(&points)
+                .map(|(minimum, maximum)| padded_domain(minimum, maximum))
+                .unwrap_or((-1.0, 1.0));
+            let hover = (self.hover_source == Some(PLAYBACK_SOURCE))
+                .then_some(self.hover_fraction)
+                .flatten();
+            let chart = chart_canvas(
+                view.clone(),
+                PLAYBACK_SOURCE,
+                vec![ChartSeries {
+                    color_index: 0,
+                    points,
+                    domain,
+                }],
+                ChartView {
+                    time_window: window,
+                    viewport: self.viewport,
+                    hover,
+                    colors: ChartColors {
+                        border: theme.border,
+                        grid: theme.chart_grid,
+                        muted: theme.muted_foreground,
+                        dark: theme.is_dark(),
+                    },
+                },
+            );
+            let playback_hover = hover.map(|fraction| {
+                let time_us = window.time_at(f64::from(fraction));
+                (time_us, sample_at(&playback_points, time_us))
+            });
+            let name = format!("MF4 回放 · {} · {} 点", playback_id, playback_points.len());
             return v_flex()
                 .size_full()
                 .p_3()
                 .gap_2()
                 .child(
                     h_flex()
+                        .w_full()
                         .gap_2()
                         .items_center()
                         .child(
@@ -77,20 +399,121 @@ impl Render for CurvePanel {
                                 .rounded_md()
                                 .bg(curve_color(0, theme.is_dark())),
                         )
-                        .child(name),
+                        .child(div().flex_1().min_w_0().truncate().child(name))
+                        .child(zoom_controls(
+                            view.clone(),
+                            self.viewport,
+                            theme.muted_foreground,
+                        )),
                 )
-                .child(plot(points, playback.id.clone(), 0, cx))
+                .children(playback_hover.map(|(time_us, sample)| {
+                    playback_readout(&playback_id, time_us, sample, readout_colors)
+                }))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .child(chart),
+                )
                 .into_any_element();
         }
-        let selected_count = self.model.read(cx).selected().len();
 
-        let mut header_tail = h_flex().items_center().gap_2().child(
+        let (selected_count, full_range, metas) = {
+            let model = self.model.read(cx);
+            let selected = model.selected();
+            let metas = selected
+                .iter()
+                .map(|id| {
+                    let details = model.snapshot.signals.get(id);
+                    SignalMeta {
+                        unit: details
+                            .map(|details| details.unit.clone())
+                            .unwrap_or_default(),
+                        period_us: details.map_or(0, |details| details.period_us),
+                    }
+                })
+                .collect::<Vec<_>>();
+            (
+                selected.len(),
+                selected_time_range(&model.data, selected),
+                metas,
+            )
+        };
+        let visible_window = full_range
+            .map(|(start, end)| self.viewport.time_window(start, end))
+            .unwrap_or_else(|| TimeWindow::empty(0));
+        let hover_info = if selected_count > 0
+            && self
+                .hover_source
+                .is_some_and(|source| source < selected_count)
+            && let (Some(fraction), Some((full_start, full_end))) =
+                (self.hover_fraction, full_range)
+        {
+            let window = self.viewport.time_window(full_start, full_end);
+            let hover_time = window.time_at(f64::from(fraction));
+            let rows = {
+                let model = self.model.read(cx);
+                build_hover_rows(&model.data, model.selected(), &metas, hover_time)
+            };
+            Some((hover_time, rows))
+        } else {
+            None
+        };
+        let hover_bar = hover_info
+            .as_ref()
+            .map(|(time, rows)| hover_readout(rows, *time, readout_colors));
+
+        let mut header_tail = h_flex().flex_none().items_center().gap_1().child(
             div()
                 .text_sm()
                 .text_color(theme.muted_foreground)
                 .child(format!("已选 {selected_count} 路")),
         );
         if selected_count > 0 {
+            let independent = if self.shared_axis {
+                Button::new("curve-axis-independent").xsmall().ghost()
+            } else {
+                Button::new("curve-axis-independent").xsmall().primary()
+            };
+            let independent_view = view.clone();
+            header_tail = header_tail.child(independent.label("独立").on_click(move |_, _, cx| {
+                independent_view.update(cx, |this, cx| {
+                    if this.shared_axis {
+                        this.shared_axis = false;
+                        this.hover_source = None;
+                        this.hover_fraction = None;
+                        this.drag = None;
+                        cx.notify();
+                    }
+                });
+            }));
+            let shared = if self.shared_axis {
+                Button::new("curve-axis-shared").xsmall().primary()
+            } else {
+                Button::new("curve-axis-shared").xsmall().ghost()
+            };
+            let shared_view = view.clone();
+            header_tail = header_tail.child(shared.label("共轴").on_click(move |_, _, cx| {
+                shared_view.update(cx, |this, cx| {
+                    if !this.shared_axis {
+                        this.shared_axis = true;
+                        this.hover_source = None;
+                        this.hover_fraction = None;
+                        this.drag = None;
+                        cx.notify();
+                    }
+                });
+            }));
+            header_tail = header_tail.child(zoom_controls(
+                view.clone(),
+                self.viewport,
+                theme.muted_foreground,
+            ));
             let owner = self.model.clone();
             header_tail = header_tail.child(
                 Button::new("clear-curves")
@@ -106,10 +529,77 @@ impl Render for CurvePanel {
             );
         }
         let header = h_flex()
-            .justify_between()
+            .w_full()
             .items_center()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("观测曲线"))
+            .gap_2()
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("观测曲线"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("滚轮时间 · Ctrl+滚轮数值 · 拖动平移 · Shift+拖动平移数值"),
+            )
             .child(header_tail);
+
+        let (shared_series, shared_legend, axis_note) = if self.shared_axis && selected_count > 0 {
+            let model = self.model.read(cx);
+            let prepared = model
+                .selected()
+                .iter()
+                .enumerate()
+                .map(|(index, id)| {
+                    let meta = metas.get(index).cloned().unwrap_or_default();
+                    prepare_series(
+                        id.clone(),
+                        index,
+                        meta.unit,
+                        model.data.curve(id),
+                        visible_window,
+                        pixels,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let units = prepared
+                .iter()
+                .map(|series| series.unit.clone())
+                .collect::<Vec<_>>();
+            let ranges = prepared
+                .iter()
+                .map(|series| series.full_range)
+                .collect::<Vec<_>>();
+            let note = shared_axis_warning(&units, &ranges);
+            let legend = prepared
+                .iter()
+                .map(|series| (series.id.clone(), series.index, series.total_points))
+                .collect::<Vec<_>>();
+            let domain = combined_domain(&prepared);
+            let series = prepared
+                .into_iter()
+                .map(|series| ChartSeries {
+                    color_index: series.index,
+                    points: series.visible,
+                    domain,
+                })
+                .collect();
+            (series, legend, note)
+        } else {
+            (Vec::new(), Vec::new(), None)
+        };
+        let axis_note_bar = axis_note.map(|note| {
+            div()
+                .w_full()
+                .text_xs()
+                .text_color(theme.warning)
+                .child(note)
+        });
 
         let content: AnyElement = if selected_count == 0 {
             v_flex()
@@ -133,11 +623,71 @@ impl Render for CurvePanel {
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child("可同时选择多路；每路使用独立纵轴，避免不同量纲互相压平。"),
+                        .child("可同时选择多路；默认独立纵轴，点击“共轴”后手动共享纵轴。"),
                 )
+                .into_any_element()
+        } else if self.shared_axis {
+            let colors = ChartColors {
+                border: theme.border,
+                grid: theme.chart_grid,
+                muted: theme.muted_foreground,
+                dark: theme.is_dark(),
+            };
+            let chart = chart_canvas(
+                view.clone(),
+                0,
+                shared_series,
+                ChartView {
+                    time_window: visible_window,
+                    viewport: self.viewport,
+                    hover: hover_info.as_ref().and(self.hover_fraction),
+                    colors,
+                },
+            );
+            let mut legend = h_flex().w_full().flex_wrap().items_center().gap_2();
+            for (id, index, count) in shared_legend {
+                legend = legend.child(
+                    h_flex()
+                        .max_w(px(220.))
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .size_2()
+                                .flex_none()
+                                .rounded_md()
+                                .bg(curve_color(index, theme.is_dark())),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .child(format!("{id} · {count} 点")),
+                        ),
+                );
+            }
+            v_flex()
+                .size_full()
+                .p_2()
+                .gap_1()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .child(legend)
+                .child(div().flex_1().min_h_0().child(chart))
                 .into_any_element()
         } else {
             let owner = self.model.clone();
+            let view_for_list = view.clone();
+            let options = PlotOptions {
+                pixels,
+                full_range,
+                viewport: self.viewport,
+                hover: self.hover_fraction,
+            };
+            let hover_source = self.hover_source;
             div()
                 .size_full()
                 .child(
@@ -145,7 +695,17 @@ impl Render for CurvePanel {
                         range
                             .filter_map(|index| {
                                 let id = owner.read(cx).selected().get(index)?.clone();
-                                Some(curve_lane(owner.clone(), id, index, pixels, cx))
+                                let hover = (hover_source == Some(index))
+                                    .then_some(options.hover)
+                                    .flatten();
+                                Some(curve_lane(
+                                    view_for_list.clone(),
+                                    owner.clone(),
+                                    id,
+                                    index,
+                                    PlotOptions { hover, ..options },
+                                    cx,
+                                ))
                             })
                             .collect()
                     })
@@ -157,56 +717,89 @@ impl Render for CurvePanel {
         v_flex()
             .size_full()
             .p_3()
-            .gap_3()
+            .gap_2()
             .child(header)
+            .children(axis_note_bar)
+            .children(hover_bar)
             .child(div().flex_1().min_h_0().child(content))
             .into_any_element()
     }
 }
 
 fn curve_lane(
+    view: Entity<CurvePanel>,
     model: Entity<WorkspaceModel>,
     id: String,
     index: usize,
-    pixels: usize,
+    options: PlotOptions,
     cx: &mut App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let (points, latest_raw) = {
+    let window = options
+        .full_range
+        .map(|(start, end)| options.viewport.time_window(start, end))
+        .unwrap_or_else(|| TimeWindow::empty(0));
+    let prepared = {
         let model = model.read(cx);
         let Some(history) = model.data.curve(&id) else {
             return v_flex()
                 .w_full()
-                .h(px(248.))
+                .h(px(LANE_HEIGHT))
                 .items_center()
                 .justify_center()
                 .text_color(theme.muted_foreground)
                 .child("该信号暂无曲线历史")
                 .into_any_element();
         };
-        let points = history
-            .iter()
-            .map(|point| (point.time_us, point.value))
-            .collect::<Vec<_>>();
-        let latest_raw = history.back().map(|point| point.raw.to_string());
-        (points, latest_raw)
+        prepare_series(
+            id.clone(),
+            index,
+            String::new(),
+            Some(history),
+            window,
+            options.pixels,
+        )
     };
 
-    let latest = points.last().map(|(time_us, value)| {
+    let latest = prepared.latest.map(|point| {
         format!(
             "原始值 {}   ·   物理值 {}   ·   {} µs",
-            latest_raw.as_deref().unwrap_or("—"),
-            format_number(*value),
-            time_us
+            point.raw,
+            format_number(point.value),
+            point.time_us
         )
     });
-    let range = value_range(&points);
+    let range = prepared.full_range;
+    let total_points = prepared.total_points;
+    let auto_domain = value_range(&prepared.visible)
+        .map(|(minimum, maximum)| padded_domain(minimum, maximum))
+        .unwrap_or((-1.0, 1.0));
+    let chart = chart_canvas(
+        view,
+        index,
+        vec![ChartSeries {
+            color_index: index,
+            points: prepared.visible,
+            domain: auto_domain,
+        }],
+        ChartView {
+            time_window: window,
+            viewport: options.viewport,
+            hover: options.hover,
+            colors: ChartColors {
+                border: theme.border,
+                grid: theme.chart_grid,
+                muted: theme.muted_foreground,
+                dark: theme.is_dark(),
+            },
+        },
+    );
     let remove_model = model.clone();
     let remove_id = id.clone();
     let mut heading = h_flex()
         .w_full()
         .items_center()
-        .gap_2()
+        .gap_1()
         .child(
             div()
                 .size_2()
@@ -226,13 +819,13 @@ fn curve_lane(
         heading = heading.child(
             div()
                 .flex_none()
-                .text_sm()
+                .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(format!(
                     "范围 {} – {} · {} 点",
                     format_number(minimum),
                     format_number(maximum),
-                    points.len()
+                    total_points
                 )),
         );
     }
@@ -249,22 +842,15 @@ fn curve_lane(
             }),
     );
 
-    let chart = plot(
-        openape_workbench::downsample::envelope(&points, pixels),
-        id,
-        index,
-        cx,
-    );
-
     v_flex()
         .w_full()
-        .h(px(248.))
+        .h(px(LANE_HEIGHT))
         .p_2()
         .child(
             v_flex()
                 .size_full()
-                .p_3()
-                .gap_2()
+                .p_2()
+                .gap_1()
                 .rounded_md()
                 .border_1()
                 .border_color(theme.border)
@@ -272,7 +858,7 @@ fn curve_lane(
                 .child(heading)
                 .child(
                     div()
-                        .text_sm()
+                        .text_xs()
                         .text_color(theme.muted_foreground)
                         .truncate()
                         .child(latest.unwrap_or_else(|| "等待首个采样点".into())),
@@ -280,6 +866,747 @@ fn curve_lane(
                 .child(div().flex_1().min_h_0().child(chart)),
         )
         .into_any_element()
+}
+
+fn selected_time_range(data: &Workbench, selected: &[String]) -> Option<(u64, u64)> {
+    let mut start = u64::MAX;
+    let mut end = 0;
+    let mut found = false;
+    for id in selected {
+        let Some(history) = data.curve(id) else {
+            continue;
+        };
+        let (Some(first), Some(last)) = (history.front(), history.back()) else {
+            continue;
+        };
+        start = start.min(first.time_us);
+        end = end.max(last.time_us);
+        found = true;
+    }
+    found.then_some((start, end))
+}
+
+fn history_value_range(history: &VecDeque<SamplePoint>) -> Option<(f64, f64)> {
+    let mut minimum = f64::INFINITY;
+    let mut maximum = f64::NEG_INFINITY;
+    for point in history {
+        if !point.value.is_finite() {
+            continue;
+        }
+        minimum = minimum.min(point.value);
+        maximum = maximum.max(point.value);
+    }
+    (minimum <= maximum).then_some((minimum, maximum))
+}
+
+fn prepare_series(
+    id: String,
+    index: usize,
+    unit: String,
+    history: Option<&VecDeque<SamplePoint>>,
+    window: TimeWindow,
+    pixels: usize,
+) -> PreparedSeries {
+    let visible = history
+        .map(|history| visible_samples(history, window, pixels))
+        .unwrap_or_default();
+    let full_range = history.and_then(history_value_range);
+    let latest = history.and_then(|history| history.back().copied());
+    let total_points = history.map_or(0, |history| history.len());
+    PreparedSeries {
+        id,
+        index,
+        unit,
+        visible,
+        full_range,
+        latest,
+        total_points,
+    }
+}
+
+fn combined_domain(series: &[PreparedSeries]) -> (f64, f64) {
+    let mut minimum = f64::INFINITY;
+    let mut maximum = f64::NEG_INFINITY;
+    for item in series {
+        let Some((low, high)) = value_range(&item.visible) else {
+            continue;
+        };
+        minimum = minimum.min(low);
+        maximum = maximum.max(high);
+    }
+    if minimum <= maximum {
+        padded_domain(minimum, maximum)
+    } else {
+        (-1.0, 1.0)
+    }
+}
+
+fn visible_slice(points: &[(u64, f64)], window: TimeWindow, pixels: usize) -> Vec<(u64, f64)> {
+    let visible = points
+        .iter()
+        .copied()
+        .filter(|&(time_us, _)| time_us >= window.start_us && time_us <= window.end_us)
+        .collect::<Vec<_>>();
+    openape_workbench::downsample::envelope(&visible, pixels.min(MAX_DOWNSAMPLE_BUCKETS))
+}
+
+fn visible_samples(
+    history: &VecDeque<SamplePoint>,
+    window: TimeWindow,
+    pixels: usize,
+) -> Vec<(u64, f64)> {
+    let points = history
+        .iter()
+        .map(|point| (point.time_us, point.value))
+        .collect::<Vec<_>>();
+    visible_slice(&points, window, pixels)
+}
+
+fn sample_at(points: &[(u64, f64)], time_us: u64) -> Option<(u64, f64)> {
+    let end = points.partition_point(|&(time, _)| time <= time_us);
+    end.checked_sub(1).map(|index| points[index])
+}
+
+fn build_hover_rows(
+    data: &Workbench,
+    selected: &[String],
+    metas: &[SignalMeta],
+    time_us: u64,
+) -> Vec<HoverRow> {
+    data.pointer(selected, time_us)
+        .into_iter()
+        .enumerate()
+        .map(|(index, (id, sample))| {
+            let meta = metas.get(index).cloned().unwrap_or_default();
+            HoverRow {
+                id: id.to_owned(),
+                color_index: index,
+                stale: is_stale(sample, time_us, meta.period_us),
+                unit: meta.unit,
+                sample,
+            }
+        })
+        .collect()
+}
+
+fn is_stale(sample: Option<SamplePoint>, time_us: u64, period_us: u32) -> bool {
+    sample.is_some_and(|point| {
+        period_us > 0 && time_us.saturating_sub(point.time_us) > u64::from(period_us)
+    })
+}
+
+fn hover_readout(rows: &[HoverRow], hover_time: u64, colors: ReadoutColors) -> AnyElement {
+    let list = div()
+        .id("curve-hover-list")
+        .w_full()
+        .max_h(px(HOVER_LIST_MAX_HEIGHT))
+        .overflow_y_scroll()
+        .child(v_flex().w_full().gap_1().children(rows.iter().map(|row| {
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .size_2()
+                        .flex_none()
+                        .rounded_md()
+                        .bg(curve_color(row.color_index, colors.dark)),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(format!(
+                    "{}: {}",
+                    row.id,
+                    hover_value(row)
+                )))
+        })));
+    v_flex()
+        .w_full()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.muted.opacity(0.32))
+        .text_xs()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("指针 {hover_time} µs")),
+                )
+                .child(
+                    div()
+                        .text_color(colors.foreground)
+                        .child(format!("{} 路 · 按信号顺序", rows.len())),
+                ),
+        )
+        .child(list)
+        .into_any_element()
+}
+
+fn hover_value(row: &HoverRow) -> String {
+    let unit = if row.unit.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" {}", row.unit.trim())
+    };
+    match (row.sample, row.stale) {
+        (Some(sample), true) => format!(
+            "缺测 · 末次 {} / {}{} @ {} µs",
+            sample.raw,
+            format_number(sample.value),
+            unit,
+            sample.time_us
+        ),
+        (Some(sample), false) => format!(
+            "{} / {}{} @ {} µs",
+            sample.raw,
+            format_number(sample.value),
+            unit,
+            sample.time_us
+        ),
+        (None, _) => "缺测".into(),
+    }
+}
+
+fn playback_readout(
+    id: &str,
+    time_us: u64,
+    sample: Option<(u64, f64)>,
+    colors: ReadoutColors,
+) -> AnyElement {
+    let detail = match sample {
+        Some((sample_time, value)) => {
+            format!("{id}: {} @ {sample_time} µs", format_number(value))
+        }
+        None => format!("{id}: 缺测"),
+    };
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.muted.opacity(0.32))
+        .text_xs()
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!("指针 {time_us} µs")),
+        )
+        .child(
+            h_flex()
+                .min_w_0()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .size_2()
+                        .flex_none()
+                        .rounded_md()
+                        .bg(curve_color(0, colors.dark)),
+                )
+                .child(div().min_w_0().truncate().child(detail)),
+        )
+        .into_any_element()
+}
+
+fn zoom_label(viewport: Viewport) -> String {
+    if viewport.time_zoom <= 1.0001 && viewport.value_zoom <= 1.0001 {
+        "自动".to_owned()
+    } else if viewport.value_zoom <= 1.0001 {
+        format!("时间 {:.1}×", viewport.time_zoom)
+    } else if viewport.time_zoom <= 1.0001 {
+        format!("数值 {:.1}×", viewport.value_zoom)
+    } else {
+        format!(
+            "时间 {:.1}× · 数值 {:.1}×",
+            viewport.time_zoom, viewport.value_zoom
+        )
+    }
+}
+
+fn zoom_controls(view: Entity<CurvePanel>, viewport: Viewport, muted: Hsla) -> AnyElement {
+    let zoom_out_view = view.clone();
+    let zoom_in_view = view.clone();
+    let reset_view = view;
+    h_flex()
+        .items_center()
+        .gap_1()
+        .child(
+            Button::new("curve-zoom-out")
+                .xsmall()
+                .ghost()
+                .label("−")
+                .on_click(move |_, _, cx| {
+                    zoom_out_view.update(cx, |this, cx| {
+                        this.viewport.zoom_time(1.0 / ZOOM_STEP, 0.5);
+                        this.drag = None;
+                        cx.notify();
+                    });
+                }),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(muted)
+                .child(zoom_label(viewport)),
+        )
+        .child(
+            Button::new("curve-zoom-in")
+                .xsmall()
+                .ghost()
+                .label("＋")
+                .on_click(move |_, _, cx| {
+                    zoom_in_view.update(cx, |this, cx| {
+                        this.viewport.zoom_time(ZOOM_STEP, 0.5);
+                        this.drag = None;
+                        cx.notify();
+                    });
+                }),
+        )
+        .child(
+            Button::new("curve-zoom-reset")
+                .xsmall()
+                .ghost()
+                .label("重置")
+                .on_click(move |_, _, cx| {
+                    reset_view.update(cx, |this, cx| {
+                        this.viewport.reset();
+                        this.drag = None;
+                        cx.notify();
+                    });
+                }),
+        )
+        .into_any_element()
+}
+
+fn shared_axis_warning(units: &[String], ranges: &[Option<(f64, f64)>]) -> Option<String> {
+    let mut distinct_units: Vec<&str> = Vec::new();
+    let mut missing_unit = false;
+    for unit in units {
+        let unit = unit.trim();
+        if unit.is_empty() {
+            missing_unit = true;
+        } else if !distinct_units
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(unit))
+        {
+            distinct_units.push(unit);
+        }
+    }
+    if distinct_units.len() > 1 {
+        return Some(format!(
+            "单位不同：{} · 已按手动共轴叠加",
+            distinct_units.join(" / ")
+        ));
+    }
+    let mut minimum_span = f64::INFINITY;
+    let mut maximum_span = 0.0_f64;
+    for &(minimum, maximum) in ranges.iter().flatten() {
+        let span = (maximum - minimum).abs();
+        if span.is_finite() && span > 0.0 {
+            minimum_span = minimum_span.min(span);
+            maximum_span = maximum_span.max(span);
+        }
+    }
+    if minimum_span.is_finite() && maximum_span / minimum_span > 1_000.0 {
+        return Some("量程差异超过 1000× · 已按手动共轴叠加".into());
+    }
+    if missing_unit && !distinct_units.is_empty() {
+        return Some("部分信号未声明单位 · 已按手动共轴叠加".into());
+    }
+    None
+}
+
+fn format_time_axis(time_us: u64, span_us: u64) -> String {
+    if span_us >= 1_000_000 {
+        format!("{:.2}s", time_us as f64 / 1_000_000.0)
+    } else if span_us >= 1_000 {
+        format!("{:.1}ms", time_us as f64 / 1_000.0)
+    } else {
+        format!("{time_us}µs")
+    }
+}
+
+fn plot_bounds(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+    let left = bounds.left() + px(PLOT_LEFT);
+    let right = bounds.right() - px(PLOT_RIGHT);
+    let top = bounds.top() + px(PLOT_TOP);
+    let bottom = bounds.bottom() - px(PLOT_BOTTOM);
+    let width = if right > left { right - left } else { px(1.) };
+    let height = if bottom > top { bottom - top } else { px(1.) };
+    Bounds::new(point(left, top), size(width, height))
+}
+
+fn plot_fraction_raw(plot: Bounds<Pixels>, position: Point<Pixels>) -> (f64, f64) {
+    let width = plot.size.width.as_f32();
+    let height = plot.size.height.as_f32();
+    let x = ((position.x - plot.left()).as_f32() / width.max(1.0)).clamp(0.0, 1.0);
+    let y = ((position.y - plot.top()).as_f32() / height.max(1.0)).clamp(0.0, 1.0);
+    (f64::from(x), f64::from(y))
+}
+
+fn plot_fraction(plot: Bounds<Pixels>, position: Point<Pixels>) -> Option<(f64, f64)> {
+    if position.x < plot.left()
+        || position.x > plot.right()
+        || position.y < plot.top()
+        || position.y > plot.bottom()
+    {
+        return None;
+    }
+    Some(plot_fraction_raw(plot, position))
+}
+
+fn map_chart_point(
+    plot: Bounds<Pixels>,
+    time_window: TimeWindow,
+    domain: (f64, f64),
+    time_us: u64,
+    value: f64,
+) -> Option<Point<Pixels>> {
+    let span = domain.1 - domain.0;
+    if !value.is_finite() || !span.is_finite() || span <= 0.0 {
+        return None;
+    }
+    let x_fraction = time_window.fraction_of(time_us) as f32;
+    let y_fraction = ((value - domain.0) / span) as f32;
+    if !y_fraction.is_finite() {
+        return None;
+    }
+    Some(point(
+        plot.left() + plot.size.width * x_fraction,
+        plot.bottom() - plot.size.height * y_fraction,
+    ))
+}
+
+fn paint_dot(window: &mut Window, center: Point<Pixels>, color: Hsla, radius: f32) {
+    let dot = Bounds::new(
+        point(center.x - px(radius), center.y - px(radius)),
+        size(px(radius * 2.0), px(radius * 2.0)),
+    );
+    window.paint_quad(fill(dot, color).corner_radii(px(radius)));
+}
+
+fn paint_curve_chart(
+    bounds: Bounds<Pixels>,
+    series: &[ChartSeries],
+    view: ChartView,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let plot = plot_bounds(bounds);
+    let value_domain = series
+        .first()
+        .map(|item| view.viewport.value_window(item.domain.0, item.domain.1))
+        .unwrap_or((-1.0, 1.0));
+
+    let mut grid = PathBuilder::stroke(px(1.));
+    for tick in 0..AXIS_TICKS {
+        let fraction = tick as f32 / (AXIS_TICKS - 1) as f32;
+        let y = plot.top() + plot.size.height * fraction;
+        grid.move_to(point(plot.left(), y));
+        grid.line_to(point(plot.right(), y));
+    }
+    for tick in 0..=TIME_TICKS {
+        let fraction = tick as f32 / TIME_TICKS as f32;
+        let x = plot.left() + plot.size.width * fraction;
+        grid.move_to(point(x, plot.top()));
+        grid.line_to(point(x, plot.bottom()));
+    }
+    if let Ok(path) = grid.build() {
+        window.paint_path(path, view.colors.grid);
+    }
+
+    let mut axes = PathBuilder::stroke(px(1.));
+    axes.move_to(point(plot.left(), plot.bottom()));
+    axes.line_to(point(plot.right(), plot.bottom()));
+    axes.move_to(point(plot.left(), plot.top()));
+    axes.line_to(point(plot.left(), plot.bottom()));
+    if let Ok(path) = axes.build() {
+        window.paint_path(path, view.colors.border);
+    }
+
+    for item in series {
+        let color = curve_color(item.color_index, view.colors.dark);
+        let domain = view.viewport.value_window(item.domain.0, item.domain.1);
+        let mut line = PathBuilder::stroke(px(1.5));
+        let mut count = 0_usize;
+        let mut single = None;
+        for &(time_us, value) in &item.points {
+            let Some(position) = map_chart_point(plot, view.time_window, domain, time_us, value)
+            else {
+                continue;
+            };
+            if count == 0 {
+                line.move_to(position);
+                single = Some(position);
+            } else {
+                line.line_to(position);
+            }
+            count += 1;
+        }
+        if count >= 2 {
+            if let Ok(path) = line.build() {
+                window.with_content_mask(Some(ContentMask { bounds: plot }), |window| {
+                    window.paint_path(path, color);
+                });
+            }
+        } else if let Some(center) = single {
+            window.with_content_mask(Some(ContentMask { bounds: plot }), |window| {
+                paint_dot(window, center, color.into(), 2.5);
+            });
+        }
+    }
+
+    if let Some(fraction) = view.hover {
+        let x = plot.left() + plot.size.width * fraction.clamp(0.0, 1.0);
+        let mut crosshair = PathBuilder::stroke(px(1.));
+        crosshair.move_to(point(x, plot.top()));
+        crosshair.line_to(point(x, plot.bottom()));
+        if let Ok(path) = crosshair.build() {
+            window.with_content_mask(Some(ContentMask { bounds: plot }), |window| {
+                window.paint_path(path, view.colors.muted.opacity(0.65));
+            });
+        }
+    }
+
+    let mut labels = Vec::with_capacity(AXIS_TICKS + TIME_TICKS + 2);
+    let plot_height = plot.size.height.as_f32();
+    for tick in 0..AXIS_TICKS {
+        let fraction = tick as f64 / (AXIS_TICKS - 1) as f64;
+        let value = value_domain.1 - (value_domain.1 - value_domain.0) * fraction;
+        let y = PLOT_TOP + plot_height * fraction as f32 - 5.0;
+        labels.push(
+            PlotText::new(
+                format_number(value),
+                point(px(PLOT_LEFT - 4.0), px(y)),
+                view.colors.muted,
+            )
+            .font_size(px(9.0))
+            .align(TextAlign::Right),
+        );
+    }
+    let plot_width = plot.size.width.as_f32();
+    let bottom = bounds.size.height.as_f32() - PLOT_BOTTOM;
+    let time_span = view.time_window.span_us();
+    for tick in 0..=TIME_TICKS {
+        let fraction = tick as f64 / TIME_TICKS as f64;
+        let time_us = view.time_window.time_at(fraction);
+        let x = PLOT_LEFT + plot_width * fraction as f32;
+        let align = if tick == 0 {
+            TextAlign::Left
+        } else if tick == TIME_TICKS {
+            TextAlign::Right
+        } else {
+            TextAlign::Center
+        };
+        labels.push(
+            PlotText::new(
+                format_time_axis(time_us, time_span),
+                point(px(x), px(bottom + 3.0)),
+                view.colors.muted,
+            )
+            .font_size(px(9.0))
+            .align(align),
+        );
+    }
+    if series.iter().all(|item| item.points.is_empty()) {
+        labels.push(
+            PlotText::new(
+                "可视范围无采样点",
+                point(px(PLOT_LEFT + 8.0), px(PLOT_TOP + 8.0)),
+                view.colors.muted,
+            )
+            .font_size(px(10.0)),
+        );
+    }
+    PlotLabel::new(labels).paint(&bounds, window, cx);
+}
+
+fn chart_canvas(
+    view: Entity<CurvePanel>,
+    source: usize,
+    series: Vec<ChartSeries>,
+    chart_view: ChartView,
+) -> AnyElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |bounds, hitbox, window, cx| {
+            paint_curve_chart(bounds, &series, chart_view, window, cx);
+            register_chart_events(view, source, bounds, hitbox, window);
+        },
+    )
+    .size_full()
+    .into_any_element()
+}
+
+fn register_chart_events(
+    view: Entity<CurvePanel>,
+    source: usize,
+    bounds: Bounds<Pixels>,
+    hitbox: Hitbox,
+    window: &mut Window,
+) {
+    let plot = plot_bounds(bounds);
+
+    let down_view = view.clone();
+    let down_hitbox = hitbox.clone();
+    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+        if !phase.bubble()
+            || event.button != MouseButton::Left
+            || !down_hitbox.is_hovered_at(event.position, window)
+        {
+            return;
+        }
+        let Some((x, y)) = plot_fraction(plot, event.position) else {
+            return;
+        };
+        down_view.update(cx, |this, cx| {
+            let x = x as f32;
+            let y = y as f32;
+            this.drag = Some(DragState {
+                source,
+                last_x: x,
+                last_y: y,
+            });
+            this.hover_source = Some(source);
+            this.hover_fraction = Some(x);
+            cx.notify();
+        });
+    });
+
+    let move_view = view.clone();
+    let move_hitbox = hitbox.clone();
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+        if !phase.bubble() {
+            return;
+        }
+        let hover = move_hitbox
+            .is_hovered_at(event.position, window)
+            .then(|| plot_fraction(plot, event.position).map(|(x, _)| x as f32))
+            .flatten();
+        let raw = plot_fraction_raw(plot, event.position);
+        let pressed = event.pressed_button == Some(MouseButton::Left);
+        let shift = event.modifiers.shift;
+        move_view.update(cx, |this, cx| {
+            if this.drag.is_some_and(|drag| drag.source != source) {
+                return;
+            }
+            let mut changed = false;
+            if let Some(fraction) = hover {
+                if this.hover_source != Some(source) || this.hover_fraction != Some(fraction) {
+                    this.hover_source = Some(source);
+                    this.hover_fraction = Some(fraction);
+                    changed = true;
+                }
+            } else if this.hover_source == Some(source) {
+                this.hover_source = None;
+                this.hover_fraction = None;
+                changed = true;
+            }
+            if pressed {
+                if let Some(drag) = this.drag
+                    && drag.source == source
+                {
+                    let dx = raw.0 - f64::from(drag.last_x);
+                    let dy = raw.1 - f64::from(drag.last_y);
+                    if shift {
+                        this.viewport.pan_value(dy);
+                    } else {
+                        this.viewport.pan_time(dx);
+                    }
+                    let x = raw.0 as f32;
+                    let y = raw.1 as f32;
+                    this.drag = Some(DragState {
+                        source,
+                        last_x: x,
+                        last_y: y,
+                    });
+                    this.hover_source = Some(source);
+                    this.hover_fraction = Some(x);
+                    changed = true;
+                }
+            } else if this.drag.is_some_and(|drag| drag.source == source) {
+                this.drag = None;
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
+        });
+    });
+
+    let up_view = view.clone();
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+        if !phase.bubble() || event.button != MouseButton::Left {
+            return;
+        }
+        up_view.update(cx, |this, cx| {
+            if this.drag.is_some_and(|drag| drag.source == source) {
+                this.drag = None;
+                cx.notify();
+            }
+        });
+    });
+
+    let exit_view = view.clone();
+    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+        if !phase.bubble() {
+            return;
+        }
+        exit_view.update(cx, |this, cx| {
+            let mut changed = false;
+            if this.hover_source == Some(source) {
+                this.hover_source = None;
+                this.hover_fraction = None;
+                changed = true;
+            }
+            if this.drag.is_some_and(|drag| drag.source == source) {
+                this.drag = None;
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
+        });
+    });
+
+    let scroll_view = view;
+    let scroll_hitbox = hitbox;
+    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+        if !phase.capture() || !scroll_hitbox.should_handle_scroll(window) {
+            return;
+        }
+        let delta_y = event.delta.pixel_delta(window.line_height()).y.as_f32();
+        if delta_y == 0.0 {
+            return;
+        }
+        let strength = (delta_y.abs() / 48.0).clamp(0.25, 3.0);
+        let factor = 1.12_f64.powf(f64::from(strength));
+        let factor = if delta_y > 0.0 { 1.0 / factor } else { factor };
+        let anchor = plot_fraction(plot, event.position).unwrap_or((0.5, 0.5));
+        let value_axis = event.modifiers.control || event.modifiers.platform;
+        scroll_view.update(cx, |this, cx| {
+            if value_axis {
+                this.viewport.zoom_value(factor, anchor.1);
+            } else {
+                this.viewport.zoom_time(factor, anchor.0);
+            }
+            this.hover_source = Some(source);
+            this.hover_fraction = Some(anchor.0 as f32);
+            cx.notify();
+        });
+        window.prevent_default();
+        cx.stop_propagation();
+    });
 }
 
 fn value_range(points: &[(u64, f64)]) -> Option<(f64, f64)> {
@@ -316,43 +1643,197 @@ pub(super) fn curve_color(index: usize, dark: bool) -> Rgba {
     rgb(palette[index % palette.len()])
 }
 
-fn plot(points: Vec<(u64, f64)>, id: String, index: usize, cx: &App) -> AnyElement {
-    let theme = cx.theme();
-    let range = value_range(&points);
-    let domain = range
-        .map(|(minimum, maximum)| padded_domain(minimum, maximum))
-        .unwrap_or((-1.0, 1.0));
+#[cfg(test)]
+mod tests {
+    use super::{
+        PLOT_BOTTOM, PLOT_LEFT, PLOT_RIGHT, PLOT_TOP, SignalMeta, TimeWindow, Viewport,
+        build_hover_rows, plot_bounds, plot_fraction, shared_axis_warning, visible_samples,
+    };
+    use gpui::{Bounds, point, px, size};
+    use openape_workbench::{Event, Point as SamplePoint, Raw, Workbench};
+    use std::collections::VecDeque;
+    use std::num::NonZeroUsize;
 
-    if points.len() < 2 {
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .text_sm()
-            .text_color(theme.muted_foreground)
-            .child("等待更多采样点")
-            .into_any_element()
-    } else {
-        let count = points.len();
-        let chart = LineChart::new(points)
-            .id(SharedString::from(format!("curve-chart:{id}")))
-            .x(|sample: &(u64, f64)| sample.0.to_string())
-            .y(|sample: &(u64, f64)| sample.1)
-            .linear()
-            .stroke(curve_color(index, theme.is_dark()))
-            .y_domain(domain.0, domain.1)
-            .y_axis(true)
-            .y_tick_count(5)
-            .y_tick_format(format_number)
-            .grid(true)
-            .x_axis(false)
-            .point_count(count)
-            .name(id.clone())
-            .tooltip_title(|sample: &(u64, f64)| format!("{} µs", sample.0).into())
-            .tooltip_value(|_, value| format_number(value).into())
-            .interactive(true)
-            .appear(false)
-            .accessibility_label(format!("{id} 物理值曲线"));
-        div().size_full().child(chart).into_any_element()
+    fn sample(time_us: u64, value: f64) -> SamplePoint {
+        SamplePoint {
+            time_us,
+            raw: Raw::Can(value as i64),
+            value,
+        }
+    }
+
+    fn ingest(workbench: &mut Workbench, id: &str, time_us: u64, value: f64) {
+        workbench.apply(Event::Value(id.to_owned(), sample(time_us, value)));
+    }
+
+    #[test]
+    fn time_zoom_keeps_cursor_anchor_and_reset_restores_auto_range() {
+        let mut viewport = Viewport::default();
+        assert_eq!(
+            viewport.time_window(0, 1_000),
+            TimeWindow {
+                start_us: 0,
+                end_us: 1_000,
+            }
+        );
+
+        viewport.zoom_time(2.0, 0.25);
+        let window = viewport.time_window(0, 1_000);
+        assert_eq!(
+            window,
+            TimeWindow {
+                start_us: 125,
+                end_us: 625
+            }
+        );
+        assert!((window.fraction_of(250) - 0.25).abs() < 1e-6);
+
+        viewport.pan_time(0.25);
+        assert_eq!(
+            viewport.time_window(0, 1_000),
+            TimeWindow {
+                start_us: 0,
+                end_us: 500
+            }
+        );
+        viewport.reset();
+        assert_eq!(viewport, Viewport::default());
+    }
+
+    #[test]
+    fn value_zoom_tracks_anchor_and_clamps_pan() {
+        let mut viewport = Viewport::default();
+        let anchor_y = 0.25;
+        let before = viewport.value_window(-10.0, 10.0);
+        let anchor_value = before.1 - (before.1 - before.0) * anchor_y;
+
+        viewport.zoom_value(2.0, anchor_y);
+        let after = viewport.value_window(-10.0, 10.0);
+        let after_anchor_value = after.1 - (after.1 - after.0) * anchor_y;
+        assert!((after_anchor_value - anchor_value).abs() < 1e-9);
+        assert!((after.1 - after.0 - 10.0).abs() < 1e-9);
+
+        viewport.pan_value(10.0);
+        let bounded = viewport.value_window(-10.0, 10.0);
+        assert!(bounded.0 >= -10.0 && bounded.1 <= 10.0);
+        assert!((bounded.1 - bounded.0 - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn visible_samples_only_return_real_points_inside_window() {
+        let history = VecDeque::from([
+            sample(0, 0.0),
+            sample(10, 2.0),
+            sample(20, 9.0),
+            sample(30, 1.0),
+            sample(40, 4.0),
+        ]);
+        let window = TimeWindow {
+            start_us: 10,
+            end_us: 30,
+        };
+        let visible = visible_samples(&history, window, 2);
+
+        assert!(!visible.is_empty());
+        assert!(visible.len() <= 2 * 4);
+        assert!(visible.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+        assert!(visible.iter().all(|&(time_us, value)| {
+            (10..=30).contains(&time_us)
+                && history
+                    .iter()
+                    .any(|point| point.time_us == time_us && point.value == value)
+        }));
+    }
+
+    #[test]
+    fn hover_rows_preserve_all_selected_signals_in_order() {
+        let mut data = Workbench::new(NonZeroUsize::new(64).unwrap());
+        ingest(&mut data, "second", 5, 2.0);
+        ingest(&mut data, "missing-target", 10, 9.0);
+        ingest(&mut data, "first", 10, 1.0);
+        let mut selected = vec![
+            "second".to_owned(),
+            "missing".to_owned(),
+            "first".to_owned(),
+        ];
+        for index in 0..20 {
+            let id = format!("extra-{index}");
+            ingest(&mut data, &id, 10, index as f64);
+            selected.push(id);
+        }
+        let metas = vec![SignalMeta::default(); selected.len()];
+
+        let rows = build_hover_rows(&data, &selected, &metas, 15);
+        assert_eq!(rows.len(), selected.len());
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            selected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert_eq!(rows[0].sample, Some(sample(5, 2.0)));
+        assert_eq!(rows[1].sample, None);
+        assert_eq!(rows[2].sample, Some(sample(10, 1.0)));
+        assert_eq!(rows.last().map(|row| row.id.as_str()), Some("extra-19"));
+    }
+
+    #[test]
+    fn hover_marks_samples_beyond_declared_period_as_missing() {
+        let mut data = Workbench::new(NonZeroUsize::new(8).unwrap());
+        ingest(&mut data, "rpm", 10, 1_200.0);
+        let selected = vec!["rpm".to_owned(), "absent".to_owned()];
+        let metas = vec![
+            SignalMeta {
+                unit: "rpm".into(),
+                period_us: 5,
+            },
+            SignalMeta::default(),
+        ];
+
+        let rows = build_hover_rows(&data, &selected, &metas, 20);
+        assert_eq!(rows[0].sample, Some(sample(10, 1_200.0)));
+        assert!(rows[0].stale);
+        assert_eq!(rows[1].sample, None);
+        assert!(!rows[1].stale);
+    }
+
+    #[test]
+    fn shared_axis_warning_reports_unit_and_range_conflicts() {
+        assert_eq!(
+            shared_axis_warning(
+                &["rpm".into(), "rpm".into()],
+                &[Some((-1.0, 1.0)), Some((-2.0, 2.0))]
+            ),
+            None
+        );
+        assert!(
+            shared_axis_warning(
+                &["rpm".into(), "km/h".into()],
+                &[Some((-1.0, 1.0)), Some((-2.0, 2.0))]
+            )
+            .unwrap()
+            .contains("单位不同")
+        );
+        assert!(
+            shared_axis_warning(
+                &["rpm".into(), "rpm".into()],
+                &[Some((0.0, 1.0)), Some((0.0, 5_000.0))]
+            )
+            .unwrap()
+            .contains("量程")
+        );
+    }
+
+    #[test]
+    fn plot_fraction_maps_only_inside_plot_area() {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(200.), px(120.)));
+        let plot = plot_bounds(bounds);
+        assert_eq!(plot.left(), px(PLOT_LEFT));
+        assert_eq!(plot.right(), px(200. - PLOT_RIGHT));
+        assert_eq!(plot.top(), px(PLOT_TOP));
+        assert_eq!(plot.bottom(), px(120. - PLOT_BOTTOM));
+
+        let (x, y) = plot_fraction(plot, plot.center()).unwrap();
+        assert!((x - 0.5).abs() < 1e-6);
+        assert!((y - 0.5).abs() < 1e-6);
+        assert!(plot_fraction(plot, bounds.origin).is_none());
     }
 }

@@ -401,6 +401,7 @@ impl SimEcu {
                 if address_extension != 0 {
                     return err(ErrorCode::OutOfRange);
                 }
+                self.upload_override = None;
                 self.mta = address;
                 ok(code, vec![])
             }
@@ -408,7 +409,11 @@ impl SimEcu {
                 // 旁路缓冲优先：事件名这类主机内存对象不经模拟内存。
                 let data = if let Some(override_data) = self.upload_override.take() {
                     if len as usize <= override_data.len() {
-                        Some(override_data[..len as usize].to_vec())
+                        let (chunk, rest) = override_data.split_at(len.into());
+                        if !rest.is_empty() {
+                            self.upload_override = Some(rest.to_vec());
+                        }
+                        Some(chunk.to_vec())
                     } else {
                         None
                     }

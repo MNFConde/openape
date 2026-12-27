@@ -6515,10 +6515,12 @@ dependencies = [
  "openape-format-mf4",
  "openape-proto",
  "openape-workbench",
+ "serde",
  "serde_json",
  "sha2",
  "tokio",
  "tokio-stream",
+ "toml 1.2.3+spec-1.1.0",
  "tonic",
 ]
 

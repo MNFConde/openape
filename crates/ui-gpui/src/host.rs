@@ -17,6 +17,7 @@ type Guard = Arc<Mutex<Supervisor<DaemonLauncher>>>;
 #[derive(Clone)]
 pub(crate) struct Host {
     pub port: u16,
+    pub project: Option<openape_desktop_source::project::Project>,
     pub restart: watch::Receiver<()>,
     guard: Option<Guard>,
 }
@@ -27,6 +28,14 @@ impl Host {
             return Err(io::Error::other("端口不能为零"));
         }
         let args: Vec<_> = std::env::args().skip(1).collect();
+        let project = match args.as_slice() {
+            [key, path] if key == "--workbench-project" => Some(
+                openape_desktop_source::project::Project::open(std::path::Path::new(path))
+                    .map_err(io::Error::other)?,
+            ),
+            _ => None,
+        };
+        let args = project.as_ref().map(|p| p.args.clone()).unwrap_or(args);
         let (ready, restart) = watch::channel(());
         if args.is_empty()
             && wait_healthy(
@@ -40,6 +49,7 @@ impl Host {
                 port: preferred,
                 restart,
                 guard: None,
+                project,
             });
         }
         let exe = std::env::current_exe()?;
@@ -140,6 +150,7 @@ impl Host {
             port,
             restart,
             guard: Some(guard),
+            project,
         })
     }
 
