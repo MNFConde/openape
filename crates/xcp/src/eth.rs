@@ -40,6 +40,8 @@ impl UdpXcpBus {
         mode: HeaderMode,
     ) -> std::io::Result<Self> {
         let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+        // 单 DTO 单包时每拍可突发数十个短报文，给调度抖动留出有界余量。
+        socket2::SockRef::from(&socket).set_recv_buffer_size(2 * 1024 * 1024)?;
         socket.connect(peer).await?;
         Ok(Self {
             socket: Arc::new(socket),

@@ -8,6 +8,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+socket2.workspace = true
 async-trait.workspace = true
 openape-bus.workspace = true
 openape-cal-core.workspace = true

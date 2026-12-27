@@ -82,6 +82,42 @@ impl Workbench {
         self.active = self.active.min(self.pages.len() - 1);
         true
     }
+
+    /// 把当前页选量复制到目标页，目标页已有项不重复加入，共享历史不变。
+    pub fn copy_selected_to_page(&mut self, target: usize) -> bool {
+        if !self.can_transfer_selection(target) {
+            return false;
+        }
+        let selected = self.pages[self.active].signals.clone();
+        let target_signals = &mut self.pages[target].signals;
+        for id in selected {
+            if !target_signals.contains(&id) {
+                target_signals.push(id);
+            }
+        }
+        true
+    }
+
+    /// 把当前页选量移动到目标页，目标页已有项不重复加入，共享历史不变。
+    pub fn move_selected_to_page(&mut self, target: usize) -> bool {
+        if !self.can_transfer_selection(target) {
+            return false;
+        }
+        let selected = std::mem::take(&mut self.pages[self.active].signals);
+        let target_signals = &mut self.pages[target].signals;
+        for id in selected {
+            if !target_signals.contains(&id) {
+                target_signals.push(id);
+            }
+        }
+        true
+    }
+
+    fn can_transfer_selection(&self, target: usize) -> bool {
+        target < self.pages.len()
+            && target != self.active
+            && !self.pages[self.active].signals.is_empty()
+    }
 }
 
 impl Workbench {
@@ -168,5 +204,105 @@ mod tests {
         assert_eq!(w.selected(), ["can:rpm"]);
         assert_eq!(w.curve("can:rpm").unwrap().len(), 2);
         assert!(w.table().row(1).is_none());
+    }
+
+    fn layout(w: &Workbench) -> Vec<(String, Vec<String>)> {
+        w.page_members()
+            .map(|(name, signals)| (name.to_owned(), signals.to_vec()))
+            .collect()
+    }
+
+    fn seed(w: &mut Workbench, ids: &[&str]) {
+        for (index, id) in ids.iter().enumerate() {
+            w.apply(Event::Value(
+                (*id).into(),
+                Point {
+                    time_us: index as u64,
+                    raw: Raw::Can(index as i64),
+                    value: index as f64,
+                },
+            ));
+        }
+    }
+
+    #[test]
+    fn copy_selected_to_page_deduplicates_and_preserves_shared_history() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        seed(&mut w, &["can:a", "can:b", "can:c"]);
+        assert!(w.toggle("can:a"));
+        assert!(w.toggle("can:b"));
+        assert!(w.toggle("can:c"));
+        assert!(w.add_page("目标"));
+        assert!(w.toggle("can:b"));
+        assert!(w.show_page(0));
+        assert!(w.copy_selected_to_page(1));
+        assert_eq!(
+            layout(&w),
+            vec![
+                (
+                    "工况 1".into(),
+                    vec!["can:a".into(), "can:b".into(), "can:c".into()]
+                ),
+                (
+                    "目标".into(),
+                    vec!["can:b".into(), "can:a".into(), "can:c".into()]
+                ),
+            ]
+        );
+        assert_eq!(w.curve("can:a").unwrap().len(), 1);
+        assert_eq!(w.table().row_count(), 3);
+    }
+
+    #[test]
+    fn move_selected_to_page_deduplicates_and_preserves_shared_history() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        seed(&mut w, &["can:a", "can:b", "can:c", "can:d"]);
+        assert!(w.toggle("can:a"));
+        assert!(w.toggle("can:b"));
+        assert!(w.toggle("can:c"));
+        assert!(w.add_page("目标"));
+        assert!(w.toggle("can:b"));
+        assert!(w.toggle("can:d"));
+        assert!(w.show_page(0));
+        assert!(w.move_selected_to_page(1));
+        assert_eq!(
+            layout(&w),
+            vec![
+                ("工况 1".into(), vec![]),
+                (
+                    "目标".into(),
+                    vec![
+                        "can:b".into(),
+                        "can:d".into(),
+                        "can:a".into(),
+                        "can:c".into(),
+                    ]
+                ),
+            ]
+        );
+        assert_eq!(w.curve("can:a").unwrap().len(), 1);
+        assert_eq!(w.table().row_count(), 4);
+    }
+
+    #[test]
+    fn invalid_page_transfers_leave_all_pages_unchanged() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        seed(&mut w, &["can:a", "can:b"]);
+        assert!(w.toggle("can:a"));
+        assert!(w.toggle("can:b"));
+        assert!(w.add_page("目标"));
+        assert!(w.toggle("can:b"));
+        assert!(w.show_page(0));
+        let before = layout(&w);
+        assert!(!w.copy_selected_to_page(0));
+        assert!(!w.copy_selected_to_page(2));
+        assert!(!w.move_selected_to_page(0));
+        assert!(!w.move_selected_to_page(2));
+        assert_eq!(layout(&w), before);
+        assert!(w.add_page("空页"));
+        let before_empty = layout(&w);
+        assert!(!w.copy_selected_to_page(0));
+        assert!(!w.move_selected_to_page(0));
+        assert_eq!(layout(&w), before_empty);
     }
 }

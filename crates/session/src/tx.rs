@@ -120,6 +120,7 @@ impl<'a> Exclusive<'a> {
                 "新 DAQ 配置已下发，但采集泵未确认切换，采集已停止",
             ));
         }
+        self.resume_relay();
         Ok(layout)
     }
 
@@ -145,6 +146,7 @@ impl<'a> Exclusive<'a> {
         };
 
         if restored == old_layout {
+            self.resume_relay();
             return Err(append_hint(primary, "新配置失败，已恢复旧配置，原采集继续"));
         }
 
@@ -158,6 +160,12 @@ impl<'a> Exclusive<'a> {
             ),
         )
         .with_context("capture", "stopped"))
+    }
+
+    fn resume_relay(&self) {
+        if let Some(bus) = &self.session.command_bus {
+            bus.forward_to(self.lease.as_ref().and_then(PumpLease::relay));
+        }
     }
 
     async fn disarm_capture(&mut self) {

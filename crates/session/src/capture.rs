@@ -79,7 +79,7 @@ impl PumpLease {
         &mut self,
         layout: DaqLayout,
     ) -> Result<(), crate::tx::Unavailable> {
-        let control = self.control.take().ok_or(crate::tx::Unavailable)?;
+        let control = self.control.as_ref().ok_or(crate::tx::Unavailable)?;
         let (done, ack) = oneshot::channel();
         control
             .send(PumpControl::Replace { layout, done })
@@ -351,7 +351,7 @@ async fn pump(
                 Some(PumpControl::Replace { layout: next, done }) => {
                     layout = Arc::new(next);
                     active.store(!layout.is_empty(), Ordering::Release);
-                    exclusive = None;
+                    // 切换布局不交还接收权，直到独占守卫释放。
                     let _ = done.send(());
                     continue;
                 }

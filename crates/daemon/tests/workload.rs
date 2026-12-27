@@ -28,7 +28,11 @@ use tonic::{Request, transport::Channel};
 const BASE: u32 = 0x2000;
 const SIGNALS: usize = 600;
 
-async fn slave(socket: UdpSocket, mut start: tokio::sync::watch::Receiver<Option<Instant>>) {
+async fn slave(
+    split: bool,
+    socket: UdpSocket,
+    mut start: tokio::sync::watch::Receiver<Option<Instant>>,
+) {
     let mut ecu = SimEcu::new(SimEcuConfig::default_ids());
     calibration::install(&mut ecu);
     let mut buf = [0; 2048];
@@ -65,8 +69,14 @@ async fn slave(socket: UdpSocket, mut start: tokio::sync::watch::Receiver<Option
                 for frame in output.frames {
                     ctr=ctr.wrapping_add(1);
                     packet.extend(mode.wrap(&frame.data,ctr));
+                    if split {
+                        socket.send_to(&packet,target.expect("已建链")).await.expect("单包 DTO");
+                        packet.clear();
+                    }
                 }
-                socket.send_to(&packet,target.expect("已建链")).await.expect("发送 DTO");
+                if !split {
+                    socket.send_to(&packet,target.expect("已建链")).await.expect("发送 DTO");
+                }
                 seq+=1;
                 next+=Duration::from_secs(1)/schedule::hz(elapsed.as_secs());
             }
@@ -190,7 +200,8 @@ async fn concurrent_workload() {
         .map(|v| v.parse::<u64>().expect("时长"))
         .unwrap_or(1);
     assert!((1..=14400).contains(&seconds));
-    let mut report = report::Report::new(seconds);
+    let split = std::env::var_os("OPENAPE_STRESS_SINGLE_DTO").is_some();
+    let mut report = report::Report::new(seconds, split);
     let dir = std::env::temp_dir().join(format!(
         "openape-workload-{}-{}",
         std::process::id(),
@@ -203,7 +214,7 @@ async fn concurrent_workload() {
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("模拟 ECU");
     let endpoint = socket.local_addr().expect("地址").to_string();
     let (begin, rx) = tokio::sync::watch::channel(None);
-    let ecu = tokio::spawn(slave(socket, rx));
+    let ecu = tokio::spawn(slave(split, socket, rx));
     let mut args = boot::Args::parse_from([
         "openaped",
         "--xcp-udp",

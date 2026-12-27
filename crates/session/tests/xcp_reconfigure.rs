@@ -163,6 +163,18 @@ async fn runtime_reconfigure_keeps_the_stream_and_applies_event_and_prescaler() 
         .expect("运行时重配成功");
     assert_eq!(new_layout.len(), 1);
     assert_eq!(gate.active_daq(), Some(&new_layout));
+    inbound.send(dto(0, &[0x33, 0x44])).expect("发送新布局 DTO");
+    inbound.send(response(ok(vec![0x55]))).expect("命令响应");
+    let result = gate
+        .read(Address::new(0x2000), ByteLen::new(1).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(result, [0x55]);
+    let sample = tokio::time::timeout(Duration::from_secs(2), reader.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sample.payload, [0x33, 0x44]);
     drop(gate);
 
     let stream_after = capture.stream() as *const DaqStream;
@@ -184,7 +196,7 @@ async fn runtime_reconfigure_keeps_the_stream_and_applies_event_and_prescaler() 
     );
     assert_eq!(
         capture.stats().produced,
-        2,
+        3,
         "同一个流累计产出，不能换流后从零计"
     );
 
@@ -320,6 +332,61 @@ async fn a_mid_reconfigure_failure_replays_the_old_config() {
         3,
         "初始配置、失败的新配置、回滚各 FREE_DAQ 一次"
     );
+}
+
+#[tokio::test]
+async fn a_rolled_back_reconfigure_still_relays_dtos_for_the_same_guard() {
+    let (_bus, inbound, mut session) = connected_session().await;
+    let old_list = daq_list(1, 2, 0x1000, 1);
+    let old_layout = configure_initial(&mut session, &inbound, &old_list).await;
+    let capture = session
+        .start_capture_with(old_layout.clone(), CaptureConfig::default())
+        .expect("帧来源可以起泵");
+    let mut reader = capture.stream().subscribe();
+    let session = tokio::sync::Mutex::new(session);
+
+    let mut gate = Exclusive::acquire(&session, Some(&capture))
+        .await
+        .expect("泵应确认独占");
+    for _ in 0..4 {
+        inbound
+            .send(response(ok(Vec::new())))
+            .expect("测试通道可用");
+    }
+    inbound
+        .send(response(Response::Err {
+            code: ErrorCode::AccessDenied as u8,
+        }))
+        .expect("测试通道可用");
+    queue_daq_ok(&inbound, 0);
+
+    let fault = gate
+        .reconfigure_daq(&[daq_list(4, 3, 0x2000, 2)])
+        .await
+        .expect_err("中途被从站拒绝");
+    assert!(
+        fault
+            .hint()
+            .is_some_and(|hint| hint.contains("已恢复旧配置")),
+        "{fault}"
+    );
+    assert_eq!(gate.active_daq(), Some(&old_layout));
+
+    inbound.send(dto(0, &[0x66])).expect("发送 DTO");
+    inbound
+        .send(response(ok(vec![0x11, 0x22])))
+        .expect("命令响应");
+    let result = gate
+        .read(Address::new(0x1000), ByteLen::new(2).expect("长度"))
+        .await
+        .expect("回滚后同守卫仍可继续发命令");
+    assert_eq!(result, [0x11, 0x22]);
+
+    let sample = tokio::time::timeout(Duration::from_secs(2), reader.recv())
+        .await
+        .expect("回滚后命令期间收到的 DTO 仍应转发给原采集泵")
+        .expect("流仍打开");
+    assert_eq!(sample.payload, [0x66]);
 }
 
 #[tokio::test]

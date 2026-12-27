@@ -403,6 +403,31 @@ impl Render for Workspace {
                                 });
                             })),
                     )
+                    .when(count > 1 && selected > 0, |mut row| {
+                        for (id, title, move_items) in [
+                            ("copy-page", "复制到下一页", false),
+                            ("move-page", "移到下一页", true),
+                        ] {
+                            row = row.child(Button::new(id).label(title).on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.model.update(cx, |m, cx| {
+                                        let target =
+                                            (m.data.active_page() + 1) % m.data.page_names().len();
+                                        let changed = if move_items {
+                                            m.data.move_selected_to_page(target)
+                                        } else {
+                                            m.data.copy_selected_to_page(target)
+                                        };
+                                        if changed {
+                                            m.data.show_page(target);
+                                            cx.notify();
+                                        }
+                                    });
+                                },
+                            )));
+                        }
+                        row
+                    })
                     .when(count > 1 && selected == 0, |row| {
                         row.child(Button::new("close-page").label("删除空页").on_click(
                             cx.listener(|this, _, _, cx| {
