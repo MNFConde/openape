@@ -2,7 +2,10 @@
 use crate::service::{OpenApeService, spaced_hex, to_status};
 use openape_cal_core::{ElemType, Role, Symbol, Variable, value};
 use openape_proto as p;
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, metadata::MetadataValue};
+
+const MAX_DIMS: usize = 5;
+const RAW_HEX_LIMIT: usize = 128;
 
 fn target(
     project: Option<&openape_assembly::LoadedVariables>,
@@ -28,7 +31,7 @@ fn target(
         || var.byte_order() != entry.byte_order()
         || var.byte_len().is_none()
         || var.byte_len() != entry.byte_len()
-        || var.dims().len() > 2
+        || var.dims().len() > MAX_DIMS
         || matches!(var.elem(), ElemType::U64 | ElemType::I64)
     {
         return Err(Status::failed_precondition(format!(
@@ -44,19 +47,37 @@ fn physical(var: &Variable, bytes: &[u8]) -> Result<f64, Status> {
         .ok_or_else(|| Status::invalid_argument("物理值无效"))
 }
 
+fn validate_ascii_bytes(bytes: &[u8]) -> Result<(), String> {
+    let mut zero_at = None;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let position = index + 1;
+        if byte == 0 {
+            zero_at.get_or_insert(position);
+            continue;
+        }
+        if let Some(zero) = zero_at {
+            return Err(format!(
+                "ASCII 第 {zero} 字节为空字节，但第 {position} 字节仍为 0x{byte:02x}（只允许尾部零填充）"
+            ));
+        }
+        if !(0x20..=0x7e).contains(&byte) {
+            return Err(format!(
+                "ASCII 第 {position} 字节 0x{byte:02x} 不是可打印 ASCII 字节"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn prepare(var: &Variable, input: p::CalibrationValues) -> Result<p::WriteRequest, Status> {
     if input.shape != var.dims() || input.values.len() as u64 != var.elem_count() {
         return Err(Status::invalid_argument("形状或元素数量已改变，请重新读取"));
     }
+    let symbol = input.symbol;
     let mut data = Vec::new();
     for (index, x) in input.values.into_iter().enumerate() {
-        let invalid = || {
-            Status::invalid_argument(format!(
-                "{} 第 {} 个值越界或无法表示",
-                input.symbol,
-                index + 1
-            ))
-        };
+        let invalid =
+            || Status::invalid_argument(format!("{} 第 {} 个值越界或无法表示", symbol, index + 1));
         if !x.is_finite() || var.semantics().range().is_some_and(|r| !r.contains(x)) {
             return Err(invalid());
         }
@@ -74,13 +95,78 @@ fn prepare(var: &Variable, input: p::CalibrationValues) -> Result<p::WriteReques
         }
         data.extend(bytes);
     }
+    if var.semantics().is_ascii()
+        && let Err(reason) = validate_ascii_bytes(&data)
+    {
+        return Err(Status::invalid_argument(format!("{symbol} {reason}")));
+    }
     Ok(p::WriteRequest {
-        symbol: input.symbol,
+        symbol,
         address: var.address().to_string(),
         len: data.len() as u32,
         data_hex: spaced_hex(&data),
         ..Default::default()
     })
+}
+
+fn insert_metadata(
+    response: &mut Response<p::CalibrationValues>,
+    key: &'static str,
+    value: String,
+) -> Result<(), Status> {
+    let value = MetadataValue::try_from(value)
+        .map_err(|_| Status::internal(format!("元数据 {key} 不是合法 ASCII")))?;
+    response.metadata_mut().insert(key, value);
+    Ok(())
+}
+
+fn attach_read_metadata(
+    response: &mut Response<p::CalibrationValues>,
+    var: &Variable,
+    data: &[u8],
+) -> Result<(), Status> {
+    if var.semantics().is_ascii() {
+        response
+            .metadata_mut()
+            .insert("x-openape-ascii", MetadataValue::from_static("1"));
+    }
+    if data.len() <= RAW_HEX_LIMIT {
+        insert_metadata(response, "x-openape-raw-hex", spaced_hex(data))?;
+    }
+    if let Some(range) = var.semantics().range() {
+        insert_metadata(response, "x-openape-min", range.min().to_string())?;
+        insert_metadata(response, "x-openape-max", range.max().to_string())?;
+    }
+    Ok(())
+}
+
+fn read_response(
+    var: &Variable,
+    symbol: String,
+    data: &[u8],
+) -> Result<Response<p::CalibrationValues>, Status> {
+    let expected = var
+        .byte_len()
+        .ok_or_else(|| Status::invalid_argument("标定量过长"))?;
+    if data.len() != usize::from(expected.get()) {
+        return Err(Status::data_loss("标定量读回长度不符"));
+    }
+    if var.semantics().is_ascii()
+        && let Err(reason) = validate_ascii_bytes(data)
+    {
+        return Err(Status::invalid_argument(format!("{symbol} {reason}")));
+    }
+    let values = data
+        .chunks_exact(usize::from(var.elem().width().get()))
+        .map(|bytes| physical(var, bytes))
+        .collect::<Result<_, _>>()?;
+    let mut response = Response::new(p::CalibrationValues {
+        symbol,
+        shape: var.dims().to_vec(),
+        values,
+    });
+    attach_read_metadata(&mut response, var, data)?;
+    Ok(response)
 }
 
 #[tonic::async_trait]
@@ -100,18 +186,7 @@ impl p::calibration_view_server::CalibrationView for OpenApeService {
         let mut guard = link.exclusive().await?;
         let _lease = self.authorize(token).await?;
         let data = guard.read(var.address(), len).await.map_err(to_status)?;
-        if data.len() != usize::from(len.get()) {
-            return Err(Status::data_loss("标定量读回长度不符"));
-        }
-        let values = data
-            .chunks_exact(usize::from(var.elem().width().get()))
-            .map(|bytes| physical(&var, bytes))
-            .collect::<Result<_, _>>()?;
-        Ok(Response::new(p::CalibrationValues {
-            symbol,
-            shape: var.dims().to_vec(),
-            values,
-        }))
+        read_response(&var, symbol, &data)
     }
 
     async fn prepare(
@@ -132,6 +207,13 @@ mod tests {
     use super::*;
     use openape_cal_core::{Address, Range, Scale, Semantics, VariableTree};
 
+    fn metadata<'a>(response: &'a Response<p::CalibrationValues>, key: &str) -> Option<&'a str> {
+        response
+            .metadata()
+            .get(key)
+            .and_then(|value| value.to_str().ok())
+    }
+
     #[test]
     fn editor_requires_consistent_project_entries_and_safe_shapes() {
         assert!(target(None, "").is_err());
@@ -147,18 +229,33 @@ mod tests {
                 .with_role(Role::Characteristic)
         };
         let tree = |v| Some(VariableTree::new(vec![v]).expect("变量"));
+        let install = |project: &mut openape_assembly::LoadedVariables, v: Variable| {
+            project.tree = tree(v.clone());
+            project.a2l_tree = tree(v);
+        };
+        install(&mut project, variable(ElemType::U8));
+        assert!(target(Some(&project), "kp").is_ok());
+        for dims in [vec![1, 1, 1], vec![2, 2, 2, 2, 2]] {
+            install(
+                &mut project,
+                variable(ElemType::U8).with_dims(dims).expect("一至五维"),
+            );
+            assert!(
+                target(Some(&project), "kp").is_ok(),
+                "最多五维都应可无损编辑"
+            );
+        }
         for bad in [
             variable(ElemType::U64),
             variable(ElemType::I64),
             variable(ElemType::U8)
-                .with_dims(vec![1, 1, 1])
-                .expect("三维"),
+                .with_dims(vec![2, 2, 2, 2, 2, 2])
+                .expect("六维"),
             variable(ElemType::F32)
                 .with_dims(vec![65536])
                 .expect("长度超限"),
         ] {
-            project.tree = tree(bad.clone());
-            project.a2l_tree = tree(bad);
+            install(&mut project, bad);
             assert!(target(Some(&project), "kp").is_err());
         }
         project.tree = tree(variable(ElemType::U8));
@@ -198,5 +295,173 @@ mod tests {
         assert!(physical(&float, &f32::NAN.to_be_bytes()).is_err());
         assert!(physical(&float, &f32::INFINITY.to_be_bytes()).is_err());
         assert!(prepare(&float, input(f64::MAX)).is_err());
+    }
+
+    #[test]
+    fn ascii_bytes_allow_printable_text_and_only_trailing_padding() {
+        for valid in [
+            &b"OPENAPE-CAL-001\0"[..],
+            &b"ABC"[..],
+            &b" ~"[..],
+            &[0u8; 4][..],
+        ] {
+            assert!(
+                validate_ascii_bytes(valid).is_ok(),
+                "应接受合法 ASCII：{valid:02x?}"
+            );
+        }
+        for invalid in [
+            &b"AB\0C"[..],
+            &[0u8, b'A'][..],
+            &[0x1fu8][..],
+            &[0x7fu8][..],
+            &[0x80u8][..],
+        ] {
+            let reason = validate_ascii_bytes(invalid).expect_err("应拒绝非法 ASCII");
+            assert!(reason.contains("ASCII"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn ascii_read_and_prepare_validate_and_expose_metadata() {
+        let range = Range::new(0., 255.).expect("范围");
+        let raw = b"OPENAPE-CAL-001\0";
+        let ascii = Variable::new(
+            Symbol::new("label").expect("符号"),
+            Address::new(4),
+            ElemType::U8,
+        )
+        .with_dims(vec![raw.len() as u32])
+        .expect("一维")
+        .with_role(Role::Characteristic)
+        .with_semantics(Semantics::none().with_ascii().with_range(range));
+
+        let response = read_response(&ascii, "label".into(), raw).expect("ASCII 可读");
+        assert_eq!(response.get_ref().shape, vec![16]);
+        assert_eq!(
+            response.get_ref().values,
+            raw.iter().copied().map(f64::from).collect::<Vec<_>>()
+        );
+        assert_eq!(metadata(&response, "x-openape-ascii"), Some("1"));
+        let expected_hex = spaced_hex(raw);
+        assert_eq!(
+            metadata(&response, "x-openape-raw-hex"),
+            Some(expected_hex.as_str())
+        );
+        assert_eq!(metadata(&response, "x-openape-min"), Some("0"));
+        assert_eq!(metadata(&response, "x-openape-max"), Some("255"));
+
+        let mut valid = raw.iter().copied().map(f64::from).collect::<Vec<_>>();
+        valid[1] = f64::from(b'X');
+        valid[2..].fill(0.0);
+        let write = prepare(
+            &ascii,
+            p::CalibrationValues {
+                symbol: "label".into(),
+                shape: vec![16],
+                values: valid,
+            },
+        )
+        .expect("尾部零填充可写");
+        let mut expected_written = *raw;
+        expected_written[1] = b'X';
+        expected_written[2..].fill(0);
+        assert_eq!(write.len, 16);
+        assert_eq!(write.data_hex, spaced_hex(&expected_written));
+
+        let short = Variable::new(
+            Symbol::new("label").expect("符号"),
+            Address::new(4),
+            ElemType::U8,
+        )
+        .with_dims(vec![3])
+        .expect("一维")
+        .with_role(Role::Characteristic)
+        .with_semantics(Semantics::none().with_ascii());
+        let input = |values: Vec<f64>| p::CalibrationValues {
+            symbol: "label".into(),
+            shape: vec![short.dims()[0]],
+            values,
+        };
+
+        for valid in [&b"AB\0"[..], &[0u8; 3][..], &b" ~\0"[..]] {
+            assert!(read_response(&short, "label".into(), valid).is_ok());
+        }
+        for invalid in [
+            &[b'A', 0u8, b'B'][..],
+            &[0u8, b'A', 0][..],
+            &[0x1fu8, 0, 0][..],
+            &[0x7fu8, 0, 0][..],
+            &[0x80u8, 0, 0][..],
+        ] {
+            let err = read_response(&short, "label".into(), invalid).expect_err("非法 ASCII");
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+            assert!(err.message().contains("ASCII"), "{}", err.message());
+        }
+
+        let write = prepare(&short, input(vec![f64::from(b'A'), f64::from(b'B'), 0.]))
+            .expect("可打印字节加零填充可写");
+        assert_eq!(write.data_hex, "41 42 00");
+        let write = prepare(&short, input(vec![0., 0., 0.])).expect("全零填充可写");
+        assert_eq!(write.data_hex, "00 00 00");
+        for invalid in [
+            vec![f64::from(b'A'), 0., f64::from(b'B')],
+            vec![0., f64::from(b'A'), 0.],
+            vec![31., 0., 0.],
+            vec![127., 0., 0.],
+            vec![128., 0., 0.],
+            vec![256., 0., 0.],
+            vec![-1., 0., 0.],
+            vec![f64::from(b'A') + 0.5, 0., 0.],
+        ] {
+            let err = prepare(&short, input(invalid)).expect_err("非法 ASCII 应拒绝");
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+        let mut wrong_shape = input(vec![65.; 3]);
+        wrong_shape.shape = vec![1, 3];
+        assert!(prepare(&short, wrong_shape).is_err());
+    }
+
+    #[test]
+    fn read_metadata_limits_raw_hex_and_only_emits_existing_range() {
+        let variable = |dims: Vec<u32>, semantics: Semantics| {
+            Variable::new(
+                Symbol::new("value").expect("符号"),
+                Address::new(4),
+                ElemType::U8,
+            )
+            .with_dims(dims)
+            .expect("维度")
+            .with_role(Role::Characteristic)
+            .with_semantics(semantics)
+        };
+        let plain = variable(vec![4], Semantics::none());
+        let response = read_response(&plain, "plain".into(), &[1u8, 2, 3, 4]).expect("读取");
+        assert!(response.metadata().get("x-openape-ascii").is_none());
+        assert_eq!(
+            metadata(&response, "x-openape-raw-hex"),
+            Some("01 02 03 04")
+        );
+        assert!(response.metadata().get("x-openape-min").is_none());
+        assert!(response.metadata().get("x-openape-max").is_none());
+
+        let boundary = variable(vec![128], Semantics::none());
+        let bytes: Vec<u8> = vec![0x5a; 128];
+        let response = read_response(&boundary, "boundary".into(), &bytes).expect("128 字节可读");
+        let expected = spaced_hex(&bytes);
+        assert_eq!(
+            metadata(&response, "x-openape-raw-hex"),
+            Some(expected.as_str())
+        );
+
+        let large = variable(
+            vec![129],
+            Semantics::none().with_range(Range::new(-2.5, 10.).expect("范围")),
+        );
+        let data = vec![7u8; 129];
+        let response = read_response(&large, "large".into(), &data).expect("129 字节可读");
+        assert!(response.metadata().get("x-openape-raw-hex").is_none());
+        assert_eq!(metadata(&response, "x-openape-min"), Some("-2.5"));
+        assert_eq!(metadata(&response, "x-openape-max"), Some("10"));
     }
 }

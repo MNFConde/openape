@@ -355,6 +355,26 @@ impl Session {
 /// 如实返回"未校验"，由界面标 `[raw]`——仅 ELF 档本来就没有这一层语义。
 fn check_range(target: &Variable, value: &[u8]) -> Result<RangeVerdict, Fault> {
     let semantics = target.semantics();
+    if semantics.is_ascii() {
+        if target.elem() != openape_cal_core::ElemType::U8
+            || target.dims().len() != 1
+            || target.elem_count() != value.len() as u64
+        {
+            return Err(range_fault("ASCII 标定量必须是完整的定长 U8 数组"));
+        }
+        let mut padding = false;
+        for (index, &byte) in value.iter().enumerate() {
+            if byte == 0 {
+                padding = true;
+            } else if padding || !(0x20..=0x7e).contains(&byte) {
+                return Err(range_fault(format!(
+                    "{} 第 {} 字节不是可打印 ASCII 或尾部零填充",
+                    target.symbol(),
+                    index + 1
+                )));
+            }
+        }
+    }
     let Some(range) = semantics.range() else {
         return Ok(RangeVerdict::Unchecked);
     };
@@ -783,6 +803,20 @@ mod tests {
 
     fn ranged(name: &str, semantics: Semantics) -> Variable {
         Variable::new(symbol(name), Address::new(0x1000), ElemType::U16).with_semantics(semantics)
+    }
+
+    #[test]
+    fn ascii_rejects_controls_truncation_and_embedded_nuls_even_without_range() {
+        let text = Variable::new(symbol("title"), Address::new(0x1000), ElemType::U8)
+            .with_dims(vec![4])
+            .expect("维度")
+            .with_semantics(Semantics::none().with_ascii());
+        for valid in [b"ABCD", b" A\0\0", b"\0\0\0\0"] {
+            assert!(check_range(&text, valid).is_ok());
+        }
+        for invalid in [b"A\0BC".as_slice(), b"A\nBC", b"ABC", b"ABC\xff"] {
+            assert!(check_range(&text, invalid).is_err());
+        }
     }
 
     #[test]

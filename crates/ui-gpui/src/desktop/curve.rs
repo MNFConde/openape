@@ -45,6 +45,7 @@ pub(super) struct CurvePanel {
     hover_source: Option<usize>,
     hover_fraction: Option<f32>,
     drag: Option<DragState>,
+    armed_cursor: Option<usize>,
     cursors: [Option<u64>; 2],
     recordings: Recordings,
 }
@@ -54,6 +55,7 @@ impl CurvePanel {
         let focus = cx.focus_handle();
         let model_observer = cx.observe(&model, |this, _, cx| {
             if this.model.read(cx).playback.is_none() {
+                this.armed_cursor = None;
                 this.cursors = [None; 2];
                 if this.hover_source == Some(PLAYBACK_SOURCE) {
                     this.hover_source = None;
@@ -83,6 +85,7 @@ impl CurvePanel {
             hover_source: None,
             hover_fraction: None,
             drag: None,
+            armed_cursor: None,
             cursors: [None; 2],
             recordings: Recordings::default(),
         };
@@ -219,6 +222,7 @@ impl CurvePanel {
                                 .iter()
                                 .map(|track| track.points.len())
                                 .sum::<usize>();
+                            panel.armed_cursor = None;
                             panel.cursors = [None; 2];
                             panel.viewport.reset();
                             panel.hover_source = None;
@@ -868,17 +872,24 @@ impl Render for CurvePanel {
                 .id("mf4-readouts")
                 .max_h(px(146.))
                 .overflow_y_scroll();
-            readouts = readouts.child(div().text_xs().text_color(theme.muted_foreground).child(
-                match self.cursors {
-                    [Some(a), Some(b)] => format!(
-                        "A {a} µs    B {b} µs    Δt {} µs",
-                        i128::from(b) - i128::from(a)
-                    ),
-                    [Some(a), None] => format!("A {a} µs    B 未设置    Δt —"),
-                    [None, Some(b)] => format!("A 未设置    B {b} µs    Δt —"),
-                    [None, None] => "A 未设置    B 未设置    Δt —".into(),
-                },
-            ));
+            let summary: String = match self.cursors {
+                [Some(a), Some(b)] => format!(
+                    "A {a} µs    B {b} µs    Δt {} µs",
+                    i128::from(b) - i128::from(a)
+                ),
+                [Some(a), None] => format!("A {a} µs    B 未设置    Δt —"),
+                [None, Some(b)] => format!("A 未设置    B {b} µs    Δt —"),
+                [None, None] => "A 未设置    B 未设置    Δt —".into(),
+            };
+            readouts = readouts.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .id("playback-delta")
+                    .role(gpui::accesskit::Role::Label)
+                    .aria_value(summary.clone())
+                    .child(summary),
+            );
             for (index, t) in tracks.iter().enumerate() {
                 // 外部 MF4 可能来自另一工程，不能借用当前同名信号的单位和周期。
                 let at = |time: Option<u64>| {
@@ -887,18 +898,22 @@ impl Render for CurvePanel {
                         |us| playback_value_at(&t.points, us, 0, ""),
                     )
                 };
+                let label = format!(
+                    "{}    指针 {}  {}    A {}    B {}",
+                    t.id,
+                    pointer_time,
+                    at(pointer),
+                    at(self.cursors[0]),
+                    at(self.cursors[1])
+                );
                 readouts = readouts.child(
                     div()
                         .text_xs()
                         .text_color(curve_color(index, theme.is_dark()))
-                        .child(format!(
-                            "{}    指针 {}  {}    A {}    B {}",
-                            t.id,
-                            pointer_time,
-                            at(pointer),
-                            at(self.cursors[0]),
-                            at(self.cursors[1])
-                        )),
+                        .id(("playback-value", index))
+                        .role(gpui::accesskit::Role::Label)
+                        .aria_value(label.clone())
+                        .child(label),
                 );
             }
             return v_flex()
@@ -918,6 +933,36 @@ impl Render for CurvePanel {
                                 .bg(curve_color(0, theme.is_dark())),
                         )
                         .child(div().flex_1().min_w_0().truncate().child(name))
+                        .children(["游标 A", "游标 B"].into_iter().enumerate().map(
+                            |(index, label)| {
+                                let armed = self.armed_cursor == Some(index);
+                                Button::new(("place-cursor", index))
+                                    .xsmall()
+                                    .ghost()
+                                    .label(if armed {
+                                        format!("放置 {label}")
+                                    } else {
+                                        label.to_string()
+                                    })
+                                    .tooltip("点击后在图上单击或拖动，再次点击取消")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.armed_cursor = (!armed).then_some(index);
+                                        cx.notify();
+                                    }))
+                            },
+                        ))
+                        .child(
+                            Button::new("clear-cursors")
+                                .xsmall()
+                                .ghost()
+                                .label("清除游标")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.armed_cursor = None;
+                                    this.cursors = [None; 2];
+                                    this.drag = None;
+                                    cx.notify();
+                                })),
+                        )
                         .child(zoom_controls(
                             view.clone(),
                             self.viewport,
@@ -2172,9 +2217,10 @@ fn register_chart_events(
             } else if event.modifiers.alt {
                 Some(1)
             } else {
-                None
+                this.armed_cursor
             };
             if let Some(i) = cursor {
+                this.armed_cursor = None;
                 this.cursors[i] = Some(time_window.time_at(f64::from(x)));
             }
             this.drag = Some(DragState {

@@ -1,10 +1,108 @@
 //! 固定录制开始时的通道集合。后台保存可独立重开的分段，界面不等待磁盘。
-use super::{Playback, create_capture_dir, save_tracks, validate_track_id};
+use super::{Playback, create_capture_dir, save_tracks_with_units, validate_track_id};
 use openape_workbench::Event;
 use std::{collections::HashMap, path::PathBuf, sync::mpsc, thread};
 
 const SEGMENT: usize = 65536;
+const PAUSES_FILE: &str = "pauses.json";
+const PAUSE_SCHEMA_VERSION: u32 = 1;
+const MAX_PAUSE_RECORDS: usize = 65_536;
 type Sample = (usize, u64, f64);
+
+#[derive(Debug, serde::Serialize)]
+struct PauseManifest {
+    schema_version: u32,
+    channels: Vec<ChannelPauses>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ChannelPauses {
+    id: String,
+    pauses: Vec<PauseInterval>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct PauseInterval {
+    paused_us: u64,
+    resumed_us: Option<u64>,
+}
+
+#[derive(Default)]
+struct PauseLog {
+    channels: Vec<Vec<PauseInterval>>,
+    records: usize,
+    error: Option<String>,
+}
+
+impl PauseLog {
+    fn new(channel_count: usize) -> Self {
+        Self {
+            channels: (0..channel_count).map(|_| Vec::new()).collect(),
+            records: 0,
+            error: None,
+        }
+    }
+
+    fn observe_paused(&mut self, channel: usize, time_us: u64) {
+        if self.error.is_some() {
+            return;
+        }
+        let pauses = &mut self.channels[channel];
+        if pauses
+            .last()
+            .is_some_and(|pause| pause.resumed_us.is_none())
+        {
+            return;
+        }
+        if self.records >= MAX_PAUSE_RECORDS {
+            self.error = Some(format!("暂停标记超过上限：{MAX_PAUSE_RECORDS}"));
+            return;
+        }
+        if let Err(error) = pauses.try_reserve(1) {
+            self.error = Some(format!("暂停标记内存分配失败：{error}"));
+            return;
+        }
+        pauses.push(PauseInterval {
+            paused_us: time_us,
+            resumed_us: None,
+        });
+        self.records += 1;
+    }
+
+    fn observe_resumed(&mut self, channel: usize, time_us: u64) {
+        let paused_us = match self.channels[channel].last() {
+            Some(pause) if pause.resumed_us.is_none() => pause.paused_us,
+            _ => return,
+        };
+        if time_us < paused_us {
+            if self.error.is_none() {
+                self.error = Some(format!("暂停恢复样本时间倒退：{time_us} < {paused_us}"));
+            }
+            return;
+        }
+        if let Some(pause) = self.channels[channel].last_mut()
+            && pause.resumed_us.is_none()
+        {
+            pause.resumed_us = Some(time_us);
+        }
+    }
+
+    fn into_manifest(self, ids: Vec<String>) -> Result<PauseManifest, String> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        Ok(PauseManifest {
+            schema_version: PAUSE_SCHEMA_VERSION,
+            channels: ids
+                .into_iter()
+                .zip(self.channels)
+                .filter_map(|(id, pauses)| {
+                    (!pauses.is_empty()).then_some(ChannelPauses { id, pauses })
+                })
+                .collect(),
+        })
+    }
+}
 
 /// 以选中通道的单个采样点为计数单位。
 #[derive(Default, Debug, serde::Serialize)]
@@ -32,10 +130,12 @@ pub struct Completed {
 /// 独占后台线程的有界录制句柄。
 pub struct Recorder {
     index: HashMap<String, usize>,
+    ids: Vec<String>,
     tx: mpsc::SyncSender<Sample>,
     task: thread::JoinHandle<Result<Completed, String>>,
     counts: Counts,
     paused: bool,
+    pause_log: PauseLog,
 }
 
 impl Recorder {
@@ -46,6 +146,15 @@ impl Recorder {
 
     /// 固定选量并启动后台写入。
     pub fn start(root: PathBuf, ids: &[String]) -> Result<Self, String> {
+        Self::start_with_units(root, ids, HashMap::new())
+    }
+
+    /// 固定选量、关联各通道单位并启动后台写入。
+    pub fn start_with_units(
+        root: PathBuf,
+        ids: &[String],
+        units: HashMap<String, String>,
+    ) -> Result<Self, String> {
         if ids.is_empty() {
             return Err("请先选择录制信号".into());
         }
@@ -58,6 +167,7 @@ impl Recorder {
         }
         let (tx, rx) = mpsc::sync_channel::<Sample>(SEGMENT);
         let names = ids.to_vec();
+        let thread_names = names.clone();
         let task = thread::Builder::new()
             .name("mf4-segments".into())
             .spawn(move || {
@@ -68,28 +178,33 @@ impl Recorder {
                     counts: Counts::default(),
                     last: vec![],
                 };
-                let mut tracks: Vec<_> = names.into_iter().map(|id| (id, Vec::new())).collect();
+                let mut tracks: Vec<_> = thread_names
+                    .into_iter()
+                    .map(|id| (id, Vec::new()))
+                    .collect();
                 let mut pending = 0;
                 for (i, time, value) in rx {
                     tracks[i].1.push((time, value));
                     pending += 1;
                     if pending == SEGMENT {
-                        result.flush(&mut tracks)?;
+                        result.flush(&mut tracks, &units)?;
                         pending = 0;
                     }
                 }
                 if pending != 0 {
-                    result.flush(&mut tracks)?;
+                    result.flush(&mut tracks, &units)?;
                 }
                 Ok(result)
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
             index,
+            ids: names,
             tx,
             task,
             counts: Counts::default(),
             paused: false,
+            pause_log: PauseLog::new(ids.len()),
         })
     }
     /// 暂停时仅计数。
@@ -115,8 +230,12 @@ impl Recorder {
         self.counts.received += 1;
         if self.paused {
             self.counts.paused += 1;
-        } else if self.tx.try_send((i, p.time_us, p.value)).is_err() {
-            self.counts.dropped += 1;
+            self.pause_log.observe_paused(i, p.time_us);
+        } else {
+            self.pause_log.observe_resumed(i, p.time_us);
+            if self.tx.try_send((i, p.time_us, p.value)).is_err() {
+                self.counts.dropped += 1;
+            }
         }
     }
     /// 等待末段落盘。必须从后台线程调用。
@@ -130,6 +249,15 @@ impl Recorder {
         if counts.received != counts.paused + counts.written + counts.dropped {
             return Err("录制计数不一致".into());
         }
+        let pauses = self
+            .pause_log
+            .into_manifest(self.ids)
+            .map_err(|error| format!("{} · {error}", done.dir.display()))?;
+        let pause_report = serde_json::to_vec_pretty(&pauses)
+            .map_err(|error| format!("{} · 序列化暂停标记失败：{error}", done.dir.display()))?;
+        std::fs::write(done.dir.join(PAUSES_FILE), pause_report).map_err(|error| {
+            format!("{} · 写入 {PAUSES_FILE} 失败：{error}", done.dir.display())
+        })?;
         let report = serde_json::to_vec_pretty(&counts).map_err(|e| e.to_string())?;
         std::fs::write(done.dir.join("counts.json"), report).map_err(|e| e.to_string())?;
         std::fs::remove_file(done.dir.join("incomplete")).map_err(|e| e.to_string())?;
@@ -138,14 +266,18 @@ impl Recorder {
     }
 }
 impl Completed {
-    fn flush(&mut self, tracks: &mut [(String, Vec<(u64, f64)>)]) -> Result<(), String> {
+    fn flush(
+        &mut self,
+        tracks: &mut [(String, Vec<(u64, f64)>)],
+        units: &HashMap<String, String>,
+    ) -> Result<(), String> {
         let batch: Vec<_> = tracks
             .iter_mut()
             .filter(|(_, v)| !v.is_empty())
             .map(|(id, v)| (id.clone(), std::mem::take(v)))
             .collect();
-        self.last =
-            save_tracks(&self.dir, &batch).map_err(|e| format!("{} · {e}", self.dir.display()))?;
+        self.last = save_tracks_with_units(&self.dir, &batch, units)
+            .map_err(|e| format!("{} · {e}", self.dir.display()))?;
         self.counts.written += self.last.iter().map(|v| v.points.len() as u64).sum::<u64>();
         Ok(())
     }
@@ -154,23 +286,57 @@ impl Completed {
 mod tests {
     use super::*;
     use openape_workbench::{Point, Raw};
+
+    fn value_event(id: &str, time_us: u64, value: f64) -> Event {
+        Event::Value(
+            id.into(),
+            Point {
+                time_us,
+                raw: Raw::Daq(value),
+                value,
+            },
+        )
+    }
+
+    fn test_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("live-mf4-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty()
+            && haystack
+                .windows(needle.len())
+                .any(|window| window == needle)
+    }
+
+    fn wait_for_recording_dir(root: &std::path::Path) -> PathBuf {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Ok(entries) = std::fs::read_dir(root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.join("incomplete").is_file() {
+                        return path;
+                    }
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "等待录制目录超时");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn recording_pause_preserves_time_and_accounts_for_samples() {
-        let root = std::env::temp_dir().join(format!("live-mf4-{}", std::process::id()));
+        let root = test_root("basic");
         let mut rec = Recorder::start(root.clone(), &["a".into(), "b".into()]).unwrap();
         for t in 0..6 {
             if t == 1 || t == 3 {
                 rec.toggle_pause();
             }
             for id in ["a", "b", "unselected"] {
-                rec.observe(&Event::Value(
-                    id.into(),
-                    Point {
-                        time_us: t,
-                        raw: Raw::Daq(2.),
-                        value: 2.,
-                    },
-                ));
+                rec.observe(&value_event(id, t, 2.));
             }
         }
         let done = rec.finish().unwrap();
@@ -185,6 +351,179 @@ mod tests {
         );
         assert_eq!(done.last[0].points, [(0, 2.), (3, 2.), (4, 2.), (5, 2.)]);
         assert!(!done.dir.join("incomplete").exists());
+        let pauses: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(done.dir.join(PAUSES_FILE)).unwrap()).unwrap();
+        assert_eq!(pauses["schema_version"], 1);
+        assert_eq!(
+            pauses["channels"],
+            serde_json::json!([
+                {"id": "a", "pauses": [{"paused_us": 1, "resumed_us": 3}]},
+                {"id": "b", "pauses": [{"paused_us": 1, "resumed_us": 3}]}
+            ])
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recording_pause_uses_first_paused_and_resumed_sample_per_channel() {
+        let root = test_root("channels");
+        let units = HashMap::from([("a".to_owned(), "rev/min".to_owned())]);
+        let mut rec =
+            Recorder::start_with_units(root.clone(), &["a".into(), "b".into(), "c".into()], units)
+                .unwrap();
+
+        rec.observe(&value_event("a", 0, 0.0));
+        rec.observe(&value_event("b", 1, 1.0));
+        rec.toggle_pause();
+        rec.observe(&value_event("a", 10, 10.0));
+        rec.observe(&value_event("a", 11, 11.0));
+        rec.observe(&value_event("b", 12, 12.0));
+        rec.observe(&value_event("b", 13, 13.0));
+        rec.toggle_pause();
+        rec.observe(&value_event("a", 20, 20.0));
+        rec.observe(&value_event("a", 21, 21.0));
+        rec.observe(&value_event("b", 22, 22.0));
+        rec.toggle_pause();
+        rec.observe(&value_event("b", 30, 30.0));
+        rec.observe(&value_event("a", 31, 31.0));
+        rec.toggle_pause();
+        rec.observe(&value_event("b", 40, 40.0));
+        rec.observe(&value_event("a", 41, 41.0));
+        rec.observe(&value_event("a", 50, 50.0));
+        rec.observe(&value_event("b", 51, 51.0));
+
+        let done = rec.finish().unwrap();
+        assert_eq!(
+            (
+                done.counts.received,
+                done.counts.paused,
+                done.counts.written,
+                done.counts.dropped
+            ),
+            (15, 6, 9, 0)
+        );
+        assert_eq!(
+            done.last[0].points,
+            [(0, 0.0), (20, 20.0), (21, 21.0), (41, 41.0), (50, 50.0)]
+        );
+        assert_eq!(
+            done.last[1].points,
+            [(1, 1.0), (22, 22.0), (40, 40.0), (51, 51.0)]
+        );
+        assert!(contains_bytes(
+            &std::fs::read(&done.last[0].path).unwrap(),
+            b"rev/min"
+        ));
+        assert!(!contains_bytes(
+            &std::fs::read(&done.last[1].path).unwrap(),
+            b"rev/min"
+        ));
+
+        let pauses: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(done.dir.join(PAUSES_FILE)).unwrap()).unwrap();
+        assert_eq!(
+            pauses["channels"],
+            serde_json::json!([
+                {
+                    "id": "a",
+                    "pauses": [
+                        {"paused_us": 10, "resumed_us": 20},
+                        {"paused_us": 31, "resumed_us": 41}
+                    ]
+                },
+                {
+                    "id": "b",
+                    "pauses": [
+                        {"paused_us": 12, "resumed_us": 22},
+                        {"paused_us": 30, "resumed_us": 40}
+                    ]
+                }
+            ])
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recording_finish_while_paused_keeps_unresolved_marker() {
+        let root = test_root("open");
+        let mut rec = Recorder::start(root.clone(), &["a".into()]).unwrap();
+        rec.observe(&value_event("a", 5, 5.0));
+        rec.toggle_pause();
+        rec.observe(&value_event("a", 9, 9.0));
+        rec.observe(&value_event("a", 10, 10.0));
+
+        let done = rec.finish().unwrap();
+        let pauses: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(done.dir.join(PAUSES_FILE)).unwrap()).unwrap();
+        assert_eq!(
+            pauses["channels"][0]["pauses"][0],
+            serde_json::json!({"paused_us": 9, "resumed_us": null})
+        );
+        assert_eq!(done.last[0].points, [(5, 5.0)]);
+        assert_eq!(
+            (
+                done.counts.received,
+                done.counts.paused,
+                done.counts.written
+            ),
+            (3, 2, 1)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pause_log_reports_limit_without_dropping_markers() {
+        let mut log = PauseLog::new(1);
+        for cycle in 0..MAX_PAUSE_RECORDS {
+            let time = cycle as u64 * 2;
+            log.observe_paused(0, time);
+            log.observe_resumed(0, time + 1);
+            assert!(log.error.is_none());
+        }
+        assert_eq!(log.records, MAX_PAUSE_RECORDS);
+        assert_eq!(log.channels[0].len(), MAX_PAUSE_RECORDS);
+
+        log.observe_paused(0, MAX_PAUSE_RECORDS as u64 * 2);
+        let error = log.error.take().unwrap();
+        assert!(error.contains("暂停标记"), "{error}");
+        assert_eq!(log.channels[0].len(), MAX_PAUSE_RECORDS);
+    }
+
+    #[test]
+    fn recording_finish_reports_pause_marker_failure_and_keeps_incomplete() {
+        let root = test_root("marker-failure");
+        let mut rec = Recorder::start(root.clone(), &["a".into()]).unwrap();
+        let dir = wait_for_recording_dir(&root);
+        rec.pause_log.error = Some("暂停标记超过上限".into());
+        rec.observe(&value_event("a", 0, 1.0));
+
+        let error = match rec.finish() {
+            Ok(_) => panic!("暂停标记失败时不应完成收尾"),
+            Err(error) => error,
+        };
+        assert!(error.contains("暂停标记"), "{error}");
+        assert!(dir.join("incomplete").is_file());
+        assert!(!dir.join("counts.json").exists());
+        assert!(!dir.join(PAUSES_FILE).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recording_finish_reports_pauses_json_write_failure() {
+        let root = test_root("pauses-write-failure");
+        let mut rec = Recorder::start(root.clone(), &["a".into()]).unwrap();
+        let dir = wait_for_recording_dir(&root);
+        std::fs::create_dir(dir.join(PAUSES_FILE)).unwrap();
+        rec.observe(&value_event("a", 0, 1.0));
+
+        let error = match rec.finish() {
+            Ok(_) => panic!("pauses.json 写入失败时不应完成收尾"),
+            Err(error) => error,
+        };
+        assert!(error.contains(PAUSES_FILE), "{error}");
+        assert!(dir.join("incomplete").is_file());
+        assert!(!dir.join("counts.json").exists());
+        assert!(std::fs::metadata(dir.join(PAUSES_FILE)).unwrap().is_dir());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

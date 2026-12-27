@@ -312,7 +312,7 @@ ASAP2_VERSION 1 71
     }
 
     #[test]
-    fn unsupported_characteristic_type_is_skipped_with_notice() {
+    fn cuboid_without_axis_descr_is_skipped_with_notice() {
         let text = r#"
 ASAP2_VERSION 1 71
 /begin PROJECT P ""
@@ -329,10 +329,10 @@ ASAP2_VERSION 1 71
         let source = load_str(text, None).expect("跳过不是错误");
         assert!(source.binding().values().is_empty());
         assert!(
-            source
-                .notes()
-                .iter()
-                .any(|note| note.message().contains("Cuboid")),
+            source.notes().iter().any(|note| {
+                let message = note.message();
+                message.contains("Cuboid") && message.contains("AXIS_DESCR")
+            }),
             "要说清楚跳过了什么：{:?}",
             source.notes()
         );
@@ -364,6 +364,581 @@ ASAP2_VERSION 1 71
             .expect("要进变量树");
         assert_eq!(variable.dims(), &[8, 2], "MATRIX_DIM 逆序");
         assert_eq!(variable.elem(), cal_core::ElemType::U16);
+    }
+
+    fn ascii_text(datatype: &str, conversion: &str, body: &str) -> String {
+        format!(
+            r#"
+ASAP2_VERSION 1 71
+/begin PROJECT P ""
+  /begin MODULE ECU ""
+    /begin RECORD_LAYOUT RL
+      FNC_VALUES 1 {datatype} ROW_DIR DIRECT
+    /end RECORD_LAYOUT
+    /begin COMPU_METHOD CM_LINEAR "" LINEAR "%6.2" ""
+      COEFFS_LINEAR 1.0 0.0
+    /end COMPU_METHOD
+    /begin COMPU_METHOD CM_IDENT "" IDENTICAL "%s" ""
+    /end COMPU_METHOD
+    /begin CHARACTERISTIC label "" ASCII 0x2500 RL 0 {conversion} 0 255
+{body}
+    /end CHARACTERISTIC
+  /end MODULE
+/end PROJECT
+"#
+        )
+    }
+
+    #[test]
+    fn ascii_requires_direct_explicit_storage() {
+        let text = ascii_text("UBYTE", "NO_COMPU_METHOD", "NUMBER 16");
+        for invalid in [
+            text.replace("FNC_VALUES 1 UBYTE ROW_DIR DIRECT", ""),
+            text.replace("ROW_DIR DIRECT", "ROW_DIR PLONG"),
+            text.replace("FNC_VALUES 1", "FNC_VALUES 2"),
+        ] {
+            let source = load_str(&invalid, None).expect("解析工程");
+            assert!(
+                source
+                    .tree()
+                    .get(&cal_core::Symbol::new("label").expect("合法"))
+                    .is_none()
+            );
+            assert!(
+                source
+                    .notes()
+                    .iter()
+                    .any(|note| note.message().contains("连续存储"))
+            );
+        }
+    }
+
+    #[test]
+    fn ascii_characteristic_enters_tree_without_binding() {
+        let source = load_str(
+            &ascii_text("UBYTE", "NO_COMPU_METHOD", "      NUMBER 16"),
+            None,
+        )
+        .expect("ASCII 要能读");
+        assert!(source.binding().values().is_empty(), "ASCII 不进绑定表");
+        let variable = source
+            .tree()
+            .get(&cal_core::Symbol::new("label").expect("合法"))
+            .expect("ASCII 要进变量树");
+        assert_eq!(variable.elem(), cal_core::ElemType::U8);
+        assert_eq!(variable.dims(), &[16]);
+        assert_eq!(variable.role(), Some(cal_core::Role::Characteristic));
+        assert!(variable.semantics().is_ascii());
+        assert!(variable.semantics().scale().is_none());
+    }
+
+    #[test]
+    fn ascii_accepts_single_dimension_matrix_dim_and_identical_conversion() {
+        let source = load_str(
+            &ascii_text("UBYTE", "CM_IDENT", "      MATRIX_DIM 12"),
+            None,
+        )
+        .expect("ASCII 要能读");
+        let variable = source
+            .tree()
+            .get(&cal_core::Symbol::new("label").expect("合法"))
+            .expect("ASCII 要进变量树");
+        assert_eq!(variable.dims(), &[12]);
+        assert!(variable.semantics().is_ascii());
+        assert!(variable.semantics().scale().is_none());
+    }
+
+    #[test]
+    fn ascii_accepts_matching_number_and_matrix_dim() {
+        let source = load_str(
+            &ascii_text(
+                "UBYTE",
+                "NO_COMPU_METHOD",
+                "      NUMBER 12\n      MATRIX_DIM 12",
+            ),
+            None,
+        )
+        .expect("ASCII 要能读");
+        let variable = source
+            .tree()
+            .get(&cal_core::Symbol::new("label").expect("合法"))
+            .expect("ASCII 要进变量树");
+        assert_eq!(variable.dims(), &[12]);
+        assert!(variable.semantics().is_ascii());
+    }
+
+    #[test]
+    fn ascii_rejects_invalid_declarations() {
+        let cases = [
+            ("UWORD", "NO_COMPU_METHOD", "      NUMBER 8", "U8"),
+            ("UBYTE", "NO_COMPU_METHOD", "      MATRIX_DIM 2 4", "一维"),
+            ("UBYTE", "NO_COMPU_METHOD", "      NUMBER 0", "大于 0"),
+            ("UBYTE", "NO_COMPU_METHOD", "      MATRIX_DIM 0", "大于 0"),
+            ("UBYTE", "NO_COMPU_METHOD", "", "长度"),
+            (
+                "UBYTE",
+                "NO_COMPU_METHOD",
+                "      NUMBER 8\n      MATRIX_DIM 4",
+                "不一致",
+            ),
+            ("UBYTE", "CM_LINEAR", "      NUMBER 8", "换算"),
+            ("UBYTE", "CM_MISSING", "      NUMBER 8", "不存在"),
+            (
+                "UBYTE",
+                "NO_COMPU_METHOD",
+                "      NUMBER 8\n      ENCODING UTF8",
+                "ENCODING",
+            ),
+            (
+                "UBYTE",
+                "NO_COMPU_METHOD",
+                "      NUMBER 8\n      /begin AXIS_DESCR COM_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 8 0 255\n      /end AXIS_DESCR",
+                "AXIS_DESCR",
+            ),
+            (
+                "UBYTE",
+                "NO_COMPU_METHOD",
+                "      NUMBER 8\n      /begin MAP_LIST\n        map_a\n      /end MAP_LIST",
+                "MAP_LIST",
+            ),
+            (
+                "UBYTE",
+                "NO_COMPU_METHOD",
+                "      NUMBER 8\n      /begin VIRTUAL_CHARACTERISTIC\n        \"x\"\n        label\n      /end VIRTUAL_CHARACTERISTIC",
+                "虚拟",
+            ),
+        ];
+        for (datatype, conversion, body, needle) in cases {
+            let source = load_str(&ascii_text(datatype, conversion, body), None)
+                .expect("跳过 ASCII 不是解析错误");
+            assert!(
+                source.tree().is_empty(),
+                "{needle} 应跳过：{:?}",
+                source.notes()
+            );
+            assert!(
+                source.notes().iter().any(|note| {
+                    let message = note.message();
+                    message.contains("ASCII") && message.contains(needle)
+                }),
+                "{needle} 的提示要说清原因：{:?}",
+                source.notes()
+            );
+        }
+    }
+
+    fn cuboid_text(
+        layout: &str,
+        deposit: &str,
+        matrix_dim: &str,
+        axis_points: [u16; 3],
+        z_axis_points: u16,
+        extra: &str,
+    ) -> String {
+        format!(
+            r#"
+ASAP2_VERSION 1 71
+/begin PROJECT P ""
+  /begin MODULE ECU ""
+{layout}
+    /begin AXIS_PTS x_axis "" 0x2000 NO_INPUT_QUANTITY RL 0 NO_COMPU_METHOD {x} -1.0E9 1.0E9
+    /end AXIS_PTS
+    /begin AXIS_PTS y_axis "" 0x2010 NO_INPUT_QUANTITY RL 0 NO_COMPU_METHOD {y} -1.0E9 1.0E9
+    /end AXIS_PTS
+    /begin AXIS_PTS z_axis "" 0x2020 NO_INPUT_QUANTITY RL 0 NO_COMPU_METHOD {z_axis_points} -1.0E9 1.0E9
+    /end AXIS_PTS
+    /begin CHARACTERISTIC cube "" CUBOID 0x3000 {deposit} 0 NO_COMPU_METHOD -1.0E9 1.0E9
+      {matrix_dim}
+{extra}
+      /begin AXIS_DESCR COM_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD {x} -1.0E9 1.0E9
+        AXIS_PTS_REF x_axis
+      /end AXIS_DESCR
+      /begin AXIS_DESCR COM_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD {y} -1.0E9 1.0E9
+        AXIS_PTS_REF y_axis
+      /end AXIS_DESCR
+      /begin AXIS_DESCR COM_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD {z} -1.0E9 1.0E9
+        AXIS_PTS_REF z_axis
+      /end AXIS_DESCR
+    /end CHARACTERISTIC
+  /end MODULE
+/end PROJECT
+"#,
+            x = axis_points[0],
+            y = axis_points[1],
+            z = axis_points[2]
+        )
+    }
+
+    #[test]
+    fn cuboid_cube4_cube5_read_with_explicit_dims_and_axis_order() {
+        let text = r#"
+ASAP2_VERSION 1 71
+/begin PROJECT P ""
+  /begin MODULE ECU ""
+    /begin RECORD_LAYOUT RL_ROW
+      FNC_VALUES 1 FLOAT32_IEEE ROW_DIR DIRECT
+    /end RECORD_LAYOUT
+    /begin RECORD_LAYOUT RL_COL
+      FNC_VALUES 1 FLOAT32_IEEE COLUMN_DIR DIRECT
+    /end RECORD_LAYOUT
+    /begin AXIS_PTS x_axis "" 0x2000 NO_INPUT_QUANTITY RL_ROW 0 NO_COMPU_METHOD 2 -1.0E9 1.0E9
+    /end AXIS_PTS
+    /begin AXIS_PTS y_axis "" 0x2010 NO_INPUT_QUANTITY RL_ROW 0 NO_COMPU_METHOD 3 -1.0E9 1.0E9
+    /end AXIS_PTS
+    /begin AXIS_PTS z_axis "" 0x2020 NO_INPUT_QUANTITY RL_ROW 0 NO_COMPU_METHOD 4 -1.0E9 1.0E9
+    /end AXIS_PTS
+    /begin AXIS_PTS a4_axis "" 0x2030 NO_INPUT_QUANTITY RL_ROW 0 NO_COMPU_METHOD 5 -1.0E9 1.0E9
+    /end AXIS_PTS
+    /begin AXIS_PTS a5_axis "" 0x2040 NO_INPUT_QUANTITY RL_ROW 0 NO_COMPU_METHOD 6 -1.0E9 1.0E9
+    /end AXIS_PTS
+    /begin CHARACTERISTIC cuboid "" CUBOID 0x3000 RL_ROW 0 NO_COMPU_METHOD -1.0E9 1.0E9
+      MATRIX_DIM 2 3 4
+      /begin AXIS_DESCR COM_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 2 -1.0E9 1.0E9
+        AXIS_PTS_REF x_axis
+      /end AXIS_DESCR
+      /begin AXIS_DESCR COM_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 3 -1.0E9 1.0E9
+        AXIS_PTS_REF y_axis
+      /end AXIS_DESCR
+      /begin AXIS_DESCR COM_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 4 -1.0E9 1.0E9
+        AXIS_PTS_REF z_axis
+      /end AXIS_DESCR
+    /end CHARACTERISTIC
+    /begin CHARACTERISTIC cube4 "" CUBE_4 0x3100 RL_COL 0 NO_COMPU_METHOD -1.0E9 1.0E9
+      MATRIX_DIM 2 3 4 5
+      /begin AXIS_DESCR COM_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 2 -1.0E9 1.0E9
+        AXIS_PTS_REF x_axis
+      /end AXIS_DESCR
+      /begin AXIS_DESCR COM_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 3 -1.0E9 1.0E9
+        AXIS_PTS_REF y_axis
+      /end AXIS_DESCR
+      /begin AXIS_DESCR COM_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 4 -1.0E9 1.0E9
+        AXIS_PTS_REF z_axis
+      /end AXIS_DESCR
+      /begin AXIS_DESCR COM_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 5 -1.0E9 1.0E9
+        AXIS_PTS_REF a4_axis
+      /end AXIS_DESCR
+    /end CHARACTERISTIC
+    /begin CHARACTERISTIC cube5 "" CUBE_5 0x3200 RL_ROW 0 NO_COMPU_METHOD -1.0E9 1.0E9
+      MATRIX_DIM 2 3 4 5 6
+      /begin AXIS_DESCR COM_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 2 -1.0E9 1.0E9
+        AXIS_PTS_REF x_axis
+      /end AXIS_DESCR
+      /begin AXIS_DESCR COM_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 3 -1.0E9 1.0E9
+        AXIS_PTS_REF y_axis
+      /end AXIS_DESCR
+      /begin AXIS_DESCR COM_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 4 -1.0E9 1.0E9
+        AXIS_PTS_REF z_axis
+      /end AXIS_DESCR
+      /begin AXIS_DESCR COM_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 5 -1.0E9 1.0E9
+        AXIS_PTS_REF a4_axis
+      /end AXIS_DESCR
+      /begin AXIS_DESCR COM_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 6 -1.0E9 1.0E9
+        AXIS_PTS_REF a5_axis
+      /end AXIS_DESCR
+    /end CHARACTERISTIC
+  /end MODULE
+/end PROJECT
+"#;
+        let source = load_str(text, None).expect("多维矩阵要能读");
+        let binding = source.binding();
+        assert_eq!(binding.values().len(), 3);
+        assert_eq!(binding.axes().len(), 5, "共享轴去重后只有 5 条");
+        let id = |name: &str| cal_core::Id::new(name).expect("合法");
+
+        let cuboid = binding.value(&id("cuboid")).expect("有 cuboid");
+        assert_eq!(cuboid.kind(), cal_core::ValueKind::Higher);
+        assert_eq!(cuboid.dims(), &[4, 3, 2], "ROW_DIR 逆序");
+        assert_eq!(cuboid.axes(), &[id("z_axis"), id("y_axis"), id("x_axis")]);
+
+        let cube4 = binding.value(&id("cube4")).expect("有 cube4");
+        assert_eq!(cube4.kind(), cal_core::ValueKind::Higher);
+        assert_eq!(cube4.dims(), &[5, 4, 2, 3], "COLUMN_DIR 先交换 x/y 再逆序");
+        assert_eq!(
+            cube4.axes(),
+            &[id("a4_axis"), id("z_axis"), id("x_axis"), id("y_axis")]
+        );
+
+        let cube5 = binding.value(&id("cube5")).expect("有 cube5");
+        assert_eq!(cube5.kind(), cal_core::ValueKind::Higher);
+        assert_eq!(cube5.dims(), &[6, 5, 4, 3, 2]);
+        assert_eq!(
+            cube5.axes(),
+            &[
+                id("a5_axis"),
+                id("a4_axis"),
+                id("z_axis"),
+                id("y_axis"),
+                id("x_axis")
+            ]
+        );
+
+        let variable = source
+            .tree()
+            .get(&cal_core::Symbol::new("cube4").expect("合法"))
+            .expect("多维变量要进树");
+        assert_eq!(variable.dims(), &[5, 4, 2, 3]);
+        assert_eq!(variable.role(), Some(cal_core::Role::Characteristic));
+        assert!(!variable.semantics().is_ascii());
+        assert!(
+            source.notes().is_empty(),
+            "合法声明不该有告警：{:?}",
+            source.notes()
+        );
+    }
+
+    #[test]
+    fn higher_characteristic_requires_explicit_matrix_dim_and_matching_axes() {
+        let layout = r#"    /begin RECORD_LAYOUT RL
+      FNC_VALUES 1 FLOAT32_IEEE ROW_DIR DIRECT
+    /end RECORD_LAYOUT"#;
+
+        let no_matrix = cuboid_text(layout, "RL", "", [2, 3, 4], 4, "");
+        let source = load_str(&no_matrix, None).expect("跳过不是解析错误");
+        assert!(
+            source
+                .tree()
+                .get(&cal_core::Symbol::new("cube").expect("合法"))
+                .is_none()
+        );
+        assert!(
+            source
+                .notes()
+                .iter()
+                .any(|note| note.message().contains("MATRIX_DIM")),
+            "{:?}",
+            source.notes()
+        );
+
+        let cases = [
+            ("wrong arity", "MATRIX_DIM 2 3", [2, 3, 4], 4, "MATRIX_DIM"),
+            ("zero dim", "MATRIX_DIM 2 0 4", [2, 3, 4], 4, "含 0"),
+            ("axis mismatch", "MATRIX_DIM 2 3 5", [2, 3, 4], 4, "不一致"),
+            (
+                "shared axis mismatch",
+                "MATRIX_DIM 2 3 4",
+                [2, 3, 4],
+                5,
+                "点数",
+            ),
+        ];
+        for (label, matrix_dim, axis_points, z_axis_points, needle) in cases {
+            let text = cuboid_text(layout, "RL", matrix_dim, axis_points, z_axis_points, "");
+            let source = load_str(&text, None).expect("跳过不是解析错误");
+            assert!(
+                source
+                    .tree()
+                    .get(&cal_core::Symbol::new("cube").expect("合法"))
+                    .is_none(),
+                "{label} 不应入树"
+            );
+            assert!(
+                source
+                    .notes()
+                    .iter()
+                    .any(|note| note.message().contains(needle)),
+                "{label} 要说明原因：{:?}",
+                source.notes()
+            );
+        }
+    }
+
+    #[test]
+    fn higher_characteristic_rejects_unsafe_storage_layouts() {
+        let valid_layout = r#"    /begin RECORD_LAYOUT RL
+      FNC_VALUES 1 FLOAT32_IEEE ROW_DIR DIRECT
+    /end RECORD_LAYOUT"#;
+        let cases = [
+            (
+                "missing fnc values",
+                r#"    /begin RECORD_LAYOUT RL
+      AXIS_PTS_X 1 FLOAT32_IEEE INDEX_INCR DIRECT
+    /end RECORD_LAYOUT"#,
+                "RL",
+                "FNC_VALUES",
+            ),
+            (
+                "pointer",
+                r#"    /begin RECORD_LAYOUT RL
+      FNC_VALUES 1 FLOAT32_IEEE ROW_DIR PBYTE
+    /end RECORD_LAYOUT"#,
+                "RL",
+                "DIRECT",
+            ),
+            (
+                "not first",
+                r#"    /begin RECORD_LAYOUT RL
+      AXIS_PTS_X 1 FLOAT32_IEEE INDEX_INCR DIRECT
+      FNC_VALUES 2 FLOAT32_IEEE ROW_DIR DIRECT
+    /end RECORD_LAYOUT"#,
+                "RL",
+                "position",
+            ),
+            (
+                "alternate",
+                r#"    /begin RECORD_LAYOUT RL
+      FNC_VALUES 1 FLOAT32_IEEE ALTERNATE_WITH_X DIRECT
+    /end RECORD_LAYOUT"#,
+                "RL",
+                "连续存储",
+            ),
+            (
+                "extra axis field",
+                r#"    /begin RECORD_LAYOUT RL
+      FNC_VALUES 1 FLOAT32_IEEE ROW_DIR DIRECT
+      AXIS_PTS_X 2 FLOAT32_IEEE INDEX_INCR DIRECT
+    /end RECORD_LAYOUT"#,
+                "RL",
+                "连续存储",
+            ),
+            (
+                "alignment",
+                r#"    /begin RECORD_LAYOUT RL
+      FNC_VALUES 1 FLOAT32_IEEE ROW_DIR DIRECT
+      ALIGNMENT_BYTE 4
+    /end RECORD_LAYOUT"#,
+                "RL",
+                "连续存储",
+            ),
+            (
+                "missing layout",
+                valid_layout,
+                "NO_SUCH_RL",
+                "RECORD_LAYOUT",
+            ),
+        ];
+        for (label, layout, deposit, needle) in cases {
+            let text = cuboid_text(layout, deposit, "MATRIX_DIM 2 3 4", [2, 3, 4], 4, "");
+            let source = load_str(&text, None).expect("跳过不是解析错误");
+            assert!(
+                source
+                    .tree()
+                    .get(&cal_core::Symbol::new("cube").expect("合法"))
+                    .is_none(),
+                "{label} 不应入树"
+            );
+            assert!(
+                source.notes().iter().any(|note| {
+                    let message = note.message();
+                    message.contains("Cuboid") && message.contains(needle)
+                }),
+                "{label} 要说明原因：{:?}",
+                source.notes()
+            );
+        }
+
+        let map_list = cuboid_text(
+            valid_layout,
+            "RL",
+            "MATRIX_DIM 2 3 4",
+            [2, 3, 4],
+            4,
+            "      /begin MAP_LIST\n        cube\n      /end MAP_LIST",
+        );
+        let source = load_str(&map_list, None).expect("跳过不是解析错误");
+        assert!(
+            source
+                .notes()
+                .iter()
+                .any(|note| note.message().contains("MAP_LIST")),
+            "{:?}",
+            source.notes()
+        );
+
+        let virtual_char = cuboid_text(
+            valid_layout,
+            "RL",
+            "MATRIX_DIM 2 3 4",
+            [2, 3, 4],
+            4,
+            "      /begin VIRTUAL_CHARACTERISTIC\n        \"x\"\n        cube\n      /end VIRTUAL_CHARACTERISTIC",
+        );
+        let source = load_str(&virtual_char, None).expect("跳过不是解析错误");
+        assert!(
+            source
+                .notes()
+                .iter()
+                .any(|note| note.message().contains("虚拟")),
+            "{:?}",
+            source.notes()
+        );
+    }
+
+    #[test]
+    fn higher_characteristic_rejects_std_axis_layout() {
+        let text = r#"
+ASAP2_VERSION 1 71
+/begin PROJECT P ""
+  /begin MODULE ECU ""
+    /begin RECORD_LAYOUT RL
+      FNC_VALUES 1 FLOAT32_IEEE ROW_DIR DIRECT
+    /end RECORD_LAYOUT
+    /begin CHARACTERISTIC cube "" CUBOID 0x3000 RL 0 NO_COMPU_METHOD -1.0E9 1.0E9
+      MATRIX_DIM 2 3 4
+      /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 2 -1.0E9 1.0E9
+      /end AXIS_DESCR
+      /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 3 -1.0E9 1.0E9
+      /end AXIS_DESCR
+      /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 4 -1.0E9 1.0E9
+      /end AXIS_DESCR
+    /end CHARACTERISTIC
+  /end MODULE
+/end PROJECT
+"#;
+        let source = load_str(text, None).expect("跳过不是解析错误");
+        assert!(source.tree().is_empty());
+        assert!(
+            source.notes().iter().any(|note| {
+                let message = note.message();
+                message.contains("Cuboid")
+                    && message.contains("STD_AXIS")
+                    && message.contains("连续存储")
+            }),
+            "{:?}",
+            source.notes()
+        );
+    }
+
+    #[test]
+    fn ascii_round_trips_through_export_and_readback() {
+        use openape_cal_core::{
+            Address, ElemType, Role, Semantics, Symbol, Unit, Variable, VariableTree,
+        };
+
+        let variable = Variable::new(
+            Symbol::new("label").expect("合法"),
+            Address::new(0x2500),
+            ElemType::U8,
+        )
+        .with_dims(vec![12])
+        .expect("一维")
+        .with_role(Role::Characteristic)
+        .with_semantics(
+            Semantics::none()
+                .with_ascii()
+                .with_unit(Unit::new("chars").expect("单位")),
+        );
+        let tree = VariableTree::new(vec![variable]).expect("无重复");
+        let text = write_a2l(&tree, &AxisBinding::default()).expect("ASCII 要能导出");
+        assert!(text.contains(" ASCII "), "{text}");
+        assert!(text.contains("NUMBER 12"), "{text}");
+        assert!(text.contains("IDENTICAL"), "{text}");
+        assert!(text.contains("\"chars\""), "{text}");
+        let (_, messages) =
+            a2lfile::load_from_string(&text, None, true).expect("严格模式必须接受导出件");
+        assert!(messages.is_empty(), "严格模式零告警：{messages:?}");
+
+        let back = load_str(&text, None).expect("导出件要能读回");
+        assert!(back.binding().values().is_empty());
+        let variable = back
+            .tree()
+            .get(&Symbol::new("label").expect("合法"))
+            .expect("ASCII 读回");
+        assert_eq!(variable.elem(), ElemType::U8);
+        assert_eq!(variable.dims(), &[12]);
+        assert_eq!(variable.role(), Some(Role::Characteristic));
+        assert!(variable.semantics().is_ascii());
+        assert_eq!(variable.semantics().unit().map(Unit::as_str), Some("chars"));
+        assert!(variable.semantics().scale().is_none());
     }
 
     #[test]

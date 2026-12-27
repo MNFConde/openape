@@ -153,6 +153,9 @@ impl CalibrationFixture {
         if let Some(range) = self.physical_range() {
             semantics = semantics.with_range(range);
         }
+        if self.kind == CalibrationKind::Ascii {
+            return semantics.with_ascii();
+        }
         semantics.with_scale(Scale::Linear {
             factor: self.scale_factor,
             offset: self.scale_offset,
@@ -1317,7 +1320,9 @@ mod tests {
                 Some(item.unit)
             );
             assert_eq!(variable.semantics().range(), item.physical_range());
-            assert!(variable.semantics().scale().is_some());
+            let ascii = item.kind == CalibrationKind::Ascii;
+            assert_eq!(variable.semantics().is_ascii(), ascii);
+            assert_eq!(variable.semantics().scale().is_none(), ascii);
         }
     }
 }

@@ -13,8 +13,7 @@
 //!   [`openape-cal-core`] 的职责，录制端改写数值就是把两处换算链埋进格式层。
 //!
 //! 时间主通道的物理单位按 MDF 约定是秒（`sync_type = 1`）；调用方把
-//! 微秒时间戳除以 1e6 再进来。通道单位文本暂未落盘（`mf4-rs` 的 writer
-//! 没有便捷路径），需要时写 `##TX` 并补 `unit_addr` 链接即可。
+//! 微秒时间戳除以 1e6 再进来。非空单位用 `##TX` 块挂到各自的通道。
 
 mod encode;
 
@@ -116,6 +115,32 @@ impl Writer {
     /// 起始时间记 0（纳秒）：录制端没有墙钟锚点语义，离线重开关心的是
     /// 相对时间轴；带真实墙钟会让 golden 比对无谓地抖动。
     pub fn create(path: &Path, channels: &[ChannelSpec]) -> Result<Self, Error> {
+        Self::create_inner(path, channels, None)
+    }
+
+    /// 按通道顺序写入物理单位，空字符串表示未知。单位列表不包括时间列。
+    pub fn create_with_units(
+        path: &Path,
+        channels: &[ChannelSpec],
+        units: &[&str],
+    ) -> Result<Self, Error> {
+        if units.len() != channels.len() {
+            return Err(Error::ColumnMismatch {
+                expected: channels.len(),
+                actual: units.len(),
+            });
+        }
+        if units.iter().any(|unit| unit.contains('\0')) {
+            return Err(MdfError::InvalidArgument("单位不能包含 NUL".into()).into());
+        }
+        Self::create_inner(path, channels, Some(units))
+    }
+
+    fn create_inner(
+        path: &Path,
+        channels: &[ChannelSpec],
+        units: Option<&[&str]>,
+    ) -> Result<Self, Error> {
         let as_str = path
             .to_str()
             .ok_or_else(|| Error::BadPath(path.to_path_buf()))?;
@@ -132,7 +157,15 @@ impl Writer {
             .chain(channels.iter())
             .enumerate()
         {
+            let unit_addr = match units.and_then(|u| index.checked_sub(1).and_then(|i| u.get(i))) {
+                Some(unit) if !unit.is_empty() => {
+                    let tx = mf4_rs::blocks::text_block::TextBlock::new(unit);
+                    inner.write_block(&tx.to_bytes()?)?
+                }
+                _ => 0,
+            };
             let cn_id = inner.add_channel_with(&cg_id, last_cn.as_deref(), |cn| {
+                cn.unit_addr = unit_addr;
                 cn.name = Some(channel.name.clone());
                 cn.data_type = DataType::FloatLE;
                 cn.bit_count = 64;

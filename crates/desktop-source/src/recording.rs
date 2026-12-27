@@ -5,7 +5,7 @@ mod playback;
 use openape_format_mf4::{ChannelSpec, Reader, Writer};
 pub use playback::{list_segments, open_playback};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,12 +60,22 @@ pub fn save_window(
     id: &str,
     points: &[(u64, f64)],
 ) -> Result<Playback, Box<dyn std::error::Error>> {
+    save_window_with_unit(root, id, points, "")
+}
+
+/// 与 [`save_window`] 相同，并把通道单位写入 MF4。
+pub fn save_window_with_unit(
+    root: &Path,
+    id: &str,
+    points: &[(u64, f64)],
+    unit: &str,
+) -> Result<Playback, Box<dyn std::error::Error>> {
     validate_track_id(id)?;
     validate_track_points(points)?;
     let dir = create_capture_dir(root)?;
     let result: Result<Playback, BoxError> = {
         let path = dir.join("window.mf4");
-        write_checked_track(&path, id, points)
+        write_checked_track(&path, id, points, unit)
     };
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&dir);
@@ -77,6 +87,15 @@ pub fn save_window(
 pub fn save_tracks(
     root: &Path,
     tracks: &[(String, Vec<(u64, f64)>)],
+) -> Result<Vec<Playback>, Box<dyn std::error::Error>> {
+    save_tracks_with_units(root, tracks, &HashMap::new())
+}
+
+/// 与 [`save_tracks`] 相同，并按通道 ID 把单位写入对应 MF4。
+pub fn save_tracks_with_units(
+    root: &Path,
+    tracks: &[(String, Vec<(u64, f64)>)],
+    units: &HashMap<String, String>,
 ) -> Result<Vec<Playback>, Box<dyn std::error::Error>> {
     if tracks.is_empty() {
         return Err("没有可保存的录制通道".into());
@@ -96,7 +115,8 @@ pub fn save_tracks(
         let mut playbacks = Vec::with_capacity(tracks.len());
         for (index, (id, points)) in tracks.iter().enumerate() {
             let path = format!("track-{index}.mf4");
-            let playback = write_checked_track(&dir.join(&path), id, points)?;
+            let unit = units.get(id).map(String::as_str).unwrap_or("");
+            let playback = write_checked_track(&dir.join(&path), id, points, unit)?;
             playbacks.push(playback);
             entries.push(TrackEntry {
                 id: id.clone(),
@@ -119,8 +139,17 @@ pub fn save_tracks(
     result
 }
 
-fn write_checked_track(path: &Path, id: &str, points: &[(u64, f64)]) -> Result<Playback, BoxError> {
-    let mut writer = Writer::create(path, &[ChannelSpec::new(id)])?;
+fn write_checked_track(
+    path: &Path,
+    id: &str,
+    points: &[(u64, f64)],
+    unit: &str,
+) -> Result<Playback, BoxError> {
+    let mut writer = if unit.is_empty() {
+        Writer::create(path, &[ChannelSpec::new(id)])?
+    } else {
+        Writer::create_with_units(path, &[ChannelSpec::new(id)], &[unit])?
+    };
     for &(time, value) in points {
         writer.write_row(time as f64 / 1_000_000.0, &[value])?;
     }
@@ -342,6 +371,13 @@ pub fn reopen(path: &Path) -> Result<Playback, Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
+    fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty()
+            && haystack
+                .windows(needle.len())
+                .any(|window| window == needle)
+    }
+
     fn test_root(name: &str) -> PathBuf {
         let root =
             std::env::temp_dir().join(format!("openape-recording-{name}-{}", std::process::id()));
@@ -522,6 +558,52 @@ mod tests {
             }))?,
         )?;
         assert!(reopen_tracks(&non_finite_dir).is_err());
+
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unit_aware_saves_round_trip_and_preserve_legacy_apis() -> Result<(), BoxError> {
+        let root = test_root("units");
+        let window = save_window_with_unit(&root, "xcp:rpm", &[(100, 1.5)], "rev/min")?;
+        assert_eq!(reopen(&window.path)?.points, [(100, 1.5)]);
+        assert!(contains_bytes(&std::fs::read(&window.path)?, b"rev/min"));
+
+        let mut units = HashMap::new();
+        units.insert("xcp:a".to_owned(), "unit-alpha".to_owned());
+        units.insert("xcp:b".to_owned(), "unit-beta".to_owned());
+        units.insert("xcp:unused".to_owned(), "unit-unused".to_owned());
+        let tracks = vec![
+            ("xcp:a".to_owned(), vec![(1, 2.0)]),
+            ("xcp:b".to_owned(), vec![(2, 3.0)]),
+            ("xcp:c".to_owned(), vec![(3, 4.0)]),
+        ];
+        let saved = save_tracks_with_units(&root, &tracks, &units)?;
+        assert_eq!(saved.len(), tracks.len());
+        for (playback, (id, points)) in saved.iter().zip(&tracks) {
+            assert_eq!(&playback.id, id);
+            assert_eq!(&playback.points, points);
+        }
+        let a_bytes = std::fs::read(&saved[0].path)?;
+        let b_bytes = std::fs::read(&saved[1].path)?;
+        let c_bytes = std::fs::read(&saved[2].path)?;
+        assert!(contains_bytes(&a_bytes, b"unit-alpha"));
+        assert!(contains_bytes(&b_bytes, b"unit-beta"));
+        assert!(!contains_bytes(&a_bytes, b"unit-beta"));
+        assert!(!contains_bytes(&b_bytes, b"unit-alpha"));
+        assert!(!contains_bytes(&c_bytes, b"unit-alpha"));
+        assert!(!contains_bytes(&c_bytes, b"unit-beta"));
+        let dir = saved[0].path.parent().ok_or("缺少录制目录")?;
+        assert_eq!(reopen_tracks(dir)?.len(), tracks.len());
+
+        let legacy_window = save_window(&root, "xcp:legacy-window", &[(0, 1.0)])?;
+        assert_eq!(reopen(&legacy_window.path)?.points, [(0, 1.0)]);
+        let legacy_tracks = save_tracks(&root, &[("xcp:legacy-track".to_owned(), vec![(0, 1.0)])])?;
+        let legacy_dir = legacy_tracks[0].path.parent().ok_or("缺少录制目录")?;
+        let legacy_reopened = reopen_tracks(legacy_dir)?;
+        assert_eq!(legacy_reopened.len(), 1);
+        assert_eq!(legacy_reopened[0].points, [(0, 1.0)]);
 
         std::fs::remove_dir_all(&root)?;
         Ok(())

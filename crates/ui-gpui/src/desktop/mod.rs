@@ -7,7 +7,7 @@ mod settings;
 mod table;
 
 use gpui::component::{
-    ActiveTheme as _, Theme, ThemeMode,
+    ActiveTheme as _, Theme, ThemeMode, WindowExt as _,
     dock::{DockArea, DockLayout, DockPlacement, DockSkin, PanelStyle, panel_handle},
     h_flex, v_flex,
 };
@@ -115,6 +115,13 @@ impl WorkspaceModel {
     fn set_signal_filter(&mut self, query: &str) {
         self.signal_filter = query.trim().to_owned();
     }
+    fn cycle_page(&mut self, offset: isize, cx: &mut Context<Self>) {
+        let count = self.data.page_names().len() as isize;
+        let active = self.data.active_page() as isize;
+        let target = (active + offset).rem_euclid(count) as usize;
+        self.data.show_page(target);
+        cx.notify();
+    }
     fn reset_stream(&mut self, channel: &channels::Channel) {
         if let Some((source, index)) = channel.identity() {
             self.data.reset_source(source);
@@ -192,6 +199,17 @@ impl WorkspaceModel {
         .detach();
         cx.notify();
     }
+    fn recording_units(&self) -> std::collections::HashMap<String, String> {
+        self.selected()
+            .iter()
+            .filter_map(|id| {
+                self.snapshot
+                    .signals
+                    .get(id)
+                    .map(|details| (id.clone(), details.unit.clone()))
+            })
+            .collect()
+    }
     fn toggle_recording(&mut self, cx: &mut Context<Self>) {
         if self.recording.is_some() {
             self.finish_recording(cx);
@@ -200,7 +218,9 @@ impl WorkspaceModel {
         if self.saving || self.playback.is_some() || self.recording_blocked(cx) {
             return;
         }
-        match recording_root().and_then(|root| Recorder::start(root, self.selected())) {
+        match recording_root().and_then(|root| {
+            Recorder::start_with_units(root, self.selected(), self.recording_units())
+        }) {
             Ok(rec) => {
                 self.recording = Some(rec);
                 self.notice = format!("录制中 · {} 路", self.selected().len());
@@ -244,13 +264,19 @@ impl WorkspaceModel {
         self.saving = true;
         self.notice = "正在保存并重开 MF4…".into();
         cx.notify();
+        let units = self.recording_units();
         let task = tokio::task::spawn_blocking(move || {
             let root = recording_root()?;
             if let [(id, points)] = tracks.as_slice() {
-                openape_desktop_source::recording::save_window(&root, id, points)
-                    .map(|track| vec![track])
+                openape_desktop_source::recording::save_window_with_unit(
+                    &root,
+                    id,
+                    points,
+                    units.get(id).map_or("", String::as_str),
+                )
+                .map(|track| vec![track])
             } else {
-                openape_desktop_source::recording::save_tracks(&root, &tracks)
+                openape_desktop_source::recording::save_tracks_with_units(&root, &tracks, &units)
             }
             .map_err(|e| e.to_string())
         });
@@ -358,12 +384,30 @@ impl Workspace {
         let pages = cx.new(|cx| pagination::Pages::new(model.clone(), window, cx));
         let shortcut_form = form.clone();
         let recording = model.clone();
-        let shortcut = cx.observe_keystrokes(move |_, event, window, cx| {
+        let shortcut = cx.observe_keystrokes(move |workspace, event, window, cx| {
             if event.keystroke.key == "f6" && event.keystroke.modifiers == Modifiers::default() {
                 recording.update(cx, |model, cx| model.capture_window(cx));
             }
             if event.keystroke.key == "f4" && event.keystroke.modifiers == Modifiers::default() {
                 editor::Form::show(shortcut_form.clone(), window, cx);
+            }
+            let keystroke = &event.keystroke;
+            if keystroke.modifiers == Modifiers::control() {
+                let offset = match keystroke.key.as_str() {
+                    "pageup" => -1,
+                    "pagedown" => 1,
+                    _ => 0,
+                };
+                if offset != 0 && !window.has_focused_input(cx) {
+                    workspace
+                        .model
+                        .update(cx, |model, cx| model.cycle_page(offset, cx));
+                }
+            } else if keystroke.key == "m"
+                && keystroke.modifiers == Modifiers::control_shift()
+                && !window.has_focused_input(cx)
+            {
+                pagination::Pages::show(workspace.pages.clone(), window, cx);
             }
         });
         let selection_panel = cx.new(|cx| table::SelectionPanel::new(model.clone(), window, cx));
@@ -488,24 +532,18 @@ impl Render for Workspace {
                     .child(
                         Button::new("prev-page")
                             .label("上一页")
+                            .tooltip("上一页  Ctrl+PgUp")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.model.update(cx, |m, cx| {
-                                    let count = m.data.page_names().len();
-                                    m.data.show_page((m.data.active_page() + count - 1) % count);
-                                    cx.notify();
-                                });
+                                this.model.update(cx, |m, cx| m.cycle_page(-1, cx));
                             })),
                     )
                     .child(page_label)
                     .child(
                         Button::new("next-page")
                             .label("下一页")
+                            .tooltip("下一页  Ctrl+PgDn")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.model.update(cx, |m, cx| {
-                                    let count = m.data.page_names().len();
-                                    m.data.show_page((m.data.active_page() + 1) % count);
-                                    cx.notify();
-                                });
+                                this.model.update(cx, |m, cx| m.cycle_page(1, cx));
                             })),
                     )
                     .child(
@@ -524,6 +562,7 @@ impl Render for Workspace {
                     .child(
                         Button::new("manage-pages")
                             .label("工况管理")
+                            .tooltip("工况管理  Ctrl+Shift+M")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 pagination::Pages::show(this.pages.clone(), window, cx);
                             })),

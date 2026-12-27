@@ -89,3 +89,21 @@ fn writing_after_finish_is_impossible_by_type() {
     // finish 消费 Writer：再写一行这行代码就编译不过。这行是给读代码的人看的。
     let _ = &path;
 }
+
+#[test]
+fn units_follow_channels_and_invalid_units_do_not_truncate() {
+    use openape_format_mf4::{ChannelSpec, Writer};
+    let dir = tmp_dir("units");
+    let path = dir.join("units.mf4");
+    let channels = ["speed", "temp"].map(ChannelSpec::new);
+    let mut writer = Writer::create_with_units(&path, &channels, &["rpm", "°C"]).expect("创建");
+    writer.write_row(0.25, &[1500., 23.5]).expect("写入");
+    writer.finish().expect("收尾");
+    assert!(Writer::create_with_units(&path, &channels, &["rpm"]).is_err());
+    assert!(Writer::create_with_units(&path, &channels, &["rpm", "°\0C"]).is_err());
+    let mdf = mf4_rs::Mdf::from_file(path.to_str().expect("路径")).expect("重开");
+    for (name, unit) in [("speed", "rpm"), ("temp", "°C")] {
+        let channel = mdf.find_channel(name, None).expect("查找").expect("存在");
+        assert_eq!(channel.unit().expect("单位").as_deref(), Some(unit));
+    }
+}

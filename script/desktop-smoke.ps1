@@ -88,6 +88,13 @@ public static class SmokeWindow {
         if (window == IntPtr.Zero || !IsWindow(window)) { return false; }
         uint ownerProcessId; GetWindowThreadProcessId(window, out ownerProcessId); return (int)ownerProcessId == processId;
     }
+    [StructLayout(LayoutKind.Sequential)] private struct RowPoint { public int X,Y; }
+    [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr window, ref RowPoint point);
+    public static int ClientTop(IntPtr window) {
+        RowPoint origin = new RowPoint();
+        if (!ClientToScreen(window, ref origin)) throw new Exception("ClientToScreen failed");
+        return origin.Y;
+    }
     public static int[] ClientSize(IntPtr window) { Rect rectangle; return GetClientRect(window, out rectangle) ? new int[] { rectangle.Right, rectangle.Bottom } : new int[0]; }
     public static bool Capture(IntPtr window, IntPtr dc) { return PrintWindow(window, dc, 3); }
     public static void DpiAware() { SetThreadDpiAwarenessContext(new IntPtr(-4)); }
@@ -631,13 +638,14 @@ function Verify-Workspace([string]$UiPath, [string]$CliPath, [string]$Prefix, [s
             )
             $row = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
             if (-not $row -or $row.Current.IsOffscreen) { throw "Mixed replay row missing: $id" }
-            $rows[$id] = $row.Current.BoundingRectangle.Top
+            $rect = $row.Current.BoundingRectangle
+            $y = [int][Math]::Round($rect.Top + $rect.Height / 2 - [SmokeWindow]::ClientTop($mixed.Window))
+            if ($rect.Height -le 0 -or $y -lt 0 -or $y -ge $size[1]) { throw "Mixed replay row outside client: $id" }
+            $rows[$id] = $y
         }
-        $canFirst = $rows['can:00000100:EngineSpeed'] -lt $rows['xcp:obs_flags']
-        $canY = if ($canFirst) { 242 } else { 274 }
-        $daqY = if ($canFirst) { 370 } else { 242 }
-        $canY = [int][Math]::Round($canY * $scale)
-        $daqY = [int][Math]::Round($daqY * $scale)
+        $canY = $rows['can:00000100:EngineSpeed']
+        $daqY = $rows['xcp:obs_flags']
+        if ($canY -eq $daqY) { throw 'Mixed replay rows overlap' }
         Click-VerifiedWindow $mixed.Ui $mixed.Daemon $mixed.Window $x $canY
         Click-VerifiedWindow $mixed.Ui $mixed.Daemon $mixed.Window $x $daqY
         Start-Sleep -Milliseconds 800

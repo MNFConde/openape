@@ -19,6 +19,7 @@ const NOTICE_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Default)]
 struct Buffer {
+    slot: Option<SemaphorePermit<'static>>,
     items: VecDeque<(AdapterEvent, usize)>,
     bytes: usize,
     notices: VecDeque<AdapterEvent>,
@@ -53,10 +54,6 @@ impl Buffer {
             let Some((mut evicted, removed)) = self.items.pop_front() else {
                 return false;
             };
-            self.bytes -= removed;
-            if !matches!(evicted.payload, Some(Payload::Gap(_))) {
-                self.dropped_slow_consumer += 1;
-            }
             if let Some(last) = self.notices.back_mut()
                 && last.connection_epoch == evicted.connection_epoch
                 && last.config_revision == evicted.config_revision
@@ -67,19 +64,32 @@ impl Buffer {
                 && last.delivery_seq.checked_add(gap.skipped) == Some(evicted.delivery_seq)
             {
                 gap.skipped = gap.skipped.saturating_add(1);
+                self.bytes -= removed;
+                self.dropped_slow_consumer += 1;
                 continue;
             }
-            if !matches!(evicted.payload, Some(Payload::Gap(_))) {
-                evicted.payload = Some(Payload::Gap(GapSample {
+            // 先预留缺口空间，摘要满时保留原数据，排空后再报告终止错误。
+            let original = if matches!(evicted.payload, Some(Payload::Gap(_))) {
+                None
+            } else {
+                Some(evicted.payload.replace(Payload::Gap(GapSample {
                     reason: "slow_consumer".into(),
                     skipped: 1,
-                }));
-            }
+                })))
+            };
             // 合并时计数及嵌套消息长度的 varint 都可能扩宽。
             let reservation = evicted.encoded_len() + 20;
             if self.notice_bytes + reservation > NOTICE_BYTES {
+                if let Some(payload) = original {
+                    evicted.payload = payload;
+                }
+                self.items.push_front((evicted, removed));
                 self.failure = Some(Status::resource_exhausted("缺口摘要已满，请重新订阅"));
                 return false;
+            }
+            self.bytes -= removed;
+            if original.is_some() {
+                self.dropped_slow_consumer += 1;
             }
             self.notice_bytes += reservation;
             self.notices.push_back(evicted);
@@ -144,12 +154,11 @@ impl Sender {
     }
 }
 
-/// 版本化订阅的有界流。丢弃流时名额随缓冲区一起归还。
+/// 版本化订阅的有界流。排空或取消后释放缓冲区时归还名额。
 #[derive(Debug)]
 pub struct Subscription {
     queue: Arc<Mutex<Buffer>>,
     wake: mpsc::Receiver<()>,
-    slot: Option<SemaphorePermit<'static>>,
 }
 
 pub(super) fn channel() -> Result<(Sender, Subscription), Status> {
@@ -162,16 +171,13 @@ fn channel_from(slots: &'static Semaphore) -> Result<(Sender, Subscription), Sta
         .map_err(|_| Status::resource_exhausted("订阅已满，请先关闭闲置订阅"))?;
     let (notify, wake) = mpsc::channel(1);
     let queue = Arc::new(Mutex::new(Buffer::default()));
+    queue.lock().unwrap_or_else(|e| e.into_inner()).slot = Some(slot);
     Ok((
         Sender {
             queue: queue.clone(),
             notify,
         },
-        Subscription {
-            queue,
-            wake,
-            slot: Some(slot),
-        },
+        Subscription { queue, wake },
     ))
 }
 
@@ -186,7 +192,11 @@ impl tokio_stream::Stream for Subscription {
                 Poll::Ready(Some(())) => continue,
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
-                    self.slot.take();
+                    self.queue
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .slot
+                        .take();
                     return Poll::Ready(None);
                 }
             }
@@ -240,6 +250,18 @@ mod tests {
             assert_eq!(matches!(item.payload, Some(Payload::Gap(_))), n < 3);
         }
         assert_eq!(q.notice_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_reader_holds_budget_until_sender_releases_buffer() {
+        static SLOTS: Semaphore = Semaphore::const_new(1);
+        let (tx, rx) = channel_from(&SLOTS).expect("订阅");
+        assert!(tx.send(event(1)));
+        drop(rx);
+        tx.closed().await;
+        assert_eq!(SLOTS.available_permits(), 0);
+        drop(tx);
+        assert_eq!(SLOTS.available_permits(), 1);
     }
 
     #[tokio::test]
@@ -308,6 +330,27 @@ mod tests {
             );
             assert_eq!((q.bytes, q.notice_bytes), (0, 0));
         }
+    }
+
+    #[test]
+    fn notice_overflow_keeps_the_unreported_event_until_drained() {
+        let mut q = Buffer::default();
+        for n in 1..=1024 {
+            let mut item = event(n);
+            item.config_revision = n;
+            if !q.insert(item, 1, BYTES) {
+                break;
+            }
+        }
+        assert!(q.failure.is_some());
+        let mut expected = 1;
+        while let Some(Ok(item)) = q.pop() {
+            assert_eq!(item.delivery_seq, expected);
+            expected += 1;
+        }
+        assert_eq!(q.produced, expected - 1);
+        assert_eq!(q.delivered, 1);
+        assert_eq!(q.rejected, 1);
     }
 
     #[test]

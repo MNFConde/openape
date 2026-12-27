@@ -145,3 +145,7 @@ openape-xcp = { path = "../../../crates/xcp" }
 openape-xcp-proto = { path = "../../../crates/xcp-proto" }
 openape-sim-ecu = { path = "../../../crates/sim-ecu" }
 '''
+
+# Windows 桌面只链接 Windows 后端，见 D-42。
+[patch.crates-io]
+gpui-kit = { path = "vendor/gpui-kit" }

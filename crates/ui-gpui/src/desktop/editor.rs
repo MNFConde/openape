@@ -143,7 +143,16 @@ impl Form {
                                     "已读取。{}。下方橙色为暂存修改；提交前不会写入，核对后再整批提交。",
                                     grid.summary()
                                 ),
-                                None => "已读取。按原顺序编辑物理值，核对后整批提交。".into(),
+                                None => {
+                                    let mut report = String::from("已读取。按原顺序编辑物理值，核对后整批提交。");
+                                    for name in names.split_whitespace() {
+                                        if let Some(meta) = editor.metadata(name) {
+                                            let raw = meta.raw_hex().unwrap_or_else(|| "-".into());
+                                            report.push_str(&format!("\n{name} · 量程 {} · 原始字节 {raw}",meta.range_label()));
+                                        }
+                                    }
+                                    report
+                                },
                             };
                         } else {
                             if commit && result.is_ok()

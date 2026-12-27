@@ -287,6 +287,8 @@ impl Scale {
 /// 语义字段集合。**全部可为空**——仅 ELF 档一个都填不出来，也不该编。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Semantics {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ascii: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     unit: Option<Unit>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -296,6 +298,18 @@ pub struct Semantics {
 }
 
 impl Semantics {
+    /// 标记为定长 ASCII，底层按 U8 数组存储，不能据符号名推断。
+    #[must_use]
+    pub fn with_ascii(mut self) -> Self {
+        self.ascii = true;
+        self
+    }
+
+    /// 是否声明为定长 ASCII。
+    pub fn is_ascii(&self) -> bool {
+        self.ascii
+    }
+
     /// 什么都没有——仅 ELF 档的默认状态。
     pub fn none() -> Self {
         Self::default()
@@ -334,9 +348,9 @@ impl Semantics {
         self.scale
     }
 
-    /// 三个字段是否都缺失。
+    /// 是否缺少全部语义字段。
     pub fn is_empty(&self) -> bool {
-        self.unit.is_none() && self.range.is_none() && self.scale.is_none()
+        !self.ascii && self.unit.is_none() && self.range.is_none() && self.scale.is_none()
     }
 }
 
@@ -523,6 +537,21 @@ mod tests {
 
     fn addr(raw: u32) -> Address {
         Address::new(raw)
+    }
+
+    #[test]
+    fn ascii_is_explicit_and_absent_in_legacy_documents() {
+        let legacy: Semantics = serde_json::from_str("{}").expect("旧语义");
+        assert!(!legacy.is_ascii());
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), "{}");
+        let text = legacy.with_ascii();
+        assert!(!text.is_empty());
+        let encoded = serde_json::to_string(&text).unwrap();
+        assert!(
+            serde_json::from_str::<Semantics>(&encoded)
+                .unwrap()
+                .is_ascii()
+        );
     }
 
     #[test]

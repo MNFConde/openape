@@ -9,9 +9,15 @@ use gpui::{
     },
     *,
 };
-use openape_desktop_source::editor::Editor;
+use openape_desktop_source::editor::{
+    CalibrationMetadata, Editor, ascii_byte, ascii_text_from_values, ascii_values_from_text,
+};
 use openape_workbench::selection::{Cell, CellRect, Selection};
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+};
 
 const ROWS: usize = 12;
 const COLS: usize = 8;
@@ -47,10 +53,13 @@ struct GridData {
 
 struct Sheet {
     name: String,
+    shape: Vec<u32>,
     rows: usize,
     width: usize,
-    original: RefCell<Vec<String>>,
-    cells: Vec<RefCell<String>>,
+    cell_count: usize,
+    original: RefCell<Vec<f64>>,
+    edits: RefCell<HashMap<usize, String>>,
+    metadata: RefCell<CalibrationMetadata>,
     origin: std::cell::Cell<Cell>,
     visible: RefCell<BTreeMap<usize, Entity<InputState>>>,
     selection: Rc<RefCell<SelectionState>>,
@@ -145,36 +154,127 @@ impl SelectionState {
 }
 
 impl Sheet {
+    fn new(
+        name: &str,
+        shape: &[u32],
+        values: &[f64],
+        staged: Option<&[f64]>,
+        metadata: CalibrationMetadata,
+    ) -> Option<Self> {
+        let width = match shape {
+            // IR 的末维连续，二维表按行展开，多维沿慢轴堆叠。
+            [.., x]
+                if shape
+                    .iter()
+                    .try_fold(1usize, |total, dim| total.checked_mul(*dim as usize))
+                    == Some(values.len()) =>
+            {
+                *x as usize
+            }
+            [] => values.len(),
+            _ => return None,
+        };
+        if width == 0 || values.is_empty() {
+            return None;
+        }
+        let rows = values.len() / width;
+        let mut edits = HashMap::new();
+        if let Some(staged) = staged
+            && staged.len() == values.len()
+        {
+            for (index, (base, staged)) in values.iter().zip(staged).enumerate() {
+                if base != staged {
+                    edits.insert(index, staged.to_string());
+                }
+            }
+        }
+        Some(Self {
+            name: name.to_owned(),
+            shape: shape.to_vec(),
+            rows,
+            width,
+            cell_count: values.len(),
+            original: RefCell::new(values.to_vec()),
+            edits: RefCell::new(edits),
+            metadata: RefCell::new(metadata),
+            origin: std::cell::Cell::new(Cell::new(0, 0)),
+            visible: RefCell::default(),
+            selection: Rc::new(RefCell::new(SelectionState::new(rows, width))),
+        })
+    }
+
+    fn shape_label(&self) -> String {
+        shape_label(&self.shape)
+    }
+
+    fn header_detail(&self, ascii: Option<&Result<String, (usize, String)>>) -> String {
+        let metadata = self.metadata.borrow();
+        let raw = metadata.raw_hex().unwrap_or_else(|| "-".to_owned());
+        let mut detail = format!(
+            "完整维度 {} ｜ 量程 {} ｜ 原始 {raw}",
+            self.shape_label(),
+            metadata.range_label()
+        );
+        if let Some(result) = ascii {
+            match result {
+                Ok(text) => detail.push_str(&format!(" ｜ ASCII 文本 {text:?}")),
+                Err((index, reason)) => {
+                    detail.push_str(&format!(" ｜ ASCII 无效（第 {} 格：{reason}）", index + 1));
+                }
+            }
+        }
+        detail
+    }
+
+    fn current_text(&self, index: usize) -> String {
+        if let Some(text) = self.edits.borrow().get(&index) {
+            return text.clone();
+        }
+        self.original.borrow()[index].to_string()
+    }
+
     fn original_value(&self, index: usize) -> String {
-        self.original.borrow()[index].clone()
+        self.original.borrow()[index].to_string()
     }
 
     fn value(&self, index: usize, cx: &App) -> String {
-        self.visible.borrow().get(&index).map_or_else(
-            || self.cells[index].borrow().clone(),
-            |input| input.read(cx).value().to_string(),
-        )
+        if let Some(input) = self.visible.borrow().get(&index) {
+            return input.read(cx).value().to_string();
+        }
+        self.current_text(index)
+    }
+
+    fn set_override(&self, index: usize, value: String) {
+        if index >= self.cell_count {
+            return;
+        }
+        let original = self.original.borrow()[index].to_string();
+        if value == original {
+            self.edits.borrow_mut().remove(&index);
+        } else {
+            self.edits.borrow_mut().insert(index, value);
+        }
     }
 
     fn set(&self, index: usize, value: String, window: &mut Window, cx: &mut App) {
-        if let Some(input) = self.visible.borrow().get(&index) {
+        if let Some(input) = self.visible.borrow().get(&index).cloned() {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
         } else {
-            self.cells[index].replace(value);
+            self.set_override(index, value);
         }
     }
 
     fn flush_visible(&self, cx: &App) {
         let visible = self.visible.borrow();
         for (index, input) in visible.iter() {
-            self.cells[*index].replace(input.read(cx).value().to_string());
+            self.set_override(*index, input.read(cx).value().to_string());
         }
     }
 
     fn detach_visible(&self, cx: &App) {
         let visible = std::mem::take(&mut *self.visible.borrow_mut());
         for (index, input) in visible {
-            self.cells[index].replace(input.read(cx).value().to_string());
+            self.set_override(index, input.read(cx).value().to_string());
         }
     }
 
@@ -194,30 +294,66 @@ impl Sheet {
         self.selection.borrow_mut().select_only(cell);
     }
 
-    fn reset_baseline(&self, cx: &App) {
-        self.flush_visible(cx);
+    fn commit_edits(&self) {
+        let edits = std::mem::take(&mut *self.edits.borrow_mut());
         let mut original = self.original.borrow_mut();
-        for (index, cell) in self.cells.iter().enumerate() {
-            original[index] = cell.borrow().clone();
+        for (index, text) in edits {
+            if let Ok(value) = text.trim().parse::<f64>()
+                && value.is_finite()
+                && let Some(slot) = original.get_mut(index)
+            {
+                *slot = value;
+            }
         }
     }
 
+    fn reset_baseline(&self, cx: &App) {
+        self.flush_visible(cx);
+        self.commit_edits();
+        self.metadata.borrow_mut().clear_raw();
+    }
+
     fn is_modified(&self, index: usize, cx: &App) -> bool {
-        let value = self.value(index, cx);
+        let original = self.original.borrow()[index];
+        if let Some(input) = self.visible.borrow().get(&index) {
+            return !text_matches(&input.read(cx).value(), original);
+        }
+        self.edits
+            .borrow()
+            .get(&index)
+            .is_some_and(|text| !text_matches(text, original))
+    }
+
+    fn has_staged_edits(&self) -> bool {
         let original = self.original.borrow();
-        !same_value(&value, &original[index])
+        self.edits.borrow().iter().any(|(&index, text)| {
+            original
+                .get(index)
+                .is_some_and(|&value| !text_matches(text, value))
+        })
+    }
+
+    fn cell_error(&self, text: &str) -> Option<String> {
+        let metadata = self.metadata.borrow();
+        parse_cell(&metadata, text).err()
+    }
+
+    fn ascii_preview(&self, cx: &App) -> Result<String, (usize, String)> {
+        let metadata = self.metadata.borrow();
+        if !metadata.ascii() {
+            return Ok(String::new());
+        }
+        ascii_preview(&metadata, self.cell_count, |index| self.value(index, cx))
     }
 
     fn control(&self, index: usize, window: &mut Window, cx: &mut App) -> Entity<InputState> {
-        self.visible
-            .borrow_mut()
-            .entry(index)
-            .or_insert_with(|| {
-                cx.new(|cx| {
-                    InputState::new(window, cx).default_value(self.cells[index].borrow().clone())
-                })
-            })
-            .clone()
+        if let Some(input) = self.visible.borrow().get(&index).cloned() {
+            return input;
+        }
+        let initial = self.current_text(index);
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
+        self.visible.borrow_mut().insert(index, input.clone());
+        input
     }
 
     fn has_selection(&self) -> bool {
@@ -237,6 +373,66 @@ fn same_value(left: &str, right: &str) -> bool {
         (Ok(left), Ok(right)) if left.is_finite() && right.is_finite() => left == right,
         _ => left.trim() == right.trim(),
     }
+}
+
+fn text_matches(text: &str, original: f64) -> bool {
+    text.trim()
+        .parse::<f64>()
+        .is_ok_and(|value| value.is_finite() && value == original)
+}
+
+fn shape_label(shape: &[u32]) -> String {
+    if shape.is_empty() {
+        "-".to_owned()
+    } else {
+        shape
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join("x")
+    }
+}
+
+fn parse_cell(metadata: &CalibrationMetadata, text: &str) -> Result<f64, String> {
+    let trimmed = text.trim();
+    let value = trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| format!("应填写有限数值：{trimmed:?}"))?;
+    if metadata.ascii() {
+        ascii_byte(value)?;
+    }
+    let (min, max) = metadata.bounds();
+    if min.is_some_and(|min| value < min) || max.is_some_and(|max| value > max) {
+        return Err(format!("{value} 超出量程 {}", metadata.range_label()));
+    }
+    Ok(value)
+}
+
+fn ascii_preview(
+    metadata: &CalibrationMetadata,
+    len: usize,
+    mut text_at: impl FnMut(usize) -> String,
+) -> Result<String, (usize, String)> {
+    let mut values = Vec::with_capacity(len);
+    for index in 0..len {
+        let value = parse_cell(metadata, &text_at(index)).map_err(|reason| (index, reason))?;
+        values.push(value);
+    }
+    ascii_text_from_values(&values).map_err(|error| (error.index, error.reason))
+}
+
+fn cell_message(sheet: &Sheet, index: usize, reason: &str) -> String {
+    let row = index / sheet.width;
+    let col = index % sheet.width;
+    format!(
+        "{} 行 {} 列 {}（第 {} 格）{reason}",
+        sheet.name,
+        row + 1,
+        col + 1,
+        index + 1
+    )
 }
 
 impl GridData {
@@ -261,7 +457,7 @@ impl GridData {
         let Some(sheet) = self.sheets.get(sheet_index) else {
             return;
         };
-        if index >= sheet.cells.len() {
+        if index >= sheet.cell_count {
             return;
         }
         let cell = Cell::new(index / sheet.width, index % sheet.width);
@@ -288,12 +484,19 @@ impl GridData {
         let index = cell.row * sheet.width + cell.col;
         let original = sheet.original_value(index);
         let staged = sheet.value(index, cx);
-        let status = if !is_finite_text(&staged) {
-            "非法值"
+        let status = if let Some(reason) = sheet.cell_error(&staged) {
+            format!("非法值（{reason}）")
+        } else if sheet.metadata.borrow().ascii() {
+            match sheet.ascii_preview(cx) {
+                Ok(_) if !same_value(&staged, &original) => "暂存修改".to_owned(),
+                Ok(_) => "原始值".to_owned(),
+                Err((bad, reason)) if bad == index => format!("非法值（{reason}）"),
+                Err((bad, _)) => format!("非法值（表内第 {} 格）", bad + 1),
+            }
         } else if !same_value(&staged, &original) {
-            "暂存修改"
+            "暂存修改".to_owned()
         } else {
-            "原始值"
+            "原始值".to_owned()
         };
         format!(
             "当前 {} 行 {} 列 {} ｜ 原始 {} ｜ 暂存 {} ｜ {} ｜ 已选 {} 格",
@@ -412,9 +615,25 @@ impl GridData {
         cx: &mut App,
     ) -> Result<usize, String> {
         let value = fill.read(cx).value().trim().to_owned();
-        if value.is_empty() || !value.parse::<f64>().is_ok_and(|number| number.is_finite()) {
+        if value.is_empty() || !is_finite_text(&value) {
             return Err("批量填值请输入一个有限数值".into());
         }
+        let targets = self.selected_targets()?;
+        if targets.is_empty() {
+            return Err("请先选择要填充的单元格".into());
+        }
+        let count = targets.len();
+        self.apply(
+            targets
+                .into_iter()
+                .map(|(sheet, index)| (sheet, index, value.clone())),
+            window,
+            cx,
+        );
+        Ok(count)
+    }
+
+    fn selected_targets(&self) -> Result<Vec<(usize, usize)>, String> {
         let mut targets = Vec::new();
         for (sheet_index, sheet) in self.sheets.iter().enumerate() {
             let selection = sheet.selection.borrow();
@@ -423,7 +642,7 @@ impl GridData {
                     .row
                     .checked_mul(sheet.width)
                     .and_then(|base| base.checked_add(cell.col))
-                    .filter(|&index| index < sheet.cells.len())
+                    .filter(|&index| index < sheet.cell_count)
                     .ok_or_else(|| {
                         format!(
                             "{} 行 {} 列 {} 越界",
@@ -435,14 +654,39 @@ impl GridData {
                 targets.push((sheet_index, index));
             }
         }
-        if targets.is_empty() {
-            return Err("请先选择要填充的单元格".into());
+        Ok(targets)
+    }
+
+    fn fill_ascii_selected(
+        &self,
+        fill: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<usize, String> {
+        let text = fill.read(cx).value().to_string();
+        if text.is_empty() {
+            return Err("请输入要转换的 ASCII 字符串".into());
         }
+        let targets = self.selected_targets()?;
+        if targets.is_empty() {
+            return Err("请先选择要填写 ASCII 字符串的单元格".into());
+        }
+        let sheet_index = targets[0].0;
+        if targets.iter().any(|(index, _)| *index != sheet_index) {
+            return Err("ASCII 字符串填充请在单个标定表中选择".into());
+        }
+        let sheet = &self.sheets[sheet_index];
+        if !sheet.metadata.borrow().ascii() {
+            return Err(format!("{} 不是 ASCII 标定量", sheet.name));
+        }
+        let values =
+            ascii_values_from_text(&text, targets.len()).map_err(|error| error.to_string())?;
         let count = targets.len();
         self.apply(
             targets
                 .into_iter()
-                .map(|(sheet, index)| (sheet, index, value.clone())),
+                .zip(values)
+                .map(|((sheet, index), value)| (sheet, index, value.to_string())),
             window,
             cx,
         );
@@ -545,7 +789,7 @@ impl GridData {
                 let index = row
                     .checked_mul(sheet.width)
                     .and_then(|base| base.checked_add(col))
-                    .filter(|&index| index < sheet.cells.len())
+                    .filter(|&index| index < sheet.cell_count)
                     .ok_or_else(|| format!("粘贴坐标 行 {} 列 {} 越界", row + 1, col + 1))?;
                 updates.push((index, value.clone()));
             }
@@ -641,12 +885,18 @@ impl Grid {
         let items = names
             .split_whitespace()
             .map(|name| {
-                editor
-                    .draft(name)
-                    .map(|(shape, values)| (name, shape, values))
+                editor.draft(name).map(|(shape, values)| {
+                    (
+                        name,
+                        shape,
+                        values,
+                        editor.metadata(name).cloned().unwrap_or_default(),
+                        editor.staged_values(name),
+                    )
+                })
             })
             .collect::<Option<Vec<_>>>()?;
-        if items.is_empty() || items.iter().all(|(_, shape, _)| shape.is_empty()) {
+        if items.is_empty() || items.iter().all(|(_, shape, ..)| shape.is_empty()) {
             return None;
         }
         let theme = cx.theme();
@@ -657,43 +907,17 @@ impl Grid {
         let invalid_background = theme.danger.alpha(0.18);
         let invalid_border = theme.danger.alpha(0.9);
         let muted_text = theme.muted_foreground;
-        let fill = cx.new(|cx| InputState::new(window, cx).placeholder("批量填值"));
-        let mut sheets = Vec::new();
-        for (name, shape, values) in items {
-            let width = match shape {
-                [x, ..]
-                    if shape
-                        .iter()
-                        .try_fold(1usize, |a, b| a.checked_mul(*b as usize))
-                        == Some(values.len()) =>
-                {
-                    *x as usize
-                }
-                [] => values.len(),
-                _ => return None,
-            };
-            if width == 0 || values.is_empty() {
-                return None;
-            }
-            let rows = values.len() / width;
-            let original = RefCell::new(values.iter().map(|value| value.to_string()).collect());
-            let cells = editor
-                .staged_values(name)
-                .unwrap_or(values)
-                .iter()
-                .map(|value| RefCell::new(value.to_string()))
-                .collect();
-            sheets.push(Sheet {
-                name: name.into(),
-                rows,
-                width,
-                original,
-                cells,
-                origin: std::cell::Cell::new(Cell::new(0, 0)),
-                visible: RefCell::default(),
-                selection: Rc::new(RefCell::new(SelectionState::new(rows, width))),
-            });
+        let mut sheets = Vec::with_capacity(items.len());
+        for (name, shape, values, metadata, staged) in items {
+            sheets.push(Sheet::new(name, shape, values, staged, metadata)?);
         }
+        let has_ascii = sheets.iter().any(|sheet| sheet.metadata.borrow().ascii());
+        let placeholder = if has_ascii {
+            "批量填值 / ASCII 文本"
+        } else {
+            "批量填值"
+        };
+        let fill = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         Some(Self {
             data: Rc::new(GridData {
                 sheets,
@@ -722,17 +946,37 @@ impl Grid {
             .data
             .sheets
             .iter()
-            .map(|sheet| sheet.cells.len())
+            .map(|sheet| sheet.cell_count)
             .sum::<usize>();
-        format!("{items} 项，共 {total} 格；当前均为原始读取值")
+        let staged = self
+            .data
+            .sheets
+            .iter()
+            .filter(|sheet| sheet.has_staged_edits())
+            .count();
+        if staged == 0 {
+            format!("{items} 项，共 {total} 格；当前均为原始读取值")
+        } else {
+            format!("{items} 项，共 {total} 格；{staged} 项叠加暂存修改")
+        }
     }
 
     pub fn preview_changes(&self, cx: &App) -> String {
         let mut lines = Vec::new();
         let mut total = 0;
         for sheet in &self.data.sheets {
-            for index in 0..sheet.cells.len() {
-                if !sheet.is_modified(index, cx) {
+            let mut indices = {
+                let edits = sheet.edits.borrow();
+                edits.keys().copied().collect::<Vec<_>>()
+            };
+            {
+                let visible = sheet.visible.borrow();
+                indices.extend(visible.keys().copied());
+            }
+            indices.sort_unstable();
+            indices.dedup();
+            for index in indices {
+                if index >= sheet.cell_count || !sheet.is_modified(index, cx) {
                     continue;
                 }
                 total += 1;
@@ -763,23 +1007,36 @@ impl Grid {
     fn render_text(&self, cx: &App) -> Result<String, (usize, usize, String)> {
         let mut lines = Vec::new();
         for (sheet_index, sheet) in self.data.sheets.iter().enumerate() {
-            let mut values = Vec::with_capacity(sheet.cells.len());
-            for index in 0..sheet.cells.len() {
-                let value = sheet.value(index, cx);
-                if !is_finite_text(&value) {
-                    let row = index / sheet.width;
-                    let col = index % sheet.width;
-                    let message = format!(
-                        "{} 行 {} 列 {}（第 {} 格）应填写有限数值：{:?}",
-                        sheet.name,
-                        row + 1,
-                        col + 1,
-                        index + 1,
-                        value.trim()
-                    );
-                    return Err((sheet_index, index, message));
+            let is_ascii = sheet.metadata.borrow().ascii();
+            let mut values = Vec::with_capacity(sheet.cell_count);
+            let mut ascii_terminated = false;
+            for index in 0..sheet.cell_count {
+                let raw = sheet.value(index, cx);
+                let parsed = {
+                    let metadata = sheet.metadata.borrow();
+                    parse_cell(&metadata, &raw)
+                };
+                let value = match parsed {
+                    Ok(value) => value,
+                    Err(reason) => {
+                        return Err((sheet_index, index, cell_message(sheet, index, &reason)));
+                    }
+                };
+                if is_ascii {
+                    let byte = match ascii_byte(value) {
+                        Ok(byte) => byte,
+                        Err(reason) => {
+                            return Err((sheet_index, index, cell_message(sheet, index, &reason)));
+                        }
+                    };
+                    if byte == 0 {
+                        ascii_terminated = true;
+                    } else if ascii_terminated {
+                        let reason = format!("0x{byte:02X} 位于尾零之后");
+                        return Err((sheet_index, index, cell_message(sheet, index, &reason)));
+                    }
                 }
-                values.push(value.trim().to_owned());
+                values.push(raw.trim().to_owned());
             }
             lines.push(format!("{} = {}", sheet.name, values.join(" ")));
         }
@@ -828,8 +1085,15 @@ impl Grid {
         let status = self.data.active_detail(cx);
         let fill_data = self.data.clone();
         let fill_input = self.fill.clone();
+        let ascii_data = self.data.clone();
+        let ascii_input = self.fill.clone();
         let paste_data = self.data.clone();
         let copy = self.data.clone();
+        let has_ascii = self
+            .data
+            .sheets
+            .iter()
+            .any(|sheet| sheet.metadata.borrow().ascii());
         let mut toolbar = h_flex()
             .w_full()
             .items_center()
@@ -854,7 +1118,24 @@ impl Grid {
                         });
                         window.refresh();
                     }),
-            )
+            );
+        if has_ascii {
+            toolbar = toolbar.child(
+                Button::new("fill-ascii-selected")
+                    .xsmall()
+                    .ghost()
+                    .label("填入 ASCII")
+                    .on_click(move |_, window, cx| {
+                        let result = ascii_data.fill_ascii_selected(&ascii_input, window, cx);
+                        ascii_data.set_notice(match result {
+                            Ok(count) => format!("已填入 ASCII 并转为 {count} 个数值"),
+                            Err(message) => message,
+                        });
+                        window.refresh();
+                    }),
+            );
+        }
+        toolbar = toolbar
             .child(
                 Button::new("paste-table")
                     .xsmall()
@@ -927,6 +1208,14 @@ impl Grid {
                 finish_selection(&out_states, window);
             });
         for (sheet_index, sheet) in self.data.sheets.iter().enumerate() {
+            let ascii_status = if sheet.metadata.borrow().ascii() {
+                Some(sheet.ascii_preview(cx))
+            } else {
+                None
+            };
+            let ascii_invalid = ascii_status
+                .as_ref()
+                .and_then(|result| result.as_ref().err().map(|(index, _)| *index));
             let origin = sheet.origin.get();
             let end_row = (origin.row + ROWS).min(sheet.rows);
             let end_col = (origin.col + COLS).min(sheet.width);
@@ -989,6 +1278,13 @@ impl Grid {
                 }
             }
             grid = grid.child(heading.flex_none());
+            grid = grid.child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(self.muted_text)
+                    .child(sheet.header_detail(ascii_status.as_ref())),
+            );
             let mut columns = h_flex().gap_1().items_center().child(
                 div()
                     .w(px(56.))
@@ -1024,7 +1320,8 @@ impl Grid {
                     let original = sheet.original_value(index);
                     let selected = sheet.selection.borrow().is_selected(coord);
                     let modified = !same_value(&staged, &original);
-                    let invalid = !is_finite_text(&staged);
+                    let invalid =
+                        sheet.cell_error(&staged).is_some() || ascii_invalid == Some(index);
                     let label = format!(
                         "{} 行 {} 列 {}，原始 {}，暂存 {}",
                         sheet.name,
@@ -1111,5 +1408,256 @@ fn finish_selection(states: &[Rc<RefCell<SelectionState>>], window: &mut Window)
     }
     if changed {
         window.refresh();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Sheet, ascii_preview, cell_message, parse_cell, shape_label};
+    use openape_desktop_source::editor::{CalibrationMetadata, ascii_values_from_text};
+
+    #[test]
+    fn shape_label_and_cell_message_cover_full_dimensions() {
+        assert_eq!(shape_label(&[]), "-");
+        assert_eq!(shape_label(&[16]), "16");
+        assert_eq!(shape_label(&[2, 3, 4]), "2x3x4");
+
+        let sheet = Sheet::new(
+            "map",
+            &[2, 3, 4],
+            &[0.0; 24],
+            None,
+            CalibrationMetadata::default(),
+        )
+        .expect("三维表");
+        assert_eq!(sheet.shape_label(), "2x3x4");
+        assert_eq!(sheet.rows, 6);
+        assert_eq!(sheet.width, 4);
+        assert_eq!(sheet.cell_count, 24);
+        assert_eq!(
+            cell_message(&sheet, 5, "应填写有限数值"),
+            "map 行 2 列 2（第 6 格）应填写有限数值"
+        );
+    }
+
+    #[test]
+    fn parse_cell_validates_finite_range_and_ascii_bytes() {
+        let ranged = CalibrationMetadata::new(false, None, Some(-10.0), Some(10.0));
+        assert_eq!(parse_cell(&ranged, " 10 ").expect("上界"), 10.0);
+        assert_eq!(parse_cell(&ranged, "-10").expect("下界"), -10.0);
+        assert!(
+            parse_cell(&ranged, "10.1")
+                .expect_err("超上界")
+                .contains("超出量程")
+        );
+        assert!(
+            parse_cell(&ranged, "-10.1")
+                .expect_err("超下界")
+                .contains("超出量程")
+        );
+        for text in ["NaN", "inf", "abc", ""] {
+            assert!(parse_cell(&ranged, text).is_err(), "非法数值: {text:?}");
+        }
+
+        let inverted = CalibrationMetadata::new(false, None, Some(10.0), Some(-10.0));
+        assert_eq!(
+            parse_cell(&inverted, "1000").expect("上下限颠倒视为未声明量程"),
+            1000.0
+        );
+        assert_eq!(inverted.range_label(), "-");
+
+        let ascii = CalibrationMetadata::new(true, None, Some(0.0), Some(255.0));
+        for (text, expected) in [("0", 0.0), ("32", 32.0), ("126", 126.0)] {
+            assert_eq!(parse_cell(&ascii, text).expect("合法 ASCII 字节"), expected);
+        }
+        assert!(
+            parse_cell(&ascii, "1")
+                .expect_err("不可打印字节")
+                .contains("可打印 ASCII")
+        );
+        for text in ["31", "127", "255", "65.5", "256", "-1"] {
+            assert!(parse_cell(&ascii, text).is_err(), "非法 ASCII: {text}");
+        }
+    }
+
+    #[test]
+    fn ascii_preview_requires_printable_prefix_and_trailing_zeros() {
+        let ascii = CalibrationMetadata::new(true, None, Some(0.0), Some(255.0));
+        let values = [79.0, 80.0, 69.0, 78.0, 0.0, 0.0];
+        assert_eq!(
+            ascii_preview(&ascii, values.len(), |index| values[index].to_string())
+                .expect("合法 ASCII"),
+            "OPEN"
+        );
+
+        let full = [65.0, 66.0, 67.0];
+        assert_eq!(
+            ascii_preview(&ascii, full.len(), |index| full[index].to_string()).expect("填满无尾零"),
+            "ABC"
+        );
+        assert_eq!(
+            ascii_preview(&ascii, 3, |_| "0".to_owned()).expect("全零"),
+            ""
+        );
+
+        let bad_byte = [65.0, 1.0, 0.0];
+        let (index, reason) =
+            ascii_preview(&ascii, bad_byte.len(), |index| bad_byte[index].to_string())
+                .expect_err("非法字节");
+        assert_eq!(index, 1);
+        assert!(reason.contains("可打印 ASCII"), "{reason}");
+
+        let bad_padding = [65.0, 0.0, 66.0];
+        let (index, reason) = ascii_preview(&ascii, bad_padding.len(), |index| {
+            bad_padding[index].to_string()
+        })
+        .expect_err("尾零后非零");
+        assert_eq!(index, 2);
+        assert!(reason.contains("尾零之后"), "{reason}");
+
+        let printable_only = CalibrationMetadata::new(true, None, Some(32.0), Some(126.0));
+        let padded = [65.0, 0.0];
+        let (index, reason) = ascii_preview(&printable_only, padded.len(), |index| {
+            padded[index].to_string()
+        })
+        .expect_err("尾零超出量程");
+        assert_eq!(index, 1);
+        assert!(reason.contains("超出量程"), "{reason}");
+    }
+
+    #[test]
+    fn sparse_sheet_keeps_large_map_edits_and_folds_committed_values() {
+        let values = (0..4096).map(f64::from).collect::<Vec<_>>();
+        let mut staged = values.clone();
+        staged[7] = 7000.0;
+        staged[4095] = -1.0;
+        let metadata = CalibrationMetadata::new(false, Some(vec![0xaa, 0xbb]), None, None);
+        let sheet =
+            Sheet::new("big_map", &[2, 2048], &values, Some(&staged), metadata).expect("大 Map");
+        assert_eq!(sheet.rows, 2);
+        assert_eq!(sheet.width, 2048);
+        assert_eq!(sheet.cell_count, 4096);
+        {
+            let edits = sheet.edits.borrow();
+            assert_eq!(edits.len(), 2, "只为有差异的格建立覆盖");
+            assert_eq!(edits.get(&7).map(String::as_str), Some("7000"));
+            assert_eq!(edits.get(&4095).map(String::as_str), Some("-1"));
+        }
+        assert_eq!(sheet.current_text(0), "0");
+        assert_eq!(sheet.current_text(7), "7000");
+        assert_eq!(sheet.original_value(7), "7");
+        assert!(sheet.has_staged_edits());
+
+        sheet.set_override(7, "7".to_owned());
+        assert_eq!(sheet.current_text(7), "7");
+        assert_eq!(sheet.edits.borrow().len(), 1, "恢复原值即移除覆盖");
+        sheet.set_override(4095, "4095".to_owned());
+        assert!(!sheet.has_staged_edits());
+
+        sheet.set_override(10, "10.0".to_owned());
+        assert_eq!(sheet.current_text(10), "10.0");
+        assert!(!sheet.has_staged_edits(), "文本不同但数值未变不计暂存修改");
+        sheet.set_override(10, "11".to_owned());
+        sheet.set_override(11, "12".to_owned());
+        assert!(sheet.has_staged_edits());
+        assert_eq!(sheet.edits.borrow().len(), 2);
+        sheet.set_override(sheet.cell_count, "越界".to_owned());
+        assert_eq!(sheet.edits.borrow().len(), 2);
+
+        sheet.commit_edits();
+        assert_eq!(sheet.original_value(10), "11");
+        assert_eq!(sheet.original_value(11), "12");
+        assert_eq!(sheet.current_text(4095), "4095");
+        assert!(sheet.edits.borrow().is_empty());
+        assert!(!sheet.has_staged_edits());
+
+        sheet.set_override(0, "bad".to_owned());
+        sheet.commit_edits();
+        assert_eq!(sheet.original_value(0), "0", "非法文本不得改写基线");
+        assert!(sheet.edits.borrow().is_empty());
+    }
+
+    #[test]
+    fn ascii_text_fill_converts_selection_to_padded_values() {
+        let values = ascii_values_from_text("OK", 4).expect("ASCII 转换");
+        assert_eq!(values, [79.0, 75.0, 0.0, 0.0]);
+        let metadata = CalibrationMetadata::new(true, None, Some(0.0), Some(255.0));
+        let sheet = Sheet::new("label", &[4], &[0.0; 4], None, metadata).expect("ASCII 表");
+        for (index, value) in values.into_iter().enumerate() {
+            sheet.set_override(index, value.to_string());
+        }
+        let metadata = sheet.metadata.borrow();
+        assert_eq!(
+            ascii_preview(&metadata, sheet.cell_count, |index| sheet
+                .current_text(index))
+            .expect("ASCII 预览"),
+            "OK"
+        );
+        assert_eq!(sheet.current_text(3), "0");
+        assert!(ascii_values_from_text("TOO-LONG", 4).is_err());
+    }
+
+    #[test]
+    fn sheet_new_rejects_mismatched_shape_and_empty_values() {
+        assert!(
+            Sheet::new(
+                "bad",
+                &[2, 3],
+                &[1.0, 2.0],
+                None,
+                CalibrationMetadata::default()
+            )
+            .is_none()
+        );
+        assert!(Sheet::new("empty", &[0], &[], None, CalibrationMetadata::default()).is_none());
+        assert!(
+            Sheet::new(
+                "zero",
+                &[0, 1],
+                &[1.0],
+                None,
+                CalibrationMetadata::default()
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn header_detail_shows_shape_range_raw_hex_and_ascii_preview() {
+        let metadata =
+            CalibrationMetadata::new(true, Some(b"OPEN\0".to_vec()), Some(0.0), Some(255.0));
+        let sheet = Sheet::new(
+            "label",
+            &[5],
+            &[79.0, 80.0, 69.0, 78.0, 0.0],
+            None,
+            metadata,
+        )
+        .expect("ASCII 表");
+        let ok: Result<String, (usize, String)> = Ok("OPEN".to_owned());
+        let detail = sheet.header_detail(Some(&ok));
+        assert!(detail.contains("完整维度 5"), "{detail}");
+        assert!(detail.contains("量程 [0, 255]"), "{detail}");
+        assert!(detail.contains("原始 4f 50 45 4e 00"), "{detail}");
+        assert!(detail.contains("ASCII 文本 \"OPEN\""), "{detail}");
+
+        let invalid: Result<String, (usize, String)> = Err((2, "0x01 不是可打印 ASCII".to_owned()));
+        let detail = sheet.header_detail(Some(&invalid));
+        assert!(
+            detail.contains("ASCII 无效（第 3 格：0x01 不是可打印 ASCII）"),
+            "{detail}"
+        );
+
+        sheet.metadata.borrow_mut().clear_raw();
+        let detail = sheet.header_detail(None);
+        assert!(detail.contains("完整维度 5"), "{detail}");
+        assert!(detail.contains("量程 [0, 255]"), "{detail}");
+        assert!(detail.contains("原始 -"), "{detail}");
+        assert!(!detail.contains("ASCII"), "{detail}");
+
+        let plain = Sheet::new("plain", &[1], &[1.0], None, CalibrationMetadata::default())
+            .expect("普通表");
+        let detail = plain.header_detail(None);
+        assert_eq!(detail, "完整维度 1 ｜ 量程 - ｜ 原始 -");
     }
 }

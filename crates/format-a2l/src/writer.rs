@@ -46,6 +46,11 @@ pub(crate) fn write(tree: &VariableTree, binding: &AxisBinding) -> Result<String
     write_compu_methods(&mut out, tree);
 
     for axis in binding.axes() {
+        reject_ascii_binding(
+            tree,
+            axis.symbol().as_str(),
+            "AXIS_PTS 不能标记为固定长度 ASCII",
+        )?;
         let conversion = conversion_of(tree, axis.symbol().as_str());
         write_axis_pts(
             &mut out,
@@ -61,6 +66,11 @@ pub(crate) fn write(tree: &VariableTree, binding: &AxisBinding) -> Result<String
         );
     }
     for value in binding.values() {
+        reject_ascii_binding(
+            tree,
+            value.symbol().as_str(),
+            "固定长度 ASCII 不支持轴绑定导出",
+        )?;
         let conversion = conversion_of(tree, value.symbol().as_str());
         write_bound_value(&mut out, value, tree, binding, &conversion)?;
     }
@@ -243,6 +253,12 @@ fn write_loose_variable(
 
     match variable.role() {
         Some(Role::Measurement) => {
+            if variable.semantics().is_ascii() {
+                return Err(not_exportable(
+                    variable,
+                    "MEASUREMENT 不能标记为固定长度 ASCII",
+                ));
+            }
             writeln!(
                 out,
                 "    /begin MEASUREMENT {name} \"\" {} {conversion} 1 0.0 {lower} {upper}",
@@ -256,6 +272,18 @@ fn write_loose_variable(
             out.push_str("    /end MEASUREMENT\n");
         }
         Some(Role::Characteristic) => {
+            if variable.semantics().is_ascii() {
+                let length = ascii_length(variable)?;
+                writeln!(
+                    out,
+                    "    /begin CHARACTERISTIC {name} \"\" ASCII {address:#010X} {} 0 {conversion} {lower} {upper}",
+                    layout_name(variable.elem())
+                )
+                .ok();
+                writeln!(out, "      NUMBER {length}").ok();
+                out.push_str("    /end CHARACTERISTIC\n");
+                return Ok(());
+            }
             let kind = if variable.dims().is_empty() {
                 "VALUE"
             } else {
@@ -285,6 +313,40 @@ fn write_loose_variable(
         }
     }
     Ok(())
+}
+
+fn reject_ascii_binding(tree: &VariableTree, symbol: &str, reason: &str) -> Result<(), Error> {
+    let Some(variable) = find_variable(tree, symbol) else {
+        return Ok(());
+    };
+    if variable.semantics().is_ascii() {
+        return Err(not_exportable(variable, reason));
+    }
+    Ok(())
+}
+
+fn ascii_length(variable: &Variable) -> Result<u16, Error> {
+    if variable.elem() != ElemType::U8 {
+        return Err(not_exportable(variable, "固定长度 ASCII 只支持 U8"));
+    }
+    let [length] = variable.dims() else {
+        return Err(not_exportable(variable, "固定长度 ASCII 必须是一维数组"));
+    };
+    if *length == 0 {
+        return Err(not_exportable(variable, "固定长度 ASCII 长度必须大于 0"));
+    }
+    if variable.semantics().scale().is_some() {
+        return Err(not_exportable(variable, "固定长度 ASCII 不支持换算"));
+    }
+    u16::try_from(*length)
+        .map_err(|_| not_exportable(variable, "固定长度 ASCII 长度超过 A2L 上限 65535"))
+}
+
+fn not_exportable(variable: &Variable, reason: &str) -> Error {
+    Error::NotExportable {
+        symbol: variable.symbol().to_string(),
+        reason: reason.to_owned(),
+    }
 }
 
 fn write_byte_order(out: &mut String, byte_order: ByteOrder) {
@@ -369,7 +431,7 @@ mod tests {
 
     #[test]
     fn bound_values_above_two_dimensions_are_refused() {
-        // 绑了轴的三维值没有对应的 A2L 结构（CUBOID 不在 MVP 范围）
+        // 绑了轴的三维及以上值仍不导出 A2L（多维 CHARACTERISTIC 目前只支持读入）
         let symbol = Symbol::new("wide").expect("合法");
         let variable = Variable::new(symbol.clone(), Address::new(0x1000), ElemType::F32)
             .with_dims(vec![2, 2, 2])
@@ -408,5 +470,115 @@ mod tests {
             text.contains("MATRIX_DIM 4 2"),
             "MATRIX_DIM 快速维在前：{text}"
         );
+    }
+
+    fn ascii_variable(elem: ElemType, dims: Option<Vec<u32>>, scale: Option<Scale>) -> Variable {
+        let mut variable = Variable::new(
+            Symbol::new("label").expect("合法"),
+            Address::new(0x1000),
+            elem,
+        )
+        .with_role(Role::Characteristic);
+        if let Some(dims) = dims {
+            variable = variable.with_dims(dims).expect("维度无零");
+        }
+        let mut semantics = openape_cal_core::Semantics::none().with_ascii();
+        if let Some(scale) = scale {
+            semantics = semantics.with_scale(scale);
+        }
+        variable.with_semantics(semantics)
+    }
+
+    #[test]
+    fn ascii_characteristic_is_written_with_number() {
+        let tree = VariableTree::new(vec![ascii_variable(ElemType::U8, Some(vec![16]), None)])
+            .expect("无重复");
+        let text = write(&tree, &AxisBinding::default()).expect("ASCII 要能导出");
+        assert!(text.contains("CHARACTERISTIC label \"\" ASCII"), "{text}");
+        assert!(text.contains("NUMBER 16"), "{text}");
+
+        let (_file, messages) =
+            a2lfile::load_from_string(&text, None, true).expect("严格模式必须接受导出件");
+        assert!(messages.is_empty(), "严格模式零告警：{messages:?}");
+    }
+
+    #[test]
+    fn invalid_ascii_shapes_are_refused() {
+        let cases = [
+            (ascii_variable(ElemType::U16, Some(vec![4]), None), "U8"),
+            (ascii_variable(ElemType::U8, None, None), "一维"),
+            (ascii_variable(ElemType::U8, Some(vec![2, 4]), None), "一维"),
+            (
+                ascii_variable(
+                    ElemType::U8,
+                    Some(vec![4]),
+                    Some(Scale::Linear {
+                        factor: 2.0,
+                        offset: 1.0,
+                    }),
+                ),
+                "换算",
+            ),
+            (
+                ascii_variable(ElemType::U8, Some(vec![70_000]), None),
+                "65535",
+            ),
+        ];
+        for (variable, needle) in cases {
+            let tree = VariableTree::new(vec![variable]).expect("无重复");
+            let err = write(&tree, &AxisBinding::default()).expect_err("非法 ASCII 应拒绝");
+            let message = err.to_string();
+            assert!(message.contains("ASCII"), "{message}");
+            assert!(message.contains(needle), "{message}");
+        }
+    }
+
+    #[test]
+    fn ascii_measurement_and_bound_values_are_refused() {
+        let measurement = Variable::new(
+            Symbol::new("label").expect("合法"),
+            Address::new(0x1000),
+            ElemType::U8,
+        )
+        .with_dims(vec![8])
+        .expect("一维")
+        .with_role(Role::Measurement)
+        .with_semantics(openape_cal_core::Semantics::none().with_ascii());
+        let tree = VariableTree::new(vec![measurement]).expect("无重复");
+        let err = write(&tree, &AxisBinding::default()).expect_err("ASCII 观测量不能导出");
+        assert!(err.to_string().contains("ASCII"), "{err}");
+
+        let symbol = Symbol::new("label").expect("合法");
+        let variable = Variable::new(symbol.clone(), Address::new(0x2000), ElemType::U8)
+            .with_dims(vec![8])
+            .expect("一维")
+            .with_role(Role::Characteristic)
+            .with_semantics(openape_cal_core::Semantics::none().with_ascii());
+        let tree = VariableTree::new(vec![variable]).expect("无重复");
+        let value = openape_cal_core::BoundValue::new(
+            openape_cal_core::Id::new("label").expect("合法"),
+            symbol,
+            Address::new(0x2000),
+            ElemType::U8,
+            vec![8],
+            vec![openape_cal_core::Id::new("x_axis").expect("合法")],
+        )
+        .expect("一维值可构造");
+        let binding = AxisBinding::from_parts(Vec::new(), vec![value]);
+        let err = write(&tree, &binding).expect_err("ASCII 绑定值不能导出");
+        assert!(err.to_string().contains("ASCII"), "{err}");
+
+        let axis = openape_cal_core::Axis::new(
+            openape_cal_core::Id::new("label").expect("合法"),
+            Symbol::new("label").expect("合法"),
+            Address::new(0x2000),
+            ElemType::U8,
+            8,
+            openape_cal_core::AxisKind::Shared,
+        )
+        .expect("轴可构造");
+        let binding = AxisBinding::from_parts(vec![axis], Vec::new());
+        let err = write(&tree, &binding).expect_err("ASCII 轴不能导出");
+        assert!(err.to_string().contains("ASCII"), "{err}");
     }
 }

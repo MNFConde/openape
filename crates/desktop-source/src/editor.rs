@@ -16,11 +16,182 @@ use tonic::{
 };
 
 const LEASE_HEADER: &str = "x-openape-lease";
+const ASCII_HEADER: &str = "x-openape-ascii";
+const RAW_HEX_HEADER: &str = "x-openape-raw-hex";
+const MIN_HEADER: &str = "x-openape-min";
+const MAX_HEADER: &str = "x-openape-max";
 const ACTOR_NAME: &str = "desktop";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BATCH_ITEMS: usize = 256;
 const MAX_PREVIEW_BYTES: usize = 16 * 1024;
+const MAX_RAW_METADATA_BYTES: usize = 4096;
+
+/// 标定量读取附带的展示与校验元数据。
+///
+/// 字段来自 `CalibrationView.ReadValues` 的响应头：`x-openape-ascii=1`、
+/// `x-openape-raw-hex`（仅小项）以及可选的 `x-openape-min` / `x-openape-max`。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CalibrationMetadata {
+    ascii: bool,
+    raw: Option<Vec<u8>>,
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+impl CalibrationMetadata {
+    /// 构造元数据；非有限量程会被丢弃。
+    pub fn new(ascii: bool, raw: Option<Vec<u8>>, min: Option<f64>, max: Option<f64>) -> Self {
+        Self {
+            ascii,
+            raw,
+            min: min.filter(|value| value.is_finite()),
+            max: max.filter(|value| value.is_finite()),
+        }
+    }
+
+    /// 是否为 ASCII 标定量。
+    pub fn ascii(&self) -> bool {
+        self.ascii
+    }
+
+    /// 响应头携带的小项原始字节。
+    pub fn raw(&self) -> Option<&[u8]> {
+        self.raw.as_deref()
+    }
+
+    /// 有效的可选量程界限；上下限颠倒时视为未声明量程。
+    pub fn bounds(&self) -> (Option<f64>, Option<f64>) {
+        match (self.min, self.max) {
+            (Some(min), Some(max)) if min > max => (None, None),
+            bounds => bounds,
+        }
+    }
+
+    /// 同时具备有效上下限时返回闭区间量程。
+    pub fn range(&self) -> Option<(f64, f64)> {
+        match self.bounds() {
+            (Some(min), Some(max)) => Some((min, max)),
+            _ => None,
+        }
+    }
+
+    /// 供界面展示的量程文本。
+    pub fn range_label(&self) -> String {
+        match self.bounds() {
+            (Some(min), Some(max)) => format!("[{min}, {max}]"),
+            (Some(min), None) => format!("≥ {min}"),
+            (None, Some(max)) => format!("≤ {max}"),
+            (None, None) => "-".to_owned(),
+        }
+    }
+
+    /// 小项原始字节的小写空格分隔十六进制文本。
+    pub fn raw_hex(&self) -> Option<String> {
+        self.raw.as_ref().map(|bytes| {
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+    }
+
+    /// 写入提交后清除已过期的原始字节展示，直至重新读取。
+    pub fn clear_raw(&mut self) {
+        self.raw = None;
+    }
+}
+
+/// ASCII 转换或校验失败的位置与原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsciiError {
+    /// 出错的 0 起始值索引或字符索引。
+    pub index: usize,
+    /// 可直接展示的原因。
+    pub reason: String,
+}
+
+impl std::fmt::Display for AsciiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "第 {} 项：{}", self.index + 1, self.reason)
+    }
+}
+
+impl std::error::Error for AsciiError {}
+
+/// 校验一个物理值是否是可打印 ASCII 字节或尾零，并返回对应字节。
+pub fn ascii_byte(value: f64) -> Result<u8, String> {
+    if !value.is_finite() || value.fract() != 0.0 || !(0.0..=255.0).contains(&value) {
+        return Err(format!("不是 0..=255 的整数字节：{value}"));
+    }
+    let byte = value as u8;
+    if byte != 0 && !(0x20..=0x7E).contains(&byte) {
+        return Err(format!("0x{byte:02X} 不是可打印 ASCII（0x20..0x7E）"));
+    }
+    Ok(byte)
+}
+
+/// 校验完整 ASCII 字节序列并返回原始字节。
+///
+/// 合法内容为可打印 ASCII（0x20..=0x7E）前缀，后接任意个尾零；尾零后不得再出现非零字节。
+pub fn ascii_bytes_from_values(values: &[f64]) -> Result<Vec<u8>, AsciiError> {
+    let mut bytes = Vec::with_capacity(values.len());
+    let mut terminated = false;
+    for (index, &value) in values.iter().enumerate() {
+        let byte = ascii_byte(value).map_err(|reason| AsciiError { index, reason })?;
+        if byte == 0 {
+            terminated = true;
+        } else if terminated {
+            return Err(AsciiError {
+                index,
+                reason: format!("0x{byte:02X} 位于尾零之后"),
+            });
+        }
+        bytes.push(byte);
+    }
+    Ok(bytes)
+}
+
+/// 校验并解码 ASCII 物理值为文本预览。
+pub fn ascii_text_from_values(values: &[f64]) -> Result<String, AsciiError> {
+    let bytes = ascii_bytes_from_values(values)?;
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
+    Ok(bytes[..end].iter().map(|&byte| char::from(byte)).collect())
+}
+
+/// 把可打印 ASCII 字符串转为定长物理值数组，不足部分补尾零。
+///
+/// 字符串超过选区长度时拒绝，不静默截断。
+pub fn ascii_values_from_text(text: &str, cells: usize) -> Result<Vec<f64>, AsciiError> {
+    let mut bytes = Vec::with_capacity(text.len());
+    for (index, character) in text.chars().enumerate() {
+        if character != ' ' && !character.is_ascii_graphic() {
+            return Err(AsciiError {
+                index,
+                reason: format!("字符 {character:?} 不是可打印 ASCII（0x20..0x7E）"),
+            });
+        }
+        bytes.push(character as u8);
+    }
+    if bytes.is_empty() {
+        return Err(AsciiError {
+            index: 0,
+            reason: "ASCII 字符串为空".to_owned(),
+        });
+    }
+    if bytes.len() > cells {
+        return Err(AsciiError {
+            index: cells,
+            reason: format!("字符串长度 {} 超过选区 {cells} 格，不能截断", bytes.len()),
+        });
+    }
+    bytes.resize(cells, 0);
+    Ok(bytes.into_iter().map(f64::from).collect())
+}
 
 /// 标定窗发起的单项动作。
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +213,7 @@ pub struct Editor {
     port: u16,
     token: Option<String>,
     drafts: HashMap<String, p::CalibrationValues>,
+    metadata: HashMap<String, CalibrationMetadata>,
     staged: Vec<p::CalibrationValues>,
 }
 
@@ -52,6 +224,7 @@ impl Editor {
             port,
             token: None,
             drafts: HashMap::new(),
+            metadata: HashMap::new(),
             staged: Vec::new(),
         }
     }
@@ -61,6 +234,11 @@ impl Editor {
         self.drafts
             .get(symbol)
             .map(|v| (v.shape.as_slice(), v.values.as_slice()))
+    }
+
+    /// 最近成功读取的附加元数据；未携带响应头时返回空元数据。
+    pub fn metadata(&self, symbol: &str) -> Option<&CalibrationMetadata> {
+        self.metadata.get(symbol)
     }
 
     /// 读取已暂存的编辑值，供重开网格时叠加在设备基线上。
@@ -75,7 +253,7 @@ impl Editor {
     ///
     /// 暂存按符号首次进入的顺序排列；重复符号原位更新。输入中恢复为原始值的符号会撤销暂存。
     pub fn stage(&mut self, input: &str) -> Result<usize, String> {
-        let edits = parse_edits(input, &self.drafts)?;
+        let edits = parse_edits(input, &self.drafts, &self.metadata)?;
         let mut projected = self.staged.len();
         for edit in &edits {
             let exists = self
@@ -138,7 +316,7 @@ impl Editor {
 
     /// 在本机生成确认清单，不发送请求。未改动的整项不进入批次；超长时给出逐项差分摘要。
     pub fn preview(&self, input: &str) -> Result<String, String> {
-        let values = parse_commit(input, &self.drafts)?;
+        let values = parse_commit(input, &self.drafts, &self.metadata)?;
         Ok(render_preview(&values, &self.drafts))
     }
 
@@ -228,7 +406,7 @@ impl Editor {
         }
         let channel = self.channel().await?;
         let mut client = CalibrationViewClient::new(channel);
-        let mut values = Vec::with_capacity(symbols.len());
+        let mut responses = Vec::with_capacity(symbols.len());
         for symbol in symbols {
             let request = signed(
                 p::CalibrationSymbol {
@@ -239,8 +417,9 @@ impl Editor {
             let response = client
                 .read_values(request)
                 .await
-                .map_err(|error| error.to_string())?
-                .into_inner();
+                .map_err(|error| error.to_string())?;
+            let metadata = response_metadata(&response);
+            let response = response.into_inner();
             if response.symbol != symbol {
                 return Err(format!(
                     "读取响应符号 {:?} 与请求 {symbol:?} 不一致",
@@ -248,25 +427,47 @@ impl Editor {
                 ));
             }
             validate_calibration_values(&response)?;
-            values.push(response);
+            responses.push((response, metadata));
         }
-        let mut lines = Vec::with_capacity(values.len());
-        let mut next_drafts = HashMap::with_capacity(values.len());
-        for value in values {
+        self.apply_read(responses)
+    }
+
+    fn apply_read(
+        &mut self,
+        responses: Vec<(p::CalibrationValues, CalibrationMetadata)>,
+    ) -> Result<String, String> {
+        let mut lines = Vec::with_capacity(responses.len());
+        let mut next_drafts = HashMap::with_capacity(responses.len());
+        let mut next_metadata = HashMap::with_capacity(responses.len());
+        for (value, metadata) in responses {
+            if next_drafts.contains_key(&value.symbol) {
+                return Err("读取响应包含重复符号，已保留原草稿".into());
+            }
             lines.push(render_values(
                 self.staged
                     .iter()
                     .find(|item| item.symbol == value.symbol)
                     .unwrap_or(&value),
             ));
-            if next_drafts.insert(value.symbol.clone(), value).is_some() {
-                return Err("读取响应包含重复符号，已保留原草稿".into());
-            }
+            next_metadata.insert(value.symbol.clone(), metadata);
+            next_drafts.insert(value.symbol.clone(), value);
         }
         for staged in &self.staged {
-            if let Some(value) = next_drafts.get(&staged.symbol)
-                && self.drafts.get(&staged.symbol) != Some(value)
-            {
+            let Some(value) = next_drafts.get(&staged.symbol) else {
+                continue;
+            };
+            if self.drafts.get(&staged.symbol) != Some(value) {
+                return Err(format!(
+                    "{} 的设备值或定义已改变，请清除暂存后重读",
+                    staged.symbol
+                ));
+            }
+            let baseline = self
+                .metadata
+                .get(&staged.symbol)
+                .cloned()
+                .unwrap_or_default();
+            if next_metadata.get(&staged.symbol) != Some(&baseline) {
                 return Err(format!(
                     "{} 的设备值或定义已改变，请清除暂存后重读",
                     staged.symbol
@@ -276,12 +477,15 @@ impl Editor {
         for (symbol, value) in next_drafts {
             self.drafts.insert(symbol, value);
         }
+        for (symbol, metadata) in next_metadata {
+            self.metadata.insert(symbol, metadata);
+        }
         Ok(lines.join("\n"))
     }
 
     async fn commit(&mut self, input: String) -> Result<String, String> {
         let token = self.require_lease()?;
-        let values = parse_commit(&input, &self.drafts)?;
+        let values = parse_commit(&input, &self.drafts, &self.metadata)?;
         self.validate_staged_commit(&values)?;
         let channel = self.channel().await?;
 
@@ -314,6 +518,7 @@ impl Editor {
 
     fn clear_edits(&mut self) {
         self.drafts.clear();
+        self.metadata.clear();
         self.staged.clear();
     }
 
@@ -352,6 +557,58 @@ fn signed<T>(message: T, token: &str) -> Result<Request<T>, String> {
     Ok(request)
 }
 
+fn response_metadata<T>(response: &tonic::Response<T>) -> CalibrationMetadata {
+    let metadata = response.metadata();
+    CalibrationMetadata::new(
+        metadata
+            .get(ASCII_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim() == "1"),
+        metadata
+            .get(RAW_HEX_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_hex_bytes),
+        metadata
+            .get(MIN_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_metadata_number),
+        metadata
+            .get(MAX_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_metadata_number),
+    )
+}
+
+fn parse_metadata_number(text: &str) -> Option<f64> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+}
+
+fn parse_hex_bytes(text: &str) -> Option<Vec<u8>> {
+    let compact: Vec<u8> = text
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if compact.is_empty()
+        || !compact.len().is_multiple_of(2)
+        || compact.len() / 2 > MAX_RAW_METADATA_BYTES
+    {
+        return None;
+    }
+    compact
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let high = char::from(pair[0]).to_digit(16)?;
+            let low = char::from(pair[1]).to_digit(16)?;
+            u8::try_from(high * 16 + low).ok()
+        })
+        .collect()
+}
+
 fn parse_symbols(input: &str) -> Result<Vec<String>, String> {
     let mut seen = HashSet::new();
     let mut symbols = Vec::new();
@@ -379,6 +636,7 @@ struct ParsedEdit {
 fn parse_edits(
     input: &str,
     drafts: &HashMap<String, p::CalibrationValues>,
+    metadata: &HashMap<String, CalibrationMetadata>,
 ) -> Result<Vec<ParsedEdit>, String> {
     let mut seen = HashSet::new();
     let mut edits = Vec::new();
@@ -424,6 +682,9 @@ fn parse_edits(
             ));
         }
         let changed = edited != original.values;
+        if changed && let Some(meta) = metadata.get(symbol) {
+            validate_metadata_values(symbol, &edited, meta)?;
+        }
         edits.push(ParsedEdit {
             symbol: symbol.to_owned(),
             values: p::CalibrationValues {
@@ -440,8 +701,9 @@ fn parse_edits(
 fn parse_commit(
     input: &str,
     drafts: &HashMap<String, p::CalibrationValues>,
+    metadata: &HashMap<String, CalibrationMetadata>,
 ) -> Result<Vec<p::CalibrationValues>, String> {
-    let values = parse_edits(input, drafts)?
+    let values = parse_edits(input, drafts, metadata)?
         .into_iter()
         .filter_map(|edit| edit.changed.then_some(edit.values))
         .collect::<Vec<_>>();
@@ -452,6 +714,27 @@ fn parse_commit(
         return Err(format!("一次最多提交 {MAX_BATCH_ITEMS} 项"));
     }
     Ok(values)
+}
+
+fn validate_metadata_values(
+    symbol: &str,
+    values: &[f64],
+    metadata: &CalibrationMetadata,
+) -> Result<(), String> {
+    if metadata.ascii() {
+        ascii_bytes_from_values(values).map_err(|error| format!("{symbol} {error}"))?;
+    }
+    let (min, max) = metadata.bounds();
+    let range = metadata.range_label();
+    for (index, &value) in values.iter().enumerate() {
+        if min.is_some_and(|min| value < min) || max.is_some_and(|max| value > max) {
+            return Err(format!(
+                "{symbol} 第 {} 个值 {value} 超出量程 {range}",
+                index + 1
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_calibration_values(values: &p::CalibrationValues) -> Result<(), String> {
@@ -689,9 +972,10 @@ mod tests {
     #[test]
     fn staged_commit_accepts_only_the_complete_batch() {
         let editor = staged_editor();
-        let exact = parse_commit("a = 5 6\nb = 7 8", &editor.drafts).expect("解析完整批次");
+        let exact = parse_commit("a = 5 6\nb = 7 8", &editor.drafts, &editor.metadata)
+            .expect("解析完整批次");
         assert!(editor.validate_staged_commit(&exact).is_ok());
-        let partial = parse_commit("a = 5 6", &editor.drafts).expect("解析子集");
+        let partial = parse_commit("a = 5 6", &editor.drafts, &editor.metadata).expect("解析子集");
         assert!(editor.validate_staged_commit(&partial).is_err());
     }
 
@@ -701,7 +985,242 @@ mod tests {
         editor
             .drafts
             .insert("a".to_owned(), values("a", vec![1.0, 2.0]));
-        let direct = parse_commit("a = 5 6", &editor.drafts).expect("解析直接提交");
+        let direct =
+            parse_commit("a = 5 6", &editor.drafts, &editor.metadata).expect("解析直接提交");
         assert!(editor.validate_staged_commit(&direct).is_ok());
+    }
+
+    #[test]
+    fn response_metadata_reads_ascii_raw_hex_and_optional_range() {
+        let mut response = tonic::Response::new(values("label", vec![79.0]));
+        response
+            .metadata_mut()
+            .insert(ASCII_HEADER, MetadataValue::from_static("1"));
+        response
+            .metadata_mut()
+            .insert(RAW_HEX_HEADER, MetadataValue::from_static("4f 50 45 00"));
+        response
+            .metadata_mut()
+            .insert(MIN_HEADER, MetadataValue::from_static("-40"));
+        response
+            .metadata_mut()
+            .insert(MAX_HEADER, MetadataValue::from_static("255"));
+        let meta = response_metadata(&response);
+        assert!(meta.ascii());
+        assert_eq!(meta.raw(), Some(&b"OPE\0"[..]));
+        assert_eq!(meta.range(), Some((-40.0, 255.0)));
+        assert_eq!(meta.range_label(), "[-40, 255]");
+        assert_eq!(meta.raw_hex().as_deref(), Some("4f 50 45 00"));
+
+        let mut compact = tonic::Response::new(values("label", vec![79.0]));
+        compact
+            .metadata_mut()
+            .insert(RAW_HEX_HEADER, MetadataValue::from_static("4f5045"));
+        assert_eq!(response_metadata(&compact).raw(), Some(&b"OPE"[..]));
+
+        let mut malformed = tonic::Response::new(values("label", vec![79.0]));
+        malformed
+            .metadata_mut()
+            .insert(ASCII_HEADER, MetadataValue::from_static("0"));
+        malformed
+            .metadata_mut()
+            .insert(RAW_HEX_HEADER, MetadataValue::from_static("4f5"));
+        malformed
+            .metadata_mut()
+            .insert(MIN_HEADER, MetadataValue::from_static("10"));
+        malformed
+            .metadata_mut()
+            .insert(MAX_HEADER, MetadataValue::from_static("-10"));
+        let meta = response_metadata(&malformed);
+        assert!(!meta.ascii());
+        assert!(meta.raw().is_none());
+        assert!(meta.range().is_none());
+        assert_eq!(meta.range_label(), "-");
+
+        let mut invalid_hex = tonic::Response::new(values("label", vec![79.0]));
+        invalid_hex
+            .metadata_mut()
+            .insert(RAW_HEX_HEADER, MetadataValue::from_static("zz"));
+        assert!(response_metadata(&invalid_hex).raw().is_none());
+
+        let mut upper = tonic::Response::new(values("label", vec![79.0]));
+        upper
+            .metadata_mut()
+            .insert(RAW_HEX_HEADER, MetadataValue::from_static("4F 50 45"));
+        assert_eq!(response_metadata(&upper).raw(), Some(&b"OPE"[..]));
+
+        let boundary = "00".repeat(MAX_RAW_METADATA_BYTES);
+        assert_eq!(
+            parse_hex_bytes(&boundary).map(|bytes| bytes.len()),
+            Some(MAX_RAW_METADATA_BYTES)
+        );
+        let oversized = "00".repeat(MAX_RAW_METADATA_BYTES + 1);
+        assert!(parse_hex_bytes(&oversized).is_none());
+
+        let mut max_only = tonic::Response::new(values("label", vec![79.0]));
+        max_only
+            .metadata_mut()
+            .insert(MAX_HEADER, MetadataValue::from_static("255"));
+        let meta = response_metadata(&max_only);
+        assert_eq!(meta.bounds(), (None, Some(255.0)));
+        assert_eq!(meta.range_label(), "≤ 255");
+
+        let mut cleared =
+            CalibrationMetadata::new(true, Some(b"OPEN\0".to_vec()), Some(0.0), Some(255.0));
+        cleared.clear_raw();
+        assert!(cleared.raw().is_none());
+        assert!(cleared.ascii());
+        assert_eq!(cleared.range(), Some((0.0, 255.0)));
+    }
+
+    #[test]
+    fn read_keeps_cross_batch_baselines_and_rejects_staged_metadata_changes() {
+        let mut editor = Editor::new(0);
+        let first = CalibrationMetadata::new(false, Some(vec![1, 2]), Some(0.0), Some(10.0));
+        editor
+            .apply_read(vec![(values("a", vec![1.0, 2.0]), first.clone())])
+            .expect("读取 a");
+        assert_eq!(editor.metadata("a"), Some(&first));
+
+        editor.stage("a = 3 4").expect("暂存 a");
+        editor
+            .apply_read(vec![(
+                values("b", vec![5.0]),
+                CalibrationMetadata::default(),
+            )])
+            .expect("跨批读取 b");
+        assert_eq!(editor.draft("a").expect("保留 a 基线").1, [1.0, 2.0]);
+        assert_eq!(editor.metadata("a"), Some(&first));
+        assert_eq!(editor.staged_text(), "a = 3 4");
+
+        editor
+            .apply_read(vec![(values("a", vec![1.0, 2.0]), first.clone())])
+            .expect("未变化的同定义重读");
+        assert_eq!(editor.staged_text(), "a = 3 4");
+
+        let changed_definition =
+            CalibrationMetadata::new(true, Some(vec![1, 2]), Some(0.0), Some(10.0));
+        let error = editor
+            .apply_read(vec![
+                (values("a", vec![1.0, 2.0]), changed_definition),
+                (values("fresh", vec![9.0]), CalibrationMetadata::default()),
+            ])
+            .expect_err("已暂存定义变化应拒绝");
+        assert!(error.contains("定义已改变"), "{error}");
+        assert_eq!(editor.metadata("a"), Some(&first));
+        assert_eq!(editor.staged_text(), "a = 3 4");
+        assert!(editor.draft("fresh").is_none(), "拒绝不得写入同批新符号");
+
+        let error = editor
+            .apply_read(vec![
+                (values("a", vec![9.0, 2.0]), first.clone()),
+                (values("fresh", vec![9.0]), CalibrationMetadata::default()),
+            ])
+            .expect_err("已暂存符号设备值变化应拒绝");
+        assert!(error.contains("设备值或定义已改变"), "{error}");
+        assert_eq!(editor.draft("a").expect("保留 a 基线").1, [1.0, 2.0]);
+        assert_eq!(editor.metadata("a"), Some(&first));
+        assert_eq!(editor.staged_text(), "a = 3 4");
+        assert!(editor.draft("fresh").is_none(), "拒绝不得写入同批新符号");
+
+        editor.clear_staged();
+        assert_eq!(editor.staged_text(), "");
+        assert_eq!(editor.metadata("a"), Some(&first), "清空批次保留读取基线");
+        editor.clear_edits();
+        assert!(editor.metadata("a").is_none());
+        assert!(editor.draft("a").is_none());
+
+        let updated = CalibrationMetadata::new(false, None, Some(0.0), Some(2.0));
+        editor
+            .apply_read(vec![(
+                values("x", vec![1.0]),
+                CalibrationMetadata::default(),
+            )])
+            .expect("读取 x");
+        editor
+            .apply_read(vec![(values("x", vec![1.0]), updated.clone())])
+            .expect("未暂存项重读可更新元数据");
+        assert_eq!(editor.metadata("x"), Some(&updated));
+    }
+
+    #[test]
+    fn stage_and_preview_reject_invalid_ascii_and_range_before_commit() {
+        let mut editor = Editor::new(0);
+        editor.drafts.insert(
+            "label".to_owned(),
+            p::CalibrationValues {
+                symbol: "label".to_owned(),
+                shape: vec![6],
+                values: vec![79.0, 80.0, 69.0, 0.0, 0.0, 0.0],
+            },
+        );
+        editor.metadata.insert(
+            "label".to_owned(),
+            CalibrationMetadata::new(true, None, Some(0.0), Some(255.0)),
+        );
+        assert_eq!(
+            editor.stage("label = 79 80 69 78 0 0").expect("合法 ASCII"),
+            1
+        );
+        let before = editor.staged_text();
+        for (input, expected) in [
+            ("label = 78 1 69 78 0 0", "可打印 ASCII"),
+            ("label = 78 0 69 78 0 0", "尾零之后"),
+            ("label = 78.5 80 69 78 0 0", "整数字节"),
+        ] {
+            let error = editor.stage(input).expect_err("非法 ASCII 应拒绝");
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(editor.staged_text(), before, "拒绝不得改动暂存");
+        }
+        assert!(editor.preview("label = 78 1 69 78 0 0").is_err());
+        assert_eq!(
+            editor.preview("label = 79 80 69 78 0 0").expect("合法预览"),
+            "label = 79 80 69 78 0 0"
+        );
+
+        editor
+            .drafts
+            .insert("gain".to_owned(), values("gain", vec![1.0]));
+        editor.metadata.insert(
+            "gain".to_owned(),
+            CalibrationMetadata::new(false, None, Some(-40.0), Some(125.0)),
+        );
+        let error = editor.stage("gain = 126").expect_err("超量程应拒绝");
+        assert!(error.contains("超出量程"), "{error}");
+        assert_eq!(editor.stage("gain = 125").expect("端点可暂存"), 2);
+    }
+
+    #[test]
+    fn ascii_text_conversion_pads_trailing_zeros_and_rejects_overflow() {
+        let values = ascii_values_from_text("OPEN", 6).expect("转换");
+        assert_eq!(values, [79.0, 80.0, 69.0, 78.0, 0.0, 0.0]);
+        assert_eq!(ascii_text_from_values(&values).expect("预览"), "OPEN");
+        assert_eq!(ascii_text_from_values(&[0.0, 0.0]).expect("空串"), "");
+        assert_eq!(
+            ascii_values_from_text("ABCD", 4).expect("定长填满"),
+            [65.0, 66.0, 67.0, 68.0]
+        );
+        assert_eq!(
+            ascii_values_from_text(" ~", 3).expect("边界可打印字符"),
+            [32.0, 126.0, 0.0]
+        );
+
+        let error = ascii_values_from_text("OPENAPE", 4).expect_err("禁止截断");
+        assert!(error.reason.contains("不能截断"), "{error}");
+        assert_eq!(error.index, 4);
+        assert!(ascii_values_from_text("", 4).is_err());
+
+        for text in ["A\nB", "中文", "\u{1f}", "\u{7f}"] {
+            let error = ascii_values_from_text(text, 8).expect_err("非法字符");
+            assert!(error.reason.contains("可打印 ASCII"), "{error}");
+        }
+        let error = ascii_text_from_values(&[79.0, 0.0, 80.0]).expect_err("尾零后非零");
+        assert_eq!(error.index, 2);
+        assert!(error.reason.contains("尾零之后"), "{error}");
+        assert!(ascii_bytes_from_values(&[65.5]).is_err());
+        assert!(ascii_bytes_from_values(&[256.0]).is_err());
+        for invalid in [1.0, 31.0, 127.0, 128.0, 255.0] {
+            assert!(ascii_byte(invalid).is_err(), "非法字节: {invalid}");
+        }
     }
 }
