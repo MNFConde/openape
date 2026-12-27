@@ -169,6 +169,9 @@ impl Workbench {
             .position(|current| current == id)
         {
             self.pages[self.active].signals.remove(i);
+            self.pages[self.active]
+                .shared
+                .retain(|current| current != id);
             return false;
         }
         if !self.index.contains_key(id) {
@@ -183,11 +186,15 @@ impl Workbench {
         self.pages[self.active]
             .signals
             .retain(|current| current != id);
+        self.pages[self.active]
+            .shared
+            .retain(|current| current != id);
     }
 
     /// 恢复空选择，保留全部信号和历史。
     pub fn clear(&mut self) {
         self.pages[self.active].signals.clear();
+        self.pages[self.active].shared.clear();
     }
 
     /// 表格只访问可见行。

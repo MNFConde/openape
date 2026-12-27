@@ -19,6 +19,8 @@ const LEASE_HEADER: &str = "x-openape-lease";
 const ACTOR_NAME: &str = "desktop";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_BATCH_ITEMS: usize = 256;
+const MAX_PREVIEW_BYTES: usize = 16 * 1024;
 
 /// 标定窗发起的单项动作。
 #[derive(Debug, Clone, PartialEq)]
@@ -59,20 +61,24 @@ impl Editor {
             .map(|v| (v.shape.as_slice(), v.values.as_slice()))
     }
 
-    /// 在本机生成确认清单，不发送请求。未改动的整项不进入批次。
+    /// 在本机生成确认清单，不发送请求。未改动的整项不进入批次；超长时给出逐项差分摘要。
     pub fn preview(&self, input: &str) -> Result<String, String> {
         let values = parse_commit(input, &self.drafts)?;
-        Ok(values
-            .iter()
-            .map(render_values)
-            .collect::<Vec<_>>()
-            .join("\n"))
+        Ok(render_preview(&values, &self.drafts))
     }
 
     /// 执行一个动作；动作、RPC 与连接均受限时，不自动重试。
     pub async fn run(&mut self, action: Action) -> Result<String, String> {
+        let commit = matches!(&action, Action::Commit(_));
         match tokio::time::timeout(ACTION_TIMEOUT, self.execute(action)).await {
             Ok(result) => result,
+            Err(_) if commit => {
+                self.drafts.clear();
+                Err(
+                    "写入结果未知：批次可能已下发，旧草稿已作废；禁止直接重试，请重新读取并核对设备状态与审计"
+                        .to_owned(),
+                )
+            }
             Err(_) => Err("daemon 操作超时，请核对状态后再决定是否重试".to_owned()),
         }
     }
@@ -142,10 +148,9 @@ impl Editor {
     async fn read(&mut self, input: String) -> Result<String, String> {
         let token = self.require_lease()?;
         let symbols = parse_symbols(&input)?;
-        if symbols.len() > 256 {
+        if symbols.len() > MAX_BATCH_ITEMS {
             return Err("一次最多读取 256 项".into());
         }
-        self.drafts.clear();
         let channel = self.channel().await?;
         let mut client = CalibrationViewClient::new(channel);
         let mut values = Vec::with_capacity(symbols.len());
@@ -167,12 +172,18 @@ impl Editor {
                     response.symbol
                 ));
             }
+            validate_calibration_values(&response)?;
             values.push(response);
         }
-        let lines = values.iter().map(render_values).collect::<Vec<_>>();
+        let mut lines = Vec::with_capacity(values.len());
+        let mut next_drafts = HashMap::with_capacity(values.len());
         for value in values {
-            self.drafts.insert(value.symbol.clone(), value);
+            lines.push(render_values(&value));
+            if next_drafts.insert(value.symbol.clone(), value).is_some() {
+                return Err("读取响应包含重复符号，已保留原草稿".into());
+            }
         }
+        self.drafts = next_drafts;
         Ok(lines.join("\n"))
     }
 
@@ -201,7 +212,9 @@ impl Editor {
         let result = CalibrationClient::new(channel)
             .write_batch(batch)
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| {
+                format!("批量写入结果未知，禁止直接重试；请重新读取并核对设备状态与审计：{error}")
+            })?
             .into_inner();
         render_commit(result)
     }
@@ -310,7 +323,109 @@ fn parse_commit(
     if values.is_empty() {
         return Err("没有已修改的标定值".to_owned());
     }
+    if values.len() > MAX_BATCH_ITEMS {
+        return Err(format!("一次最多提交 {MAX_BATCH_ITEMS} 项"));
+    }
     Ok(values)
+}
+
+fn validate_calibration_values(values: &p::CalibrationValues) -> Result<(), String> {
+    for (index, value) in values.values.iter().enumerate() {
+        if !value.is_finite() {
+            return Err(format!(
+                "{} 第 {} 个读取值不是有限数，已保留原草稿",
+                values.symbol,
+                index + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn render_preview(
+    values: &[p::CalibrationValues],
+    drafts: &HashMap<String, p::CalibrationValues>,
+) -> String {
+    render_exact_preview(values).unwrap_or_else(|| render_diff_summary(values, drafts))
+}
+
+fn render_exact_preview(values: &[p::CalibrationValues]) -> Option<String> {
+    let mut preview = String::new();
+    for (index, values) in values.iter().enumerate() {
+        if index > 0 {
+            push_preview_part(&mut preview, "\n")?;
+        }
+        push_preview_part(&mut preview, &values.symbol)?;
+        push_preview_part(&mut preview, " =")?;
+        for value in &values.values {
+            push_preview_part(&mut preview, " ")?;
+            push_preview_part(&mut preview, &value.to_string())?;
+        }
+    }
+    Some(preview)
+}
+
+fn push_preview_part(preview: &mut String, part: &str) -> Option<()> {
+    if preview.len().saturating_add(part.len()) > MAX_PREVIEW_BYTES {
+        return None;
+    }
+    preview.push_str(part);
+    Some(())
+}
+
+fn render_diff_summary(
+    values: &[p::CalibrationValues],
+    drafts: &HashMap<String, p::CalibrationValues>,
+) -> String {
+    let mut lines = vec![format!(
+        "完整预览超过 {MAX_PREVIEW_BYTES} 字节，以下为逐项差分摘要；完整文本仍用于二次确认和整批提交"
+    )];
+    for item in values {
+        let mut changed = 0usize;
+        let mut first = None;
+        let mut last = None;
+        if let Some(original) = drafts.get(&item.symbol) {
+            for (index, (before, after)) in original.values.iter().zip(&item.values).enumerate() {
+                if before != after {
+                    changed += 1;
+                    let position = index + 1;
+                    if first.is_none() {
+                        first = Some((position, *before, *after));
+                    }
+                    last = Some((position, *before, *after));
+                }
+            }
+        }
+        let shown = match (first, last) {
+            (Some((first_position, ..)), Some((last_position, ..))) => {
+                if first_position == last_position {
+                    1
+                } else {
+                    2
+                }
+            }
+            _ => 0,
+        };
+        let omitted = changed.saturating_sub(shown);
+        let mut line = format!(
+            "{}：总数 {}，修改 {}",
+            item.symbol,
+            item.values.len(),
+            changed
+        );
+        if let (
+            Some((first_position, before, after)),
+            Some((last_position, tail_before, tail_after)),
+        ) = (first, last)
+        {
+            line.push_str(&format!(
+                "；首变 #{first_position}: {before} -> {after}；尾变 #{last_position}: {tail_before} -> {tail_after}"
+            ));
+        }
+        line.push_str(&format!("；省略 {omitted} 个中间变化"));
+        lines.push(line);
+    }
+    lines.join("\n")
 }
 
 fn render_holder(holder: &p::LeaseHolder) -> String {

@@ -1,4 +1,4 @@
-use super::{WorkspaceModel, format_number};
+use super::{WorkspaceModel, format_number, pagination};
 use gpui::{
     component::{
         ActiveTheme as _,
@@ -131,7 +131,7 @@ impl TableDelegate for MeasurementTable {
     }
 
     fn rows_count(&self, cx: &App) -> usize {
-        self.model.read(cx).data.table().row_count()
+        pagination::visible_row_count(self.model.read(cx))
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
@@ -170,13 +170,10 @@ impl TableDelegate for MeasurementTable {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
-        let row_id = self
-            .model
-            .read(cx)
-            .data
-            .table()
-            .row(row_ix)
-            .map(|(id, _)| id.to_owned());
+        let row_id = {
+            let model = self.model.read(cx);
+            pagination::visible_row(model, row_ix).map(|(id, _)| id.to_owned())
+        };
         let selected = row_id
             .as_ref()
             .is_some_and(|id| self.model.read(cx).is_selected(id));
@@ -206,7 +203,7 @@ impl TableDelegate for MeasurementTable {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let model = self.model.read(cx);
-        let Some((id, _)) = model.data.table().row(row_ix) else {
+        let Some((id, _)) = pagination::visible_row(model, row_ix) else {
             return div().into_any_element();
         };
         let selected = model.selected().iter().position(|key| key == id);
@@ -229,7 +226,7 @@ impl TableDelegate for MeasurementTable {
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, cx: &App) -> Option<SharedString> {
         let model = self.model.read(cx);
-        let (id, point) = model.data.table().row(row_ix)?;
+        let (id, point) = pagination::visible_row(model, row_ix)?;
         let label = match col_ix {
             0 => if model.is_selected(id) {
                 "已选择"

@@ -378,8 +378,9 @@ function Verify-Workspace([string]$UiPath, [string]$CliPath, [string]$Prefix, [s
         $size = [SmokeWindow]::ClientSize($mixed.Window); if ($size.Length -ne 2) { throw 'Workspace mixed GetClientRect failed' }
         $scale = ([int]$size[0]) / 1320.0
         $x = [int][Math]::Round(160.0 * $scale)
-        $canY = [int][Math]::Round(210.0 * $scale)
-        $daqY = [int][Math]::Round(338.0 * $scale)
+        # 工况与录制工具栏高 32 逻辑像素，首行和第五行分别对应 CAN 与 DAQ。
+        $canY = [int][Math]::Round(242.0 * $scale)
+        $daqY = [int][Math]::Round(370.0 * $scale)
         Click-VerifiedWindow $mixed.Ui $mixed.Daemon $mixed.Window $x $canY
         Click-VerifiedWindow $mixed.Ui $mixed.Daemon $mixed.Window $x $daqY
         Start-Sleep -Milliseconds 800
@@ -459,19 +460,19 @@ function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$State
     Start-Sleep -Milliseconds 800
     [void](FrameColors $Window $editorPath)
     Click-EditorWindow $UiRecord $DaemonRecord $Window 593 183
-    Click-EditorWindow $UiRecord $DaemonRecord $Window 500 231
+    Click-EditorWindow $UiRecord $DaemonRecord $Window 500 262
     foreach ($character in 'cal_kp'.ToCharArray()) { Char-EditorWindow $UiRecord $DaemonRecord $Window ([int]$character) }
-    Click-EditorWindow $UiRecord $DaemonRecord $Window 1190 231
+    Click-EditorWindow $UiRecord $DaemonRecord $Window 1190 262
     [void](FrameColors $Window $readPath)
-    Click-EditorWindow $UiRecord $DaemonRecord $Window 630 281
+    Click-EditorWindow $UiRecord $DaemonRecord $Window 630 350
     Key-EditorWindow $UiRecord $DaemonRecord $Window 8
     Char-EditorWindow $UiRecord $DaemonRecord $Window 54
-    Click-EditorWindow $UiRecord $DaemonRecord $Window 830 463
+    Click-EditorWindow $UiRecord $DaemonRecord $Window 830 527
     [void](FrameColors $Window $confirmPath)
     $beforeConfirm = @(Read-Audit $auditPath)
     if ($beforeConfirm.Count -ne 0) { throw "VerifyEditor wrote an audit entry before final confirmation ($($beforeConfirm.Count) found)" }
     Log -Level PASS -Message 'Editor audit empty before final confirmation'
-    Click-EditorWindow $UiRecord $DaemonRecord $Window 830 463
+    Click-EditorWindow $UiRecord $DaemonRecord $Window 830 527
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     $entries = @(); $parseError = $null
     do {

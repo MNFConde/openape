@@ -1,6 +1,7 @@
 mod curve;
 mod editor;
 mod grid;
+mod pagination;
 mod settings;
 mod table;
 
@@ -13,7 +14,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use openape_desktop_source::{recording::live::Recorder, subscribe};
 use openape_workbench::{Access, Status, Workbench};
-use std::{num::NonZeroUsize, time::Duration};
+use std::{cell::RefCell, num::NonZeroUsize, time::Duration};
 
 const HISTORY_POINTS: usize = 1024;
 
@@ -32,6 +33,8 @@ struct WorkspaceModel {
     takeover: Option<String>,
     taking: bool,
     data: Workbench,
+    signal_filter: String,
+    filter_cache: RefCell<pagination::FilterCache>,
     playback: Option<Vec<openape_desktop_source::recording::Playback>>,
     recording: Option<Recorder>,
     saving: bool,
@@ -49,6 +52,8 @@ impl WorkspaceModel {
             takeover: None,
             taking: false,
             data: Workbench::new(NonZeroUsize::new(HISTORY_POINTS).unwrap_or(NonZeroUsize::MIN)),
+            signal_filter: String::new(),
+            filter_cache: RefCell::new(pagination::FilterCache::default()),
             port,
             playback: None,
             recording: None,
@@ -79,7 +84,7 @@ impl WorkspaceModel {
         let port = self.port;
         let mut restart = self.restart.clone();
         restart.borrow_and_update();
-        self.data.reset_stream();
+        self.reset_stream();
         let mut rx = subscribe(port, Vec::new());
         let stream = cx.spawn(async move |this, cx| {
             let mut events = Vec::new();
@@ -91,7 +96,7 @@ impl WorkspaceModel {
                     if this
                         .update(cx, |model, cx| {
                             model.finish_recording(cx);
-                            model.data.reset_stream();
+                            model.reset_stream();
                             model.snapshot = Default::default();
                             cx.notify();
                         })
@@ -142,6 +147,16 @@ impl WorkspaceModel {
     }
     fn clear_selected(&mut self) {
         self.data.clear();
+    }
+    fn signal_filter(&self) -> &str {
+        &self.signal_filter
+    }
+    fn set_signal_filter(&mut self, query: &str) {
+        self.signal_filter = query.trim().to_owned();
+    }
+    fn reset_stream(&mut self) {
+        self.data.reset_stream();
+        self.filter_cache.get_mut().invalidate();
     }
 
     fn take_over(&mut self, cx: &mut Context<Self>) {
@@ -319,6 +334,7 @@ struct Workspace {
     area: Entity<DockArea>,
     settings: Entity<settings::Settings>,
     form: Entity<editor::Form>,
+    pages: Entity<pagination::Pages>,
     _shortcut: Subscription,
     _model_observer: Subscription,
 }
@@ -339,6 +355,7 @@ impl Workspace {
             .unwrap_or_default();
         let settings = cx.new(|cx| settings::Settings::new(model.clone(), config, window, cx));
         let form = cx.new(|cx| editor::Form::new(model.clone(), window, cx));
+        let pages = cx.new(|cx| pagination::Pages::new(model.clone(), window, cx));
         let shortcut_form = form.clone();
         let recording = model.clone();
         let shortcut = cx.observe_keystrokes(move |_, event, window, cx| {
@@ -369,6 +386,7 @@ impl Workspace {
             area,
             settings,
             form,
+            pages,
             _shortcut: shortcut,
             _model_observer: model_observer,
         }
@@ -485,6 +503,13 @@ impl Render for Workspace {
                                 });
                             })),
                     )
+                    .child(
+                        Button::new("manage-pages")
+                            .label("工况管理")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                pagination::Pages::show(this.pages.clone(), window, cx);
+                            })),
+                    )
                     .when(count > 1 && selected > 0, |mut row| {
                         for (id, title, move_items) in [
                             ("copy-page", "复制到下一页", false),
@@ -520,12 +545,8 @@ impl Render for Workspace {
                                 });
                             }),
                         ))
-                    }),
-            )
-            .child(
-                h_flex()
-                    .px_4()
-                    .gap_2()
+                    })
+                    .flex_wrap()
                     .child(
                         Button::new("preview-pause")
                             .label(if data.preview_paused() {

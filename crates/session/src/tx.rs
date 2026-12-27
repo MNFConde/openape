@@ -15,6 +15,48 @@ pub struct Exclusive<'a> {
     session: MutexGuard<'a, Session>,
     lease: Option<PumpLease>,
 }
+// 从首个可能改变 ECU 状态的命令到确认或回滚之间，取消不能恢复旧解码。
+// 预留一个控制槽位，Drop 不依赖异步运行时，也不会被已满的 DTO 队列阻塞。
+struct LayoutChange<'g, 's> {
+    gate: &'g mut Exclusive<'s>,
+    stop: Option<tokio::sync::mpsc::OwnedPermit<crate::capture::PumpControl>>,
+    pending: bool,
+}
+
+impl<'g, 's> LayoutChange<'g, 's> {
+    async fn begin(gate: &'g mut Exclusive<'s>) -> Self {
+        let control = gate
+            .lease
+            .as_ref()
+            .and_then(PumpLease::relay)
+            .and_then(|tx| tx.upgrade());
+        let stop = match control {
+            Some(tx) => tx.reserve_owned().await.ok(),
+            None => None,
+        };
+        Self {
+            gate,
+            stop,
+            pending: true,
+        }
+    }
+}
+
+impl Drop for LayoutChange<'_, '_> {
+    fn drop(&mut self) {
+        if self.pending {
+            self.gate.session.clear_active_daq();
+            if let Some(bus) = &self.gate.session.command_bus {
+                bus.forward_to(None);
+            }
+            if let Some(slot) = self.stop.take() {
+                let (done, _) = tokio::sync::oneshot::channel();
+                slot.send(crate::capture::PumpControl::Stop { done });
+            }
+        }
+    }
+}
+
 impl<'a> Exclusive<'a> {
     /// 只在接收权确认后交付会话。写入仍由 Session::write_one 统一快照、读回和审计。
     pub async fn acquire(
@@ -76,6 +118,19 @@ impl<'a> Exclusive<'a> {
         }
         let mut new = old.clone();
         new.event = target;
+        let mut change = LayoutChange::begin(self).await;
+        let result = change.gate.apply_event(index, new, old, first).await;
+        change.pending = false;
+        result
+    }
+
+    async fn apply_event(
+        &mut self,
+        index: u16,
+        new: DaqListSpec,
+        old: DaqListSpec,
+        first: u8,
+    ) -> Result<(), Fault> {
         if let Err(primary) = self.session.change_list(index, new, first).await {
             if let Err(recovery) = self.session.change_list(index, old, first).await {
                 self.disarm_capture().await;
@@ -99,6 +154,12 @@ impl<'a> Exclusive<'a> {
     /// 归零。事件通道和预分频由每条 [`DaqListSpec`] 原样下发。
     pub async fn reconfigure_daq(&mut self, lists: &[DaqListSpec]) -> Result<DaqLayout, Fault> {
         self.session.validate_daq_config(lists)?;
+        let mut change = LayoutChange::begin(self).await;
+        let result = change.gate.apply_layout(lists).await;
+        change.pending = false;
+        result
+    }
+    async fn apply_layout(&mut self, lists: &[DaqListSpec]) -> Result<DaqLayout, Fault> {
         // 布局重配期间无法可靠判定在途 DTO 属于哪一代。
         if let Some(bus) = &self.session.command_bus {
             bus.forward_to(None);

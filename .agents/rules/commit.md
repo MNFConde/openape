@@ -54,12 +54,12 @@ cargo audit
 python3 script/check-links.py
 python3 script/check-frontmatter.py
 python3 script/check-markers.py
-cargo semver-checks check-release --baseline-rev origin/main --exclude openape-script
+cargo semver-checks check-release --baseline-rev origin/main
 ```
 
 - cargo 四条自 workspace 脚手架落地（todo M1）起生效；此前文档三检查即门禁。
 - `cargo semver-checks` 自 M5-15 起生效：守公开面 semver（D-17/D-20），改动 L1 契约 crate（cal-core / xcp-proto / proto）公开面后必跑。网络失败/离线时与 cargo audit 同口径用 `--offline`。
-- `--exclude openape-script` 是 M9-03 起固定带的：该 crate 在 `origin/main` 基线上还没有，不排除的话"new crate" 与"删了又加"都无法对比，全仓命令直接红。**排除的是基线缺失的 crate，不是免检**：等它进了 main 之后要把这条 `--exclude` 摘掉（届时基线有了，再删就是真 semver 检查）。CI 的同名 job 用 action 的 `exclude` 入参（见 `.github/workflows/ci.yml`）；两边必须同时改或同时摘。
+- 2026-12-27 更正：`openape-script` 已随 main 快进 `65d6788` 入库；按基线缺失期的摘除规定，移除 `--exclude openape-script` 及 CI 的 `exclude` 入参，恢复全仓 semver 检查。
 - **CI 是本节的下游副本，不是另一个源**：[.github/workflows/ci.yml](../../.github/workflows/ci.yml) 逐 job 复刻上面的命令（push main 与 PR 都跑，M5-14 落地）。改本节必须同步改工作流；反之报告 CI 缺某项检查时改的是工作流，不是往这里加条款。
 - 触发细则（python3 / python / py -3 / uv run 四级探测，Windows 商店占位 stub 问题）单一源见 [script/scripts.md](../../script/scripts.md) 台账——本开发机实际执行 `uv run --no-project python script/{name}.py`。
 - 版本约束只钉一处（workspace 根 Cargo.toml 的 workspace.dependencies）；升级后必须跑全量测试 + `cargo audit`，勿随手升级。
@@ -209,6 +209,16 @@ AI 侧写入偶发把 CJK 字符坏成 U+FFFD 替换符，且能静默混进提�
 ### 15. 中文提交正文超宽
 
 内联正文容易漏检显示宽度。先落消息文件，逐行核宽并预扫编码，再用钩子校验。见 cairn/code-quality.md（2026-12-26）。
+
+### 16. 同步 workspace 锁时漏改独立原型锁
+
+- 坑：`b1ca4f5` 只更新根 `Cargo.lock`，未同步 Windows `egui`、`gpui`
+  两个 mixed 原型的独立 `Cargo.lock`，导致其 `--locked` 构建因
+  `socket2` 依赖变化失败。
+- 对策：修改 workspace 依赖或 workspace 锁后，同步受影响原型的独立锁文件；
+  `65d6788` 同步两处锁文件后 CI 通过。
+- 校验：Windows 两个 mixed 原型均能 `--locked` 构建，CI 回归通过。
+- 详情：由主会话统一沉淀至 cairn。
 
 ## 九、钩子安装
 

@@ -473,3 +473,38 @@ async fn exclusive_command_relays_interleaved_dtos_before_releasing_the_bus() {
     assert_eq!(sample.payload, [4, 0]);
     assert_eq!(capture.stats().produced, 4);
 }
+
+#[tokio::test]
+async fn cancelled_layout_change_never_decodes_unknown_frames_with_old_layout() {
+    let (bus, inbound, mut session) = connected_session().await;
+    let layout = configure_initial(&mut session, &inbound, &daq_list(1, 2, 0x1000, 1)).await;
+    let capture = session
+        .start_capture_with(layout, CaptureConfig::default())
+        .expect("采集泵");
+    let mut reader = capture.stream().subscribe();
+    let session = tokio::sync::Mutex::new(session);
+    let mut gate = Exclusive::acquire(&session, Some(&capture))
+        .await
+        .expect("独占");
+    let before = bus.sent().len();
+    let lists = [daq_list(4, 3, 0x2000, 2)];
+    // 首条命令已经发出，设备没有回执。丢弃 future，但保留独占守卫。
+    {
+        let mut change = std::pin::pin!(gate.reconfigure_daq(&lists));
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                change.as_mut().poll(cx).is_pending()
+            ))
+            .await
+        );
+    }
+    assert!(bus.sent().len() > before);
+    assert!(gate.active_daq().is_none());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), reader.recv())
+            .await
+            .expect("取消后应关闭样本流")
+            .is_none()
+    );
+    assert!(!capture.is_active());
+}

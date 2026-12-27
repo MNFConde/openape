@@ -4,12 +4,14 @@ use openape_workbench::Workbench;
 use serde::{Deserialize, Serialize};
 use std::{num::NonZeroUsize, path::Path};
 
-/// 仅保存有序身份和页名，不保存采集历史。
+/// 保存页名、有序选量及显式共轴组，不保存采集历史。
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
     active: usize,
     pages: Vec<(String, Vec<String>)>,
+    #[serde(default, alias = "shared_members")]
+    shared: Vec<Vec<String>>,
 }
 impl Layout {
     /// 对当前工作台取轻量快照。
@@ -19,6 +21,10 @@ impl Layout {
             pages: data
                 .page_members()
                 .map(|(n, s)| (n.to_owned(), s.to_vec()))
+                .collect(),
+            shared: data
+                .page_shared_members()
+                .map(|(_, s)| s.to_vec())
                 .collect(),
         }
     }
@@ -30,13 +36,23 @@ impl Layout {
             let layout: Self = value
                 .try_into()
                 .map_err(|e: toml::de::Error| e.to_string())?;
-            model.restore_pages(layout.pages, layout.active)?;
+            let Self {
+                active,
+                pages,
+                shared,
+            } = layout;
+            model.restore_pages_with_shared(pages, shared, active)?;
         }
         Ok(Self::capture(&model))
     }
     /// 将布局原子应用到现有模型。
     pub fn restore(self, data: &mut Workbench) -> Result<(), String> {
-        data.restore_pages(self.pages, self.active)
+        let Self {
+            active,
+            pages,
+            shared,
+        } = self;
+        data.restore_pages_with_shared(pages, shared, active)
     }
     /// 合并 UI 部分并内嵌依赖。
     pub fn pack(&self, config: &str, base: &Path) -> Result<PortableProject, String> {
@@ -129,5 +145,107 @@ mod tests {
                 .is_err()
         );
         assert_eq!(restored.selected(), ["a"]);
+    }
+
+    #[test]
+    fn shared_groups_round_trip_and_legacy_layout_defaults_empty() {
+        let mut data = Workbench::new(NonZeroUsize::MIN);
+        data.restore_pages_with_shared(
+            vec![
+                ("低速".into(), vec!["a".into(), "b".into()]),
+                ("高速".into(), vec!["b".into(), "a".into()]),
+            ],
+            vec![vec!["a".into()], vec!["b".into(), "a".into()]],
+            1,
+        )
+        .unwrap();
+        let pack = Layout::capture(&data)
+            .pack("schema_version=1", Path::new("."))
+            .unwrap();
+        let config = PortableProject::decode(&pack.encode().unwrap())
+            .unwrap()
+            .config;
+        let mut restored = Workbench::new(NonZeroUsize::MIN);
+        Layout::parse(&config)
+            .unwrap()
+            .restore(&mut restored)
+            .unwrap();
+        assert_eq!(restored.active_page(), 1);
+        assert_eq!(restored.selected(), ["b", "a"]);
+        assert_eq!(restored.shared_members(), ["b", "a"]);
+        assert!(restored.show_page(0));
+        assert_eq!(restored.shared_members(), ["a"]);
+
+        let legacy = r#"
+schema_version = 1
+[workbench]
+active = 0
+pages = [["旧页", ["a", "b"]]]
+"#;
+        let parsed = Layout::parse(legacy).unwrap();
+        assert_eq!(parsed.shared, vec![Vec::<String>::new()]);
+        let mut old = Workbench::new(NonZeroUsize::MIN);
+        parsed.restore(&mut old).unwrap();
+        assert_eq!(old.selected(), ["a", "b"]);
+        assert!(old.shared_members().is_empty());
+    }
+
+    #[test]
+    fn invalid_shared_layout_is_rejected_before_atomic_restore() {
+        let mut data = Workbench::new(NonZeroUsize::MIN);
+        data.restore_pages_with_shared(
+            vec![("旧页".into(), vec!["a".into(), "b".into()])],
+            vec![vec!["a".into()]],
+            0,
+        )
+        .unwrap();
+        let invalid = [
+            Layout {
+                active: 0,
+                pages: vec![("新页".into(), vec!["a".into()])],
+                shared: vec![vec![], vec![]],
+            },
+            Layout {
+                active: 0,
+                pages: vec![("新页".into(), vec!["a".into()])],
+                shared: vec![vec!["b".into()]],
+            },
+            Layout {
+                active: 0,
+                pages: vec![("新页".into(), vec!["a".into(), "b".into()])],
+                shared: vec![vec!["a".into(), "a".into()]],
+            },
+        ];
+        for layout in invalid {
+            assert!(layout.restore(&mut data).is_err());
+            assert_eq!(data.page_names().collect::<Vec<_>>(), ["旧页"]);
+            assert_eq!(data.selected(), ["a", "b"]);
+            assert_eq!(data.shared_members(), ["a"]);
+        }
+        assert!(
+            data.restore_pages_with_shared(
+                vec![
+                    ("甲".into(), vec!["a".into()]),
+                    ("乙".into(), vec!["b".into()]),
+                ],
+                vec![vec!["a".into()], vec!["a".into()]],
+                0,
+            )
+            .is_err()
+        );
+        assert_eq!(data.selected(), ["a", "b"]);
+        assert_eq!(data.shared_members(), ["a"]);
+        assert!(
+            Layout::parse(
+                r#"
+schema_version = 1
+[workbench]
+active = 0
+pages = [["新页", ["a"]]]
+shared = [["missing"]]
+"#
+            )
+            .is_err()
+        );
     }
 }

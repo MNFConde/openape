@@ -25,7 +25,10 @@ const VALUE_ZOOM_MAX: f64 = 64.0;
 const ZOOM_STEP: f64 = 1.35;
 const MAX_DOWNSAMPLE_BUCKETS: usize = 1024;
 const HOVER_LIST_MAX_HEIGHT: f32 = 104.0;
+const SHARED_LEGEND_MAX_HEIGHT: f32 = 84.0;
+const SHARED_MIXED_HEIGHT: f32 = 286.0;
 const PLAYBACK_SOURCE: usize = usize::MAX;
+const SHARED_SOURCE: usize = usize::MAX - 1;
 const AXIS_TICKS: usize = 3;
 const TIME_TICKS: usize = 4;
 
@@ -34,7 +37,7 @@ pub(super) struct CurvePanel {
     focus: FocusHandle,
     _model_observer: Subscription,
     viewport: Viewport,
-    shared_axis: bool,
+    chart_hidden: bool,
     hover_source: Option<usize>,
     hover_fraction: Option<f32>,
     drag: Option<DragState>,
@@ -53,7 +56,6 @@ impl CurvePanel {
             }
             if this.model.read(cx).selected().is_empty() {
                 this.viewport.reset();
-                this.shared_axis = false;
                 this.hover_source = None;
                 this.hover_fraction = None;
                 this.drag = None;
@@ -65,7 +67,7 @@ impl CurvePanel {
             focus,
             _model_observer: model_observer,
             viewport: Viewport::default(),
-            shared_axis: false,
+            chart_hidden: false,
             hover_source: None,
             hover_fraction: None,
             drag: None,
@@ -464,7 +466,7 @@ impl Render for CurvePanel {
                 .into_any_element();
         }
 
-        let (selected_count, full_range, metas) = {
+        let (selected_count, full_range, metas, shared_entries, independent_entries) = {
             let model = self.model.read(cx);
             let selected = model.selected();
             let metas = selected
@@ -479,19 +481,36 @@ impl Render for CurvePanel {
                     }
                 })
                 .collect::<Vec<_>>();
+            let shared = model.data.shared_members();
+            let mut shared_entries = Vec::new();
+            let mut independent_entries = Vec::new();
+            for (index, id) in selected.iter().enumerate() {
+                if shared.contains(id) {
+                    shared_entries.push((index, id.clone()));
+                } else {
+                    independent_entries.push((index, id.clone()));
+                }
+            }
             (
                 selected.len(),
                 selected_time_range(&model.data, selected),
                 metas,
+                shared_entries,
+                independent_entries,
             )
         };
         let visible_window = full_range
             .map(|(start, end)| self.viewport.time_window(start, end))
             .unwrap_or_else(|| TimeWindow::empty(0));
+        let hover_source_active = self.hover_source.is_some_and(|source| {
+            if source == SHARED_SOURCE {
+                !shared_entries.is_empty()
+            } else {
+                source < selected_count
+            }
+        });
         let hover_info = if selected_count > 0
-            && self
-                .hover_source
-                .is_some_and(|source| source < selected_count)
+            && hover_source_active
             && let (Some(fraction), Some((full_start, full_end))) =
                 (self.hover_fraction, full_range)
         {
@@ -505,9 +524,13 @@ impl Render for CurvePanel {
         } else {
             None
         };
-        let hover_bar = hover_info
-            .as_ref()
-            .map(|(time, rows)| hover_readout(rows, *time, readout_colors));
+        let hover_bar = if self.chart_hidden {
+            None
+        } else {
+            hover_info
+                .as_ref()
+                .map(|(time, rows)| hover_readout(rows, *time, readout_colors))
+        };
 
         let mut header_tail = h_flex().flex_none().items_center().gap_1().child(
             div()
@@ -516,45 +539,35 @@ impl Render for CurvePanel {
                 .child(format!("已选 {selected_count} 路")),
         );
         if selected_count > 0 {
-            let independent = if self.shared_axis {
-                Button::new("curve-axis-independent").xsmall().ghost()
-            } else {
-                Button::new("curve-axis-independent").xsmall().primary()
-            };
-            let independent_view = view.clone();
-            header_tail = header_tail.child(independent.label("独立").on_click(move |_, _, cx| {
-                independent_view.update(cx, |this, cx| {
-                    if this.shared_axis {
-                        this.shared_axis = false;
-                        this.hover_source = None;
-                        this.hover_fraction = None;
-                        this.drag = None;
-                        cx.notify();
-                    }
-                });
-            }));
-            let shared = if self.shared_axis {
-                Button::new("curve-axis-shared").xsmall().primary()
-            } else {
-                Button::new("curve-axis-shared").xsmall().ghost()
-            };
-            let shared_view = view.clone();
-            header_tail = header_tail.child(shared.label("共轴").on_click(move |_, _, cx| {
-                shared_view.update(cx, |this, cx| {
-                    if !this.shared_axis {
-                        this.shared_axis = true;
-                        this.hover_source = None;
-                        this.hover_fraction = None;
-                        this.drag = None;
-                        cx.notify();
-                    }
-                });
-            }));
-            header_tail = header_tail.child(zoom_controls(
-                view.clone(),
-                self.viewport,
-                theme.muted_foreground,
-            ));
+            if !self.chart_hidden {
+                header_tail = header_tail.child(zoom_controls(
+                    view.clone(),
+                    self.viewport,
+                    theme.muted_foreground,
+                ));
+            }
+            let visibility_view = view.clone();
+            header_tail = header_tail.child(
+                Button::new("curve-chart-toggle")
+                    .xsmall()
+                    .ghost()
+                    .label(if self.chart_hidden {
+                        "显示图表"
+                    } else {
+                        "隐藏图表"
+                    })
+                    .on_click(move |_, _, cx| {
+                        visibility_view.update(cx, |this, cx| {
+                            this.chart_hidden = !this.chart_hidden;
+                            if this.chart_hidden {
+                                this.hover_source = None;
+                                this.hover_fraction = None;
+                                this.drag = None;
+                            }
+                            cx.notify();
+                        });
+                    }),
+            );
             let owner = self.model.clone();
             header_tail = header_tail.child(
                 Button::new("clear-curves")
@@ -569,6 +582,11 @@ impl Render for CurvePanel {
                     }),
             );
         }
+        let header_hint = if self.chart_hidden {
+            "已隐藏图表 · 采集、订阅和历史继续，已选引用保持不变"
+        } else {
+            "滚轮时间 · Ctrl+滚轮数值 · 拖动/Shift 平移 · 单路卡片“加入共轴”"
+        };
         let header = h_flex()
             .w_full()
             .items_center()
@@ -586,21 +604,21 @@ impl Render for CurvePanel {
                     .truncate()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("滚轮时间 · Ctrl+滚轮数值 · 拖动平移 · Shift+拖动平移数值"),
+                    .child(header_hint),
             )
             .child(header_tail);
 
-        let (shared_series, shared_legend, axis_note) = if self.shared_axis && selected_count > 0 {
+        let shared_build = if shared_entries.is_empty() {
+            None
+        } else {
             let model = self.model.read(cx);
-            let prepared = model
-                .selected()
+            let prepared = shared_entries
                 .iter()
-                .enumerate()
                 .map(|(index, id)| {
-                    let meta = metas.get(index).cloned().unwrap_or_default();
+                    let meta = metas.get(*index).cloned().unwrap_or_default();
                     prepare_series(
                         id.clone(),
-                        index,
+                        *index,
                         meta.unit,
                         model.data.curve(id),
                         visible_window,
@@ -629,18 +647,179 @@ impl Render for CurvePanel {
                     points: series.visible,
                     domain,
                 })
-                .collect();
-            (series, legend, note)
-        } else {
-            (Vec::new(), Vec::new(), None)
+                .collect::<Vec<_>>();
+            Some((series, legend, note))
         };
-        let axis_note_bar = axis_note.map(|note| {
-            div()
-                .w_full()
-                .text_xs()
-                .text_color(theme.warning)
-                .child(note)
+        let axis_note_bar = if self.chart_hidden {
+            None
+        } else {
+            shared_build
+                .as_ref()
+                .and_then(|(_, _, note)| note.clone())
+                .map(|note| {
+                    div()
+                        .w_full()
+                        .text_xs()
+                        .text_color(theme.warning)
+                        .child(note)
+                })
+        };
+        let independent_count = independent_entries.len();
+        let shared_card = shared_build.map(|(series, legend, _)| {
+            let shared_count = legend.len();
+            let hover = (self.hover_source == Some(SHARED_SOURCE))
+                .then_some(self.hover_fraction)
+                .flatten();
+            let chart = chart_canvas(
+                view.clone(),
+                SHARED_SOURCE,
+                series,
+                ChartView {
+                    cursors: [None; 2],
+                    time_window: visible_window,
+                    viewport: self.viewport,
+                    hover,
+                    colors: ChartColors {
+                        border: theme.border,
+                        grid: theme.chart_grid,
+                        muted: theme.muted_foreground,
+                        dark: theme.is_dark(),
+                    },
+                },
+            );
+            let mut legend_items = h_flex().w_full().flex_wrap().items_center().gap_2();
+            for (id, index, count) in legend {
+                let toggle_model = self.model.clone();
+                let toggle_view = view.clone();
+                let toggle_id = id.clone();
+                legend_items = legend_items.child(
+                    h_flex()
+                        .max_w(px(280.))
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .size_2()
+                                .flex_none()
+                                .rounded_md()
+                                .bg(curve_color(index, theme.is_dark())),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .child(format!("{id} · {count} 点")),
+                        )
+                        .child(
+                            Button::new(("unshare-curve", index))
+                                .xsmall()
+                                .ghost()
+                                .label("移出共轴")
+                                .on_click(move |_, _, cx| {
+                                    toggle_view.update(cx, |this, cx| {
+                                        this.hover_source = None;
+                                        this.hover_fraction = None;
+                                        this.drag = None;
+                                        cx.notify();
+                                    });
+                                    toggle_model.update(cx, |model, cx| {
+                                        model.data.toggle_shared(&toggle_id);
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                );
+            }
+            let detail = if independent_count > 0 {
+                format!("其余 {independent_count} 路保持独立 · 点“移出共轴”恢复独立轴")
+            } else {
+                "点图例中的“移出共轴”恢复独立纵轴".to_owned()
+            };
+            v_flex()
+                .size_full()
+                .p_2()
+                .gap_1()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("共轴 · {shared_count} 路")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(detail),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("curve-shared-legend")
+                        .w_full()
+                        .max_h(px(SHARED_LEGEND_MAX_HEIGHT))
+                        .overflow_y_scroll()
+                        .child(legend_items),
+                )
+                .child(div().flex_1().min_h_0().child(chart))
+                .into_any_element()
         });
+        let independent_list = if independent_entries.is_empty() {
+            None
+        } else {
+            let owner = self.model.clone();
+            let view_for_list = view.clone();
+            let entries = independent_entries;
+            let count = entries.len();
+            let options = PlotOptions {
+                pixels,
+                full_range,
+                viewport: self.viewport,
+                hover: self.hover_fraction,
+            };
+            let hover_source = self.hover_source;
+            Some(
+                div()
+                    .size_full()
+                    .child(
+                        uniform_list("selected-curves", count, move |range, _, cx| {
+                            range
+                                .filter_map(|list_index| {
+                                    let (index, id) = entries.get(list_index)?;
+                                    let hover = (hover_source == Some(*index))
+                                        .then_some(options.hover)
+                                        .flatten();
+                                    Some(curve_lane(
+                                        view_for_list.clone(),
+                                        owner.clone(),
+                                        id.clone(),
+                                        *index,
+                                        PlotOptions { hover, ..options },
+                                        cx,
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .size_full(),
+                    )
+                    .into_any_element(),
+            )
+        };
 
         let content: AnyElement = if selected_count == 0 {
             v_flex()
@@ -664,95 +843,70 @@ impl Render for CurvePanel {
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child("可同时选择多路；默认独立纵轴，点击“共轴”后手动共享纵轴。"),
+                        .child(
+                            "可同时选择多路；默认各自独立，在单路卡片点“加入共轴”显式合并，空组不会自动共轴。",
+                        ),
                 )
                 .into_any_element()
-        } else if self.shared_axis {
-            let colors = ChartColors {
-                border: theme.border,
-                grid: theme.chart_grid,
-                muted: theme.muted_foreground,
-                dark: theme.is_dark(),
-            };
-            let chart = chart_canvas(
-                view.clone(),
-                0,
-                shared_series,
-                ChartView {
-                    cursors: [None; 2],
-                    time_window: visible_window,
-                    viewport: self.viewport,
-                    hover: hover_info.as_ref().and(self.hover_fraction),
-                    colors,
-                },
-            );
-            let mut legend = h_flex().w_full().flex_wrap().items_center().gap_2();
-            for (id, index, count) in shared_legend {
-                legend = legend.child(
-                    h_flex()
-                        .max_w(px(220.))
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .size_2()
-                                .flex_none()
-                                .rounded_md()
-                                .bg(curve_color(index, theme.is_dark())),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .child(format!("{id} · {count} 点")),
-                        ),
-                );
-            }
+        } else if self.chart_hidden {
+            let show_view = view.clone();
             v_flex()
                 .size_full()
-                .p_2()
-                .gap_1()
-                .rounded_md()
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.background)
-                .child(legend)
-                .child(div().flex_1().min_h_0().child(chart))
-                .into_any_element()
-        } else {
-            let owner = self.model.clone();
-            let view_for_list = view.clone();
-            let options = PlotOptions {
-                pixels,
-                full_range,
-                viewport: self.viewport,
-                hover: self.hover_fraction,
-            };
-            let hover_source = self.hover_source;
-            div()
-                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_2()
                 .child(
-                    uniform_list("selected-curves", selected_count, move |range, _, cx| {
-                        range
-                            .filter_map(|index| {
-                                let id = owner.read(cx).selected().get(index)?.clone();
-                                let hover = (hover_source == Some(index))
-                                    .then_some(options.hover)
-                                    .flatten();
-                                Some(curve_lane(
-                                    view_for_list.clone(),
-                                    owner.clone(),
-                                    id,
-                                    index,
-                                    PlotOptions { hover, ..options },
-                                    cx,
-                                ))
-                            })
-                            .collect()
-                    })
-                    .size_full(),
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("图表已隐藏"),
                 )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(format!(
+                            "当前 {selected_count} 路引用保持不变，采集、订阅和历史继续运行。"
+                        )),
+                )
+                .child(
+                    Button::new("curve-chart-show")
+                        .xsmall()
+                        .label("显示图表")
+                        .on_click(move |_, _, cx| {
+                            show_view.update(cx, |this, cx| {
+                                this.chart_hidden = false;
+                                cx.notify();
+                            });
+                        }),
+                )
+                .into_any_element()
+        } else if let Some(shared) = shared_card {
+            if let Some(independent) = independent_list {
+                v_flex()
+                    .size_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_none()
+                            .h(px(SHARED_MIXED_HEIGHT))
+                            .child(shared),
+                    )
+                    .child(div().flex_1().min_h_0().child(independent))
+                    .into_any_element()
+            } else {
+                shared
+            }
+        } else if let Some(independent) = independent_list {
+            independent
+        } else {
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .text_color(theme.muted_foreground)
+                .child("暂无可显示的曲线")
                 .into_any_element()
         };
 
@@ -817,7 +971,7 @@ fn curve_lane(
         .map(|(minimum, maximum)| padded_domain(minimum, maximum))
         .unwrap_or((-1.0, 1.0));
     let chart = chart_canvas(
-        view,
+        view.clone(),
         index,
         vec![ChartSeries {
             color_index: index,
@@ -839,6 +993,9 @@ fn curve_lane(
     );
     let remove_model = model.clone();
     let remove_id = id.clone();
+    let share_model = model.clone();
+    let share_view = view;
+    let share_id = id.clone();
     let mut heading = h_flex()
         .w_full()
         .items_center()
@@ -872,6 +1029,24 @@ fn curve_lane(
                 )),
         );
     }
+    heading = heading.child(
+        Button::new(("share-curve", index))
+            .xsmall()
+            .ghost()
+            .label("加入共轴")
+            .on_click(move |_, _, cx| {
+                share_view.update(cx, |this, cx| {
+                    this.hover_source = None;
+                    this.hover_fraction = None;
+                    this.drag = None;
+                    cx.notify();
+                });
+                share_model.update(cx, |model, cx| {
+                    model.data.toggle_shared(&share_id);
+                    cx.notify();
+                });
+            }),
+    );
     heading = heading.child(
         Button::new(("remove-curve", index))
             .xsmall()

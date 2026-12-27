@@ -1,0 +1,260 @@
+//! 连续分段录制的写入失败、段落重开与未完成标记回归。
+#![allow(clippy::expect_used)]
+
+use openape_desktop_source::recording::{live::Recorder, reopen_tracks};
+use openape_workbench::{Event, Point, Raw};
+use std::{
+    env, fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const ID: &str = "xcp:rpm";
+const SEGMENT_POINTS: usize = 65_536;
+const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+static NEXT_CASE: AtomicU64 = AtomicU64::new(0);
+
+struct Cleanup(PathBuf);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn candidate(name: &str) -> PathBuf {
+    let case = NEXT_CASE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    env::temp_dir().join(format!(
+        "openape-live-recording-{name}-{}-{case}-{nanos}",
+        process::id()
+    ))
+}
+
+fn temp_dir(name: &str) -> (Cleanup, PathBuf) {
+    loop {
+        let path = candidate(name);
+        match fs::create_dir(&path) {
+            Ok(()) => return (Cleanup(path.clone()), path),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("创建临时目录失败：{error}"),
+        }
+    }
+}
+
+fn temp_file(name: &str) -> (Cleanup, PathBuf) {
+    loop {
+        let path = candidate(name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return (Cleanup(path.clone()), path),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("创建临时文件失败：{error}"),
+        }
+    }
+}
+
+fn value_event(id: &str, time_us: u64, value: f64) -> Event {
+    Event::Value(
+        id.to_owned(),
+        Point {
+            time_us,
+            raw: Raw::Daq(value),
+            value,
+        },
+    )
+}
+
+fn sample_value(time_us: u64) -> f64 {
+    time_us as f64 * 0.25 + 1.0
+}
+
+fn wait_for_recording_dir(root: &Path) -> PathBuf {
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    loop {
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() && path.join("incomplete").is_file() {
+                    return path;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "等待未完成录制目录超时：{}",
+            root.display()
+        );
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn wait_for_segment_dir(recording_dir: &Path) -> PathBuf {
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    loop {
+        if let Ok(entries) = fs::read_dir(recording_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() && path.join("manifest.json").is_file() {
+                    return path;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "等待已完成的录制段落超时：{}",
+            recording_dir.display()
+        );
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn segment_dirs(recording_dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(recording_dir)
+        .expect("读取录制目录")
+        .map(|entry| entry.expect("读取录制目录项").path())
+        .filter(|path| path.is_dir() && path.join("manifest.json").is_file())
+        .collect()
+}
+
+#[test]
+fn continuous_recording_reports_invalid_output_root() {
+    let (_cleanup, root) = temp_file("invalid-root");
+    let error = match Recorder::start(root.clone(), &[ID.to_owned()]) {
+        Err(error) => error,
+        Ok(mut recorder) => {
+            recorder.observe(&value_event(ID, 0, 1.0));
+            match recorder.finish() {
+                Ok(_) => panic!("非法输出路径上的连续录制不应成功"),
+                Err(error) => error,
+            }
+        }
+    };
+    assert!(!error.is_empty());
+    assert!(fs::metadata(&root).expect("读取非法根路径").is_file());
+    assert!(fs::read_dir(&root).is_err());
+}
+
+#[test]
+fn unfinished_marker_is_present_until_finish_succeeds() {
+    let (_cleanup, root) = temp_dir("marker");
+    let mut recorder = Recorder::start(root.clone(), &[ID.to_owned()]).expect("开始连续录制");
+    let recording_dir = wait_for_recording_dir(&root);
+
+    assert!(recording_dir.join("incomplete").is_file());
+    recorder.observe(&value_event(ID, 7, 2.5));
+    assert!(recording_dir.join("incomplete").is_file());
+
+    let done = recorder.finish().expect("等待末段落盘");
+    assert_eq!(done.dir, recording_dir);
+    assert!(!done.dir.join("incomplete").exists());
+    assert!(done.dir.join("counts.json").is_file());
+    assert_eq!(
+        (
+            done.counts.received,
+            done.counts.paused,
+            done.counts.written,
+            done.counts.dropped
+        ),
+        (1, 0, 1, 0)
+    );
+    assert_eq!(done.last.len(), 1);
+    assert_eq!(done.last[0].id, ID);
+    assert_eq!(done.last[0].points, [(7, 2.5)]);
+}
+
+#[test]
+fn write_failure_keeps_incomplete_marker_and_completed_segment() {
+    let (_cleanup, root) = temp_dir("write-failure");
+    let mut recorder = Recorder::start(root.clone(), &[ID.to_owned()]).expect("开始连续录制");
+    let recording_dir = wait_for_recording_dir(&root);
+    fs::create_dir(recording_dir.join("counts.json")).expect("用目录模拟计数写入失败");
+
+    recorder.observe(&value_event(ID, 42, 6.25));
+    let error = match recorder.finish() {
+        Ok(_) => panic!("计数文件路径被目录占据时不应成功"),
+        Err(error) => error,
+    };
+
+    assert!(!error.is_empty());
+    assert!(recording_dir.join("incomplete").is_file());
+    let segments = segment_dirs(&recording_dir);
+    assert_eq!(segments.len(), 1);
+    let tracks = reopen_tracks(&segments[0]).expect("已完成段落应保留并可重开");
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].id, ID);
+    assert_eq!(tracks[0].points, [(42, 6.25)]);
+}
+
+#[test]
+fn continuous_recording_segments_reopen_and_match_last_segment() {
+    let (_cleanup, root) = temp_dir("segments");
+    let mut recorder = Recorder::start(root.clone(), &[ID.to_owned()]).expect("开始连续录制");
+    let recording_dir = wait_for_recording_dir(&root);
+
+    for index in 0..SEGMENT_POINTS {
+        let time_us = index as u64;
+        recorder.observe(&value_event(ID, time_us, sample_value(time_us)));
+    }
+    wait_for_segment_dir(&recording_dir);
+
+    let final_time = SEGMENT_POINTS as u64;
+    recorder.observe(&value_event(ID, final_time, sample_value(final_time)));
+    let done = recorder.finish().expect("完成分段录制");
+
+    assert_eq!(
+        (
+            done.counts.received,
+            done.counts.paused,
+            done.counts.written,
+            done.counts.dropped
+        ),
+        (final_time + 1, 0, final_time + 1, 0)
+    );
+    assert!(!done.dir.join("incomplete").exists());
+    assert!(done.dir.join("counts.json").is_file());
+
+    let mut playbacks = segment_dirs(&done.dir)
+        .into_iter()
+        .map(|dir| {
+            let mut tracks = reopen_tracks(&dir).expect("每个段落都应能独立重开");
+            assert_eq!(tracks.len(), 1);
+            tracks.pop().expect("段落回放")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(playbacks.len(), 2);
+    playbacks.sort_by_key(|playback| playback.points[0].0);
+
+    assert_eq!(playbacks[0].id, ID);
+    assert_eq!(playbacks[0].points.len(), SEGMENT_POINTS);
+    for (index, point) in playbacks[0].points.iter().enumerate() {
+        let time_us = index as u64;
+        assert_eq!(
+            *point,
+            (time_us, sample_value(time_us)),
+            "首段第 {index} 个点不一致"
+        );
+    }
+
+    assert_eq!(playbacks[1].id, ID);
+    assert_eq!(
+        playbacks[1].points,
+        [(final_time, sample_value(final_time))]
+    );
+    assert_eq!(done.last.len(), 1);
+    assert_eq!(done.last[0].id, ID);
+    assert_eq!(done.last[0].path, playbacks[1].path);
+    assert_eq!(done.last[0].points, playbacks[1].points);
+}
