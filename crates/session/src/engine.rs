@@ -50,6 +50,7 @@ impl SessionConfig {
 /// 持有协议对象、单读者采集来源与来源描述。帧总线（如果有）归采集来源所有，
 /// 采集泵拿着它的引用，硬件的生命周期随最后一个引用结束。
 pub struct Session {
+    pub(crate) command_bus: Option<Arc<crate::command_bus::CommandBus>>,
     connection: Box<dyn XcpConnection>,
     source: Arc<dyn CaptureSource>,
     /// 来源描述：帧来源上是通道名，原生协议设备上是设备标识。
@@ -80,9 +81,15 @@ impl Session {
         let mut xcp_config = XcpConfig::new(config.command_id, config.response_id);
         xcp_config.timeout = config.timeout;
         xcp_config.retries = config.retries;
-        let connection = openape_xcp::can_master(Arc::clone(&bus), xcp_config);
+        let command_bus = Arc::new(crate::command_bus::CommandBus::new(
+            bus.clone(),
+            config.response_id,
+        ));
+        let connection = openape_xcp::can_master(command_bus.clone(), xcp_config);
         let source = Arc::new(FrameSource::new(bus, config.response_id));
-        Ok(Self::inject(connection, source, config.channel))
+        let mut session = Self::inject(connection, source, config.channel);
+        session.command_bus = Some(command_bus);
+        Ok(session)
     }
 
     /// 注入协议对象、采集来源与来源描述。
@@ -99,6 +106,7 @@ impl Session {
             source,
             description: description.into(),
             daq: None,
+            command_bus: None,
         }
     }
 

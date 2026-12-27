@@ -26,6 +26,9 @@ impl<'a> Exclusive<'a> {
             Some(capture) => Some(capture.exclusive().await?),
             None => None,
         };
+        if let Some(bus) = &session.command_bus {
+            bus.forward_to(hold.as_ref().and_then(PumpLease::relay));
+        }
         Ok(Self {
             session,
             lease: hold,
@@ -42,6 +45,10 @@ impl<'a> Exclusive<'a> {
     /// 归零。事件通道和预分频由每条 [`DaqListSpec`] 原样下发。
     pub async fn reconfigure_daq(&mut self, lists: &[DaqListSpec]) -> Result<DaqLayout, Fault> {
         self.session.validate_daq_config(lists)?;
+        // 布局重配期间无法可靠判定在途 DTO 属于哪一代。
+        if let Some(bus) = &self.session.command_bus {
+            bus.forward_to(None);
+        }
         let previous = self.session.configured_daq();
 
         let layout = match self.session.configure_daq(lists).await {

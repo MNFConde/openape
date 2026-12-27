@@ -370,3 +370,39 @@ async fn an_unrecoverable_reconfigure_stops_the_capture_and_clears_status() {
         .expect("停泵必须主动结束样本流");
     assert!(ended.is_none(), "状态为停止后订阅者应收到流结束");
 }
+
+#[tokio::test]
+async fn exclusive_command_relays_interleaved_dtos_before_releasing_the_bus() {
+    let (_, inbound, mut session) = connected_session().await;
+    let layout = configure_initial(&mut session, &inbound, &daq_list(0, 1, 0x2000, 2)).await;
+    let capture = session.start_capture(layout).expect("采集");
+    let mut reader = capture.stream().subscribe();
+    let lock = tokio::sync::Mutex::new(session);
+    let mut gate = Exclusive::acquire(&lock, Some(&capture))
+        .await
+        .expect("独占");
+    for value in 1..=3 {
+        inbound.send(dto(0, &[value, 0])).expect("发送 DTO");
+    }
+    inbound.send(response(ok(vec![11, 22]))).expect("命令响应");
+    let result = gate
+        .read(Address::new(0x1000), ByteLen::new(2).expect("长度"))
+        .await
+        .expect("读内存");
+    assert_eq!(result, [11, 22]);
+    for value in 1..=3 {
+        let sample = tokio::time::timeout(Duration::from_secs(1), reader.recv())
+            .await
+            .expect("事务未结束时也应出样")
+            .expect("未关闭");
+        assert_eq!(sample.payload, [value, 0]);
+    }
+    drop(gate);
+    inbound.send(dto(0, &[4, 0])).expect("恢复采集");
+    let sample = tokio::time::timeout(Duration::from_secs(1), reader.recv())
+        .await
+        .expect("交还接收权")
+        .expect("未关闭");
+    assert_eq!(sample.payload, [4, 0]);
+    assert_eq!(capture.stats().produced, 4);
+}

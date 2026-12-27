@@ -5,6 +5,7 @@
 pub mod audit;
 pub mod can_signal_stream;
 pub mod capture;
+mod command_bus;
 pub mod config_tx;
 pub mod daq_stream;
 pub mod dbc_observer;
