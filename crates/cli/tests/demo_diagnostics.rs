@@ -16,9 +16,15 @@ async fn doctor_reports_independent_failures_without_contacting_hardware() {
         connect: true,
     })
     .await;
+    let discovery = if openape_assembly::backend::default_backend().supports_enumeration() {
+        "pass"
+    } else {
+        assert!(checks[0].detail.contains("--channel"));
+        "skip"
+    };
     assert_eq!(
         checks.iter().map(|c| c.outcome).collect::<Vec<_>>(),
-        ["pass", "skip", "skip", "fail", "fail"]
+        [discovery, "skip", "skip", "fail", "fail"]
     );
     let human = render_doctor(false, &checks).expect("文本");
     assert!(human.contains("[skip] xcp") && human.contains("[fail] daemon"));
@@ -74,4 +80,14 @@ async fn demo_diagnostics_and_memory_read_agree_on_the_active_channel() {
     task.abort();
     let _ = task.await;
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn session_guide_matches_packaged_file_without_contacting_daemon() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_openape"))
+        .args(["--via-daemon=http://127.0.0.1:1", "session", "--guide"])
+        .output()
+        .expect("启动随包命令");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, include_bytes!("../SKILL.md").as_slice());
 }

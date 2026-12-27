@@ -728,7 +728,9 @@ fn main() -> ExitCode {
 
     match runtime.block_on(run(&cli)) {
         Ok(text) => {
-            if !text.is_empty() {
+            if text.ends_with('\n') {
+                print!("{text}");
+            } else if !text.is_empty() {
                 println!("{text}");
             }
             ExitCode::SUCCESS
