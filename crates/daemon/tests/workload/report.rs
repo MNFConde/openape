@@ -23,7 +23,7 @@ impl Report {
             let sha=std::env::var("GITHUB_SHA").expect("须提供受测 GITHUB_SHA");
             assert!(sha.len()==40 && sha.bytes().all(|v|v.is_ascii_hexdigit()));
             let mut digest=String::new(); for byte in hash.finalize(){std::fmt::Write::write_fmt(&mut digest,format_args!("{byte:02x}")).expect("摘要");}
-            let transport = if split {"XCP UDP headered, one datagram per DTO"} else {"XCP UDP headered, one datagram per tick"};
+            let transport = if split && std::env::var_os("OPENAPE_STRESS_GLOBAL_CTR").is_some() {"XCP UDP global CTR, one datagram per DTO"} else if split {"XCP UDP headered, one datagram per DTO"} else {"XCP UDP headered, one datagram per tick"};
             let manifest=json!({"sha":sha,"platform":std::env::consts::OS,"seconds":seconds,"binary_sha256":digest,"daq":600,"can":100,"transport":transport,"can_source":"in-memory DBC"});
             std::fs::write(path.join("manifest.json"),manifest.to_string()).expect("清单");
             File::create(path.join("samples.jsonl")).expect("分段报告")

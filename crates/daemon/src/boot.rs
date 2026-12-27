@@ -575,6 +575,7 @@ pub async fn open_udp_session(
     let registry = Arc::new(SourceRegistry::new(openape_session::fresh_instance_id()));
     open_udp_session_with(
         link,
+        false,
         tx_id,
         rx_id,
         specs,
@@ -590,6 +591,7 @@ pub async fn open_udp_session(
 #[allow(clippy::too_many_arguments)]
 async fn open_udp_session_with(
     link: &UdpLink,
+    global_ctr: bool,
     tx_id: u32,
     rx_id: u32,
     specs: &[SampleSpec],
@@ -613,6 +615,11 @@ async fn open_udp_session_with(
     let bus = openape_xcp::eth::UdpXcpBus::open(address, config.response_id, mode)
         .await
         .map_err(|err| usage(format!("连 {address} 失败：{err}")))?;
+    let bus = if global_ctr {
+        bus.with_global_ctr().map_err(|e| usage(e.to_string()))?
+    } else {
+        bus
+    };
     let mut session = Session::open_with_bus(config, Arc::new(bus))?.with_quirks(quirks);
     let list = if specs.is_empty() {
         None
@@ -795,6 +802,7 @@ pub(crate) async fn open_link(
             };
             open_udp_session_with(
                 &link,
+                config.global_ctr(),
                 xcp.tx_id,
                 xcp.rx_id,
                 &args.samples,

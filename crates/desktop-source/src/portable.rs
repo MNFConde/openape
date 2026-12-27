@@ -310,7 +310,7 @@ pub fn materialize_redirected(
 ) -> Result<PortableProject, String> {
     project.validate()?;
     let root = absolute_target(empty_project)?;
-    let config = redirected_config(project, &root)?;
+    let config = dependency_config(project, Some(&root))?;
     let redirected = PortableProject::new(config, project.files.clone())?;
     materialize(&redirected, empty_project)?;
     Ok(redirected)
@@ -673,7 +673,11 @@ fn toml_type(value: &toml::Value) -> &'static str {
     }
 }
 
-fn redirected_config(project: &PortableProject, root: &Path) -> Result<String, String> {
+/// 校验包内引用，仅在指定根目录时改写为绝对路径。
+pub(crate) fn dependency_config(
+    project: &PortableProject,
+    root: Option<&Path>,
+) -> Result<String, String> {
     let mut table = parse_config(&project.config)?;
     let mut changed = false;
     for (key, kind) in DEPENDENCY_FIELDS {
@@ -704,6 +708,7 @@ fn redirected_config(project: &PortableProject, root: &Path) -> Result<String, S
                 kind.as_str()
             ));
         }
+        let Some(root) = root else { continue };
         let target = join_relative(root, &relative);
         let target = target
             .to_str()

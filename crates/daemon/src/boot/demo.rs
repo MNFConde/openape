@@ -222,7 +222,8 @@ fn update_measurements(ecu: &mut SimEcu, tick: u64) {
     let phase = tick as f32 * 0.05;
     let wave = ((phase.sin() + 1.0) * 0.5).clamp(0.0, 1.0);
     let flags = (100.0 + wave * 900.0).round() as u16;
-    let rpm = 800.0 + wave * 5200.0;
+    // 转速与标志量错相，独立纵轴归一化后两条轨迹仍可辨认。
+    let rpm = 3400.0 + phase.cos() * 2600.0;
     let speed = 20.0 + ((phase * 0.5).cos() + 1.0) * 40.0;
     ecu.poke(OBS_FLAGS, &flags.to_le_bytes());
     ecu.poke(OBS_RPM, &rpm.to_le_bytes());

@@ -223,6 +223,11 @@ async fn concurrent_workload() {
         "--state-dir",
         dir.to_str().expect("目录"),
     ]);
+    if split && std::env::var_os("OPENAPE_STRESS_GLOBAL_CTR").is_some() {
+        let path = dir.join("global-ctr.toml");
+        std::fs::write(&path,format!("schema_version=1\nxcp_udp='{endpoint}'\nxcp_udp_headered=true\nxcp_udp_global_ctr=true\n")).expect("全局计数配置");
+        args.config = Some(path);
+    }
     args.samples = (0..SIGNALS as u32)
         .map(|i| boot::SampleSpec {
             address: BASE + i,

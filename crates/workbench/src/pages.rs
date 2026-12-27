@@ -435,6 +435,28 @@ mod tests {
         }
     }
 
+    type PageState = (String, Vec<String>, Vec<String>, Vec<String>, Vec<String>);
+
+    fn state(w: &Workbench) -> (usize, Vec<PageState>) {
+        let pages = w
+            .page_members()
+            .zip(w.page_shared_members())
+            .zip(w.page_calibration_members())
+            .map(
+                |(((name, signals), (_, shared)), (_, calibrations_a, calibrations_b))| {
+                    (
+                        name.to_owned(),
+                        signals.to_vec(),
+                        shared.to_vec(),
+                        calibrations_a.to_vec(),
+                        calibrations_b.to_vec(),
+                    )
+                },
+            )
+            .collect();
+        (w.active_page(), pages)
+    }
+
     #[test]
     fn copy_selected_to_page_deduplicates_and_preserves_shared_history() {
         let mut w = Workbench::new(8.try_into().unwrap());
@@ -850,5 +872,99 @@ mod tests {
             .unwrap();
         assert!(w.page_calibrations("A").is_empty());
         assert!(w.page_calibrations("B").is_empty());
+    }
+
+    #[test]
+    fn failed_page_operations_and_restores_keep_previous_state() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        seed(&mut w, &["can:a", "can:b", "A/rpm", "B/rpm"]);
+        w.restore_pages_with_shared_and_calibrations(
+            vec![
+                ("低速".into(), vec!["can:a".into(), "A/rpm".into()]),
+                (
+                    "高速".into(),
+                    vec!["can:b".into(), "B/rpm".into(), "can:a".into()],
+                ),
+            ],
+            vec![vec!["can:a".into()], vec!["can:b".into()]],
+            vec![vec!["cal_a".into()], vec!["cal_a".into(), "cal_b".into()]],
+            vec![Vec::new(), vec!["cal_b".into()]],
+            1,
+        )
+        .unwrap();
+        let before = state(&w);
+        let counts = w.counts();
+
+        assert!(!w.add_page(""));
+        assert!(!w.add_page(" 低速 "));
+        assert!(!w.rename_page(""));
+        assert!(!w.rename_page(" 低速 "));
+        assert!(!w.show_page(2));
+        assert!(!w.move_page(2));
+        assert!(!w.copy_selected_to_page(1));
+        assert!(!w.copy_selected_to_page(2));
+        assert!(!w.move_selected_to_page(1));
+        assert!(!w.move_selected_to_page(2));
+        assert!(!w.transfer_signal("can:a", 1, true));
+        assert!(!w.transfer_signal("missing", 0, true));
+        assert!(!w.transfer_signal("can:a", 0, false));
+        assert!(w.set_page_calibrations("C", vec!["x".into()]).is_err());
+        assert!(
+            w.set_page_calibrations("A", vec!["dup".into(), "dup".into()])
+                .is_err()
+        );
+        assert_eq!(state(&w), before);
+
+        for (entries, shared, calibrations_a, calibrations_b, active) in [
+            (
+                vec![
+                    ("甲".into(), vec!["can:a".into()]),
+                    ("乙".into(), vec!["can:b".into()]),
+                ],
+                vec![vec!["can:a".into()], vec!["can:a".into()]],
+                vec![Vec::new(), Vec::new()],
+                vec![Vec::new(), Vec::new()],
+                0,
+            ),
+            (
+                vec![
+                    ("甲".into(), vec!["can:a".into()]),
+                    ("甲".into(), vec!["can:b".into()]),
+                ],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                0,
+            ),
+            (
+                vec![("甲".into(), vec!["can:a".into()])],
+                Vec::new(),
+                vec![vec!["ok".into()], Vec::new()],
+                Vec::new(),
+                0,
+            ),
+            (
+                vec![("甲".into(), vec!["can:a".into()])],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                1,
+            ),
+        ] {
+            assert!(
+                w.restore_pages_with_shared_and_calibrations(
+                    entries,
+                    shared,
+                    calibrations_a,
+                    calibrations_b,
+                    active,
+                )
+                .is_err()
+            );
+            assert_eq!(state(&w), before);
+        }
+        assert_eq!(w.counts(), counts);
+        assert_eq!(w.table().row_count(), 4);
+        assert_eq!(w.curve("can:a").unwrap().len(), 1);
     }
 }

@@ -282,6 +282,7 @@ impl Editor {
     async fn commit(&mut self, input: String) -> Result<String, String> {
         let token = self.require_lease()?;
         let values = parse_commit(&input, &self.drafts)?;
+        self.validate_staged_commit(&values)?;
         let channel = self.channel().await?;
 
         let mut view = CalibrationViewClient::new(channel.clone());
@@ -314,6 +315,14 @@ impl Editor {
     fn clear_edits(&mut self) {
         self.drafts.clear();
         self.staged.clear();
+    }
+
+    fn validate_staged_commit(&self, values: &[p::CalibrationValues]) -> Result<(), String> {
+        if self.staged.is_empty() || self.staged.as_slice() == values {
+            Ok(())
+        } else {
+            Err("提交内容与当前暂存批次不一致，请重新核对完整批次后再确认".to_owned())
+        }
     }
 
     fn require_lease(&self) -> Result<String, String> {
@@ -635,4 +644,64 @@ fn render_commit(result: p::BatchWriteResult) -> Result<String, String> {
     }
     let text = lines.join("\n");
     if committed { Ok(text) } else { Err(text) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn values(symbol: &str, values: Vec<f64>) -> p::CalibrationValues {
+        p::CalibrationValues {
+            symbol: symbol.to_owned(),
+            shape: vec![u32::try_from(values.len()).unwrap_or(u32::MAX)],
+            values,
+        }
+    }
+
+    fn staged_editor() -> Editor {
+        let mut editor = Editor::new(0);
+        editor.token = Some("test-lease".to_owned());
+        editor
+            .drafts
+            .insert("a".to_owned(), values("a", vec![1.0, 2.0]));
+        editor
+            .drafts
+            .insert("b".to_owned(), values("b", vec![3.0, 4.0]));
+        editor.staged.push(values("a", vec![5.0, 6.0]));
+        editor.staged.push(values("b", vec![7.0, 8.0]));
+        editor
+    }
+
+    #[tokio::test]
+    async fn commit_rejects_partial_reordered_or_divergent_staged_batch_before_rpc() {
+        for input in ["a = 5 6", "b = 7 8\na = 5 6", "a = 5 6\nb = 7 9"] {
+            let mut editor = staged_editor();
+            let error = editor
+                .commit(input.to_owned())
+                .await
+                .expect_err("与暂存批次不一致的提交应被拒绝");
+            assert!(error.contains("暂存批次不一致"), "{error}");
+            assert_eq!(editor.staged_text(), "a = 5 6\nb = 7 8");
+            assert_eq!(editor.draft("a").expect("基线保留").1, [1.0, 2.0]);
+        }
+    }
+
+    #[test]
+    fn staged_commit_accepts_only_the_complete_batch() {
+        let editor = staged_editor();
+        let exact = parse_commit("a = 5 6\nb = 7 8", &editor.drafts).expect("解析完整批次");
+        assert!(editor.validate_staged_commit(&exact).is_ok());
+        let partial = parse_commit("a = 5 6", &editor.drafts).expect("解析子集");
+        assert!(editor.validate_staged_commit(&partial).is_err());
+    }
+
+    #[test]
+    fn direct_commit_without_staging_remains_allowed() {
+        let mut editor = Editor::new(0);
+        editor
+            .drafts
+            .insert("a".to_owned(), values("a", vec![1.0, 2.0]));
+        let direct = parse_commit("a = 5 6", &editor.drafts).expect("解析直接提交");
+        assert!(editor.validate_staged_commit(&direct).is_ok());
+    }
 }

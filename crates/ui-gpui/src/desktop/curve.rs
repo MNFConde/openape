@@ -55,6 +55,13 @@ impl CurvePanel {
         let model_observer = cx.observe(&model, |this, _, cx| {
             if this.model.read(cx).playback.is_none() {
                 this.cursors = [None; 2];
+                if this.hover_source == Some(PLAYBACK_SOURCE) {
+                    this.hover_source = None;
+                    this.hover_fraction = None;
+                }
+                if this.drag.is_some_and(|drag| drag.source == PLAYBACK_SOURCE) {
+                    this.drag = None;
+                }
             } else {
                 cx.notify();
                 return;
@@ -823,19 +830,18 @@ impl Render for CurvePanel {
             let hover = (self.hover_source == Some(PLAYBACK_SOURCE))
                 .then_some(self.hover_fraction)
                 .flatten();
-            let series = tracks
+            let visible = tracks
                 .iter()
+                .map(|track| visible_slice(&track.points, window, pixels))
+                .collect::<Vec<_>>();
+            let domain = combined_points_domain(visible.iter().map(Vec::as_slice));
+            let series = visible
+                .into_iter()
                 .enumerate()
-                .map(|(color_index, track)| {
-                    let points = visible_slice(&track.points, window, pixels);
-                    let domain = value_range(&points)
-                        .map(|(lo, hi)| padded_domain(lo, hi))
-                        .unwrap_or((-1., 1.));
-                    ChartSeries {
-                        color_index,
-                        points,
-                        domain,
-                    }
+                .map(|(color_index, points)| ChartSeries {
+                    color_index,
+                    points,
+                    domain,
                 })
                 .collect();
             let chart = chart_canvas(
@@ -857,29 +863,38 @@ impl Render for CurvePanel {
             );
             let name = format!("MF4 回放 · {} 路 · Ctrl 拖动 A，Alt 拖动 B", tracks.len());
             let pointer = hover.map(|x| window.time_at(f64::from(x)));
+            let pointer_time = pointer.map_or_else(|| "—".to_owned(), |us| format!("{us} µs"));
             let mut readouts = v_flex()
                 .id("mf4-readouts")
                 .max_h(px(146.))
                 .overflow_y_scroll();
-            if let [Some(a), Some(b)] = self.cursors {
-                readouts = readouts.child(format!(
-                    "A {a} µs    B {b} µs    Δt {} µs",
-                    i128::from(b) - i128::from(a)
-                ));
-            }
+            readouts = readouts.child(div().text_xs().text_color(theme.muted_foreground).child(
+                match self.cursors {
+                    [Some(a), Some(b)] => format!(
+                        "A {a} µs    B {b} µs    Δt {} µs",
+                        i128::from(b) - i128::from(a)
+                    ),
+                    [Some(a), None] => format!("A {a} µs    B 未设置    Δt —"),
+                    [None, Some(b)] => format!("A 未设置    B {b} µs    Δt —"),
+                    [None, None] => "A 未设置    B 未设置    Δt —".into(),
+                },
+            ));
             for (index, t) in tracks.iter().enumerate() {
+                // 外部 MF4 可能来自另一工程，不能借用当前同名信号的单位和周期。
                 let at = |time: Option<u64>| {
-                    time.filter(|us| t.points.last().is_some_and(|p| *us <= p.0))
-                        .and_then(|us| sample_at(&t.points, us))
-                        .map_or_else(|| "—".to_string(), |(_, v)| format_number(v))
+                    time.map_or_else(
+                        || "—".to_string(),
+                        |us| playback_value_at(&t.points, us, 0, ""),
+                    )
                 };
                 readouts = readouts.child(
                     div()
                         .text_xs()
                         .text_color(curve_color(index, theme.is_dark()))
                         .child(format!(
-                            "{}    指针 {}    A {}    B {}",
+                            "{}    指针 {}  {}    A {}    B {}",
                             t.id,
+                            pointer_time,
                             at(pointer),
                             at(self.cursors[0]),
                             at(self.cursors[1])
@@ -1602,10 +1617,14 @@ fn prepare_series(
 }
 
 fn combined_domain(series: &[PreparedSeries]) -> (f64, f64) {
+    combined_points_domain(series.iter().map(|item| item.visible.as_slice()))
+}
+
+fn combined_points_domain<'a>(series: impl IntoIterator<Item = &'a [(u64, f64)]>) -> (f64, f64) {
     let mut minimum = f64::INFINITY;
     let mut maximum = f64::NEG_INFINITY;
     for item in series {
-        let Some((low, high)) = value_range(&item.visible) else {
+        let Some((low, high)) = value_range(item) else {
             continue;
         };
         minimum = minimum.min(low);
@@ -1642,6 +1661,34 @@ fn visible_samples(
 fn sample_at(points: &[(u64, f64)], time_us: u64) -> Option<(u64, f64)> {
     let end = points.partition_point(|&(time, _)| time <= time_us);
     end.checked_sub(1).map(|index| points[index])
+}
+
+fn playback_value_at(points: &[(u64, f64)], time_us: u64, period_us: u32, unit: &str) -> String {
+    let Some((last_time, _)) = points.last() else {
+        return "缺测".into();
+    };
+    if time_us > *last_time {
+        return "缺测".into();
+    }
+    let Some((sample_time, value)) = sample_at(points, time_us) else {
+        return "缺测".into();
+    };
+    let unit = if unit.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" {}", unit.trim())
+    };
+    let stale = period_us > 0 && time_us.saturating_sub(sample_time) > u64::from(period_us);
+    if stale {
+        format!(
+            "缺测 · 末次 {}{} @ {} µs",
+            format_number(value),
+            unit,
+            sample_time
+        )
+    } else {
+        format!("{}{} @ {} µs", format_number(value), unit, sample_time)
+    }
 }
 
 fn build_hover_rows(
@@ -2253,17 +2300,23 @@ fn register_chart_events(
         }
         let strength = (delta_y.abs() / 48.0).clamp(0.25, 3.0);
         let factor = 1.12_f64.powf(f64::from(strength));
-        let factor = if delta_y > 0.0 { 1.0 / factor } else { factor };
-        let anchor = plot_fraction(plot, event.position).unwrap_or((0.5, 0.5));
+        let factor = if delta_y > 0.0 { factor } else { 1.0 / factor };
+        let anchor = plot_fraction(plot, event.position);
+        let (x, y) = anchor.unwrap_or((0.5, 0.5));
         let value_axis = event.modifiers.control || event.modifiers.platform;
         scroll_view.update(cx, |this, cx| {
             if value_axis {
-                this.viewport.zoom_value(factor, anchor.1);
+                this.viewport.zoom_value(factor, y);
             } else {
-                this.viewport.zoom_time(factor, anchor.0);
+                this.viewport.zoom_time(factor, x);
             }
-            this.hover_source = Some(source);
-            this.hover_fraction = Some(anchor.0 as f32);
+            if let Some((x, _)) = anchor {
+                this.hover_source = Some(source);
+                this.hover_fraction = Some(x as f32);
+            } else if this.hover_source == Some(source) {
+                this.hover_source = None;
+                this.hover_fraction = None;
+            }
             cx.notify();
         });
         window.prevent_default();
@@ -2309,7 +2362,8 @@ pub(super) fn curve_color(index: usize, dark: bool) -> Rgba {
 mod tests {
     use super::{
         PLOT_BOTTOM, PLOT_LEFT, PLOT_RIGHT, PLOT_TOP, SignalMeta, TimeWindow, Viewport,
-        build_hover_rows, plot_bounds, plot_fraction, shared_axis_warning, visible_samples,
+        build_hover_rows, combined_points_domain, padded_domain, playback_value_at, plot_bounds,
+        plot_fraction, shared_axis_warning, visible_samples,
     };
     use gpui::{Bounds, point, px, size};
     use openape_workbench::{Event, Point as SamplePoint, Raw, Workbench};
@@ -2405,6 +2459,27 @@ mod tests {
                     .iter()
                     .any(|point| point.time_us == time_us && point.value == value)
         }));
+    }
+
+    #[test]
+    fn playback_readout_reports_sample_time_and_marks_gaps() {
+        let points = [(0, 1.0), (10, 2.0), (40, 3.0)];
+        assert_eq!(playback_value_at(&points, 0, 10, "rpm"), "1 rpm @ 0 µs");
+        assert_eq!(playback_value_at(&points, 15, 10, "rpm"), "2 rpm @ 10 µs");
+        assert_eq!(
+            playback_value_at(&points, 25, 10, "rpm"),
+            "缺测 · 末次 2 rpm @ 10 µs"
+        );
+        assert_eq!(playback_value_at(&points, 45, 10, "rpm"), "缺测");
+        assert_eq!(playback_value_at(&points, 5, 0, ""), "1 @ 0 µs");
+    }
+
+    #[test]
+    fn playback_domain_covers_every_track() {
+        let first = [(0, -2.0), (10, 4.0)];
+        let second = [(0, 100.0), (10, 200.0)];
+        let domain = combined_points_domain([first.as_slice(), second.as_slice()]);
+        assert_eq!(domain, padded_domain(-2.0, 200.0));
     }
 
     #[test]

@@ -185,6 +185,7 @@ pub struct CliOverrides {
 pub struct BootConfig {
     schema_version: u32,
     connection: ConnectionConfig,
+    global_ctr: bool,
     xcp: XcpConfig,
     adapter: AdapterProfile,
 }
@@ -194,6 +195,7 @@ impl Default for BootConfig {
         Self {
             schema_version: SCHEMA_VERSION,
             connection: ConnectionConfig::Idle,
+            global_ctr: false,
             xcp: XcpConfig::default(),
             adapter: AdapterProfile::default(),
         }
@@ -201,6 +203,10 @@ impl Default for BootConfig {
 }
 
 impl BootConfig {
+    pub(crate) fn global_ctr(&self) -> bool {
+        self.global_ctr
+    }
+
     /// 配置版本。旧版配置原样保留版本号，避免回写时被悄悄升级。
     pub fn schema_version(&self) -> u32 {
         self.schema_version
@@ -251,6 +257,9 @@ impl BootConfig {
                 push("connection.kind=xcp_udp".to_owned());
                 push(format!("connection.xcp_udp={}", quote(peer)));
                 push(format!("connection.xcp_udp_headered={headered}"));
+                if self.global_ctr {
+                    push("connection.xcp_udp_global_ctr=true".to_owned());
+                }
                 push(format!("connection.dto_header={}", dto_header.label()));
             }
             ConnectionConfig::Socketcand { address, channel } => {
@@ -365,6 +374,9 @@ impl BootConfig {
                 if *headered {
                     out.push_str("xcp_udp_headered = true\n");
                 }
+                if self.global_ctr {
+                    out.push_str("xcp_udp_global_ctr = true\n");
+                }
                 out.push_str(&format!("dto_header = {}\n", quote(dto_header.label())));
             }
             ConnectionConfig::Socketcand { address, channel } => {
@@ -433,6 +445,7 @@ impl BootConfig {
         }
         let mut class = ChangeClass::Mapping;
         if self.connection != next.connection
+            || self.global_ctr != next.global_ctr
             || self.xcp.tx_id != next.xcp.tx_id
             || self.xcp.rx_id != next.xcp.rx_id
             || self.adapter.source_id() != next.adapter.source_id()
@@ -514,6 +527,10 @@ impl BootConfig {
     pub fn with_overrides(&self, cli: &CliOverrides) -> Result<Self, ConfigError> {
         let mut next = self.clone();
         if let Some(source) = &cli.connection {
+            if !matches!((&self.connection,source), (ConnectionConfig::XcpUdp {peer,..}, ConnectionOverride::XcpUdp {peer:new}) if peer == new)
+            {
+                next.global_ctr = false;
+            }
             next.connection = match source {
                 ConnectionOverride::Channel(channel) => ConnectionConfig::Channel {
                     channel: channel.clone(),
@@ -628,6 +645,13 @@ impl BootConfig {
         let replay = take_string(table, "replay")?.map(PathBuf::from);
         let xcp_udp = take_string(table, "xcp_udp")?;
         let xcp_udp_headered = take_bool(table, "xcp_udp_headered")?;
+        let global_ctr = take_bool(table, "xcp_udp_global_ctr")?.unwrap_or(false);
+        if global_ctr && xcp_udp_headered != Some(true) {
+            return Err(ConfigError::inapplicable(
+                "xcp_udp_global_ctr",
+                "xcp_udp_headered",
+            ));
+        }
         let dto_header = take_string(table, "dto_header")?;
         let socketcand = take_string(table, "socketcand")?;
         let socketcand_channel = take_string(table, "socketcand_channel")?;
@@ -727,6 +751,7 @@ impl BootConfig {
         let config = Self {
             schema_version,
             connection,
+            global_ctr,
             xcp: XcpConfig {
                 tx_id: match tx_id {
                     Some(raw) => parse_can_id(raw, "tx_id")?,
@@ -1437,6 +1462,28 @@ fn validate_socket_addr(raw: &str, field: &'static str, example: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_ctr_is_explicit_and_bound_to_one_peer() {
+        let base = "schema_version=2\nxcp_udp='127.0.0.1:5555'\n";
+        let flag = "xcp_udp_global_ctr=true\n";
+        assert!(BootConfig::from_toml(&format!("{base}{flag}")).is_err());
+        let plain = BootConfig::from_toml(&format!("{base}xcp_udp_headered=true")).unwrap();
+        let ordered = BootConfig::from_toml(&format!("{base}{flag}xcp_udp_headered=true")).unwrap();
+        assert!(ordered.global_ctr());
+        assert_eq!(
+            plain.classify(&ordered),
+            openape_session::ChangeClass::Reconnect
+        );
+        assert_eq!(BootConfig::from_toml(&ordered.to_toml()).unwrap(), ordered);
+        let cli = CliOverrides {
+            connection: Some(ConnectionOverride::XcpUdp {
+                peer: "127.0.0.1:5556".into(),
+            }),
+            ..Default::default()
+        };
+        assert!(!ordered.with_overrides(&cli).unwrap().global_ctr());
+    }
 
     const GOLDEN: &str = r#"
 schema_version = 1

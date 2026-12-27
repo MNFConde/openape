@@ -619,9 +619,25 @@ function Verify-Workspace([string]$UiPath, [string]$CliPath, [string]$Prefix, [s
         $size = [SmokeWindow]::ClientSize($mixed.Window); if ($size.Length -ne 2) { throw 'Workspace mixed GetClientRect failed' }
         $scale = ([int]$size[0]) / 1320.0
         $x = [int][Math]::Round(160.0 * $scale)
-        # 工况与录制工具栏高 32 逻辑像素，首行和第五行分别对应 CAN 与 DAQ。
-        $canY = [int][Math]::Round(242.0 * $scale)
-        $daqY = [int][Math]::Round(370.0 * $scale)
+        # CAN 和 DAQ 首帧到达顺序不固定，按可访问名称识别实际行序。
+        Assert-VerifiedWindow $mixed.Ui $mixed.Daemon $mixed.Window
+        Add-Type -AssemblyName UIAutomationClient
+        Add-Type -AssemblyName UIAutomationTypes
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($mixed.Window)
+        $rows = @{}
+        foreach ($id in @('can:00000100:EngineSpeed', 'xcp:obs_flags')) {
+            $condition = New-Object System.Windows.Automation.PropertyCondition -ArgumentList @(
+                [System.Windows.Automation.AutomationElement]::NameProperty, $id
+            )
+            $row = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+            if (-not $row -or $row.Current.IsOffscreen) { throw "Mixed replay row missing: $id" }
+            $rows[$id] = $row.Current.BoundingRectangle.Top
+        }
+        $canFirst = $rows['can:00000100:EngineSpeed'] -lt $rows['xcp:obs_flags']
+        $canY = if ($canFirst) { 242 } else { 274 }
+        $daqY = if ($canFirst) { 370 } else { 242 }
+        $canY = [int][Math]::Round($canY * $scale)
+        $daqY = [int][Math]::Round($daqY * $scale)
         Click-VerifiedWindow $mixed.Ui $mixed.Daemon $mixed.Window $x $canY
         Click-VerifiedWindow $mixed.Ui $mixed.Daemon $mixed.Window $x $daqY
         Start-Sleep -Milliseconds 800
@@ -786,10 +802,10 @@ function Verify-Advanced([string]$UiPath, [string]$CliPath, [string]$Prefix) {
         $copyPageX = [int][Math]::Round(490.0 * $scale)
         $movePageX = [int][Math]::Round(595.0 * $scale)
         $shareX = [int][Math]::Round(1226.0 * $scale)
-        $firstShareY = [int][Math]::Round(192.0 * $scale)
-        $secondShareY = [int][Math]::Round(486.0 * $scale)
-        $unshareX = [int][Math]::Round(720.0 * $scale)
-        $unshareY = [int][Math]::Round(212.0 * $scale)
+        $firstShareY = [int][Math]::Round(310.0 * $scale)
+        $secondShareY = [int][Math]::Round(604.0 * $scale)
+        $unshareX = [int][Math]::Round(707.0 * $scale)
+        $unshareY = [int][Math]::Round(326.0 * $scale)
 
         Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $rowX $firstRowY
         Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $rowX $secondRowY

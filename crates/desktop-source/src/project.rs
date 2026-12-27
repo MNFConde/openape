@@ -84,6 +84,8 @@ impl Layout {
     }
     /// 合并 UI 部分并内嵌依赖。
     pub fn pack(&self, config: &str, base: &Path) -> Result<PortableProject, String> {
+        let mut model = Workbench::new(NonZeroUsize::MIN);
+        self.clone().restore(&mut model)?;
         let mut table = toml::from_str::<toml::Table>(config).map_err(|e| e.to_string())?;
         table.insert(
             "workbench".into(),
@@ -93,11 +95,12 @@ impl Layout {
     }
 }
 
-/// 校验布局后才发布包内文件。目标必须为空。
+/// 校验布局和包内依赖后才发布文件，保留相对引用以便目录移动后重新打开。
 pub fn extract(package: &Path, destination: &Path) -> Result<(), String> {
     let contents = PortableProject::read(package)?;
     Layout::parse(&contents.config)?;
-    contents.materialize_redirected(destination)?;
+    super::portable::dependency_config(&contents, None)?;
+    contents.materialize(destination)?;
     Ok(())
 }
 
@@ -143,6 +146,38 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::portable::{DependencyKind, PortableFile};
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static SERIAL: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "openape-project-{label}-{}-{}",
+                std::process::id(),
+                SERIAL.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn shared_references_round_trip_before_first_sample() {
         let mut data = Workbench::new(NonZeroUsize::MIN);
@@ -436,5 +471,175 @@ calibrations_b = [[]]
         assert_eq!(data.counts(), (1, 0));
         assert_eq!(data.page_calibrations("A"), ["cal_a"]);
         assert_eq!(data.page_calibrations("B"), ["cal_b"]);
+    }
+
+    #[test]
+    fn extracted_project_keeps_relative_dependencies_and_reopens_after_move() {
+        let root = TempDir::new("move");
+        let config = r#"schema_version = 1
+a2l = "dependencies/ecu.a2l"
+dbc = "dependencies/car.dbc"
+elf = "dependencies/ecu.elf"
+
+[workbench]
+active = 1
+pages = [["低速", ["A/rpm", "can:rpm"]], ["高速", ["B/rpm", "A/rpm"]]]
+shared = [[], ["B/rpm"]]
+calibrations_a = [["cal_a"], ["cal_b"]]
+calibrations_b = [[], ["cal_c"]]
+"#;
+        let package = PortableProject::new(
+            config,
+            vec![
+                PortableFile::new(
+                    "dependencies/ecu.a2l",
+                    DependencyKind::A2l,
+                    b"ASAP2".to_vec(),
+                ),
+                PortableFile::new(
+                    "dependencies/car.dbc",
+                    DependencyKind::Dbc,
+                    b"VERSION \"\"\n".to_vec(),
+                ),
+                PortableFile::new(
+                    "dependencies/ecu.elf",
+                    DependencyKind::Elf,
+                    vec![0x7f, b'E', b'L', b'F'],
+                ),
+            ],
+        )
+        .unwrap();
+        let package_path = root.path().join("project.openape");
+        package.export(&package_path).unwrap();
+
+        let target = root.path().join("imported");
+        extract(&package_path, &target).unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join(CONFIG_FILE)).unwrap(),
+            config
+        );
+        let target = target.canonicalize().unwrap();
+        let opened = Project::open(&target).unwrap();
+        assert_eq!(opened.config, config);
+        assert_eq!(opened.args[0], "--config");
+        assert_eq!(
+            Path::new(&opened.args[1]),
+            target.join(CONFIG_FILE).as_path()
+        );
+        for (flag, name) in [
+            ("--a2l", "ecu.a2l"),
+            ("--dbc", "car.dbc"),
+            ("--elf", "ecu.elf"),
+        ] {
+            let index = opened.args.iter().position(|arg| arg == flag).unwrap();
+            let expected = target.join("dependencies").join(name);
+            assert_eq!(Path::new(&opened.args[index + 1]), expected.as_path());
+        }
+
+        let mut restored = Workbench::new(NonZeroUsize::MIN);
+        opened.layout.restore(&mut restored).unwrap();
+        assert_eq!(restored.active_page(), 1);
+        assert_eq!(restored.selected(), ["B/rpm", "A/rpm"]);
+        assert_eq!(restored.shared_members(), ["B/rpm"]);
+        assert_eq!(restored.page_calibrations("B"), ["cal_c"]);
+        assert!(restored.show_page(0));
+        assert_eq!(restored.selected(), ["A/rpm", "can:rpm"]);
+        assert_eq!(restored.page_calibrations("A"), ["cal_a"]);
+
+        let moved = root.path().join("moved");
+        fs::rename(&target, &moved).unwrap();
+        let moved = moved.canonicalize().unwrap();
+        let reopened = Project::open(&moved).unwrap();
+        assert_eq!(reopened.layout.active, 1);
+        let index = reopened.args.iter().position(|arg| arg == "--a2l").unwrap();
+        assert_eq!(
+            Path::new(&reopened.args[index + 1]),
+            moved.join("dependencies/ecu.a2l").as_path()
+        );
+    }
+
+    #[test]
+    fn extract_rejects_invalid_layout_and_dependency_references_without_touching_target() {
+        let root = TempDir::new("reject");
+        let embedded = || {
+            PortableFile::new(
+                "dependencies/ecu.a2l",
+                DependencyKind::A2l,
+                b"ASAP2".to_vec(),
+            )
+        };
+        let cases = [
+            (
+                "layout",
+                PortableProject::new(
+                    "schema_version = 1\n[workbench]\nactive = 0\npages = []\n",
+                    Vec::new(),
+                )
+                .unwrap(),
+            ),
+            (
+                "missing",
+                PortableProject::new(
+                    "schema_version = 1\na2l = \"dependencies/missing.a2l\"\n",
+                    vec![embedded()],
+                )
+                .unwrap(),
+            ),
+            (
+                "escape",
+                PortableProject::new(
+                    "schema_version = 1\na2l = \"../outside.a2l\"\n",
+                    vec![embedded()],
+                )
+                .unwrap(),
+            ),
+        ];
+        for (name, package) in cases {
+            let package_path = root.path().join(format!("{name}.openape"));
+            package.export(&package_path).unwrap();
+            let target = root.path().join(format!("target-{name}"));
+            fs::create_dir(&target).unwrap();
+            assert!(extract(&package_path, &target).is_err(), "{name}");
+            assert!(
+                fs::read_dir(&target).unwrap().next().is_none(),
+                "{name} 目标必须保持为空"
+            );
+        }
+        let leftovers: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".openape-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn pack_rejects_invalid_layout() {
+        let invalid = Layout {
+            active: 0,
+            pages: vec![
+                ("重复".into(), vec!["a".into()]),
+                ("重复".into(), Vec::new()),
+            ],
+            shared: Vec::new(),
+            calibrations_a: Vec::new(),
+            calibrations_b: Vec::new(),
+        };
+        let error = invalid
+            .pack("schema_version = 1", Path::new("."))
+            .unwrap_err();
+        assert!(error.contains("重复"), "{error}");
+    }
+
+    #[test]
+    fn legacy_project_without_workbench_restores_one_empty_page() {
+        let layout = Layout::parse("schema_version = 1\n").unwrap();
+        let mut restored = Workbench::new(NonZeroUsize::MIN);
+        layout.restore(&mut restored).unwrap();
+        assert_eq!(restored.page_names().collect::<Vec<_>>(), ["工况 1"]);
+        assert!(restored.selected().is_empty());
+        assert!(restored.shared_members().is_empty());
+        assert!(restored.page_calibrations("A").is_empty());
+        assert!(restored.page_calibrations("B").is_empty());
     }
 }

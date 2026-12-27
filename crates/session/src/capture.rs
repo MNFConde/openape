@@ -413,6 +413,7 @@ async fn pump(
                 // 编号。不认识的编号同样不猜。
                 let at = native.at.unwrap_or_else(Instant::now);
                 if layout.decode(native.pid, &native.payload).is_none() {
+                    stream.record_rejected();
                     if !emit(
                         &events,
                         &mut last_epoch,
@@ -546,6 +547,7 @@ async fn pump(
                 };
                 // 不认识的 ODT 编号不猜：多半是上一轮采集的残留帧。
                 if layout.decode(pid, decoded.payload).is_none() {
+                    stream.record_rejected();
                     if !emit(
                         &events,
                         &mut last_epoch,
@@ -839,7 +841,12 @@ mod tests {
             .expect("不该超时")
             .expect("应有一条样本");
         assert_eq!(sample.payload, vec![0xAA]);
-        assert_eq!(capture.stats().produced, 1, "被跳过的两帧不该计数");
+        let stats = capture.stats();
+        assert_eq!(stats.produced, 1, "只有合法 DTO 进入样本流");
+        assert_eq!(
+            stats.rejected, 1,
+            "未知 PID 帧要计入 rejected，错误 ID 不计"
+        );
     }
 
     #[tokio::test]
@@ -1204,6 +1211,37 @@ mod tests {
         );
         assert_eq!(capture.stats().produced, 0);
         assert_eq!(capture.stats().rejected, 1);
+    }
+
+    #[tokio::test]
+    async fn a_native_dto_with_unknown_pid_is_counted_rejected() {
+        let (source, outbound) = native_source();
+        let capture = spawn(source, layout_with(3, 1), &CaptureConfig::default(), None)
+            .expect("原生来源可以起泵");
+        let mut reader = capture.stream().subscribe();
+        outbound
+            .send(Received::Data(Captured::Dto(NativeDto {
+                pid: 9,
+                payload: vec![0x11],
+                at: None,
+            })))
+            .expect("喂未知 ODT");
+        outbound
+            .send(Received::Data(Captured::Dto(NativeDto {
+                pid: 3,
+                payload: vec![0xAA],
+                at: None,
+            })))
+            .expect("喂合法 ODT");
+        let sample = tokio::time::timeout(Duration::from_secs(2), reader.recv())
+            .await
+            .expect("不该超时")
+            .expect("应有一条样本");
+        assert_eq!(sample.pid, 3);
+        assert_eq!(sample.payload, vec![0xAA]);
+        let stats = capture.stats();
+        assert_eq!(stats.produced, 1);
+        assert_eq!(stats.rejected, 1);
     }
 
     #[tokio::test(start_paused = true)]
