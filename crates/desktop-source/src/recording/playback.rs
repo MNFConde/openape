@@ -1,8 +1,8 @@
 //! 跨段回放：枚举已完成分段，并按默认末段打开录制。
 
 use super::{
-    INCOMPLETE_MARKER, MANIFEST_FILE, Playback, is_mf4_name, marker_present, open_checked,
-    reopen_tracks, validate_segment_manifest, validate_track_points,
+    Event, INCOMPLETE_MARKER, MANIFEST_FILE, Playback, is_mf4_name, marker_present, open_checked,
+    read_track_events, reopen_tracks, validate_segment_manifest,
 };
 use std::cmp::Ordering;
 use std::ffi::OsStr;
@@ -88,6 +88,55 @@ pub fn list_segments(dir: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Err
         .collect())
 }
 
+/// 读取单个 MF4、分段目录或整次录制目录中的标准 MDF4 时间轴事件。
+///
+/// 单文件按事件链顺序返回；分段目录读取该段全部 MF4，跨轨去重后按
+/// 时间排序；整次录制目录按已完成分段顺序拼接，忽略未完成分段。
+pub fn read_events(path: &Path) -> Result<Vec<Event>, Box<dyn std::error::Error>> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!("回放路径不能是符号链接：{}", path.display()).into());
+    }
+    if metadata.file_type().is_file() {
+        validate_playback_file(path)?;
+        return read_track_events(path);
+    }
+    if !metadata.file_type().is_dir() {
+        return Err(format!("回放路径不是文件或目录：{}", path.display()).into());
+    }
+
+    let canonical_dir = path.canonicalize()?;
+    if has_entry(path, MANIFEST_FILE)? {
+        return read_segment_events(path);
+    }
+    marker_present(path, &canonical_dir)?;
+    let mut events = Vec::new();
+    for segment in list_segments(path)? {
+        let metadata = std::fs::symlink_metadata(&segment)?;
+        let mut segment_events = if metadata.file_type().is_dir() {
+            read_segment_events(&segment)?
+        } else {
+            read_track_events(&segment)?
+        };
+        events.append(&mut segment_events);
+    }
+    Ok(events)
+}
+
+fn read_segment_events(dir: &Path) -> Result<Vec<Event>, BoxError> {
+    let tracks = validate_segment_manifest(dir)?;
+    let mut events = Vec::new();
+    for track in tracks {
+        for event in read_track_events(&track.path)? {
+            if !events.contains(&event) {
+                events.push(event);
+            }
+        }
+    }
+    events.sort_by_key(|event| event.timestamp_us);
+    Ok(events)
+}
+
 /// 打开单文件、分段目录或整次录制目录。整次录制目录默认打开最后一个
 /// 已完成分段，不拼接也不预载全部历史分段。
 pub fn open_playback(path: &Path) -> Result<Vec<Playback>, Box<dyn std::error::Error>> {
@@ -121,9 +170,7 @@ pub fn open_playback(path: &Path) -> Result<Vec<Playback>, Box<dyn std::error::E
 }
 
 fn open_file(path: &Path) -> Result<Playback, BoxError> {
-    let playback = open_checked(path)?;
-    validate_track_points(&playback.points)?;
-    Ok(playback)
+    open_checked(path)
 }
 
 fn has_entry(dir: &Path, name: &str) -> Result<bool, BoxError> {

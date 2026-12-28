@@ -54,6 +54,10 @@ cargo audit
 python3 script/check-links.py
 python3 script/check-frontmatter.py
 python3 script/check-markers.py
+cargo build --locked -p openape-cli
+python3 -B script/check-capabilities.py --openape target/debug/openape
+python3 -B script/test_check_capabilities.py
+cargo test --locked -p openape-format-mf4 --features asammdf-interop --test events asammdf_reads
 cargo semver-checks check-release --baseline-rev origin/main
 ```
 

@@ -195,6 +195,9 @@ impl WorkspaceModel {
                 }
             }
         }
+        if let Event::Value(_, p) = &event {
+            self.recent_time[channel.identity().map_or(0, |(_, i)| i)] = Some(p.time_us);
+        }
         if let Some(rec) = self.recording.as_mut() {
             rec.observe(&event);
         }

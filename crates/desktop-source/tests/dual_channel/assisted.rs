@@ -121,3 +121,40 @@ async fn calibration_write_rejects_non_scalar_targets_without_device_write() {
     assert!(audits(daemon.port).await.is_empty());
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn marks_one_event_per_confirmed_batch_and_none_on_conflict() {
+    let daemon = DemoHarness::start("mark-batch").await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut editor = acquired(&daemon).await.with_commits(tx.clone());
+    call(&mut editor, Action::Read("cal_kp cal_mode".into()))
+        .await
+        .expect("整批读");
+    let input = "cal_kp = 2.5\ncal_mode = 2";
+    call(&mut editor, Action::Commit(input.into()))
+        .await
+        .expect("批写");
+    let detail = rx.try_recv().expect("一条批写事件");
+    assert!(
+        detail.contains("cal_kp[0]") && detail.contains("cal_mode[0]"),
+        "{detail}"
+    );
+    assert!(rx.try_recv().is_err());
+    call(&mut editor, Action::Release).await.expect("释放");
+    for expected in [1.5, 2.5] {
+        let (intent, _client) = write_request("cal_kp", expected, 3.5).await;
+        let (_stop, stop) = oneshot::channel();
+        let result = intent
+            .with_commits(tx.clone())
+            .approve(daemon.port, stop)
+            .await;
+        if expected == 1.5 {
+            assert!(result.is_err());
+        } else {
+            result.expect("单个修改");
+            assert!(rx.try_recv().expect("单个事件").contains("2.5 → 3.5"));
+        }
+        assert!(rx.try_recv().is_err());
+    }
+    daemon.stop().await;
+}

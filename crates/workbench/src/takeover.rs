@@ -13,8 +13,8 @@
 //!    默认阻断。人工核对在途结果并通过 [`Safety::authorize_ai`] 明确授权后，
 //!    AI 才能重新提交命令。人工来源的恢复通道在同步完成后不受 AI 授权限制，
 //!    但紧急停止仍会阻断所有新命令。
-//! 3. **意图与确认**：AI 执行前先调用 [`Safety::propose`] 展示意图。查询操作
-//!    可直接进入执行；写入操作进入待确认状态，只有人工调用
+//! 3. **意图与确认**：AI 执行前先调用 [`Safety::propose`] 展示意图。普通查询
+//!    可直接进入执行；写入及需确认的只读或本地操作进入待确认状态，只有人工调用
 //!    [`Safety::confirm`] 才能开始。确认绑定目标、旧新值、参数摘要、步骤与
 //!    配置/连接/写权绑定；目标或参数变化必须用 [`Safety::amend`] 修订，旧确认
 //!    立即失效并要求重新确认。界面收到确认事件不等于人工批准，二者分开判定。
@@ -148,13 +148,15 @@ impl fmt::Display for Actor {
     }
 }
 
-/// 操作类别。写入默认要求人工确认，查询不需要。
+/// 操作类别。写入与 `Gated` 要求人工确认，普通查询不需要。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperationClass {
     /// 只读查询或观测。
     Query,
     /// 会改变 ECU 状态或设备配置的写入。
     Write,
+    /// 只读或本地操作，但执行前仍须人工确认。
+    Gated,
 }
 
 /// 步骤对设备的影响类别。
@@ -367,6 +369,13 @@ impl Intent {
                     ));
                 }
             }
+            OperationClass::Gated => {
+                if self.steps.iter().any(|step| step.kind == StepKind::Write) {
+                    return Err(SafetyError::InvalidIntent(
+                        "需确认的只读或本地操作不能包含写入步骤".into(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -387,7 +396,7 @@ pub enum Link {
 pub enum Phase {
     /// 在队列中等待前序操作结束。
     Queued,
-    /// 等待人工确认写入。
+    /// 等待人工确认。
     AwaitingConfirmation,
     /// 已确认或无需确认，可开始步骤。
     Running,
@@ -1529,7 +1538,7 @@ impl Safety {
         let is_current = self.current == Some(operation);
         self.operations[index].phase = if is_current {
             match class {
-                OperationClass::Write => Phase::AwaitingConfirmation,
+                OperationClass::Write | OperationClass::Gated => Phase::AwaitingConfirmation,
                 OperationClass::Query => Phase::Running,
             }
         } else {
@@ -1555,7 +1564,7 @@ impl Safety {
         Ok(())
     }
 
-    /// 人工确认写入。界面收到确认事件不会调用本方法，必须由人工显式触发。
+    /// 人工确认待执行操作。界面收到确认事件不会调用本方法，必须由人工显式触发。
     pub fn confirm(
         &mut self,
         actor: &Actor,
@@ -1591,7 +1600,7 @@ impl Safety {
                 existing.meta(),
             )
         };
-        if class != OperationClass::Write {
+        if !matches!(class, OperationClass::Write | OperationClass::Gated) {
             return Err(SafetyError::ConfirmationNotRequired(operation));
         }
         if confirmed {
@@ -1616,12 +1625,17 @@ impl Safety {
         {
             self.operations[index].phase = Phase::Running;
         }
+        let detail = if class == OperationClass::Write {
+            format!("人工确认写入：{}", meta.summary)
+        } else {
+            format!("人工确认操作：{}", meta.summary)
+        };
         self.push_audit(
             at_ms,
             AuditAction::Confirmed,
             actor.clone(),
             Some(&meta),
-            format!("人工确认写入：{}", meta.summary),
+            detail,
             Some("已确认".into()),
             None,
         );
@@ -1654,7 +1668,7 @@ impl Safety {
                 existing.meta(),
             )
         };
-        if class != OperationClass::Write {
+        if !matches!(class, OperationClass::Write | OperationClass::Gated) {
             return Err(SafetyError::ConfirmationNotRequired(operation));
         }
         if !matches!(phase, Phase::AwaitingConfirmation | Phase::Queued) || started {
@@ -1707,7 +1721,10 @@ impl Safety {
             item.confirmation = None;
             if current == Some(item.id)
                 && item.phase == Phase::Running
-                && item.intent.class == OperationClass::Write
+                && matches!(
+                    item.intent.class,
+                    OperationClass::Write | OperationClass::Gated
+                )
             {
                 item.phase = Phase::AwaitingConfirmation;
             }
@@ -2823,7 +2840,9 @@ impl Safety {
                     continue;
                 }
                 match (item.intent.class, item.confirmation.is_some()) {
-                    (OperationClass::Write, false) => Phase::AwaitingConfirmation,
+                    (OperationClass::Write | OperationClass::Gated, false) => {
+                        Phase::AwaitingConfirmation
+                    }
                     _ => Phase::Running,
                 }
             };
@@ -3149,6 +3168,12 @@ mod tests {
     fn human_query(operation: u64, task: u64) -> Intent {
         let mut intent = query_intent(operation, task);
         intent.actor = human();
+        intent
+    }
+
+    fn gated_query(operation: u64, task: u64) -> Intent {
+        let mut intent = query_intent(operation, task);
+        intent.class = OperationClass::Gated;
         intent
     }
 
@@ -3788,6 +3813,66 @@ mod tests {
             safety.propose(duplicate_target, 10),
             Err(SafetyError::InvalidIntent(_))
         ));
+    }
+
+    #[test]
+    fn gated_query_requires_confirmation_and_unknown_result_locks() {
+        let mut safety = ready();
+        safety.propose(gated_query(1, 90), 10).expect("提交");
+        assert_eq!(
+            safety.current().expect("当前").phase(),
+            Phase::AwaitingConfirmation
+        );
+        assert_eq!(
+            safety.confirm(&ai(), OperationId::new(1), 11),
+            Err(SafetyError::HumanOnly("人工确认"))
+        );
+        safety
+            .confirm(&human(), OperationId::new(1), 12)
+            .expect("确认");
+        assert_eq!(safety.current().expect("当前").phase(), Phase::Running);
+        safety
+            .begin_step(OperationId::new(1), 13)
+            .expect("开始查询");
+        assert!(!safety.current().expect("当前").device_write_started());
+        safety
+            .finish_step(
+                OperationId::new(1),
+                StepOutcome::Unknown {
+                    detail: "查询结果未确认".into(),
+                },
+                14,
+            )
+            .expect("未知结果");
+        assert_eq!(
+            safety.current().expect("当前").phase(),
+            Phase::ResultUnknown
+        );
+        assert!(matches!(safety.block(), Some(Block::Unresolved(_))));
+        assert_eq!(
+            safety.authorize_ai(&human(), 15),
+            Err(SafetyError::ReconcileRequired(OperationId::new(1)))
+        );
+        safety
+            .reconcile(&human(), OperationId::new(1), Reconcile::Recovered, 16)
+            .expect("核对");
+        safety.authorize_ai(&human(), 17).expect("授权");
+        assert!(safety.ai_allowed());
+
+        safety.propose(gated_query(2, 90), 18).expect("提交");
+        safety
+            .reject(&human(), OperationId::new(2), 19)
+            .expect("拒绝");
+        assert_eq!(
+            safety.operation(OperationId::new(2)).expect("历史").phase(),
+            Phase::Cancelled
+        );
+        assert!(
+            safety
+                .audit()
+                .iter()
+                .any(|entry| entry.action == AuditAction::Denied)
+        );
     }
 
     #[test]

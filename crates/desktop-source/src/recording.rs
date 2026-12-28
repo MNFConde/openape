@@ -2,8 +2,9 @@
 //! 调用方在后台线程执行文件操作。
 pub mod live;
 mod playback;
+pub use openape_format_mf4::Event;
 use openape_format_mf4::{ChannelSpec, Reader, Writer};
-pub use playback::{list_segments, open_playback};
+pub use playback::{list_segments, open_playback, read_events};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
@@ -56,6 +57,13 @@ pub struct Playback {
     pub points: Vec<(u64, f64)>,
 }
 
+impl Playback {
+    /// 读取该录制文件中的标准 MDF4 时间轴事件。
+    pub fn events(&self) -> Result<Vec<Event>, Box<dyn std::error::Error>> {
+        read_events(&self.path)
+    }
+}
+
 /// 每份录制独占目录。即使多个窗口同时保存，也不能截断既有文件。
 pub fn save_window(
     root: &Path,
@@ -72,12 +80,23 @@ pub fn save_window_with_unit(
     points: &[(u64, f64)],
     unit: &str,
 ) -> Result<Playback, Box<dyn std::error::Error>> {
+    save_window_with_events(root, id, points, unit, &[])
+}
+
+/// 单路窗口快照，同时保存该窗口内的提交事件。
+pub fn save_window_with_events(
+    root: &Path,
+    id: &str,
+    points: &[(u64, f64)],
+    unit: &str,
+    events: &[Event],
+) -> Result<Playback, BoxError> {
     validate_track_id(id)?;
     validate_track_points(points)?;
     let dir = create_capture_dir(root)?;
     let result: Result<Playback, BoxError> = {
         let path = dir.join("window.mf4");
-        write_checked_track(&path, id, points, unit)
+        write_checked_track(&path, id, points, unit, events)
     };
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&dir);
@@ -99,13 +118,42 @@ pub fn save_tracks_with_units(
     tracks: &[(String, Vec<(u64, f64)>)],
     units: &HashMap<String, String>,
 ) -> Result<Vec<Playback>, Box<dyn std::error::Error>> {
+    save_tracks_inner(root, tracks, units, &[], false)
+}
+
+/// 与 [`save_tracks_with_units`] 相同，并把时间轴事件写入每路 MF4。
+///
+/// 事件非空时允许通道点列暂时为空，用于暂停期间只有事件、没有新样本
+/// 的收尾分段；没有任何事件时空数据仍然被拒绝。
+pub fn save_tracks_with_units_and_events(
+    root: &Path,
+    tracks: &[(String, Vec<(u64, f64)>)],
+    units: &HashMap<String, String>,
+    events: &[Event],
+) -> Result<Vec<Playback>, Box<dyn std::error::Error>> {
+    save_tracks_inner(root, tracks, units, events, !events.is_empty())
+}
+
+fn save_tracks_inner(
+    root: &Path,
+    tracks: &[(String, Vec<(u64, f64)>)],
+    units: &HashMap<String, String>,
+    events: &[Event],
+    allow_empty_points: bool,
+) -> Result<Vec<Playback>, Box<dyn std::error::Error>> {
     if tracks.is_empty() {
         return Err("没有可保存的录制通道".into());
     }
     let mut ids = HashSet::new();
     for (id, points) in tracks {
         validate_track_id(id)?;
-        validate_track_points(points)?;
+        if points.is_empty() {
+            if !allow_empty_points {
+                return Err("录制数据为空、含非有限值或时间倒退".into());
+            }
+        } else {
+            validate_track_points(points)?;
+        }
         if !ids.insert(id.as_str()) {
             return Err(format!("录制通道 ID 冲突：{id}").into());
         }
@@ -118,7 +166,7 @@ pub fn save_tracks_with_units(
         for (index, (id, points)) in tracks.iter().enumerate() {
             let path = format!("track-{index}.mf4");
             let unit = units.get(id).map(String::as_str).unwrap_or("");
-            let playback = write_checked_track(&dir.join(&path), id, points, unit)?;
+            let playback = write_checked_track(&dir.join(&path), id, points, unit, events)?;
             playbacks.push(playback);
             entries.push(TrackEntry {
                 id: id.clone(),
@@ -146,6 +194,7 @@ fn write_checked_track(
     id: &str,
     points: &[(u64, f64)],
     unit: &str,
+    events: &[Event],
 ) -> Result<Playback, BoxError> {
     let mut writer = if unit.is_empty() {
         Writer::create(path, &[ChannelSpec::new(id)])?
@@ -155,9 +204,16 @@ fn write_checked_track(
     for &(time, value) in points {
         writer.write_row(time as f64 / 1_000_000.0, &[value])?;
     }
+    for event in events {
+        writer.write_event(event.clone())?;
+    }
     writer.finish()?;
-    let playback = reopen(path)?;
-    if playback.id != id || playback.unit != unit || playback.points != points {
+    let (playback, reopened_events) = reopen_with_events(path)?;
+    if playback.id != id
+        || playback.unit != unit
+        || playback.points != points
+        || reopened_events != events
+    {
         return Err(format!("重开数据不一致：{}", path.display()).into());
     }
     Ok(playback)
@@ -330,7 +386,24 @@ fn validate_segment_manifest(dir: &Path) -> Result<Vec<ValidatedTrack>, BoxError
 
 fn open_checked(path: &Path) -> Result<Playback, BoxError> {
     check_mf4_file(path)?;
-    reopen(path)
+    let (playback, events) = reopen_with_events(path)?;
+    validate_playback_track(&playback, &events)?;
+    Ok(playback)
+}
+
+fn validate_playback_track(playback: &Playback, events: &[Event]) -> Result<(), BoxError> {
+    if playback.points.is_empty() {
+        if events.is_empty() {
+            return Err("录制数据为空、含非有限值或时间倒退".into());
+        }
+        return Ok(());
+    }
+    validate_track_points(&playback.points)
+}
+
+fn read_track_events(path: &Path) -> Result<Vec<Event>, BoxError> {
+    check_mf4_file(path)?;
+    Ok(Reader::open(path)?.events()?)
 }
 
 /// 按清单顺序重开同目录下的多路 MF4；拒绝越界路径、重复项和非有限值。
@@ -343,7 +416,6 @@ pub fn reopen_tracks(dir: &Path) -> Result<Vec<Playback>, Box<dyn std::error::Er
             let path = track.path.display();
             return Err(format!("录制清单与 MF4 通道冲突：{path}").into());
         }
-        validate_track_points(&playback.points)?;
         playbacks.push(playback);
     }
     Ok(playbacks)
@@ -351,6 +423,10 @@ pub fn reopen_tracks(dir: &Path) -> Result<Vec<Playback>, Box<dyn std::error::Er
 
 /// 只接受窗口录制使用的单数据列布局。
 pub fn reopen(path: &Path) -> Result<Playback, Box<dyn std::error::Error>> {
+    Ok(reopen_with_events(path)?.0)
+}
+
+fn reopen_with_events(path: &Path) -> Result<(Playback, Vec<Event>), BoxError> {
     let reader = Reader::open(path)?;
     let [id] = reader.channel_names() else {
         return Err("需要单通道 MF4".into());
@@ -363,12 +439,16 @@ pub fn reopen(path: &Path) -> Result<Playback, Box<dyn std::error::Error>> {
         };
         points.push((row.timestamp_us, *value));
     }
-    Ok(Playback {
-        path: path.to_owned(),
-        id: id.clone(),
-        unit,
-        points,
-    })
+    let events = reader.events()?;
+    Ok((
+        Playback {
+            path: path.to_owned(),
+            id: id.clone(),
+            unit,
+            points,
+        },
+        events,
+    ))
 }
 
 #[cfg(test)]
@@ -646,6 +726,39 @@ mod tests {
         writer.finish()?;
         assert_eq!(reopen(&no_unit_path)?.unit, "");
 
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn event_only_segment_round_trips_without_fabricating_points() -> Result<(), BoxError> {
+        let root = test_root("event-only");
+        let events = [Event::marker(250, "暂停事件").with_comment("数据缺口")];
+        let saved = save_tracks_with_units_and_events(
+            &root,
+            &[("xcp:rpm".to_owned(), Vec::new())],
+            &HashMap::new(),
+            &events,
+        )?;
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].points.is_empty());
+        let dir = saved[0].path.parent().ok_or("缺少录制目录")?;
+        let reopened = reopen_tracks(dir)?;
+        assert_eq!(reopened.len(), 1);
+        assert!(reopened[0].points.is_empty());
+        assert_eq!(read_events(dir)?, events);
+        assert_eq!(read_events(&saved[0].path)?, events);
+        assert_eq!(saved[0].events()?, events);
+        assert!(read_events(dir.join("missing.mf4").as_path()).is_err());
+        assert!(
+            save_tracks_with_units_and_events(
+                &root,
+                &[("xcp:rpm".to_owned(), Vec::new())],
+                &HashMap::new(),
+                &[],
+            )
+            .is_err()
+        );
         std::fs::remove_dir_all(&root)?;
         Ok(())
     }

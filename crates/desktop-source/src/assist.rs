@@ -12,6 +12,7 @@ use tokio::{
 /// 尚未执行的请求。由界面持有，关闭即拒绝。
 pub struct Intent {
     action: AssistedAction,
+    commits: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     socket: TcpStream,
     received: tokio::time::Instant,
 }
@@ -62,6 +63,7 @@ impl Intent {
         }
         Ok(Self {
             action,
+            commits: None,
             socket,
             received: tokio::time::Instant::now(),
         })
@@ -70,6 +72,8 @@ impl Intent {
     /// 由已验证的参数生成，不能由调用方指定展示文案。
     pub fn summary(&self) -> String {
         match &self.action {
+            AssistedAction::ProjectPublish {} => "发布已预览的工程包".into(),
+            AssistedAction::ReplayReport {} => "导出当前回放的原始 MF4 和 SVG 报告到本机".into(),
             AssistedAction::SessionStatus {} => "主通道 · 查询写权和标定目录".into(),
             AssistedAction::CalibrationWrite {
                 symbol,
@@ -77,6 +81,73 @@ impl Intent {
                 value,
             } => format!("主通道 · {symbol}  {expected} → {value}"),
         }
+    }
+
+    /// 绑定桌面的提交事件接收端。
+    pub fn with_commits(mut self, tx: tokio::sync::mpsc::UnboundedSender<String>) -> Self {
+        self.commits = Some(tx);
+        self
+    }
+
+    /// 清单中的稳定标识，取自已验证的请求类型。
+    pub fn capability(&self) -> &'static str {
+        match self.action {
+            AssistedAction::ProjectPublish {} => "project.publish",
+            AssistedAction::ReplayReport {} => "replay.report",
+            AssistedAction::SessionStatus {} => "session.status",
+            AssistedAction::CalibrationWrite { .. } => "calibration.scalar_write",
+        }
+    }
+
+    /// 仅发布已逐项预览的本机快照，MCP 不能传入路径、用途或配置。
+    pub async fn publish(
+        self,
+        prepared: crate::project::PreparedExport,
+        path: std::path::PathBuf,
+        mut stop: oneshot::Receiver<()>,
+    ) -> Result<String, String> {
+        let result = async {
+            if !matches!(self.action, AssistedAction::ProjectPublish {}) {
+                return Err("MCP_ARGUMENT: 操作不匹配".into());
+            }
+            self.connected(&mut stop)?;
+            tokio::task::spawn_blocking(move || prepared.export(&path))
+                .await
+                .map_err(|e| e.to_string())??;
+            Ok("已发布预览清单对应的工程包".into())
+        }
+        .await;
+        self.reply(result).await
+    }
+
+    /// 只允许桌面决定回放来源与归档目录。
+    pub fn is_report(&self) -> bool {
+        matches!(self.action, AssistedAction::ReplayReport {})
+    }
+
+    /// 人工确认后归档，MCP 回执不泄露本机绝对路径。
+    pub async fn export_report(
+        self,
+        paths: Vec<std::path::PathBuf>,
+        root: std::path::PathBuf,
+        mut stop: oneshot::Receiver<()>,
+    ) -> Result<String, String> {
+        let result = async {
+            if !self.is_report() {
+                return Err("MCP_ARGUMENT: 意图不匹配".into());
+            }
+            self.connected(&mut stop)?;
+            let dir =
+                tokio::task::spawn_blocking(move || crate::report::export_replay(&paths, &root))
+                    .await
+                    .map_err(|e| e.to_string())??;
+            Ok(format!(
+                "已核验回放报告 · {}",
+                dir.file_name().unwrap_or_default().to_string_lossy()
+            ))
+        }
+        .await;
+        self.reply(result).await
     }
 
     /// 仅人工明确批准后调用。丢弃停止发送端也会撤销尚未发出的操作。
@@ -120,8 +191,14 @@ impl Intent {
     }
 
     async fn execute(&self, port: u16, stop: &mut oneshot::Receiver<()>) -> Result<String, String> {
+        if self.is_report() || matches!(self.action, AssistedAction::ProjectPublish {}) {
+            return Err("MCP_ARGUMENT: 需要桌面提供当前回放或工程预览".into());
+        }
         self.connected(stop)?;
         let mut editor = Editor::for_mcp(port);
+        if let Some(tx) = &self.commits {
+            editor = editor.with_commits(tx.clone());
+        }
         let AssistedAction::CalibrationWrite {
             symbol,
             expected,

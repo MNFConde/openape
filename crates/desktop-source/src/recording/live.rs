@@ -1,5 +1,8 @@
 //! 固定录制开始时的通道集合。后台保存可独立重开的分段，界面不等待磁盘。
-use super::{Playback, create_capture_dir, save_tracks_with_units, validate_track_id};
+use super::{
+    Event as Mf4Event, Playback, create_capture_dir, save_tracks_with_units_and_events,
+    validate_track_id,
+};
 use openape_workbench::Event;
 use std::{collections::HashMap, path::PathBuf, sync::mpsc, thread};
 
@@ -7,7 +10,19 @@ const SEGMENT: usize = 65536;
 const PAUSES_FILE: &str = "pauses.json";
 const PAUSE_SCHEMA_VERSION: u32 = 1;
 const MAX_PAUSE_RECORDS: usize = 65_536;
-type Sample = (usize, u64, f64);
+
+enum RecordMessage {
+    Sample {
+        channel: usize,
+        time_us: u64,
+        value: f64,
+    },
+    Mark {
+        time_us: u64,
+        label: String,
+        detail: String,
+    },
+}
 
 #[derive(Debug, serde::Serialize)]
 struct PauseManifest {
@@ -131,11 +146,12 @@ pub struct Completed {
 pub struct Recorder {
     index: HashMap<String, usize>,
     ids: Vec<String>,
-    tx: mpsc::SyncSender<Sample>,
+    tx: mpsc::SyncSender<RecordMessage>,
     task: thread::JoinHandle<Result<Completed, String>>,
     counts: Counts,
     paused: bool,
     pause_log: PauseLog,
+    latest_time_us: Option<u64>,
 }
 
 impl Recorder {
@@ -165,7 +181,7 @@ impl Recorder {
                 return Err("录制通道重复".into());
             }
         }
-        let (tx, rx) = mpsc::sync_channel::<Sample>(SEGMENT);
+        let (tx, rx) = mpsc::sync_channel::<RecordMessage>(SEGMENT);
         let names = ids.to_vec();
         let thread_names = names.clone();
         let task = thread::Builder::new()
@@ -183,16 +199,33 @@ impl Recorder {
                     .map(|id| (id, Vec::new()))
                     .collect();
                 let mut pending = 0;
-                for (i, time, value) in rx {
-                    tracks[i].1.push((time, value));
-                    pending += 1;
-                    if pending == SEGMENT {
-                        result.flush(&mut tracks, &units)?;
-                        pending = 0;
+                let mut pending_events = Vec::new();
+                for message in rx {
+                    match message {
+                        RecordMessage::Sample {
+                            channel,
+                            time_us,
+                            value,
+                        } => {
+                            tracks[channel].1.push((time_us, value));
+                            pending += 1;
+                            if pending == SEGMENT {
+                                result.flush(&mut tracks, &units, &mut pending_events)?;
+                                pending = 0;
+                            }
+                        }
+                        RecordMessage::Mark {
+                            time_us,
+                            label,
+                            detail,
+                        } => {
+                            pending_events
+                                .push(Mf4Event::marker(time_us, label).with_comment(detail));
+                        }
                     }
                 }
-                if pending != 0 {
-                    result.flush(&mut tracks, &units)?;
+                if pending != 0 || !pending_events.is_empty() {
+                    result.flush(&mut tracks, &units, &mut pending_events)?;
                 }
                 Ok(result)
             })
@@ -205,6 +238,7 @@ impl Recorder {
             counts: Counts::default(),
             paused: false,
             pause_log: PauseLog::new(ids.len()),
+            latest_time_us: None,
         })
     }
     /// 暂停时仅计数。
@@ -219,6 +253,39 @@ impl Recorder {
     pub fn finished(&self) -> bool {
         self.task.is_finished()
     }
+    /// 写入一条外部提交成功的时间轴事件。
+    ///
+    /// 时间取当前录制基准（选中通道已收到样本的最大微秒时间），事件随
+    /// 当前正在写入的分段落盘到该段每路 MF4。暂停录制期间仍可登记：
+    /// 暂停样本不写入数据，但会推进时间基准，因此事件可落在暂停数据
+    /// 缺口内，暂停区间仍由 `pauses.json` 记录；暂停后尚无新样本时沿用
+    /// 暂停前最后的时间基准。尚未收到任何选中通道样本时返回错误。
+    pub fn mark(&mut self, label: String, detail: String) -> Result<(), String> {
+        let time_us = self
+            .latest_time_us
+            .ok_or_else(|| "尚未收到录制样本，无法对齐时间轴事件".to_owned())?;
+        if label.trim().is_empty() {
+            return Err("事件标签不能为空".into());
+        }
+        if label.contains('\0') || detail.contains('\0') {
+            return Err("事件标签或详情不能包含 NUL".into());
+        }
+        if i64::try_from(time_us).is_err() {
+            return Err("事件时间超出 MF4 时间基范围".into());
+        }
+        self.tx
+            .try_send(RecordMessage::Mark {
+                time_us,
+                label,
+                detail,
+            })
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => "录制队列已满，时间轴事件未写入".to_owned(),
+                mpsc::TrySendError::Disconnected(_) => {
+                    "录制线程已退出，时间轴事件未写入".to_owned()
+                }
+            })
+    }
     /// 提交一个接收事件，不等待磁盘。
     pub fn observe(&mut self, event: &Event) {
         let Event::Value(id, p) = event else {
@@ -227,13 +294,25 @@ impl Recorder {
         let Some(&i) = self.index.get(id) else {
             return;
         };
+        self.latest_time_us = Some(
+            self.latest_time_us
+                .map_or(p.time_us, |latest| latest.max(p.time_us)),
+        );
         self.counts.received += 1;
         if self.paused {
             self.counts.paused += 1;
             self.pause_log.observe_paused(i, p.time_us);
         } else {
             self.pause_log.observe_resumed(i, p.time_us);
-            if self.tx.try_send((i, p.time_us, p.value)).is_err() {
+            if self
+                .tx
+                .try_send(RecordMessage::Sample {
+                    channel: i,
+                    time_us: p.time_us,
+                    value: p.value,
+                })
+                .is_err()
+            {
                 self.counts.dropped += 1;
             }
         }
@@ -270,14 +349,25 @@ impl Completed {
         &mut self,
         tracks: &mut [(String, Vec<(u64, f64)>)],
         units: &HashMap<String, String>,
+        events: &mut Vec<Mf4Event>,
     ) -> Result<(), String> {
-        let batch: Vec<_> = tracks
+        let mut batch: Vec<_> = tracks
             .iter_mut()
             .filter(|(_, v)| !v.is_empty())
             .map(|(id, v)| (id.clone(), std::mem::take(v)))
             .collect();
-        self.last = save_tracks_with_units(&self.dir, &batch, units)
+        if batch.is_empty() {
+            if events.is_empty() {
+                return Ok(());
+            }
+            batch = tracks
+                .iter()
+                .map(|(id, _)| (id.clone(), Vec::new()))
+                .collect();
+        }
+        self.last = save_tracks_with_units_and_events(&self.dir, &batch, units, events)
             .map_err(|e| format!("{} · {e}", self.dir.display()))?;
+        events.clear();
         self.counts.written += self.last.iter().map(|v| v.points.len() as u64).sum::<u64>();
         Ok(())
     }

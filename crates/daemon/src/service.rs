@@ -10,7 +10,7 @@ use openape_cal_core::adapter::{
     ConfigRevision, ConnectionEpoch, DaemonInstanceId, SourceId, StreamMetadata, TimeOrigin,
 };
 use openape_cal_core::{Address, ByteLen, SourceMode, Symbol, Variable, VariableTree, hex};
-use openape_diag::{Fault, Metrics};
+use openape_diag::{Diagnostic, Fault, Metrics};
 use openape_proto as proto;
 use openape_session::{
     CaptureConfig, DaqCapture, DaqStream, EventStream, Session, SourceRegistry, WriteContext,
@@ -1183,12 +1183,57 @@ fn raw_variable(address: Address, len: usize) -> Result<Variable, Status> {
 
 /// 把域故障翻成 gRPC 状态。消息带上原始提示，客户端不必再查表。
 pub(crate) fn to_status(fault: Fault) -> Status {
+    let diagnostic = Diagnostic::from_fault(&fault);
     let mut message = fault.to_string();
     if let Some(hint) = fault.hint() {
         message.push('；');
         message.push_str(hint);
     }
-    Status::failed_precondition(message)
+    let mut status = Status::failed_precondition(message);
+    attach_diagnostic_metadata(&mut status, &diagnostic);
+    status
+}
+
+fn attach_diagnostic_metadata(status: &mut Status, diagnostic: &Diagnostic) {
+    let metadata = status.metadata_mut();
+    if let Ok(code) = tonic::metadata::MetadataValue::try_from(diagnostic.code().to_string()) {
+        metadata.insert("x-openape-code", code);
+    }
+    metadata.insert(
+        "x-openape-severity",
+        tonic::metadata::MetadataValue::from_static(severity_label(diagnostic.severity())),
+    );
+    metadata.insert(
+        "x-openape-execution",
+        tonic::metadata::MetadataValue::from_static(diagnostic.execution().as_str()),
+    );
+    metadata.insert(
+        "x-openape-recovery",
+        tonic::metadata::MetadataValue::from_static(diagnostic.recovery().as_str()),
+    );
+    metadata.insert(
+        "x-openape-retry",
+        tonic::metadata::MetadataValue::from_static(diagnostic.retry().kind()),
+    );
+    metadata.insert(
+        "x-openape-detail-level",
+        tonic::metadata::MetadataValue::from_static(diagnostic.detail_level().as_str()),
+    );
+    if let Ok(payload) = serde_json::to_vec(diagnostic) {
+        metadata.insert_bin(
+            "x-openape-diagnostic-bin",
+            tonic::metadata::MetadataValue::from_bytes(payload.as_slice()),
+        );
+    }
+}
+
+fn severity_label(severity: openape_diag::Severity) -> &'static str {
+    match severity {
+        openape_diag::Severity::Info => "info",
+        openape_diag::Severity::Warning => "warning",
+        openape_diag::Severity::Error => "error",
+        openape_diag::Severity::Fatal => "fatal",
+    }
 }
 
 /// 把 `openape_diag::Fault` 映射成契约里的形状。
@@ -1375,5 +1420,109 @@ mod channel_discovery_tests {
         );
         assert!(response.get_ref().channels.is_empty());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_status_tests {
+    use openape_diag::{Domain, FaultCode, Severity};
+
+    use super::*;
+
+    fn fault_with_diagnostics() -> Fault {
+        let inner = Fault::new(
+            FaultCode::from_const(Domain::Bus, 1),
+            Severity::Error,
+            "socket 已关闭",
+        )
+        .with_context("channel", "vcan0");
+        Fault::new(
+            FaultCode::from_const(Domain::Session, 15),
+            Severity::Error,
+            "写入值超出量程",
+        )
+        .with_context("symbol", "engine.speed_limit")
+        .with_context("field", "map[2][3]")
+        .with_context("expected", "0..=100")
+        .with_context("actual", "150")
+        .with_context("location", "12:4")
+        .with_hint("按 A2L 的 min/max 调整写入值")
+        .with_cause(inner)
+    }
+
+    fn metadata_text<'a>(status: &'a Status, key: &str) -> Option<&'a str> {
+        status
+            .metadata()
+            .get(key)
+            .and_then(|value| value.to_str().ok())
+    }
+
+    #[test]
+    fn to_status_keeps_grpc_contract_and_attaches_diagnostic_metadata() {
+        let fault = fault_with_diagnostics();
+        let expected = Diagnostic::from_fault(&fault);
+        let status = to_status(fault);
+
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(status.message().contains("[4015] 写入值超出量程"));
+        assert!(status.message().contains("按 A2L 的 min/max 调整写入值"));
+        assert_eq!(metadata_text(&status, "x-openape-code"), Some("4015"));
+        assert_eq!(metadata_text(&status, "x-openape-severity"), Some("error"));
+        assert_eq!(
+            metadata_text(&status, "x-openape-execution"),
+            Some("failed")
+        );
+        assert_eq!(
+            metadata_text(&status, "x-openape-recovery"),
+            Some("not_required")
+        );
+        assert_eq!(metadata_text(&status, "x-openape-retry"), Some("never"));
+        assert_eq!(
+            metadata_text(&status, "x-openape-detail-level"),
+            Some("summary")
+        );
+
+        let payload = status
+            .metadata()
+            .get_bin("x-openape-diagnostic-bin")
+            .expect("应附带结构化诊断元数据")
+            .to_bytes()
+            .expect("原始字节");
+        let decoded: Diagnostic = serde_json::from_slice(payload.as_ref()).expect("可反序列化");
+        assert_eq!(decoded, expected);
+        assert_eq!(decoded.code().get(), 4015);
+        assert_eq!(
+            decoded.target().map(|target| target.id()),
+            Some("engine.speed_limit")
+        );
+        assert_eq!(
+            decoded.causes()[0].code(),
+            Some(FaultCode::from_const(Domain::Bus, 1))
+        );
+        assert!(!decoded.auto_retry_allowed());
+    }
+
+    #[test]
+    fn to_status_minimal_fault_keeps_message_and_metadata() {
+        let fault = Fault::new(
+            FaultCode::from_const(Domain::Internal, 1),
+            Severity::Error,
+            "参数无效",
+        );
+        let status = to_status(fault);
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(status.message(), "[9001] 参数无效");
+        assert_eq!(metadata_text(&status, "x-openape-code"), Some("9001"));
+        assert_eq!(metadata_text(&status, "x-openape-retry"), Some("never"));
+        let payload = status
+            .metadata()
+            .get_bin("x-openape-diagnostic-bin")
+            .expect("应附带结构化诊断元数据")
+            .to_bytes()
+            .expect("原始字节");
+        let decoded: Diagnostic = serde_json::from_slice(payload.as_ref()).expect("可反序列化");
+        assert_eq!(decoded.code().get(), 9001);
+        assert_eq!(decoded.message(), "参数无效");
+        assert!(!decoded.auto_retry_allowed());
     }
 }

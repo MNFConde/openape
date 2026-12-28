@@ -28,6 +28,10 @@ pub use v1::*;
     deny_unknown_fields
 )]
 pub enum AssistedAction {
+    /// 仅导出人工已打开的回放。
+    ReplayReport {},
+    /// 仅允许发布桌面当前已预览的工程包。
+    ProjectPublish {},
     /// 当前写权和标定目录。
     SessionStatus {},
     /// 仅限一个有名的标量，提交前核对原值。

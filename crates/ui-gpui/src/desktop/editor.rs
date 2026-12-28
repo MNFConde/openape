@@ -34,7 +34,9 @@ impl Form {
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
-            editor: Some(Editor::new(model.read(cx).port)),
+            editor: Some(
+                Editor::new(model.read(cx).port).with_commits(model.read(cx).commits.clone()),
+            ),
             model,
             names: cx.new(|cx| InputState::new(window, cx).placeholder("标定量符号，以空格分隔")),
             draft: cx.new(|cx| TextareaState::new(window, cx)),

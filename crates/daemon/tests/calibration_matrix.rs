@@ -469,9 +469,13 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Self {
+        Self::with_a2l(calibration_matrix_a2l()).await
+    }
+
+    async fn with_a2l(a2l: String) -> Self {
         let dir = TestDir::create("daemon-calibration-matrix");
         let a2l_path = dir.path().join("calibration-matrix.a2l");
-        std::fs::write(&a2l_path, calibration_matrix_a2l()).expect("写入 A2L 夹具");
+        std::fs::write(&a2l_path, a2l).expect("写入 A2L 夹具");
 
         let mut ecu = SimEcu::new(SimEcuConfig::default_ids());
         calibration::install(&mut ecu);
@@ -1048,4 +1052,74 @@ async fn fixture_matrix_rejects_invalid_edits_without_device_writes() {
     }
 
     harness.stop().await;
+}
+
+#[tokio::test]
+async fn parameterized_maps_preserve_every_neighbour_and_reject_invalid_shapes() {
+    for (rows, cols) in [(13_usize, 19_usize), (64, 64)] {
+        let definition = format!(
+            r#"
+    /begin AXIS_PTS win_x "" 0xB100 NO_INPUT_QUANTITY RL_UWORD 0 NO_COMPU_METHOD {cols} 0 65535
+    /end AXIS_PTS
+    /begin AXIS_PTS win_y "" 0xB200 NO_INPUT_QUANTITY RL_UWORD 0 NO_COMPU_METHOD {rows} 0 65535
+    /end AXIS_PTS
+    /begin CHARACTERISTIC window_map "" MAP 0x9000 RL_UWORD 0 NO_COMPU_METHOD 0 65535
+      MATRIX_DIM {cols} {rows}
+      /begin AXIS_DESCR COM_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD {cols} 0 65535
+        AXIS_PTS_REF win_x
+      /end AXIS_DESCR
+      /begin AXIS_DESCR COM_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD {rows} 0 65535
+        AXIS_PTS_REF win_y
+      /end AXIS_DESCR
+    /end CHARACTERISTIC
+  /end MODULE"#
+        );
+        let mut h =
+            Harness::with_a2l(calibration_matrix_a2l().replace("  /end MODULE", &definition)).await;
+        let mut map = h
+            .read_values("window_map")
+            .await
+            .expect("原生 Map")
+            .into_inner();
+        assert_eq!(map.shape, [rows as u32, cols as u32]);
+        let mut expected = vec![0_u16; rows * cols];
+        for (r, c, height, width, base) in [
+            (0, 0, rows, cols, 100),
+            (rows - 1, 0, 1, cols, 9000),
+            (1, cols - 8, 12, 8, 12000),
+        ] {
+            for y in r..r + height {
+                for x in c..c + width {
+                    let index = y * cols + x;
+                    expected[index] = base + index as u16;
+                    map.values[index] = f64::from(expected[index]);
+                }
+            }
+            let request = h.prepare(map.clone()).await.expect("预检").into_inner();
+            let result = h
+                .write_batch(vec![request])
+                .await
+                .expect("写入")
+                .into_inner();
+            assert!(result.committed, "{}", result.failure);
+            let bytes = h.read_raw(calibration::big_map()).await;
+            let encoded: Vec<_> = expected.iter().flat_map(|v| v.to_le_bytes()).collect();
+            assert_eq!(bytes[..encoded.len()], encoded);
+            assert_eq!(
+                bytes[encoded.len()..],
+                calibration::big_map().initial_raw[encoded.len()..]
+            );
+        }
+        let baseline = h.read_raw(calibration::big_map()).await;
+        let mut bad_shape = map.clone();
+        bad_shape.shape[0] += 1;
+        let mut extra = map.clone();
+        extra.values.push(1.);
+        map.values[rows * cols - 1] = 65536.;
+        for invalid in [bad_shape, extra, map] {
+            assert!(h.prepare(invalid).await.is_err());
+            assert_eq!(h.read_raw(calibration::big_map()).await, baseline);
+        }
+        h.stop().await;
+    }
 }

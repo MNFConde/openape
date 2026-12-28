@@ -1,7 +1,10 @@
 //! 连续分段录制的写入失败、段落重开与未完成标记回归。
 #![allow(clippy::expect_used)]
 
-use openape_desktop_source::recording::{live::Recorder, reopen_tracks};
+use openape_desktop_source::recording::{
+    Event as RecordingEvent, live::Recorder, open_playback, read_events, reopen_tracks,
+};
+use openape_format_mf4::{EVENT_CAUSE_TOOL, EVENT_TYPE_MARKER};
 use openape_workbench::{Event, Point, Raw};
 use std::{
     env, fs,
@@ -310,4 +313,180 @@ fn killed_recorder_preserves_completed_segment_and_marks_unfinished_tail() {
         assert_eq!(*point, (time, sample_value(time)));
     }
     assert!(dir.join("incomplete").is_file());
+}
+
+#[test]
+fn marks_use_recording_time_base_and_round_trip_in_mf4() {
+    let (_cleanup, root) = temp_dir("marks");
+    let mut recorder = Recorder::start(
+        root.clone(),
+        &[ID.to_owned(), "can:00000100:Speed".to_owned()],
+    )
+    .expect("开始连续录制");
+    assert!(recorder.mark("过早".into(), String::new()).is_err());
+
+    recorder.observe(&value_event(ID, 10, 1.0));
+    recorder.observe(&value_event("can:00000100:Speed", 12, 2.0));
+    recorder.observe(&value_event("unselected", 999, 3.0));
+    recorder
+        .mark("手动".into(), "写回成功".into())
+        .expect("登记手动事件");
+    recorder.observe(&value_event(ID, 30, 4.0));
+    recorder.observe(&value_event("can:00000100:Speed", 28, 5.0));
+    recorder
+        .mark("脚本".into(), String::new())
+        .expect("登记脚本事件");
+    assert!(recorder.mark(" ".into(), String::new()).is_err());
+    assert!(recorder.mark("bad\0label".into(), String::new()).is_err());
+    assert!(recorder.mark("bad".into(), "bad\0detail".into()).is_err());
+
+    let done = recorder.finish().expect("完成连续录制");
+    let expected = vec![
+        RecordingEvent {
+            timestamp_us: 12,
+            event_type: EVENT_TYPE_MARKER,
+            cause: EVENT_CAUSE_TOOL,
+            name: "手动".into(),
+            comment: "写回成功".into(),
+        },
+        RecordingEvent {
+            timestamp_us: 30,
+            event_type: EVENT_TYPE_MARKER,
+            cause: EVENT_CAUSE_TOOL,
+            name: "脚本".into(),
+            comment: String::new(),
+        },
+    ];
+    assert_eq!(done.last.len(), 2);
+    for track in &done.last {
+        assert_eq!(track.events().expect("单文件回放事件"), expected);
+        assert_eq!(read_events(&track.path).expect("单文件事件"), expected);
+    }
+    let segments = segment_dirs(&done.dir);
+    assert_eq!(segments.len(), 1);
+    assert_eq!(read_events(&segments[0]).expect("分段事件"), expected);
+    assert_eq!(read_events(&done.dir).expect("整次录制事件"), expected);
+    let playbacks = open_playback(&done.dir).expect("打开末段回放");
+    assert_eq!(playbacks.len(), 2);
+    for playback in &playbacks {
+        assert_eq!(playback.events().expect("回放事件"), expected);
+    }
+}
+
+#[test]
+fn marks_during_pause_follow_time_base_and_record_data_gap() {
+    let (_cleanup, root) = temp_dir("marks-pause");
+    let mut recorder = Recorder::start(root.clone(), &[ID.to_owned()]).expect("开始连续录制");
+    recorder.observe(&value_event(ID, 5, 1.0));
+    recorder
+        .mark("暂停前".into(), String::new())
+        .expect("登记暂停前事件");
+    recorder.toggle_pause();
+    recorder
+        .mark("暂停起点".into(), "沿用暂停前基准".into())
+        .expect("暂停后尚未来样本时仍可登记");
+    recorder.observe(&value_event(ID, 10, 2.0));
+    recorder
+        .mark("暂停中".into(), "暂停样本推进基准".into())
+        .expect("暂停中来样本后登记");
+    recorder.observe(&value_event(ID, 15, 3.0));
+    recorder.toggle_pause();
+    recorder.observe(&value_event(ID, 20, 4.0));
+
+    let done = recorder.finish().expect("完成暂停录制");
+    assert_eq!(
+        (
+            done.counts.received,
+            done.counts.paused,
+            done.counts.written,
+            done.counts.dropped
+        ),
+        (4, 2, 2, 0)
+    );
+    assert_eq!(done.last.len(), 1);
+    assert_eq!(done.last[0].points, [(5, 1.0), (20, 4.0)]);
+    let expected = vec![
+        RecordingEvent {
+            timestamp_us: 5,
+            event_type: EVENT_TYPE_MARKER,
+            cause: EVENT_CAUSE_TOOL,
+            name: "暂停前".into(),
+            comment: String::new(),
+        },
+        RecordingEvent {
+            timestamp_us: 5,
+            event_type: EVENT_TYPE_MARKER,
+            cause: EVENT_CAUSE_TOOL,
+            name: "暂停起点".into(),
+            comment: "沿用暂停前基准".into(),
+        },
+        RecordingEvent {
+            timestamp_us: 10,
+            event_type: EVENT_TYPE_MARKER,
+            cause: EVENT_CAUSE_TOOL,
+            name: "暂停中".into(),
+            comment: "暂停样本推进基准".into(),
+        },
+    ];
+    assert_eq!(done.last[0].events().expect("暂停期间事件"), expected);
+    assert_eq!(read_events(&done.dir).expect("整次暂停事件"), expected);
+    let pauses: serde_json::Value =
+        serde_json::from_slice(&fs::read(done.dir.join("pauses.json")).expect("读取暂停清单"))
+            .expect("解析暂停清单");
+    assert_eq!(
+        pauses["channels"][0]["pauses"][0],
+        serde_json::json!({"paused_us": 10, "resumed_us": 20})
+    );
+}
+
+#[test]
+fn marks_follow_segment_ownership_across_flush() {
+    let (_cleanup, root) = temp_dir("marks-segments");
+    let mut recorder = Recorder::start(root.clone(), &[ID.to_owned()]).expect("开始连续录制");
+    let recording_dir = wait_for_recording_dir(&root);
+
+    for index in 0..SEGMENT_POINTS - 1 {
+        let time_us = index as u64;
+        recorder.observe(&value_event(ID, time_us, sample_value(time_us)));
+    }
+    recorder
+        .mark("首段".into(), "刷盘前".into())
+        .expect("登记首段事件");
+    let last_first = (SEGMENT_POINTS - 1) as u64;
+    recorder.observe(&value_event(ID, last_first, sample_value(last_first)));
+    wait_for_segment_dir(&recording_dir);
+
+    let second_time = SEGMENT_POINTS as u64;
+    recorder.observe(&value_event(ID, second_time, sample_value(second_time)));
+    recorder
+        .mark("次段".into(), "刷盘后".into())
+        .expect("登记次段事件");
+    let done = recorder.finish().expect("完成分段录制");
+
+    let mut segments: Vec<_> = segment_dirs(&done.dir)
+        .into_iter()
+        .map(|dir| {
+            let tracks = reopen_tracks(&dir).expect("重开分段");
+            (dir, tracks)
+        })
+        .collect();
+    assert_eq!(segments.len(), 2);
+    segments.sort_by_key(|(_, tracks)| tracks[0].points[0].0);
+
+    let first_events = read_events(&segments[0].0).expect("首段事件");
+    assert_eq!(first_events.len(), 1);
+    assert_eq!(first_events[0].timestamp_us, last_first - 1);
+    assert_eq!(first_events[0].name, "首段");
+    assert_eq!(first_events[0].comment, "刷盘前");
+
+    let second_events = read_events(&segments[1].0).expect("次段事件");
+    assert_eq!(second_events.len(), 1);
+    assert_eq!(second_events[0].timestamp_us, second_time);
+    assert_eq!(second_events[0].name, "次段");
+    assert_eq!(second_events[0].comment, "刷盘后");
+
+    let all = read_events(&done.dir).expect("整次录制事件");
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].name, "首段");
+    assert_eq!(all[1].name, "次段");
 }

@@ -3,7 +3,7 @@
 //! 结构来自 `openape_proto`：同一份类型既走 gRPC 也走 `--json`，两边不会
 //! 各写一遍再漂移（M2-11 之前这里是本地 serde 结构，已下线）。
 
-use openape_diag::Fault;
+use openape_diag::{Diagnostic, Fault};
 use openape_proto::{BusCapabilities, ChannelProbe, ConnectInfo, ProtocolVersion, ReadResponse};
 use openape_session::ChannelProbe as SessionProbe;
 use serde::Serialize;
@@ -73,6 +73,35 @@ pub fn render<T: Serialize>(
     } else {
         Ok(human())
     }
+}
+
+/// 渲染 CLI 的故障输出。
+///
+/// JSON 模式保留既有 [`Fault`] 字段（`code`、`severity`、`message`、`context`、
+/// `hint`、`cause`），再合并 [`Diagnostic`] 的结构化字段，旧消费者不必改解析
+/// 路径；人读模式直接使用 [`Diagnostic`] 的稳定展示，两端来自同一份诊断值。
+pub fn render_fault(fault: &Fault, json: bool) -> String {
+    let diagnostic = Diagnostic::from_fault(fault);
+    if !json {
+        return diagnostic.to_string();
+    }
+    fault_report_value(fault, &diagnostic)
+        .and_then(|value| serde_json::to_string_pretty(&value))
+        .unwrap_or_else(|_| fault.to_string())
+}
+
+fn fault_report_value(
+    fault: &Fault,
+    diagnostic: &Diagnostic,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let mut value = serde_json::to_value(fault)?;
+    let diagnostic_value = serde_json::to_value(diagnostic)?;
+    if let (Some(target), Some(extra)) = (value.as_object_mut(), diagnostic_value.as_object()) {
+        for (key, field) in extra {
+            target.entry(key.clone()).or_insert_with(|| field.clone());
+        }
+    }
+    Ok(value)
 }
 
 /// 信息源探测报告。
@@ -166,5 +195,108 @@ impl SourceVariable {
             "{} @{:#010X} {}{dims} 角色={role}{raw}",
             self.symbol, self.address, self.elem
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use openape_diag::{Domain, FaultCode, Severity};
+
+    use super::*;
+
+    fn fault_with_diagnostics() -> Fault {
+        let inner = Fault::new(
+            FaultCode::from_const(Domain::Bus, 1),
+            Severity::Error,
+            "socket 已关闭",
+        )
+        .with_context("channel", "vcan0");
+        Fault::new(
+            FaultCode::from_const(Domain::Session, 15),
+            Severity::Error,
+            "写入值超出量程",
+        )
+        .with_context("symbol", "engine.speed_limit")
+        .with_context("field", "map[2][3]")
+        .with_context("expected", "0..=100")
+        .with_context("actual", "150")
+        .with_context("location", "12:4")
+        .with_context("batch_no", "7")
+        .with_hint("按 A2L 的 min/max 调整写入值")
+        .with_cause(inner)
+    }
+
+    #[test]
+    fn fault_json_keeps_legacy_fields_and_adds_diagnostic_fields() {
+        let fault = fault_with_diagnostics();
+        let rendered = render_fault(&fault, true);
+        let json: serde_json::Value = serde_json::from_str(&rendered).expect("合法 JSON");
+
+        assert_eq!(json["code"], 4015);
+        assert_eq!(json["severity"], "error");
+        assert_eq!(json["message"], "写入值超出量程");
+        assert_eq!(json["context"]["batch_no"], "7");
+        assert_eq!(json["hint"], "按 A2L 的 min/max 调整写入值");
+        assert_eq!(json["cause"]["code"], 1001);
+
+        assert_eq!(json["target"]["kind"], "variable");
+        assert_eq!(json["target"]["id"], "engine.speed_limit");
+        assert_eq!(json["target"]["field"], "map[2][3]");
+        assert_eq!(json["target"]["source"]["line"], 12);
+        assert_eq!(json["target"]["source"]["column"], 4);
+        assert_eq!(json["expected"]["kind"], "text");
+        assert_eq!(json["expected"]["value"], "0..=100");
+        assert_eq!(json["actual"]["value"], "150");
+        assert_eq!(json["causes"][0]["code"], 1001);
+        assert_eq!(json["causes"][0]["message"], "socket 已关闭");
+        assert_eq!(json["execution"], "failed");
+        assert_eq!(json["recovery"], "not_required");
+        assert_eq!(json["retry"]["kind"], "never");
+        assert_eq!(json["detail_level"], "summary");
+        assert_eq!(json["suggestions"][0], "按 A2L 的 min/max 调整写入值");
+        assert_eq!(json["details"]["batch_no"], "7");
+    }
+
+    #[test]
+    fn fault_human_uses_the_same_diagnostic_value() {
+        let human = render_fault(&fault_with_diagnostics(), false);
+        assert!(human.starts_with("[4015] 写入值超出量程"), "{human}");
+        assert!(
+            human.contains("对象：变量 engine.speed_limit 字段 map[2][3]"),
+            "{human}"
+        );
+        assert!(human.contains("期望 0..=100，实测 150"), "{human}");
+        assert!(human.contains("执行：失败"), "{human}");
+        assert!(human.contains("恢复：无需恢复"), "{human}");
+        assert!(
+            human.contains("建议：按 A2L 的 min/max 调整写入值"),
+            "{human}"
+        );
+        assert!(
+            human.contains("重试：禁止重试：未声明重试条件，禁止自动重试"),
+            "{human}"
+        );
+    }
+
+    #[test]
+    fn minimal_fault_json_preserves_existing_shape() {
+        let fault = Fault::new(
+            FaultCode::from_const(Domain::Internal, 1),
+            Severity::Error,
+            "参数无效",
+        );
+        let rendered = render_fault(&fault, true);
+        let json: serde_json::Value = serde_json::from_str(&rendered).expect("合法 JSON");
+        assert_eq!(json["code"], 9001);
+        assert_eq!(json["severity"], "error");
+        assert_eq!(json["message"], "参数无效");
+        assert!(json.get("context").is_none());
+        assert!(json.get("hint").is_none());
+        assert!(json.get("cause").is_none());
+        assert!(json.get("target").is_none());
+        assert_eq!(json["execution"], "failed");
+        assert_eq!(json["recovery"], "not_required");
+        assert_eq!(json["retry"]["kind"], "never");
+        assert_eq!(json["detail_level"], "summary");
     }
 }

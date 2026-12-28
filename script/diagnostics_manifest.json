@@ -2251,7 +2251,7 @@
         {
           "path": "crates/daemon/tests/calibration_matrix.rs",
           "format": "text",
-          "sha256": "30d94a764acfd9fcd274e4d31a0be162d1d8af355adce0f979a1150098d0151e"
+          "sha256": "6a1c00483b13105344e7f34aa6be4367c0376d64d971a16fc61f4eaa6486c54a"
         },
         {
           "path": "crates/sim-ecu/src/calibration.rs",
@@ -2270,7 +2270,7 @@
       "cleanup": [
         "停止测试进程与本地服务，清理隔离状态目录"
       ],
-      "fixture_sha256": "6b7af287bbc0cce823ed3e438ed07a7f86c7d52b03c4b551c89590ad359f7980"
+      "fixture_sha256": "c89c49a5f0a02236d7b041c312b32e0cf99970e9bc91e755ec4e16030090f25b"
     },
     {
       "scope": "M9-software",
@@ -2287,7 +2287,7 @@
         {
           "path": "crates/daemon/tests/calibration_matrix.rs",
           "format": "text",
-          "sha256": "30d94a764acfd9fcd274e4d31a0be162d1d8af355adce0f979a1150098d0151e"
+          "sha256": "6a1c00483b13105344e7f34aa6be4367c0376d64d971a16fc61f4eaa6486c54a"
         },
         {
           "path": "crates/sim-ecu/src/calibration.rs",
@@ -2306,7 +2306,7 @@
       "cleanup": [
         "停止测试进程与本地服务，清理隔离状态目录"
       ],
-      "fixture_sha256": "6b7af287bbc0cce823ed3e438ed07a7f86c7d52b03c4b551c89590ad359f7980"
+      "fixture_sha256": "c89c49a5f0a02236d7b041c312b32e0cf99970e9bc91e755ec4e16030090f25b"
     },
     {
       "scope": "M9-software",

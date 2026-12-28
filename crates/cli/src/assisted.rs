@@ -7,8 +7,10 @@ use std::{
     time::Duration,
 };
 
-pub(crate) fn tools() -> [Value; 2] {
+pub(crate) fn tools() -> [Value; 4] {
     [
+        json!({"name":"project_publish","description":"请求桌面发布已预览的工程包。用途、清单、路径均由人工指定和确认。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"replay_report","description":"请求人工确认，将桌面当前回放的 MF4、趋势图、直方图和箱线图保存在本机。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"session_status","description":"请求桌面确认并查询主通道写权和标定目录","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"calibration_write","description":"请求人工确认主通道单个标量写入并回读。原值须匹配，未知结果禁止重试。","inputSchema":{"type":"object","properties":{"symbol":{"type":"string"},"expected":{"type":"number"},"value":{"type":"number"}},"required":["symbol","expected","value"],"additionalProperties":false}}),
     ]

@@ -14,6 +14,7 @@ use openape_desktop_source::recording::Playback;
 use openape_workbench::{Point as SamplePoint, Workbench};
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 mod recordings;
 use recordings::{OpenRequest, Recordings, Scope};
@@ -36,13 +37,16 @@ const PLAYBACK_SOURCE: usize = usize::MAX;
 const SHARED_SOURCE: usize = usize::MAX - 1;
 const AXIS_TICKS: usize = 3;
 const TIME_TICKS: usize = 4;
+const MARKER_HOVER_FRACTION: f64 = 0.012;
+const MARKER_BADGE_HEIGHT: f32 = 12.0;
+const MARKER_BADGE_GAP: f32 = 2.0;
+const MARKER_BADGE_ROWS: usize = 3;
 
 pub(super) struct CurvePanel {
     model: Entity<WorkspaceModel>,
     focus: FocusHandle,
     _model_observer: Subscription,
     viewport: Viewport,
-    chart_hidden: bool,
     hover_source: Option<usize>,
     hover_fraction: Option<f32>,
     drag: Option<DragState>,
@@ -55,25 +59,25 @@ impl CurvePanel {
     pub(super) fn new(model: Entity<WorkspaceModel>, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let model_observer = cx.observe(&model, |this, _, cx| {
-            if this.model.read(cx).playback.is_none() {
-                this.armed_cursor = None;
-                this.cursors = [None; 2];
-                if this.hover_source == Some(PLAYBACK_SOURCE) {
-                    this.hover_source = None;
-                    this.hover_fraction = None;
-                }
-                if this.drag.is_some_and(|drag| drag.source == PLAYBACK_SOURCE) {
-                    this.drag = None;
-                }
-            } else {
+            if this.model.read(cx).data.chart_hidden() {
+                this.release_chart_resources();
+            }
+            let playback = this.model.read(cx).playback.is_some();
+            if playback {
                 cx.notify();
                 return;
             }
-            if this.model.read(cx).selected().is_empty() {
-                this.viewport.reset();
+            this.armed_cursor = None;
+            this.cursors = [None; 2];
+            if this.hover_source == Some(PLAYBACK_SOURCE) {
                 this.hover_source = None;
                 this.hover_fraction = None;
+            }
+            if this.drag.is_some_and(|drag| drag.source == PLAYBACK_SOURCE) {
                 this.drag = None;
+            }
+            if this.model.read(cx).selected().is_empty() {
+                this.release_chart_resources();
             }
             cx.notify();
         });
@@ -82,7 +86,6 @@ impl CurvePanel {
             focus,
             _model_observer: model_observer,
             viewport: Viewport::default(),
-            chart_hidden: false,
             hover_source: None,
             hover_fraction: None,
             drag: None,
@@ -92,6 +95,31 @@ impl CurvePanel {
         };
         panel.refresh_recordings(cx);
         panel
+    }
+
+    fn release_chart_resources(&mut self) {
+        self.viewport.reset();
+        self.hover_source = None;
+        self.hover_fraction = None;
+        self.drag = None;
+        self.armed_cursor = None;
+        self.cursors = [None; 2];
+    }
+
+    fn set_chart_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        let changed = self.model.update(cx, |model, cx| {
+            let changed = model.data.set_chart_hidden(hidden);
+            if changed {
+                cx.notify();
+            }
+            changed
+        });
+        if changed {
+            if hidden {
+                self.release_chart_resources();
+            }
+            cx.notify();
+        }
     }
 
     fn refresh_recordings(&mut self, cx: &mut Context<Self>) {
@@ -234,7 +262,7 @@ impl CurvePanel {
                             let message = format!("{title} · {tracks} 路 · {points} 点");
                             panel.recordings.message = message.clone();
                             panel.model.update(cx, |model, cx| {
-                                model.playback = Some(playback);
+                                model.set_replay(playback, cx);
                                 model.notice = message;
                                 cx.notify();
                             });
@@ -733,11 +761,37 @@ struct ChartSeries {
     domain: (f64, f64),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChartMarker {
+    number: u64,
+    time_us: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MarkerDetail {
+    number: u64,
+    time_us: u64,
+    detail: String,
+}
+
+impl MarkerDetail {
+    fn text(&self) -> String {
+        let detail = self.detail.trim();
+        if detail.is_empty() {
+            format!("事件 #{} · {} µs", self.number, self.time_us)
+        } else {
+            format!("事件 #{} · {} µs · {detail}", self.number, self.time_us)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ChartColors {
     border: Hsla,
     grid: Hsla,
     muted: Hsla,
+    warning: Hsla,
+    warning_foreground: Hsla,
     dark: bool,
 }
 
@@ -764,6 +818,7 @@ struct ReadoutColors {
     border: Hsla,
     muted: Hsla,
     foreground: Hsla,
+    warning: Hsla,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -806,20 +861,72 @@ impl Focusable for CurvePanel {
 impl Render for CurvePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let readout_colors = ReadoutColors {
-            dark: theme.is_dark(),
-            border: theme.border,
-            muted: theme.muted,
-            foreground: theme.muted_foreground,
-        };
-        let pixels = ((f32::from(window.viewport_size().width) - 520.0).max(1.0) as usize)
-            .clamp(1, MAX_DOWNSAMPLE_BUCKETS);
         let view = cx.entity();
         let open_locked = {
             let model = self.model.read(cx);
             model.saving || model.recording.is_some()
         };
         let recording_area = self.recording_area(view.clone(), theme, open_locked);
+        if self.model.read(cx).data.chart_hidden() {
+            let (selected_count, playback_tracks) = {
+                let model = self.model.read(cx);
+                (
+                    model.selected().len(),
+                    model.playback.as_ref().map(Vec::len),
+                )
+            };
+            let title = if playback_tracks.is_some() {
+                "MF4 回放"
+            } else {
+                "观测曲线"
+            };
+            let hint = match playback_tracks {
+                Some(tracks) => {
+                    format!("图表已隐藏 · {tracks} 路回放与游标资源已释放，采集、录制与历史继续")
+                }
+                None => format!(
+                    "图表已隐藏 · {selected_count} 路引用保持不变，采集、订阅、历史与 F6 窗口录制继续"
+                ),
+            };
+            return v_flex()
+                .w_full()
+                .p_3()
+                .gap_2()
+                .child(recording_area)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(hint),
+                        )
+                        .child(chart_toggle_button(view.clone(), true)),
+                )
+                .into_any_element();
+        }
+        let markers = snapshot_markers(self.model.read(cx));
+        let readout_colors = ReadoutColors {
+            dark: theme.is_dark(),
+            border: theme.border,
+            muted: theme.muted,
+            foreground: theme.muted_foreground,
+            warning: theme.warning,
+        };
+        let pixels = ((f32::from(window.viewport_size().width) - 520.0).max(1.0) as usize)
+            .clamp(1, MAX_DOWNSAMPLE_BUCKETS);
         if let Some(tracks) = self.model.read(cx).playback.as_ref() {
             let start = tracks
                 .iter()
@@ -835,6 +942,7 @@ impl Render for CurvePanel {
             let hover = (self.hover_source == Some(PLAYBACK_SOURCE))
                 .then_some(self.hover_fraction)
                 .flatten();
+            let hover_detail = hover_marker_detail(self.model.read(cx), &markers, window, hover);
             let visible = tracks
                 .iter()
                 .map(|track| visible_slice(&track.points, window, pixels))
@@ -853,6 +961,7 @@ impl Render for CurvePanel {
                 view.clone(),
                 PLAYBACK_SOURCE,
                 series,
+                markers.clone(),
                 ChartView {
                     cursors: self.cursors,
                     time_window: window,
@@ -862,6 +971,8 @@ impl Render for CurvePanel {
                         border: theme.border,
                         grid: theme.chart_grid,
                         muted: theme.muted_foreground,
+                        warning: theme.warning,
+                        warning_foreground: theme.warning_foreground,
                         dark: theme.is_dark(),
                     },
                 },
@@ -890,6 +1001,13 @@ impl Render for CurvePanel {
                     .aria_value(summary.clone())
                     .child(summary),
             );
+            if let Some(detail) = hover_detail.as_ref() {
+                readouts = readouts.child(marker_detail_view(
+                    detail,
+                    readout_colors,
+                    "playback-marker-detail",
+                ));
+            }
             for (index, t) in tracks.iter().enumerate() {
                 let label = playback_track_readout(t, pointer, self.cursors);
                 readouts = readouts.child(
@@ -953,7 +1071,8 @@ impl Render for CurvePanel {
                             view.clone(),
                             self.viewport,
                             theme.muted_foreground,
-                        )),
+                        ))
+                        .child(chart_toggle_button(view.clone(), false)),
                 )
                 .child(readouts)
                 .child(
@@ -1028,12 +1147,22 @@ impl Render for CurvePanel {
         } else {
             None
         };
-        let hover_bar = if self.chart_hidden {
-            None
+        let hover_marker = if hover_source_active {
+            hover_marker_detail(
+                self.model.read(cx),
+                &markers,
+                visible_window,
+                self.hover_fraction,
+            )
         } else {
-            hover_info
-                .as_ref()
-                .map(|(time, rows)| hover_readout(rows, *time, readout_colors))
+            None
+        };
+        let hover_bar = match (hover_info.as_ref(), hover_marker.as_ref()) {
+            (Some((time, rows)), marker) => {
+                Some(hover_readout(rows, *time, marker, readout_colors))
+            }
+            (None, Some(marker)) => Some(marker_hover_bar(marker, readout_colors)),
+            (None, None) => None,
         };
 
         let mut header_tail = h_flex().flex_none().items_center().gap_1().child(
@@ -1043,35 +1172,12 @@ impl Render for CurvePanel {
                 .child(format!("已选 {selected_count} 路")),
         );
         if selected_count > 0 {
-            if !self.chart_hidden {
-                header_tail = header_tail.child(zoom_controls(
-                    view.clone(),
-                    self.viewport,
-                    theme.muted_foreground,
-                ));
-            }
-            let visibility_view = view.clone();
-            header_tail = header_tail.child(
-                Button::new("curve-chart-toggle")
-                    .xsmall()
-                    .ghost()
-                    .label(if self.chart_hidden {
-                        "显示图表"
-                    } else {
-                        "隐藏图表"
-                    })
-                    .on_click(move |_, _, cx| {
-                        visibility_view.update(cx, |this, cx| {
-                            this.chart_hidden = !this.chart_hidden;
-                            if this.chart_hidden {
-                                this.hover_source = None;
-                                this.hover_fraction = None;
-                                this.drag = None;
-                            }
-                            cx.notify();
-                        });
-                    }),
-            );
+            header_tail = header_tail.child(zoom_controls(
+                view.clone(),
+                self.viewport,
+                theme.muted_foreground,
+            ));
+            header_tail = header_tail.child(chart_toggle_button(view.clone(), false));
             let owner = self.model.clone();
             header_tail = header_tail.child(
                 Button::new("clear-curves")
@@ -1086,11 +1192,6 @@ impl Render for CurvePanel {
                     }),
             );
         }
-        let header_hint = if self.chart_hidden {
-            "已隐藏图表 · 采集、订阅和历史继续，已选引用保持不变"
-        } else {
-            "滚轮时间 · Ctrl+滚轮数值 · 拖动/Shift 平移 · 单路卡片“加入共轴”"
-        };
         let header = h_flex()
             .w_full()
             .items_center()
@@ -1108,7 +1209,7 @@ impl Render for CurvePanel {
                     .truncate()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(header_hint),
+                    .child("滚轮时间 · Ctrl+滚轮数值 · 拖动/Shift 平移 · 单路卡片“加入共轴”"),
             )
             .child(header_tail);
 
@@ -1154,20 +1255,16 @@ impl Render for CurvePanel {
                 .collect::<Vec<_>>();
             Some((series, legend, note))
         };
-        let axis_note_bar = if self.chart_hidden {
-            None
-        } else {
-            shared_build
-                .as_ref()
-                .and_then(|(_, _, note)| note.clone())
-                .map(|note| {
-                    div()
-                        .w_full()
-                        .text_xs()
-                        .text_color(theme.warning)
-                        .child(note)
-                })
-        };
+        let axis_note_bar = shared_build
+            .as_ref()
+            .and_then(|(_, _, note)| note.clone())
+            .map(|note| {
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .child(note)
+            });
         let independent_count = independent_entries.len();
         let shared_card = shared_build.map(|(series, legend, _)| {
             let shared_count = legend.len();
@@ -1178,6 +1275,7 @@ impl Render for CurvePanel {
                 view.clone(),
                 SHARED_SOURCE,
                 series,
+                markers.clone(),
                 ChartView {
                     cursors: [None; 2],
                     time_window: visible_window,
@@ -1187,6 +1285,8 @@ impl Render for CurvePanel {
                         border: theme.border,
                         grid: theme.chart_grid,
                         muted: theme.muted_foreground,
+                        warning: theme.warning,
+                        warning_foreground: theme.warning_foreground,
                         dark: theme.is_dark(),
                     },
                 },
@@ -1296,6 +1396,7 @@ impl Render for CurvePanel {
                 viewport: self.viewport,
                 hover: self.hover_fraction,
             };
+            let list_markers = markers.clone();
             let hover_source = self.hover_source;
             Some(
                 div()
@@ -1313,6 +1414,7 @@ impl Render for CurvePanel {
                                         owner.clone(),
                                         id.clone(),
                                         *index,
+                                        list_markers.clone(),
                                         PlotOptions { hover, ..options },
                                         cx,
                                     ))
@@ -1350,39 +1452,6 @@ impl Render for CurvePanel {
                         .child(
                             "可同时选择多路；默认各自独立，在单路卡片点“加入共轴”显式合并，空组不会自动共轴。",
                         ),
-                )
-                .into_any_element()
-        } else if self.chart_hidden {
-            let show_view = view.clone();
-            v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("图表已隐藏"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "当前 {selected_count} 路引用保持不变，采集、订阅和历史继续运行。"
-                        )),
-                )
-                .child(
-                    Button::new("curve-chart-show")
-                        .xsmall()
-                        .label("显示图表")
-                        .on_click(move |_, _, cx| {
-                            show_view.update(cx, |this, cx| {
-                                this.chart_hidden = false;
-                                cx.notify();
-                            });
-                        }),
                 )
                 .into_any_element()
         } else if let Some(shared) = shared_card {
@@ -1427,11 +1496,34 @@ impl Render for CurvePanel {
     }
 }
 
+fn chart_toggle_button(view: Entity<CurvePanel>, hidden: bool) -> AnyElement {
+    Button::new(if hidden {
+        "curve-chart-show"
+    } else {
+        "curve-chart-toggle"
+    })
+    .xsmall()
+    .ghost()
+    .label(if hidden {
+        "显示图表"
+    } else {
+        "隐藏图表"
+    })
+    .on_click(move |_, _, cx| {
+        view.update(cx, |this, cx| {
+            let hidden = !this.model.read(cx).data.chart_hidden();
+            this.set_chart_hidden(hidden, cx);
+        });
+    })
+    .into_any_element()
+}
+
 fn curve_lane(
     view: Entity<CurvePanel>,
     model: Entity<WorkspaceModel>,
     id: String,
     index: usize,
+    markers: Rc<Vec<ChartMarker>>,
     options: PlotOptions,
     cx: &mut App,
 ) -> AnyElement {
@@ -1483,6 +1575,7 @@ fn curve_lane(
             points: prepared.visible,
             domain: auto_domain,
         }],
+        markers,
         ChartView {
             cursors: [None; 2],
             time_window: window,
@@ -1492,6 +1585,8 @@ fn curve_lane(
                 border: theme.border,
                 grid: theme.chart_grid,
                 muted: theme.muted_foreground,
+                warning: theme.warning,
+                warning_foreground: theme.warning_foreground,
                 dark: theme.is_dark(),
             },
         },
@@ -1607,6 +1702,76 @@ fn selected_time_range(data: &Workbench, selected: &[String]) -> Option<(u64, u6
         found = true;
     }
     found.then_some((start, end))
+}
+
+fn snapshot_markers(model: &WorkspaceModel) -> Rc<Vec<ChartMarker>> {
+    Rc::new(
+        model
+            .markers
+            .iter()
+            .map(|marker| ChartMarker {
+                number: marker.number,
+                time_us: marker.time_us,
+            })
+            .collect(),
+    )
+}
+
+fn visible_markers(markers: &[ChartMarker], window: TimeWindow) -> Vec<ChartMarker> {
+    let mut visible = markers
+        .iter()
+        .copied()
+        .filter(|marker| marker.time_us >= window.start_us && marker.time_us <= window.end_us)
+        .collect::<Vec<_>>();
+    visible.sort_by_key(|marker| (marker.time_us, marker.number));
+    visible
+}
+
+fn marker_at_hover(
+    markers: &[ChartMarker],
+    window: TimeWindow,
+    hover: Option<f32>,
+) -> Option<ChartMarker> {
+    let hover = f64::from(hover?);
+    let mut best: Option<(f64, ChartMarker)> = None;
+    for &marker in markers {
+        if marker.time_us < window.start_us || marker.time_us > window.end_us {
+            continue;
+        }
+        let distance = (window.fraction_of(marker.time_us) - hover).abs();
+        if distance > MARKER_HOVER_FRACTION {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some((best_distance, best_marker)) => {
+                distance < best_distance
+                    || (distance == best_distance && marker.number < best_marker.number)
+            }
+        };
+        if replace {
+            best = Some((distance, marker));
+        }
+    }
+    best.map(|(_, marker)| marker)
+}
+
+fn hover_marker_detail(
+    model: &WorkspaceModel,
+    markers: &[ChartMarker],
+    window: TimeWindow,
+    hover: Option<f32>,
+) -> Option<MarkerDetail> {
+    let hovered = marker_at_hover(markers, window, hover)?;
+    model
+        .markers
+        .iter()
+        .find(|marker| marker.number == hovered.number && marker.time_us == hovered.time_us)
+        .map(|marker| MarkerDetail {
+            number: marker.number,
+            time_us: marker.time_us,
+            detail: marker.detail.clone(),
+        })
 }
 
 fn history_value_range(history: &VecDeque<SamplePoint>) -> Option<(f64, f64)> {
@@ -1825,7 +1990,12 @@ fn is_stale(sample: Option<SamplePoint>, time_us: u64, period_us: u32) -> bool {
     })
 }
 
-fn hover_readout(rows: &[HoverRow], hover_time: u64, colors: ReadoutColors) -> AnyElement {
+fn hover_readout(
+    rows: &[HoverRow],
+    hover_time: u64,
+    marker: Option<&MarkerDetail>,
+    colors: ReadoutColors,
+) -> AnyElement {
     let list = div()
         .id("curve-hover-list")
         .w_full()
@@ -1849,7 +2019,7 @@ fn hover_readout(rows: &[HoverRow], hover_time: u64, colors: ReadoutColors) -> A
                     hover_value(row)
                 )))
         })));
-    v_flex()
+    let mut readout = v_flex()
         .w_full()
         .gap_1()
         .px_2()
@@ -1873,8 +2043,59 @@ fn hover_readout(rows: &[HoverRow], hover_time: u64, colors: ReadoutColors) -> A
                         .text_color(colors.foreground)
                         .child(format!("{} 路 · 按信号顺序", rows.len())),
                 ),
+        );
+    if let Some(detail) = marker {
+        readout = readout.child(marker_detail_view(detail, colors, "curve-marker-detail"));
+    }
+    readout.child(list).into_any_element()
+}
+
+fn marker_hover_bar(detail: &MarkerDetail, colors: ReadoutColors) -> AnyElement {
+    v_flex()
+        .w_full()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.muted.opacity(0.32))
+        .text_xs()
+        .child(marker_detail_view(detail, colors, "curve-marker-detail"))
+        .into_any_element()
+}
+
+fn marker_detail_view(
+    detail: &MarkerDetail,
+    colors: ReadoutColors,
+    id: &'static str,
+) -> AnyElement {
+    let text = detail.text();
+    let body = if detail.detail.trim().is_empty() {
+        format!("{} µs", detail.time_us)
+    } else {
+        format!("{} µs · {}", detail.time_us, detail.detail.trim())
+    };
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_1()
+        .id(id)
+        .role(gpui::accesskit::Role::Label)
+        .aria_value(text)
+        .child(
+            div()
+                .flex_none()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(colors.warning)
+                .child(format!("#{}", detail.number)),
         )
-        .child(list)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_color(colors.foreground)
+                .child(body),
+        )
         .into_any_element()
 }
 
@@ -2084,6 +2305,7 @@ fn paint_dot(window: &mut Window, center: Point<Pixels>, color: Hsla, radius: f3
 fn paint_curve_chart(
     bounds: Bounds<Pixels>,
     series: &[ChartSeries],
+    markers: &[ChartMarker],
     view: ChartView,
     window: &mut Window,
     cx: &mut App,
@@ -2152,6 +2374,68 @@ fn paint_curve_chart(
         }
     }
 
+    let hovered_marker = marker_at_hover(markers, view.time_window, view.hover);
+    let plot_left = plot.left().as_f32();
+    let plot_right = plot.right().as_f32();
+    let plot_top = plot.top().as_f32();
+    let plot_bottom = plot.bottom().as_f32();
+    let plot_width_px = plot.size.width.as_f32();
+    let mut row_right = [f32::NEG_INFINITY; MARKER_BADGE_ROWS];
+    let mut badges = Vec::new();
+    for marker in visible_markers(markers, view.time_window) {
+        let fraction = view.time_window.fraction_of(marker.time_us) as f32;
+        let x = plot_left + plot_width_px * fraction.clamp(0.0, 1.0);
+        let hovered = hovered_marker.is_some_and(|hovered| {
+            hovered.number == marker.number && hovered.time_us == marker.time_us
+        });
+        let mut line = PathBuilder::stroke(px(if hovered { 2.0 } else { 1.0 }));
+        if !hovered {
+            line = line.dash_array(&[px(4.), px(3.)]);
+        }
+        line.move_to(point(px(x), plot.top()));
+        line.line_to(point(px(x), plot.bottom()));
+        if let Ok(path) = line.build() {
+            let color = if hovered {
+                view.colors.warning
+            } else {
+                view.colors.warning.opacity(0.68)
+            };
+            window.with_content_mask(Some(ContentMask { bounds: plot }), |window| {
+                window.paint_path(path, color);
+            });
+        }
+
+        let label = marker.number.to_string();
+        let width = 8.0 + label.len() as f32 * 5.5;
+        let min_center = plot_left + width / 2.0 + 1.0;
+        let max_center = plot_right - width / 2.0 - 1.0;
+        let center = if min_center <= max_center {
+            x.clamp(min_center, max_center)
+        } else {
+            (plot_left + plot_right) / 2.0
+        };
+        let left = center - width / 2.0;
+        let right = center + width / 2.0;
+        let row = (0..MARKER_BADGE_ROWS)
+            .find(|&row| row_right[row] + MARKER_BADGE_GAP <= left)
+            .unwrap_or_else(|| {
+                (0..MARKER_BADGE_ROWS)
+                    .min_by(|&a, &b| row_right[a].total_cmp(&row_right[b]))
+                    .unwrap_or(0)
+            });
+        row_right[row] = right;
+        let max_y = (plot_bottom - MARKER_BADGE_HEIGHT - 1.0).max(plot_top);
+        let y = (plot_top + 2.0 + row as f32 * (MARKER_BADGE_HEIGHT + MARKER_BADGE_GAP)).min(max_y);
+        badges.push((
+            label,
+            Bounds::new(
+                point(px(left), px(y)),
+                size(px(width), px(MARKER_BADGE_HEIGHT)),
+            ),
+            hovered,
+        ));
+    }
+
     for (index, time) in view.cursors.into_iter().enumerate() {
         if let Some(us) =
             time.filter(|t| (view.time_window.start_us..=view.time_window.end_us).contains(t))
@@ -2177,7 +2461,7 @@ fn paint_curve_chart(
         }
     }
 
-    let mut labels = Vec::with_capacity(AXIS_TICKS + TIME_TICKS + 2);
+    let mut labels = Vec::with_capacity(AXIS_TICKS + TIME_TICKS + 2 + badges.len());
     let plot_height = plot.size.height.as_f32();
     for tick in 0..AXIS_TICKS {
         let fraction = tick as f64 / (AXIS_TICKS - 1) as f64;
@@ -2227,6 +2511,27 @@ fn paint_curve_chart(
             .font_size(px(10.0)),
         );
     }
+    for (label, badge, hovered) in badges {
+        let background = if hovered {
+            view.colors.warning
+        } else {
+            view.colors.warning.opacity(0.86)
+        };
+        window.paint_quad(fill(badge, background).corner_radii(px(2.0)));
+        labels.push(
+            PlotText::new(
+                label,
+                point(
+                    badge.center().x - bounds.left(),
+                    badge.top() - bounds.top() + px(1.0),
+                ),
+                view.colors.warning_foreground,
+            )
+            .font_size(px(9.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .align(TextAlign::Center),
+        );
+    }
     PlotLabel::new(labels).paint(&bounds, window, cx);
 }
 
@@ -2234,12 +2539,13 @@ fn chart_canvas(
     view: Entity<CurvePanel>,
     source: usize,
     series: Vec<ChartSeries>,
+    markers: Rc<Vec<ChartMarker>>,
     chart_view: ChartView,
 ) -> AnyElement {
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |bounds, hitbox, window, cx| {
-            paint_curve_chart(bounds, &series, chart_view, window, cx);
+            paint_curve_chart(bounds, &series, markers.as_slice(), chart_view, window, cx);
             register_chart_events(view, source, bounds, hitbox, window, chart_view.time_window);
         },
     )
@@ -2469,10 +2775,10 @@ pub(super) fn curve_color(index: usize, dark: bool) -> Rgba {
 #[cfg(test)]
 mod tests {
     use super::{
-        PLOT_BOTTOM, PLOT_LEFT, PLOT_RIGHT, PLOT_TOP, SignalMeta, TimeWindow, Viewport,
-        build_hover_rows, combined_points_domain, padded_domain, playback_period_us,
-        playback_track_readout, playback_value_at, plot_bounds, plot_fraction, shared_axis_warning,
-        visible_samples,
+        ChartMarker, MarkerDetail, PLOT_BOTTOM, PLOT_LEFT, PLOT_RIGHT, PLOT_TOP, SignalMeta,
+        TimeWindow, Viewport, build_hover_rows, combined_points_domain, marker_at_hover,
+        padded_domain, playback_period_us, playback_track_readout, playback_value_at, plot_bounds,
+        plot_fraction, shared_axis_warning, visible_markers, visible_samples,
     };
     use gpui::{Bounds, point, px, size};
     use openape_desktop_source::recording::Playback;
@@ -2938,5 +3244,140 @@ mod tests {
         assert!((x - 0.5).abs() < 1e-6);
         assert!((y - 0.5).abs() < 1e-6);
         assert!(plot_fraction(plot, bounds.origin).is_none());
+    }
+
+    #[test]
+    fn visible_markers_filter_window_and_sort_by_time_then_number() {
+        let markers = [
+            ChartMarker {
+                number: 3,
+                time_us: 50,
+            },
+            ChartMarker {
+                number: 1,
+                time_us: 10,
+            },
+            ChartMarker {
+                number: 2,
+                time_us: 20,
+            },
+            ChartMarker {
+                number: 4,
+                time_us: 100,
+            },
+            ChartMarker {
+                number: 0,
+                time_us: 50,
+            },
+        ];
+        let window = TimeWindow {
+            start_us: 10,
+            end_us: 50,
+        };
+        assert_eq!(
+            visible_markers(&markers, window),
+            vec![
+                ChartMarker {
+                    number: 1,
+                    time_us: 10
+                },
+                ChartMarker {
+                    number: 2,
+                    time_us: 20
+                },
+                ChartMarker {
+                    number: 0,
+                    time_us: 50
+                },
+                ChartMarker {
+                    number: 3,
+                    time_us: 50
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn marker_hover_picks_nearest_visible_marker_within_threshold() {
+        let markers = [
+            ChartMarker {
+                number: 2,
+                time_us: 0,
+            },
+            ChartMarker {
+                number: 1,
+                time_us: 500,
+            },
+            ChartMarker {
+                number: 3,
+                time_us: 700,
+            },
+            ChartMarker {
+                number: 4,
+                time_us: 900,
+            },
+        ];
+        let window = TimeWindow {
+            start_us: 0,
+            end_us: 1000,
+        };
+        assert_eq!(
+            marker_at_hover(&markers, window, Some(0.507)).map(|marker| marker.number),
+            Some(1)
+        );
+        assert_eq!(
+            marker_at_hover(&markers, window, Some(0.51)).map(|marker| marker.number),
+            Some(1)
+        );
+        assert_eq!(marker_at_hover(&markers, window, Some(0.55)), None);
+        assert_eq!(marker_at_hover(&markers, window, None), None);
+
+        let zoomed = TimeWindow {
+            start_us: 600,
+            end_us: 1000,
+        };
+        assert_eq!(
+            marker_at_hover(&markers, zoomed, Some(0.25)).map(|marker| marker.number),
+            Some(3)
+        );
+        assert_eq!(marker_at_hover(&markers, zoomed, Some(0.0)), None);
+    }
+
+    #[test]
+    fn marker_hover_breaks_ties_by_number() {
+        let markers = [
+            ChartMarker {
+                number: 9,
+                time_us: 500,
+            },
+            ChartMarker {
+                number: 4,
+                time_us: 500,
+            },
+        ];
+        let window = TimeWindow {
+            start_us: 0,
+            end_us: 1000,
+        };
+        assert_eq!(
+            marker_at_hover(&markers, window, Some(0.5)).map(|marker| marker.number),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn marker_detail_text_includes_number_time_and_detail() {
+        let detail = MarkerDetail {
+            number: 7,
+            time_us: 123,
+            detail: " 通道 xcp:rpm · 写回成功 ".into(),
+        };
+        assert_eq!(detail.text(), "事件 #7 · 123 µs · 通道 xcp:rpm · 写回成功");
+        let empty = MarkerDetail {
+            number: 1,
+            time_us: 0,
+            detail: "   ".into(),
+        };
+        assert_eq!(empty.text(), "事件 #1 · 0 µs");
     }
 }

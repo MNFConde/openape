@@ -9,7 +9,7 @@ mod interactive;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use openape_cli::{calibration, commands};
+use openape_cli::{calibration, commands, output};
 use openape_diag::{Fault, Verbosity, log};
 
 #[derive(Debug, Parser)]
@@ -699,14 +699,7 @@ async fn read(cli: &Cli, args: &ReadArgs) -> Result<String, Fault> {
 }
 
 fn report_fault(fault: &Fault, json: bool) {
-    if json {
-        match serde_json::to_string_pretty(fault) {
-            Ok(text) => eprintln!("{text}"),
-            Err(_) => eprintln!("{fault}"),
-        }
-    } else {
-        eprintln!("{fault}");
-    }
+    eprintln!("{}", output::render_fault(fault, json));
 }
 
 fn main() -> ExitCode {

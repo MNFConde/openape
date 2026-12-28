@@ -1,10 +1,16 @@
 use super::*;
 use gpui::component::{
-    Disableable as _, WindowExt,
-    button::Button,
+    ActiveTheme as _, Disableable as _, WindowExt,
+    button::{Button, ButtonVariants as _},
     input::{Input, InputState, Position, Textarea, TextareaState},
 };
-use openape_desktop_source::settings::{Action, EventDirectory, execute};
+use openape_desktop_source::{
+    project::{
+        ExportPreview, ExportPurpose, Layout, PreparedExport, import_project, prepare_export,
+    },
+    settings::{Action, EventDirectory, execute},
+};
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -12,6 +18,7 @@ enum Pending {
     Request,
     Configure,
     Events,
+    Preview,
     Export,
     Import,
 }
@@ -24,12 +31,22 @@ struct ConfigIssue {
     detail: String,
 }
 
+struct ExportPreviewState {
+    prepared: PreparedExport,
+    config: String,
+    layout: Layout,
+    base_dir: PathBuf,
+    destination: PathBuf,
+}
+
 pub(super) struct Settings {
     model: Entity<WorkspaceModel>,
     document: Entity<TextareaState>,
     applied_config: Option<String>,
     config_issue: Option<ConfigIssue>,
     _draft_observer: Subscription,
+    _package_observer: Subscription,
+    _folder_observer: Subscription,
     package: Entity<InputState>,
     folder: Entity<InputState>,
     import_folder: Entity<InputState>,
@@ -41,6 +58,8 @@ pub(super) struct Settings {
     signals: Entity<InputState>,
     message: String,
     pending: Pending,
+    export_purpose: ExportPurpose,
+    export_preview: Option<ExportPreviewState>,
 }
 
 impl Settings {
@@ -52,6 +71,12 @@ impl Settings {
     ) -> Self {
         let document = cx.new(|cx| TextareaState::new(window, cx).default_value(config.clone()));
         let draft_observer = cx.observe(&document, |_, _, cx| cx.notify());
+        let package =
+            cx.new(|cx| InputState::new(window, cx).placeholder("便携包完整路径（.openape）"));
+        let folder = cx
+            .new(|cx| InputState::new(window, cx).placeholder("工程目录绝对路径（依赖解析基准）"));
+        let package_observer = cx.observe(&package, |_, _, cx| cx.notify());
+        let folder_observer = cx.observe(&folder, |_, _, cx| cx.notify());
         let applied_config = (!config.trim().is_empty()).then_some(config);
         let mut panel = Self {
             model,
@@ -59,11 +84,10 @@ impl Settings {
             applied_config,
             config_issue: None,
             _draft_observer: draft_observer,
-            package: cx
-                .new(|cx| InputState::new(window, cx).placeholder("便携包完整路径（.openape）")),
-            folder: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("工程目录绝对路径（依赖解析基准）")
-            }),
+            _package_observer: package_observer,
+            _folder_observer: folder_observer,
+            package,
+            folder,
             import_folder: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("不存在或为空的导入目标绝对路径")
             }),
@@ -76,6 +100,8 @@ impl Settings {
                 .new(|cx| InputState::new(window, cx).placeholder("工程观测量 ID，空格分隔")),
             message: String::new(),
             pending: Pending::None,
+            export_purpose: ExportPurpose::SignalProfile,
+            export_preview: None,
         };
         panel.send(Action::Inspect, window, cx);
         panel
@@ -135,6 +161,7 @@ impl Settings {
         self.document
             .update(cx, |input, cx| input.set_value(applied, window, cx));
         self.config_issue = None;
+        self.export_preview = None;
     }
 
     fn cancel_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -204,72 +231,248 @@ impl Settings {
         self.send(Action::Configure(draft), window, cx);
     }
 
-    fn transfer(&mut self, export: bool, cx: &mut Context<Self>) {
+    fn export_paths(&self, cx: &App) -> (PathBuf, PathBuf) {
+        let destination = PathBuf::from(self.package.read(cx).value().trim());
+        let base_dir = PathBuf::from(self.folder.read(cx).value().trim());
+        (destination, base_dir)
+    }
+
+    fn export_targets(&self, cx: &App) -> Result<(PathBuf, PathBuf), String> {
+        let (destination, base_dir) = self.export_paths(cx);
+        if !destination.is_absolute() {
+            return Err("导出需要便携包的绝对路径".into());
+        }
+        if self.export_purpose == ExportPurpose::FullMigration && !base_dir.is_absolute() {
+            return Err("完整迁移需要工程目录的绝对路径，用于解析 a2l、dbc、elf 相对引用".into());
+        }
+        if destination.exists() {
+            return Err("导出目标已存在，请指定新文件名".into());
+        }
+        Ok((destination, base_dir))
+    }
+
+    pub(super) fn prepared_snapshot(
+        &self,
+        cx: &App,
+    ) -> Option<(&PreparedExport, &std::path::Path)> {
+        if self.busy() || !self.export_preview_is_current(cx) {
+            return None;
+        }
+        let state = self.export_preview.as_ref()?;
+        (!state.destination.exists()).then_some((&state.prepared, &state.destination))
+    }
+
+    fn export_preview_is_current(&self, cx: &App) -> bool {
+        let Some(state) = self.export_preview.as_ref() else {
+            return false;
+        };
+        let (destination, base_dir) = self.export_paths(cx);
+        state.prepared.preview.purpose == self.export_purpose
+            && state.destination == destination
+            && state.base_dir == base_dir
+            && state.config == self.draft_text(cx)
+            && state.layout == Layout::capture(&self.model.read(cx).data)
+    }
+
+    fn select_export_purpose(&mut self, purpose: ExportPurpose, cx: &mut Context<Self>) {
+        if self.busy() || self.export_purpose == purpose {
+            return;
+        }
+        self.export_purpose = purpose;
+        self.export_preview = None;
+        self.message = format!(
+            "导出用途已切换为“{}”；请重新生成导出前清单预览，尚未写入磁盘。",
+            purpose.label()
+        );
+        cx.notify();
+    }
+
+    fn preview_export(&mut self, cx: &mut Context<Self>) {
         if self.busy() {
             return;
         }
-        let file = std::path::PathBuf::from(self.package.read(cx).value().trim());
-        let project_dir = std::path::PathBuf::from(self.folder.read(cx).value().trim());
-        let dir = if export {
-            project_dir.clone()
-        } else {
-            std::path::PathBuf::from(self.import_folder.read(cx).value().trim())
+        let (destination, base_dir) = match self.export_targets(cx) {
+            Ok(targets) => targets,
+            Err(message) => {
+                self.export_preview = None;
+                self.message = message;
+                cx.notify();
+                return;
+            }
         };
-        if !file.is_absolute() || !dir.is_absolute() {
-            self.message = if export {
-                "导出需要便携包和工程目录的绝对路径".into()
-            } else {
-                "导入需要便携包和导入目标的绝对路径".into()
-            };
+        let config = self.draft_text(cx);
+        let layout = Layout::capture(&self.model.read(cx).data);
+        let purpose = self.export_purpose;
+        let preview_config = config.clone();
+        let preview_layout = layout.clone();
+        let preview_base_dir = base_dir.clone();
+        let preview_destination = destination.clone();
+        self.pending = Pending::Preview;
+        self.message = format!(
+            "正在校验并生成“{}”导出前清单预览；此阶段不写磁盘…",
+            purpose.label()
+        );
+        cx.notify();
+        let task = tokio::task::spawn_blocking(move || {
+            prepare_export(&config, &layout, &base_dir, purpose)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            let _ = this.update(cx, |panel, cx| {
+                panel.pending = Pending::None;
+                match result {
+                    Ok(prepared) => {
+                        panel.message = format!(
+                            "已生成“{}”导出预览：用途格式 v{}，容器 v{}，{} 个包内文件；尚未写磁盘。核对清单后再确认导出。",
+                            purpose.label(),
+                            prepared.preview.format_version,
+                            prepared.preview.package_version,
+                            prepared.preview.files.len(),
+                        );
+                        panel.export_preview = Some(ExportPreviewState {
+                            prepared,
+                            config: preview_config,
+                            layout: preview_layout,
+                            base_dir: preview_base_dir,
+                            destination: preview_destination,
+                        });
+                    }
+                    Err(error) => {
+                        panel.export_preview = None;
+                        panel.message = format!(
+                            "导出预览失败，尚未写磁盘，当前工程与配置保持不变：{error}"
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_export(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        if self.export_preview.is_none() {
+            self.message = "请先生成并核对导出前清单预览。".into();
             cx.notify();
             return;
         }
-        if !export && project_dir.is_absolute() && project_dir == dir {
+        if !self.export_preview_is_current(cx) {
+            self.export_preview = None;
+            self.message =
+                "导出预览已过期：用途、路径、配置草稿或工况布局已变化，请重新生成预览后再导出。"
+                    .into();
+            cx.notify();
+            return;
+        }
+        let (destination, prepared) = {
+            let Some(state) = self.export_preview.as_ref() else {
+                return;
+            };
+            (state.destination.clone(), state.prepared.clone())
+        };
+        if destination.exists() {
+            self.message =
+                "导出目标已存在，请更换便携包路径并重新生成预览；原文件未被改动。".into();
+            cx.notify();
+            return;
+        }
+        let purpose = prepared.preview.purpose;
+        self.pending = Pending::Export;
+        self.message = format!("正在按预览写入“{}”便携包…", purpose.label());
+        cx.notify();
+        let file = destination.clone();
+        let task = tokio::task::spawn_blocking(move || -> Result<ExportPreview, String> {
+            if file.exists() {
+                return Err("导出目标已存在，请指定新文件名".into());
+            }
+            prepared.export(&file)?;
+            Ok(prepared.preview)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            let _ = this.update(cx, |panel, cx| {
+                panel.pending = Pending::None;
+                match result {
+                    Ok(preview) => {
+                        panel.export_preview = None;
+                        panel.message = format!(
+                            "已按预览导出“{}” v{}：{} 个文件，目标 {}；当前工程与配置保持不变。",
+                            preview.purpose.label(),
+                            preview.format_version,
+                            preview.files.len(),
+                            destination.display(),
+                        );
+                    }
+                    Err(error) => {
+                        panel.message = format!(
+                            "导出失败，未发布新包；当前工程、已应用配置与已有文件均保持不变：{error}"
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn import_package(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        let file = PathBuf::from(self.package.read(cx).value().trim());
+        let project_dir = PathBuf::from(self.folder.read(cx).value().trim());
+        let dir = PathBuf::from(self.import_folder.read(cx).value().trim());
+        if !file.is_absolute() || !dir.is_absolute() {
+            self.message = "导入需要便携包和导入目标的绝对路径".into();
+            cx.notify();
+            return;
+        }
+        if project_dir.is_absolute() && project_dir == dir {
             self.message = "导入目标不能与工程目录相同；请选择新的空目录".into();
             cx.notify();
             return;
         }
-        let config = self.document.read(cx).value().to_string();
-        let layout = openape_desktop_source::project::Layout::capture(&self.model.read(cx).data);
-        self.pending = if export {
-            Pending::Export
-        } else {
-            Pending::Import
-        };
-        self.message = if export {
-            "正在校验当前配置草稿与依赖文件…".into()
-        } else {
-            "正在完整校验便携包与空目录条件…".into()
-        };
+        self.pending = Pending::Import;
+        self.message = "正在完整校验便携包与空目录条件…".into();
         cx.notify();
-        let task = tokio::task::spawn_blocking(move || -> Result<String, String> {
-            if export {
-                if file.exists() {
-                    return Err("文件已存在，请指定新文件名".into());
-                }
-                let project = layout.pack(&config, &dir)?;
-                project.export(&file)?;
-                Ok(format!("已导出工况和 {} 个依赖文件", project.files.len()))
-            } else {
-                openape_desktop_source::project::extract(&file, &dir)?;
-                Ok(
-                    "已导入空目录；当前会话、工程与配置草稿均未替换，确认来源后可在新窗口打开"
-                        .into(),
-                )
-            }
-        });
+        let task = tokio::task::spawn_blocking(move || import_project(&file, &dir));
         cx.spawn(async move |this, cx| {
-            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let result = task
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
             let _ = this.update(cx, |panel, cx| {
                 panel.pending = Pending::None;
                 panel.message = match result {
-                    Ok(message) => message,
-                    Err(e) if export => {
-                        format!("导出失败，当前工程与已应用配置保持不变：{e}")
+                    Ok(imported) => {
+                        let detail = match imported.signal.as_ref() {
+                            Some(signal) => format!(
+                                "{} v{}（{} 页、{} 项白名单对象；接收方仍须显式绑定本地定义与通道）",
+                                imported.purpose.label(),
+                                imported.format_version,
+                                signal.pages.len(),
+                                signal.items.len(),
+                            ),
+                            None => format!(
+                                "{} v{}",
+                                imported.purpose.label(),
+                                imported.format_version
+                            ),
+                        };
+                        format!(
+                            "已导入{detail}到空目录；当前会话、工程与配置草稿均未替换，确认来源后可在新窗口打开"
+                        )
                     }
-                    Err(e) => {
-                        format!("导入失败，目标工程与当前会话均未替换：{e}")
-                    }
+                    Err(error) => format!("导入失败，目标工程与当前会话均未替换：{error}"),
                 };
                 cx.notify();
             });
@@ -277,49 +480,274 @@ impl Settings {
         .detach();
     }
 
+    fn transfer(&mut self, export: bool, cx: &mut Context<Self>) {
+        if export {
+            self.preview_export(cx);
+        } else {
+            self.import_package(cx);
+        }
+    }
+
+    fn export_purpose_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.busy();
+        let muted = cx.theme().muted_foreground;
+        let mut row = h_flex()
+            .gap_2()
+            .items_center()
+            .child(div().w(px(96.)).child("导出用途"));
+        for (purpose, id, label) in [
+            (
+                ExportPurpose::SignalProfile,
+                "export-purpose-signal",
+                "仅信号配置（默认）",
+            ),
+            (
+                ExportPurpose::FullMigration,
+                "export-purpose-migration",
+                "完整迁移",
+            ),
+        ] {
+            let mut button = Button::new(id).label(label).disabled(busy);
+            button = if self.export_purpose == purpose {
+                button.primary()
+            } else {
+                button.ghost()
+            };
+            row = row.child(button.on_click(cx.listener(move |this, _, _, cx| {
+                this.select_export_purpose(purpose, cx);
+            })));
+        }
+        let hint = match self.export_purpose {
+            ExportPurpose::SignalProfile => {
+                "共享给同事：仅白名单选量、CAN 信号、标定量引用、逻辑通道、事件及分页分组与顺序；排除个人布局、车辆连接参数、源文件、绝对路径、脚本、草稿和值。"
+            }
+            ExportPurpose::FullMigration => {
+                "本人换机：保留车辆连接、XCP/CAN 配置、布局分页、标定量与内嵌 A2L/DBC/ELF 依赖；仍排除凭据、运行时租约、日志录制与在线工具链。"
+            }
+        };
+        v_flex()
+            .gap_1()
+            .child(row)
+            .child(div().text_xs().text_color(muted).child(hint))
+            .into_any_element()
+    }
+
+    fn export_preview_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.busy();
+        let muted = cx.theme().muted_foreground;
+        let warning = cx.theme().warning;
+        let border = cx.theme().border;
+        let Some(state) = self.export_preview.as_ref() else {
+            return div()
+                .text_xs()
+                .text_color(muted)
+                .child("先点击“生成导出预览”，清单将展示包内文件、页与选量/共轴/标定、逻辑通道、事件、排除类别及实际移除字段；预览阶段不写磁盘，确认后才发布包。")
+                .into_any_element();
+        };
+        let current = self.export_preview_is_current(cx);
+        let target_taken = state.destination.exists();
+        let status = if target_taken {
+            div()
+                .text_xs()
+                .text_color(warning)
+                .child("导出目标已存在；原文件不会被覆盖。请更换便携包路径并重新生成预览。")
+                .into_any_element()
+        } else if !current {
+            div()
+                .text_xs()
+                .text_color(warning)
+                .child(
+                    "预览已过期：用途、路径、配置草稿或工况布局已变化。请重新生成导出前清单预览。",
+                )
+                .into_any_element()
+        } else {
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child("清单与当前用途、路径、配置草稿及工况布局一致；尚未写入磁盘。")
+                .into_any_element()
+        };
+        let lines = export_preview_lines(&state.prepared.preview);
+        v_flex()
+            .gap_1()
+            .border_1()
+            .border_color(border)
+            .rounded_md()
+            .px_2()
+            .py_2()
+            .child(status)
+            .child(
+                v_flex()
+                    .id("export-preview-manifest")
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .gap_1()
+                    .children(lines.into_iter().map(|line| div().text_xs().child(line))),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("将发布到：{}", state.destination.display())),
+                    )
+                    .child(
+                        Button::new("confirm-export")
+                            .label("确认导出")
+                            .disabled(busy || !current || target_taken)
+                            .loading(self.pending == Pending::Export)
+                            .on_click(cx.listener(|this, _, _, cx| this.confirm_export(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn project_controls(&self, cx: &mut Context<Self>) -> AnyElement {
         let busy = self.busy();
-        v_flex().gap_2()
-            .child("便携工程 · 导出使用当前配置草稿；a2l、dbc、elf 只从 TOML 顶层读取，相对路径以工程目录为基准。仅打开可信工程。")
-            .child(h_flex().gap_2()
-                .child(div().w(px(96.)).child("便携包"))
-                .child(div().flex_1().child(Input::new(&self.package).disabled(busy)))
-                .child(Button::new("pack").label("导出新包").disabled(busy).loading(self.pending == Pending::Export).on_click(cx.listener(move |this,_,_,cx|this.transfer(true,cx)))))
-            .child(h_flex().gap_2()
-                .child(div().w(px(96.)).child("工程目录"))
-                .child(div().flex_1().child(Input::new(&self.folder).disabled(busy)))
-                .child(Button::new("open-dir").label("新窗口打开工程").disabled(busy).on_click(cx.listener(|this,_,_,cx|{
-                    if this.busy(){return;}
-                    let dir=std::path::PathBuf::from(this.folder.read(cx).value().trim());
-                    if !dir.is_absolute(){
-                        this.message="字段“工程目录”无效：请输入绝对路径".into();
-                    }else if !dir.join("project.toml").is_file(){
-                        this.message=format!("字段“工程目录”无效：{} 中没有 project.toml", dir.display());
-                    }else{
-                        this.message=match std::env::current_exe().and_then(|exe|std::process::Command::new(exe).arg("--workbench-project").arg(dir).spawn()){
-                            Ok(_)=>"已请求新窗口打开工程；当前会话、工程与配置草稿保持不变".into(),
-                            Err(e)=>format!("无法打开工程：{e}")
-                        };
-                    }
-                    cx.notify();
-                }))))
-            .child(h_flex().gap_2()
-                .child(div().w(px(96.)).child("导入目标"))
-                .child(div().flex_1().child(Input::new(&self.import_folder).disabled(busy)))
-                .child(Button::new("unpack").label("导入到空目录").disabled(busy).loading(self.pending == Pending::Import).on_click(cx.listener(|this,_,_,cx|this.transfer(false,cx)))))
-            .child("导入目标须不存在或为空；先校验完整包与 project.toml，再写入目录。任何失败都不替换当前工程、已应用配置或草稿。")
-            .child(h_flex().gap_2().child(div().w(px(96.)).child("工况名称")).child(div().flex_1().child(Input::new(&self.page_name).disabled(busy)))
-                .child(Button::new("rename").label("重命名当前工况").disabled(busy).on_click(cx.listener(|this,_,_,cx|{
-                    if this.busy(){return;}
-                    let name=this.page_name.read(cx).value().to_string();
-                    let changed=this.model.update(cx,|model,cx|{let ok=model.data.rename_page(&name);cx.notify();ok});
-                    this.message=if changed{"已更改工况名"}else{"字段“工况名称”无效：请使用非空且不重复的名称"}.into();
-                    cx.notify();
-                })))
-                .children([("向前移动",-1isize),("向后移动",1)].into_iter().map(|(label,offset)|Button::new(label).label(label).disabled(busy).on_click(cx.listener(move|this,_,_,cx|{
-                    if this.busy(){return;}
-                    this.model.update(cx,|model,cx|{if let Some(to)=model.data.active_page().checked_add_signed(offset){model.data.move_page(to);cx.notify();}});
-                })))))
+        let muted = cx.theme().muted_foreground;
+        let preview_label = if self.export_preview.is_some() {
+            "重新生成预览"
+        } else {
+            "生成导出预览"
+        };
+        v_flex()
+            .gap_2()
+            .child("工程导出 · 使用当前配置草稿；默认“仅信号配置”，导出前先展示清单预览，确认后才发布。仅打开可信工程。")
+            .child(self.export_purpose_controls(cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().w(px(96.)).child("便携包"))
+                    .child(div().flex_1().child(Input::new(&self.package).disabled(busy)))
+                    .child(
+                        Button::new("pack")
+                            .label(preview_label)
+                            .disabled(busy)
+                            .loading(self.pending == Pending::Preview)
+                            .on_click(cx.listener(|this, _, _, cx| this.transfer(true, cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().w(px(96.)).child("工程目录"))
+                    .child(div().flex_1().child(Input::new(&self.folder).disabled(busy)))
+                    .child(
+                        Button::new("open-dir")
+                            .label("新窗口打开工程")
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.busy() {
+                                    return;
+                                }
+                                let dir = PathBuf::from(this.folder.read(cx).value().trim());
+                                if !dir.is_absolute() {
+                                    this.message = "字段“工程目录”无效：请输入绝对路径".into();
+                                } else if !dir.join("project.toml").is_file() {
+                                    this.message = format!(
+                                        "字段“工程目录”无效：{} 中没有 project.toml",
+                                        dir.display()
+                                    );
+                                } else {
+                                    this.message = match std::env::current_exe().and_then(|exe| {
+                                        std::process::Command::new(exe)
+                                            .arg("--workbench-project")
+                                            .arg(dir)
+                                            .spawn()
+                                    }) {
+                                        Ok(_) => {
+                                            "已请求新窗口打开工程；当前会话、工程与配置草稿保持不变"
+                                                .into()
+                                        }
+                                        Err(error) => format!("无法打开工程：{error}"),
+                                    };
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("完整迁移按“工程目录”解析相对 a2l、dbc、elf 引用并内嵌；仅信号配置不读取工程目录与源文件。预览阶段不写磁盘。"),
+            )
+            .child(self.export_preview_section(cx))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("工程导入 · 首版仅允许导入到不存在或为空的目录；先校验完整包与 project.toml，再写入目录。任何失败都不替换当前工程、已应用配置或草稿。"),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().w(px(96.)).child("导入目标"))
+                    .child(div().flex_1().child(Input::new(&self.import_folder).disabled(busy)))
+                    .child(
+                        Button::new("unpack")
+                            .label("导入到空目录")
+                            .disabled(busy)
+                            .loading(self.pending == Pending::Import)
+                            .on_click(cx.listener(|this, _, _, cx| this.transfer(false, cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().w(px(96.)).child("工况名称"))
+                    .child(div().flex_1().child(Input::new(&self.page_name).disabled(busy)))
+                    .child(
+                        Button::new("rename")
+                            .label("重命名当前工况")
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.busy() {
+                                    return;
+                                }
+                                let name = this.page_name.read(cx).value().to_string();
+                                let changed = this.model.update(cx, |model, cx| {
+                                    let ok = model.data.rename_page(&name);
+                                    cx.notify();
+                                    ok
+                                });
+                                this.message = if changed {
+                                    "已更改工况名".into()
+                                } else {
+                                    "字段“工况名称”无效：请使用非空且不重复的名称".into()
+                                };
+                                cx.notify();
+                            })),
+                    )
+                    .children(
+                        [("向前移动", -1isize), ("向后移动", 1)].into_iter().map(
+                            |(label, offset)| {
+                                Button::new(label)
+                                    .label(label)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.busy() {
+                                            return;
+                                        }
+                                        this.model.update(cx, |model, cx| {
+                                            if let Some(to) = model
+                                                .data
+                                                .active_page()
+                                                .checked_add_signed(offset)
+                                            {
+                                                model.data.move_page(to);
+                                                cx.notify();
+                                            }
+                                        });
+                                    }))
+                            },
+                        ),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -681,6 +1109,98 @@ impl Render for Settings {
                 ))
             .child(div().child(format!("工程 ID 示例   {sample}")))
     }
+}
+
+fn join_or_none(items: &[String]) -> String {
+    if items.is_empty() {
+        "无".to_owned()
+    } else {
+        items.join("、")
+    }
+}
+
+fn export_preview_lines(preview: &ExportPreview) -> Vec<String> {
+    let active = match preview.purpose {
+        ExportPurpose::SignalProfile => "共享包不含个人当前页，接收方默认第 1 页".to_owned(),
+        ExportPurpose::FullMigration => format!(
+            "当前页 {}/{}",
+            preview.active_page.saturating_add(1),
+            preview.pages.len().max(1)
+        ),
+    };
+    let events = if preview.events.is_empty() {
+        "无".to_owned()
+    } else {
+        preview
+            .events
+            .iter()
+            .map(|event| event.to_string())
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    let mut lines = vec![
+        format!(
+            "用途：{} · 用途格式 v{} · 容器 v{} · {}",
+            preview.purpose.label(),
+            preview.format_version,
+            preview.package_version,
+            active,
+        ),
+        format!(
+            "逻辑通道（{}）：{}",
+            preview.channels.len(),
+            join_or_none(&preview.channels)
+        ),
+        format!("事件（{}）：{}", preview.events.len(), events),
+        format!(
+            "固定排除类别（{}）：{}",
+            preview.excluded.len(),
+            join_or_none(&preview.excluded)
+        ),
+        format!(
+            "从输入实际移除字段（{}）：{}",
+            preview.dropped_fields.len(),
+            join_or_none(&preview.dropped_fields)
+        ),
+        format!("包内文件清单（{}）：", preview.files.len()),
+    ];
+    for file in &preview.files {
+        lines.push(format!(
+            "  {} · {} · {} 字节 · sha256 {}",
+            file.path, file.role, file.size, file.sha256
+        ));
+    }
+    lines.push(format!("页与选量（{}）：", preview.pages.len()));
+    for (index, page) in preview.pages.iter().enumerate() {
+        let current =
+            if preview.purpose == ExportPurpose::FullMigration && index == preview.active_page {
+                " · 当前页"
+            } else {
+                ""
+            };
+        lines.push(format!("  第 {} 页 {}{}", index + 1, page.name, current));
+        lines.push(format!(
+            "    选量（{}）：{}",
+            page.signals.len(),
+            join_or_none(&page.signals)
+        ));
+        lines.push(format!(
+            "    共轴（{}）：{}",
+            page.shared.len(),
+            join_or_none(&page.shared)
+        ));
+        lines.push(format!(
+            "    标定 A（{}）：{}",
+            page.calibrations_a.len(),
+            join_or_none(&page.calibrations_a)
+        ));
+        lines.push(format!(
+            "    标定 B（{}）：{}",
+            page.calibrations_b.len(),
+            join_or_none(&page.calibrations_b)
+        ));
+    }
+    lines
 }
 
 fn issue_location(issue: &ConfigIssue) -> String {

@@ -221,6 +221,7 @@ pub enum Action {
 
 /// 标定编辑状态。持有本机端口、写权令牌、首次读取的原始形状与值，以及有序暂存修改。
 pub struct Editor {
+    commits: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     port: u16,
     actor_kind: &'static str,
     actor_name: &'static str,
@@ -231,10 +232,17 @@ pub struct Editor {
 }
 
 impl Editor {
+    /// 为成功的整次写入发送一条变更通知。失败、预检和单纯读取不会触发。
+    pub fn with_commits(mut self, commits: tokio::sync::mpsc::UnboundedSender<String>) -> Self {
+        self.commits = Some(commits);
+        self
+    }
+
     /// 创建指向本机 daemon 的编辑器。
     pub fn new(port: u16) -> Self {
         Self {
             port,
+            commits: None,
             actor_kind: "human",
             actor_name: ACTOR_NAME,
             token: None,
@@ -544,8 +552,45 @@ impl Editor {
         before_send()?;
         match CalibrationClient::new(channel).write_batch(batch).await {
             Ok(result) => {
+                let result = result.into_inner();
+                if let Some(tx) = &self.commits
+                    && result.committed
+                    && result.written.len() == values.len()
+                    && let Some(last) = result.written.last()
+                {
+                    use std::fmt::Write as _;
+                    let mut detail = format!(
+                        "{} · {} · {} 项",
+                        self.actor_name,
+                        last.audited_at,
+                        values.len()
+                    );
+                    let mut count = 0;
+                    for value in &values {
+                        if let Some(original) = self.drafts.get(&value.symbol) {
+                            for (index, (old, new)) in
+                                original.values.iter().zip(&value.values).enumerate()
+                            {
+                                if old != new {
+                                    count += 1;
+                                    if count <= 32 {
+                                        let _ = write!(
+                                            detail,
+                                            "\n{}[{}]  {} → {}",
+                                            value.symbol, index, old, new
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if count > 32 {
+                        let _ = write!(detail, "\n另有 {} 处变更，详见写入审计", count - 32);
+                    }
+                    let _ = tx.send(detail);
+                }
                 self.clear_edits();
-                render_commit(result.into_inner())
+                render_commit(result)
             }
             Err(status) if is_lease_expired(&status) => Err(format!(
                 "写权已过期，批次未写入；本地草稿已保留，请重新申请写权并核对后重试：{status}"

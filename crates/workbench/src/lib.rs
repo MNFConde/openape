@@ -64,6 +64,7 @@ pub struct Workbench {
     index: HashMap<String, usize>,
     rows: Vec<(String, VecDeque<Point>)>,
     frozen: Option<FrozenView>,
+    chart_hidden: bool,
 }
 
 /// 暂停预览时冻结的表格与曲线快照，底层仍继续接收数据。
@@ -130,6 +131,7 @@ impl Workbench {
             index: HashMap::new(),
             rows: Vec::new(),
             frozen: None,
+            chart_hidden: false,
         }
     }
 
@@ -227,6 +229,25 @@ impl Workbench {
         self.visible_index()
             .get(id)
             .map(|&i| &self.visible_rows()[i].1)
+    }
+
+    /// F6 窗口录制读取共享历史，不受图表显示或隐藏影响。
+    pub fn history(&self, id: &str) -> Option<&VecDeque<Point>> {
+        self.curve(id)
+    }
+
+    /// 图表视图当前是否隐藏。该状态仅用于展示，不改变选量、历史或采集计数。
+    pub fn chart_hidden(&self) -> bool {
+        self.chart_hidden
+    }
+
+    /// 设置图表显示或隐藏，返回是否发生变化。共享历史始终保留。
+    pub fn set_chart_hidden(&mut self, hidden: bool) -> bool {
+        if self.chart_hidden == hidden {
+            return false;
+        }
+        self.chart_hidden = hidden;
+        true
     }
 
     /// 暂停后表格与曲线停留在暂停时的内容，恢复直接显示最新数据。
@@ -431,6 +452,32 @@ mod tests {
         w.apply(Event::Value("a".into(), point(5)));
         assert_eq!(w.table().row(0), Some(("a", point(5))));
         assert_eq!(w.curve("a").unwrap(), &[point(5)]);
+    }
+
+    #[test]
+    fn hiding_chart_is_display_only_and_keeps_window_capture_history() {
+        let mut w = Workbench::new(NonZeroUsize::new(4).unwrap());
+        w.apply(Event::Value("rpm".into(), point(1)));
+        assert!(w.toggle("rpm"));
+        assert!(!w.chart_hidden());
+
+        assert!(w.set_chart_hidden(true));
+        assert!(w.chart_hidden());
+        assert!(!w.set_chart_hidden(true));
+        assert_eq!(w.selected(), ["rpm"]);
+
+        w.apply(Event::Value("rpm".into(), point(2)));
+        w.apply(Event::DaqReceived);
+        assert_eq!(w.status(), &Status::Live);
+        assert_eq!(w.counts(), (1, 0));
+        assert_eq!(w.selected(), ["rpm"]);
+        assert_eq!(w.history("rpm").map(VecDeque::len), Some(2));
+        assert_eq!(w.curve("rpm").map(VecDeque::len), Some(2));
+
+        assert!(w.set_chart_hidden(false));
+        assert!(!w.chart_hidden());
+        assert_eq!(w.selected(), ["rpm"]);
+        assert_eq!(w.history("rpm").map(VecDeque::len), Some(2));
     }
 
     #[test]

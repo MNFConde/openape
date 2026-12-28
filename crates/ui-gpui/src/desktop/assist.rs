@@ -1,7 +1,102 @@
 //! 默认关闭。每次开放只接收一个请求，确认按钮绑定这一条请求的序号。
 use super::*;
 use openape_desktop_source::assist::Intent;
+use openape_workbench::identity::{DataKey, Generation, Kind};
+use openape_workbench::takeover::{
+    self, Actor, Binding, Block, Link, OperationClass, OperationId, Parameter, Phase, Reconcile,
+    Safety, Step, StepKind, StepOutcome, Target, TaskId,
+};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+fn human() -> Actor {
+    Actor::human("desktop")
+}
+
+fn phase_label(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Queued => "排队",
+        Phase::AwaitingConfirmation => "待确认",
+        Phase::Running => "执行中",
+        Phase::Stopping => "停止中",
+        Phase::Stopped => "已停止",
+        Phase::RollingBack => "回滚中",
+        Phase::Recovered => "已恢复",
+        Phase::NotRecovered => "未恢复",
+        Phase::Succeeded => "成功",
+        Phase::Failed => "失败",
+        Phase::ResultUnknown => "结果未知",
+        Phase::Cancelled => "已取消",
+    }
+}
+
+fn assist_intent(
+    id: u64,
+    capability: &str,
+    report: bool,
+    summary: String,
+    parameters: Vec<Parameter>,
+) -> takeover::Intent {
+    let write = capability == "calibration.scalar_write";
+    let targets = if write {
+        let key = DataKey {
+            project: "desktop".into(),
+            source: "mcp".into(),
+            channel: "primary".into(),
+            kind: Kind::Calibration,
+            object: summary.clone(),
+        };
+        vec![Target::write(key, "未确认", summary.clone())]
+    } else {
+        Vec::new()
+    };
+    let steps = if write {
+        vec![Step::new("人工确认后执行标定写入", StepKind::Write)]
+    } else if report {
+        vec![Step::new("人工确认后导出文件", StepKind::Local)]
+    } else {
+        vec![Step::new("人工确认后执行本机查询", StepKind::Read)]
+    };
+    takeover::Intent {
+        task: TaskId::new(id),
+        operation: OperationId::new(id),
+        capability: capability.to_owned(),
+        actor: Actor::ai("mcp"),
+        class: if write {
+            OperationClass::Write
+        } else {
+            OperationClass::Gated
+        },
+        channel: "主通道".into(),
+        summary,
+        parameters,
+        targets,
+        binding: Binding::new(
+            Generation {
+                instance: 0,
+                epoch: 0,
+                revision: 0,
+            },
+            if write { "human:desktop" } else { "" },
+        ),
+        steps,
+    }
+}
+
+fn unknown_result(error: &str) -> bool {
+    error.starts_with("MCP_UNKNOWN")
+        || error.starts_with("MCP_DISCONNECTED")
+        || error.contains("结果未知")
+        || error.contains("释放写权失败")
+}
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -11,6 +106,50 @@ pub(super) struct Panel {
     stop: Option<Option<oneshot::Sender<()>>>,
     label: String,
     restart: Option<tokio::sync::watch::Receiver<()>>,
+    safety: Safety,
+    export: Option<(openape_desktop_source::project::ExportPreview, PathBuf)>,
+    report: Option<(Vec<PathBuf>, PathBuf)>,
+}
+
+impl Panel {
+    fn open(&mut self, at_ms: u64) -> Result<(), String> {
+        if self.safety.link() != Link::Connected {
+            self.safety.connect(at_ms);
+            self.safety.resync(0, at_ms).map_err(|e| e.to_string())?;
+        }
+        if self.safety.ai_allowed() {
+            return Ok(());
+        }
+        self.safety
+            .authorize_ai(&human(), at_ms)
+            .map_err(|e| e.to_string())
+    }
+
+    fn history(&self) -> String {
+        let all: Vec<_> = self.safety.operations().collect();
+        let operations = all.len();
+        let audit = self.safety.audit().len();
+        if operations == 0 && audit == 0 {
+            return String::new();
+        }
+        let recent = all[operations.saturating_sub(2)..]
+            .iter()
+            .map(|operation| {
+                format!(
+                    "#{} {} {}",
+                    operation.id().get(),
+                    operation.intent().capability,
+                    phase_label(operation.phase())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if recent.is_empty() {
+            format!("审计 {audit} 条")
+        } else {
+            format!("历史 {operations} 条 · 审计 {audit} · {recent}")
+        }
+    }
 }
 
 impl Drop for Panel {
@@ -25,6 +164,13 @@ impl Workspace {
     fn invite(&mut self, port: u16, cx: &mut Context<Self>) {
         let panel = &mut self.assist;
         if panel.waiting.is_some() || panel.pending.is_some() || panel.stop.is_some() {
+            return;
+        }
+        panel.report = None;
+        panel.export = None;
+        if let Err(error) = panel.open(now_ms()) {
+            panel.label = format!("未开放 · {error}");
+            cx.notify();
             return;
         }
         let mut restart = self.model.read(cx).restart.clone();
@@ -46,8 +192,89 @@ impl Workspace {
                 panel.waiting = None;
                 match result {
                     Ok(Ok(intent)) => {
-                        panel.label = intent.summary();
-                        panel.pending = Some(intent);
+                        let summary = intent.summary();
+                        let capability = intent.capability();
+                        let report = intent.is_report();
+                        let mut parameters = Vec::new();
+                        let mut approval = None;
+                        let mut label = summary.clone();
+                        let mut failure = None;
+                        if capability == "project.publish" {
+                            if let Some((prepared, path)) =
+                                view.settings.read(cx).prepared_snapshot(cx)
+                            {
+                                let preview = &prepared.preview;
+                                label = format!(
+                                    "{} · {} 个文件 · {}",
+                                    preview.purpose.label(),
+                                    preview.files.len(),
+                                    path.display()
+                                );
+                                parameters.push(Parameter::new(
+                                    "destination",
+                                    path.display().to_string(),
+                                ));
+                                panel.export = Some((preview.clone(), path.to_owned()));
+                            } else {
+                                failure = Some("请先在工程配置中预览导出内容并指定新路径".into());
+                            }
+                        }
+                        if report {
+                            match recording_root() {
+                                Ok(root) => {
+                                    let paths: Vec<PathBuf> = view
+                                        .model
+                                        .read(cx)
+                                        .playback
+                                        .as_deref()
+                                        .unwrap_or_default()
+                                        .iter()
+                                        .map(|track| track.path.clone())
+                                        .collect();
+                                    label = format!("{summary} · 导出 {} 个文件", paths.len());
+                                    parameters.push(Parameter::new(
+                                        "file_count",
+                                        paths.len().to_string(),
+                                    ));
+                                    parameters.push(Parameter::new(
+                                        "files",
+                                        paths
+                                            .iter()
+                                            .map(|path| path.display().to_string())
+                                            .collect::<Vec<_>>()
+                                            .join("\n"),
+                                    ));
+                                    parameters
+                                        .push(Parameter::new("root", root.display().to_string()));
+                                    approval = Some((paths, root));
+                                }
+                                Err(error) => failure = Some(format!("无法导出报告 · {error}")),
+                            }
+                        }
+                        if let Some(error) = failure {
+                            panel.label = error;
+                            tokio::spawn(async move {
+                                let _ = intent.reject().await;
+                            });
+                        } else if let Err(error) = panel.safety.propose(
+                            assist_intent(
+                                id,
+                                capability,
+                                report || capability == "project.publish",
+                                label.clone(),
+                                parameters,
+                            ),
+                            now_ms(),
+                        ) {
+                            panel.label = format!("未接受 · {error}");
+                            tokio::spawn(async move {
+                                let _ = intent.reject().await;
+                            });
+                        } else {
+                            panel.label = label;
+                            panel.pending = Some(intent);
+                            panel.report = approval;
+                        }
                     }
                     Ok(Err(e)) => panel.label = e,
                     Err(e) => panel.label = e.to_string(),
@@ -70,24 +297,99 @@ impl Workspace {
         let Some(intent) = panel.pending.take() else {
             return;
         };
-        let accept = accept
+        let report = panel.report.take();
+        let now = now_ms();
+        let operation = OperationId::new(id);
+        let mut accept = accept
             && panel
                 .restart
                 .take()
                 .is_some_and(|watch| matches!(watch.has_changed(), Ok(false)));
+        let mut failure = None;
+        let mut report_execution = None;
+        let mut publish = None;
+        if accept && intent.capability() == "project.publish" {
+            match (
+                panel.export.take(),
+                self.settings.read(cx).prepared_snapshot(cx),
+            ) {
+                (Some((preview, path)), Some((prepared, now)))
+                    if path == now && preview == prepared.preview =>
+                {
+                    publish = Some((prepared.clone(), path))
+                }
+                _ => {
+                    accept = false;
+                    failure = Some("导出清单或目标已变化，请重新预览".into());
+                }
+            }
+        }
+        if accept && intent.is_report() {
+            match report {
+                Some((paths, root)) => {
+                    let current: Vec<PathBuf> = self
+                        .model
+                        .read(cx)
+                        .playback
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|track| track.path.clone())
+                        .collect();
+                    let root_now = recording_root();
+                    if current != paths || root_now.as_ref().ok() != Some(&root) {
+                        failure = Some("报告文件列表已变化，请重新确认".into());
+                        accept = false;
+                    } else {
+                        report_execution = Some((paths, root));
+                    }
+                }
+                None => {
+                    failure = Some("缺少报告审批文件列表".into());
+                    accept = false;
+                }
+            }
+        }
+        if accept {
+            if let Err(error) = panel.safety.confirm(&human(), operation, now) {
+                failure = Some(format!("无法确认 · {error}"));
+                accept = false;
+            } else if let Err(error) = panel.safety.begin_step(operation, now) {
+                failure = Some(format!("无法开始 · {error}"));
+                accept = false;
+            }
+        }
+        if !accept && panel.safety.reject(&human(), operation, now).is_err() {
+            let _ = panel.safety.cancel(&human(), operation, now);
+        }
         let (stop, rx) = oneshot::channel();
         panel.stop = Some(Some(stop));
+        let intent = intent.with_commits(self.model.read(cx).commits.clone());
         let port = self.model.read(cx).port;
-        panel.label = if accept {
-            format!("执行中 · {}", intent.summary())
-        } else {
-            "拒绝中".into()
-        };
+        let summary = intent.summary();
+        panel.label = failure.unwrap_or_else(|| {
+            if accept {
+                match &report_execution {
+                    Some((paths, _)) => {
+                        format!("执行中 · {summary} · 导出 {} 个文件", paths.len())
+                    }
+                    None => format!("执行中 · {summary}"),
+                }
+            } else {
+                "拒绝中".into()
+            }
+        });
         cx.notify();
         cx.spawn(async move |this, cx| {
             let outcome = tokio::spawn(async move {
                 if accept {
-                    intent.approve(port, rx).await
+                    if let Some((prepared, path)) = publish {
+                        return intent.publish(prepared, path, rx).await;
+                    }
+                    match report_execution {
+                        Some((paths, root)) => intent.export_report(paths, root, rx).await,
+                        None => intent.approve(port, rx).await,
+                    }
                 } else {
                     intent.reject().await
                 }
@@ -96,15 +398,65 @@ impl Workspace {
             let _ = this.update(cx, |view, cx| {
                 let panel = &mut view.assist;
                 panel.stop = None;
-                panel.label = match outcome {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(e)) => format!("未完成 · {e}"),
-                    Err(_) => "结果未知，请核对设备与审计".into(),
-                };
+                if accept {
+                    let now = now_ms();
+                    let (result, label) = match outcome {
+                        Ok(Ok(s)) => (StepOutcome::Succeeded, s),
+                        Ok(Err(error)) if error.starts_with("MCP_STOP") => (
+                            StepOutcome::Stopped {
+                                detail: error.clone(),
+                            },
+                            format!("已停止 · {error}"),
+                        ),
+                        Ok(Err(error)) if unknown_result(&error) => (
+                            StepOutcome::Unknown {
+                                detail: error.clone(),
+                            },
+                            format!("结果未知，已闭锁 · {error}"),
+                        ),
+                        Ok(Err(error)) => (
+                            StepOutcome::Failed {
+                                detail: error.clone(),
+                            },
+                            format!("未完成 · {error}"),
+                        ),
+                        Err(_) => (
+                            StepOutcome::Unknown {
+                                detail: "任务异常终止，结果未知".into(),
+                            },
+                            "结果未知，已闭锁，请核对设备与审计".into(),
+                        ),
+                    };
+                    let _ = panel.safety.finish_step(operation, result, now);
+                    panel.label = label;
+                } else {
+                    panel.label = match outcome {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => format!("未完成 · {e}"),
+                        Err(_) => "结果未知，请核对设备与审计".into(),
+                    };
+                }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn reconcile(&mut self, cx: &mut Context<Self>) {
+        let now = now_ms();
+        let panel = &mut self.assist;
+        let Some(Block::Unresolved(operation)) = panel.safety.block() else {
+            return;
+        };
+        let result = panel
+            .safety
+            .reconcile(&human(), operation, Reconcile::Recovered, now)
+            .and_then(|()| panel.safety.authorize_ai(&human(), now));
+        panel.label = match result {
+            Ok(()) => "已核对，可重新开放".into(),
+            Err(error) => format!("核对未完成 · {error}"),
+        };
+        cx.notify();
     }
 
     pub(super) fn assist_bar(&self, port: u16, cx: &Context<Self>) -> impl IntoElement {
@@ -147,8 +499,15 @@ impl Workspace {
                             }
                             panel.label = "停止新操作，等待在途结果".into();
                         }
+                        let _ = panel.safety.takeover(&human(), now_ms());
                         cx.notify();
                     })),
+            );
+        } else if matches!(panel.safety.block(), Some(Block::Unresolved(_))) {
+            row = row.child(
+                Button::new("reconcile-ai")
+                    .label("已核对，恢复授权")
+                    .on_click(cx.listener(|view, _, _, cx| view.reconcile(cx))),
             );
         } else {
             row = row.child(
@@ -157,10 +516,19 @@ impl Workspace {
                     .on_click(cx.listener(move |view, _, _, cx| view.invite(port, cx))),
             );
         }
-        row.child(
-            div()
-                .flex_1()
-                .child(panel.label.lines().next().unwrap_or_default().to_owned()),
-        )
+        let mut status = panel.label.lines().next().unwrap_or_default().to_owned();
+        if let Some(block) = panel.safety.block() {
+            let reason = block.to_string();
+            if !status.contains(&reason) {
+                status = format!("{reason} · {status}");
+            }
+        }
+        let history = panel.history();
+        let row = row.child(div().flex_1().child(status));
+        if history.is_empty() {
+            row
+        } else {
+            row.child(div().child(history))
+        }
     }
 }

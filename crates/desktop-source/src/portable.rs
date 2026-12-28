@@ -4,6 +4,7 @@
 //! A2L/DBC/ELF 内嵌在后；清单记录逐文件长度与 SHA-256。解析只返回内存结构，
 //! 不自动展开到磁盘；落盘由显式导出/导入函数完成。
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,8 +16,14 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-/// 当前包格式版本。
-pub const SCHEMA_VERSION: u32 = 1;
+/// 当前包格式版本。v2 清单携带导出用途与用途格式版本。
+pub const SCHEMA_VERSION: u32 = 2;
+/// 兼容读取的旧包版本；旧包按完整迁移处理。
+pub const LEGACY_SCHEMA_VERSION: u32 = 1;
+/// 完整迁移格式版本。
+pub const FULL_MIGRATION_FORMAT_VERSION: u32 = 1;
+/// 仅信号配置格式版本。
+pub const SIGNAL_PROFILE_FORMAT_VERSION: u32 = 1;
 /// 工程配置文件名。
 pub const CONFIG_FILE: &str = "project.toml";
 /// 配置文本上限。
@@ -44,6 +51,52 @@ pub const DEPENDENCY_FIELDS: [(&str, DependencyKind); 3] = [
 ];
 const MAGIC: &[u8; 8] = b"OPENAPE\0";
 const HEADER_LEN: usize = 12;
+
+/// 工程导出用途。两种用途各自带格式版本，接收端按用途校验内容边界。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExportPurpose {
+    /// 完整迁移：本人换机，保留布局、车辆配置与源文件。
+    FullMigration,
+    /// 仅信号配置：同事共享，只保留白名单选量与分组。
+    #[default]
+    SignalProfile,
+}
+
+impl ExportPurpose {
+    /// 清单与界面共用的稳定名称。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FullMigration => "full-migration",
+            Self::SignalProfile => "signal-profile",
+        }
+    }
+
+    /// 解析清单中的用途名称。
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "full-migration" => Some(Self::FullMigration),
+            "signal-profile" => Some(Self::SignalProfile),
+            _ => None,
+        }
+    }
+
+    /// 该用途当前支持的格式版本。
+    pub const fn format_version(self) -> u32 {
+        match self {
+            Self::FullMigration => FULL_MIGRATION_FORMAT_VERSION,
+            Self::SignalProfile => SIGNAL_PROFILE_FORMAT_VERSION,
+        }
+    }
+
+    /// 面向界面的用途名称。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FullMigration => "完整迁移",
+            Self::SignalProfile => "仅信号配置",
+        }
+    }
+}
 
 /// 内嵌依赖类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +170,10 @@ impl PortableFile {
 pub struct PortableProject {
     /// 包格式版本。
     pub schema_version: u32,
+    /// 导出用途。
+    pub purpose: ExportPurpose,
+    /// 该用途的格式版本。
+    pub purpose_version: u32,
     /// 工程配置文本。
     pub config: String,
     /// 内嵌依赖。
@@ -124,11 +181,22 @@ pub struct PortableProject {
 }
 
 impl PortableProject {
-    /// 校验并构造当前版本工程，依赖按路径排序以获得稳定输出。
-    pub fn new(config: impl Into<String>, mut files: Vec<PortableFile>) -> Result<Self, String> {
+    /// 按完整迁移用途校验并构造当前版本工程，依赖按路径排序以获得稳定输出。
+    pub fn new(config: impl Into<String>, files: Vec<PortableFile>) -> Result<Self, String> {
+        Self::new_for(ExportPurpose::FullMigration, config, files)
+    }
+
+    /// 按指定用途校验并构造当前版本工程，依赖按路径排序以获得稳定输出。
+    pub fn new_for(
+        purpose: ExportPurpose,
+        config: impl Into<String>,
+        mut files: Vec<PortableFile>,
+    ) -> Result<Self, String> {
         files.sort_by(|left, right| left.path.cmp(&right.path));
         let project = Self {
             schema_version: SCHEMA_VERSION,
+            purpose,
+            purpose_version: purpose.format_version(),
             config: config.into(),
             files,
         };
@@ -143,6 +211,17 @@ impl PortableProject {
                 "不支持的便携工程版本 {}；当前支持 {SCHEMA_VERSION}",
                 self.schema_version
             ));
+        }
+        if self.purpose_version != self.purpose.format_version() {
+            return Err(format!(
+                "不支持的{}格式版本 {}；当前支持 {}",
+                self.purpose.label(),
+                self.purpose_version,
+                self.purpose.format_version()
+            ));
+        }
+        if self.purpose == ExportPurpose::SignalProfile && !self.files.is_empty() {
+            return Err("仅信号配置不得携带源文件或依赖文件".into());
         }
         if self.config.trim().is_empty() {
             return Err("工程配置文本为空".into());
@@ -311,7 +390,7 @@ pub fn materialize_redirected(
     project.validate()?;
     let root = absolute_target(empty_project)?;
     let config = dependency_config(project, Some(&root))?;
-    let redirected = PortableProject::new(config, project.files.clone())?;
+    let redirected = PortableProject::new_for(project.purpose, config, project.files.clone())?;
     materialize(&redirected, empty_project)?;
     Ok(redirected)
 }
@@ -340,6 +419,8 @@ pub fn encode(project: &PortableProject) -> Result<Vec<u8>, String> {
     }
     let manifest = json!({
         "schema_version": project.schema_version,
+        "purpose": project.purpose.as_str(),
+        "purpose_version": project.purpose_version,
         "config": {
             "size": project.config.len() as u64,
             "sha256": sha256_hex(project.config.as_bytes()),
@@ -399,18 +480,56 @@ pub fn decode(package: &[u8]) -> Result<PortableProject, String> {
     let manifest: Value = serde_json::from_slice(&package[HEADER_LEN..manifest_end])
         .map_err(|error| format!("清单 JSON 无效：{error}"))?;
     let object = as_object(&manifest, "清单")?;
-    exact_keys(object, &["schema_version", "config", "files"], "清单")?;
     let version = object
         .get("schema_version")
         .and_then(Value::as_u64)
         .ok_or("清单缺少有效的 schema_version")?;
-    if version != u64::from(SCHEMA_VERSION) {
+    let (purpose, purpose_version) = if version == u64::from(LEGACY_SCHEMA_VERSION) {
+        exact_keys(object, &["schema_version", "config", "files"], "清单")?;
+        (ExportPurpose::FullMigration, FULL_MIGRATION_FORMAT_VERSION)
+    } else if version == u64::from(SCHEMA_VERSION) {
+        exact_keys(
+            object,
+            &[
+                "schema_version",
+                "purpose",
+                "purpose_version",
+                "config",
+                "files",
+            ],
+            "清单",
+        )?;
+        let purpose = object
+            .get("purpose")
+            .and_then(Value::as_str)
+            .and_then(ExportPurpose::parse)
+            .ok_or("清单缺少有效的 purpose")?;
+        let purpose_version = object
+            .get("purpose_version")
+            .and_then(Value::as_u64)
+            .ok_or("清单缺少有效的 purpose_version")?;
+        let supported = u64::from(purpose.format_version());
+        if purpose_version != supported {
+            return Err(if purpose_version > supported {
+                format!(
+                    "{}格式版本 {purpose_version} 高于当前支持版本 {supported}，请升级软件",
+                    purpose.label()
+                )
+            } else {
+                format!(
+                    "不支持的{}格式版本 {purpose_version}；当前支持 {supported}",
+                    purpose.label()
+                )
+            });
+        }
+        (purpose, purpose.format_version())
+    } else {
         return Err(if version > u64::from(SCHEMA_VERSION) {
             format!("便携工程版本 {version} 高于当前支持版本 {SCHEMA_VERSION}，请升级软件")
         } else {
             format!("不支持的便携工程版本 {version}；当前支持 {SCHEMA_VERSION}")
         });
-    }
+    };
     let mut cursor = manifest_end;
     let config = as_object(object.get("config").ok_or("清单缺少 config")?, "config")?;
     exact_keys(config, &["size", "sha256"], "config")?;
@@ -466,6 +585,8 @@ pub fn decode(package: &[u8]) -> Result<PortableProject, String> {
     }
     let project = PortableProject {
         schema_version: SCHEMA_VERSION,
+        purpose,
+        purpose_version,
         config,
         files,
     };
@@ -850,7 +971,7 @@ fn is_windows_reserved(part: &str) -> bool {
     )
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut text = String::with_capacity(64);
     for byte in digest {
@@ -1253,5 +1374,119 @@ mod tests {
             b"b"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn raw_package(manifest: &Value, config: &[u8], files: &[&[u8]]) -> Vec<u8> {
+        let manifest = serde_json::to_vec(manifest).unwrap();
+        let mut package = Vec::new();
+        package.extend_from_slice(MAGIC);
+        package.extend_from_slice(&(manifest.len() as u32).to_le_bytes());
+        package.extend_from_slice(&manifest);
+        package.extend_from_slice(config);
+        for file in files {
+            package.extend_from_slice(file);
+        }
+        package
+    }
+
+    #[test]
+    fn versioned_purposes_round_trip_and_legacy_v1_stays_readable() {
+        let migration = sample();
+        assert_eq!(migration.purpose, ExportPurpose::FullMigration);
+        assert_eq!(migration.purpose_version, FULL_MIGRATION_FORMAT_VERSION);
+        let encoded = encode(&migration).unwrap();
+        let manifest_len = u32::from_le_bytes(encoded[8..HEADER_LEN].try_into().unwrap()) as usize;
+        let manifest: Value =
+            serde_json::from_slice(&encoded[HEADER_LEN..HEADER_LEN + manifest_len]).unwrap();
+        assert_eq!(manifest["schema_version"].as_u64(), Some(2));
+        assert_eq!(manifest["purpose"].as_str(), Some("full-migration"));
+        assert_eq!(manifest["purpose_version"].as_u64(), Some(1));
+
+        let profile = PortableProject::new_for(
+            ExportPurpose::SignalProfile,
+            "schema_version = 2\n",
+            Vec::new(),
+        )
+        .unwrap();
+        let decoded = decode(&encode(&profile).unwrap()).unwrap();
+        assert_eq!(decoded, profile);
+        assert_eq!(decoded.purpose, ExportPurpose::SignalProfile);
+        assert_eq!(decoded.purpose_version, SIGNAL_PROFILE_FORMAT_VERSION);
+        assert!(
+            PortableProject::new_for(
+                ExportPurpose::SignalProfile,
+                "schema_version = 2\n",
+                vec![PortableFile::new(
+                    "dependencies/ecu.a2l",
+                    DependencyKind::A2l,
+                    b"ASAP2"
+                )],
+            )
+            .unwrap_err()
+            .contains("仅信号配置")
+        );
+
+        let config = b"schema_version = 2\n";
+        let file_bytes = b"ASAP2";
+        let legacy_manifest = serde_json::json!({
+            "schema_version": 1,
+            "config": {
+                "size": config.len() as u64,
+                "sha256": sha256_hex(config),
+            },
+            "files": [{
+                "path": "dependencies/ecu.a2l",
+                "kind": "a2l",
+                "size": file_bytes.len() as u64,
+                "sha256": sha256_hex(file_bytes),
+            }],
+        });
+        let legacy = raw_package(&legacy_manifest, config, &[file_bytes]);
+        let decoded = decode(&legacy).unwrap();
+        assert_eq!(decoded.purpose, ExportPurpose::FullMigration);
+        assert_eq!(decoded.purpose_version, FULL_MIGRATION_FORMAT_VERSION);
+        assert_eq!(decoded.schema_version, SCHEMA_VERSION);
+        assert_eq!(decoded.files.len(), 1);
+        assert_eq!(decode(&encode(&decoded).unwrap()).unwrap(), decoded);
+    }
+
+    #[test]
+    fn rejects_unknown_purpose_and_future_purpose_version() {
+        let config = b"schema_version = 2\n";
+        let base = serde_json::json!({
+            "schema_version": 2,
+            "purpose": "full-migration",
+            "purpose_version": 1,
+            "config": {
+                "size": config.len() as u64,
+                "sha256": sha256_hex(config),
+            },
+            "files": [],
+        });
+        let unknown = serde_json::json!({
+            "schema_version": 2,
+            "purpose": "unknown",
+            "purpose_version": 1,
+            "config": {
+                "size": config.len() as u64,
+                "sha256": sha256_hex(config),
+            },
+            "files": [],
+        });
+        assert!(
+            decode(&raw_package(&unknown, config, &[]))
+                .unwrap_err()
+                .contains("purpose")
+        );
+        let mut future = base.clone();
+        future["purpose_version"] = serde_json::json!(2);
+        assert!(
+            decode(&raw_package(&future, config, &[]))
+                .unwrap_err()
+                .contains("高于")
+        );
+        let mut missing = base;
+        missing.as_object_mut().unwrap().remove("purpose");
+        assert!(decode(&raw_package(&missing, config, &[])).is_err());
     }
 }

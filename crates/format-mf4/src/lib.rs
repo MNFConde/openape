@@ -16,14 +16,22 @@
 //! 微秒时间戳除以 1e6 再进来。非空单位用 `##TX` 块挂到各自的通道。
 
 mod encode;
+mod event;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use mf4_rs::Mdf;
 use mf4_rs::blocks::common::DataType;
 use mf4_rs::error::MdfError;
 use mf4_rs::writer::mdf_writer::MdfWriter;
 use thiserror::Error;
+
+pub use event::{
+    EVENT_CAUSE_ERROR, EVENT_CAUSE_OTHER, EVENT_CAUSE_SCRIPT, EVENT_CAUSE_TOOL, EVENT_CAUSE_USER,
+    EVENT_TYPE_ACQUISITION_INTERRUPT, EVENT_TYPE_MARKER, EVENT_TYPE_RECORDING,
+    EVENT_TYPE_RECORDING_INTERRUPT, EVENT_TYPE_START_RECORDING_TRIGGER,
+    EVENT_TYPE_STOP_RECORDING_TRIGGER, EVENT_TYPE_TRIGGER, Event,
+};
 
 /// 一条待录通道：只带名字，值在行里按同一顺序给。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,7 +56,7 @@ pub enum Error {
     #[error("路径不是合法 UTF-8：{0:?}")]
     BadPath(std::path::PathBuf),
 
-    /// 底层 MDF 写出失败（开文件、写块、收尾）。
+    /// 底层 MDF 读写失败（解析、写块、收尾、事件块结构损坏）。
     #[error(transparent)]
     Mdf(#[from] MdfError),
 
@@ -107,6 +115,7 @@ pub struct Writer {
     cg_id: String,
     channels: usize,
     open: bool,
+    events: Vec<Event>,
 }
 
 impl Writer {
@@ -189,6 +198,7 @@ impl Writer {
             cg_id,
             channels: channels.len(),
             open: true,
+            events: Vec::new(),
         })
     }
 
@@ -210,6 +220,20 @@ impl Writer {
         Ok(())
     }
 
+    /// 记录一条时间事件，收尾时按调用顺序写成标准 `##EV` 链。
+    ///
+    /// 事件名为空或注释为空时省略对应 `##TX` 块；时间不能超过 `i64::MAX`
+    /// 微秒，名称和注释不能包含 NUL。事件链只在 [`Self::finish`] 落盘，
+    /// 中途失败留下的半成品与现有收尾失败口径一致。
+    pub fn write_event(&mut self, event: Event) -> Result<(), Error> {
+        if !self.open {
+            return Err(Error::AlreadyFinished);
+        }
+        event::validate(&event)?;
+        self.events.push(event);
+        Ok(())
+    }
+
     /// 收尾落盘：关数据块、补块大小与链接、刷缓冲。消费本类型。
     ///
     /// 不走 `finish` 直接丢弃（错误路径半途而废）会留下没有补全链接的
@@ -221,6 +245,7 @@ impl Writer {
             self.inner.finish_data_block(&self.cg_id)?;
             self.open = false;
         }
+        event::write_all(&mut self.inner, &self.events)?;
         self.inner.finalize()?;
         Ok(())
     }
@@ -244,12 +269,14 @@ pub struct Row {
 pub struct Reader {
     mdf: Mdf,
     names: Vec<String>,
+    path: PathBuf,
 }
 
 impl std::fmt::Debug for Reader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Reader")
             .field("channels", &self.names)
+            .field("path", &self.path)
             .finish_non_exhaustive()
     }
 }
@@ -274,7 +301,11 @@ impl Reader {
                 }
             }
         }
-        Ok(Self { mdf, names })
+        Ok(Self {
+            mdf,
+            names,
+            path: path.to_path_buf(),
+        })
     }
 
     /// 数据通道名，按文件里的写序。
@@ -304,6 +335,15 @@ impl Reader {
                 available: self.all_channel_names(),
             })?;
         Ok(channel.unit()?.unwrap_or_default())
+    }
+
+    /// 按文件链顺序读回标准 MDF4 时间事件（`##EV`）。
+    ///
+    /// 只支持秒同步（`ev_sync_type = 1`）的事件；非秒同步、损坏链接、
+    /// 循环链、越界文本块或无效时间基/因子返回 [`Error::Mdf`]，错误信息
+    /// 带出问题的事件块偏移与原因。没有事件的文件返回空列表。
+    pub fn events(&self) -> Result<Vec<Event>, Error> {
+        event::read_events(&self.path)
     }
 
     /// 整份文件的行：时间列还原成微秒，各列按 [`Self::channel_names`]

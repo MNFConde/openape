@@ -3,6 +3,8 @@ mod channels;
 mod curve;
 mod editor;
 mod grid;
+mod markers;
+use markers::Marker;
 mod pagination;
 mod settings;
 mod table;
@@ -31,6 +33,12 @@ fn recording_root() -> Result<std::path::PathBuf, String> {
 }
 
 struct WorkspaceModel {
+    commits: tokio::sync::mpsc::UnboundedSender<String>,
+    markers: Vec<Marker>,
+    live_markers: Vec<Marker>,
+    mark_number: u64,
+    recent_time: [Option<u64>; 2],
+    replay_generation: u64,
     channel: channels::Channel,
     links: [String; 2],
     secondary: Option<Entity<WorkspaceModel>>,
@@ -43,6 +51,7 @@ struct WorkspaceModel {
     playback: Option<Vec<openape_desktop_source::recording::Playback>>,
     recording: Option<Recorder>,
     saving: bool,
+    reporting: bool,
     notice: String,
     port: u16,
     _stream: Option<Task<()>>,
@@ -58,7 +67,14 @@ impl WorkspaceModel {
         channel: channels::Channel,
         cx: &mut Context<Self>,
     ) -> Self {
+        let commits = markers::subscribe(&channel, cx);
         let mut model = Self {
+            commits,
+            markers: Vec::new(),
+            live_markers: Vec::new(),
+            mark_number: 0,
+            recent_time: [None; 2],
+            replay_generation: 0,
             channel,
             links: Default::default(),
             secondary: None,
@@ -72,6 +88,7 @@ impl WorkspaceModel {
             playback: None,
             recording: None,
             saving: false,
+            reporting: false,
             notice: String::new(),
             restart,
             catalog_ids: Vec::new(),
@@ -125,9 +142,11 @@ impl WorkspaceModel {
     }
     fn reset_stream(&mut self, channel: &channels::Channel) {
         if let Some((source, index)) = channel.identity() {
+            self.recent_time[index] = None;
             self.data.reset_source(source);
             self.links[index] = "等待数据".into();
         } else {
+            self.recent_time = [None; 2];
             self.data.reset_stream();
         }
         self.filter_cache.get_mut().invalidate();
@@ -181,7 +200,7 @@ impl WorkspaceModel {
                     Ok(done) => {
                         let c = done.counts;
                         if !done.last.is_empty() {
-                            m.playback = Some(done.last);
+                            m.set_replay(done.last, cx);
                         }
                         format!(
                             "末段回放 · 接收 {} 写入 {} 暂停 {} 丢弃 {} · {}",
@@ -230,6 +249,32 @@ impl WorkspaceModel {
         }
         cx.notify();
     }
+    fn export_replay_report(&mut self, cx: &mut Context<Self>) {
+        if self.reporting {
+            return;
+        }
+        let Some(tracks) = &self.playback else { return };
+        let paths: Vec<_> = tracks.iter().map(|track| track.path.clone()).collect();
+        self.reporting = true;
+        self.notice = "正在归档当前回放并校验报告…".into();
+        cx.notify();
+        let task = tokio::task::spawn_blocking(move || {
+            openape_desktop_source::report::export_replay(&paths, &recording_root()?)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = this.update(cx, |model, cx| {
+                model.reporting = false;
+                model.notice = match result {
+                    Ok(path) => format!("报告已核验 · {}", path.display()),
+                    Err(e) => format!("导出失败 · {e}"),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn capture_window(&mut self, cx: &mut Context<Self>) {
         if self.playback.is_none() && self.recording_blocked(cx) {
             return;
@@ -238,13 +283,15 @@ impl WorkspaceModel {
             return;
         }
         if self.playback.take().is_some() {
+            self.replay_generation += 1;
+            self.markers = std::mem::take(&mut self.live_markers);
             self.notice.clear();
             cx.notify();
             return;
         }
         let mut tracks = Vec::new();
         for id in self.selected() {
-            let Some(history) = self.data.curve(id).filter(|v| !v.is_empty()) else {
+            let Some(history) = self.data.history(id).filter(|v| !v.is_empty()) else {
                 self.notice = format!("{id} 暂无样本，请等待采集后再录制");
                 cx.notify();
                 return;
@@ -266,18 +313,24 @@ impl WorkspaceModel {
         self.notice = "正在保存并重开 MF4…".into();
         cx.notify();
         let units = self.recording_units();
+        let marks=self.markers.iter().filter(|mark|tracks.iter().any(|(_,points)|{
+            matches!((points.first(),points.last()),(Some((lo,_)),Some((hi,_))) if (*lo..=*hi).contains(&mark.time_us))
+        })).map(|mark|openape_desktop_source::recording::Event::marker(mark.time_us,mark.number.to_string()).with_comment(mark.detail.clone())).collect::<Vec<_>>();
         let task = tokio::task::spawn_blocking(move || {
             let root = recording_root()?;
             if let [(id, points)] = tracks.as_slice() {
-                openape_desktop_source::recording::save_window_with_unit(
+                openape_desktop_source::recording::save_window_with_events(
                     &root,
                     id,
                     points,
                     units.get(id).map_or("", String::as_str),
+                    &marks,
                 )
                 .map(|track| vec![track])
             } else {
-                openape_desktop_source::recording::save_tracks_with_units(&root, &tracks, &units)
+                openape_desktop_source::recording::save_tracks_with_units_and_events(
+                    &root, &tracks, &units, &marks,
+                )
             }
             .map_err(|e| e.to_string())
         });
@@ -295,7 +348,7 @@ impl WorkspaceModel {
                                 .sum::<usize>(),
                             playback[0].path.display()
                         );
-                        model.playback = Some(playback);
+                        model.set_replay(playback, cx);
                     }
                     Err(e) => model.notice = format!("录制重开失败 · {e}"),
                 }
@@ -685,6 +738,20 @@ impl Render for Workspace {
                     .text_color(theme.muted_foreground)
                     .justify_between()
                     .child(div().flex_1().truncate().child(status))
+                    .when(self.model.read(cx).playback.is_some(), |row| {
+                        row.child(
+                            Button::new("report-replay")
+                                .label(if self.model.read(cx).reporting {
+                                    "正在导出…"
+                                } else {
+                                    "导出 MF4 和图表"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.model
+                                        .update(cx, |model, cx| model.export_replay_report(cx))
+                                })),
+                        )
+                    })
                     .when(
                         matches!(&self.model.read(cx).access, Access::Held(..)),
                         |row| {

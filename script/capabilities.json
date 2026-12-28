@@ -1727,6 +1727,170 @@
         {"path": "crates/daemon/tests/script_intent.rs", "name": "accepted_intent_goes_through_the_write_entry_and_leaves_audit"},
         {"path": "crates/daemon/tests/script_intent.rs", "name": "unknown_device_outcome_is_unconfirmed_and_not_replayed"}
       ]
+    },
+    {
+      "id": "replay.report",
+      "domain": "replay",
+      "title": "回放报告",
+      "summary": "把桌面当前回放的 MF4 与趋势、箱线、直方图导出到本机并校验。",
+      "human": [
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/mod.rs",
+          "symbol": "export_replay_report",
+          "detail": "回放状态栏导出 MF4 和图表"
+        }
+      ],
+      "mcp": {
+        "status": "implemented",
+        "tool": "replay_report",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN"
+          ]
+        }
+      },
+      "cli": [],
+      "cli_note": "仅桌面拥有当前回放上下文。",
+      "contract": {
+        "input": "无参数，仅当前桌面回放。",
+        "result": "本机生成报告，MCP 仅返回报告目录名。",
+        "errors": [
+          "MCP_ARGUMENT",
+          "MCP_DENIED",
+          "MCP_OFFLINE",
+          "MCP_EXPIRED",
+          "MCP_STOP",
+          "MCP_UNKNOWN"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "仅导出本机已打开的回放，不接受调用方路径，不访问 ECU。"
+      },
+      "operation_events": {
+        "status": "partial",
+        "current": "桌面协作栏显示导出意图、人工确认与回执。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+      },
+      "diagnostics": [
+        "MCP_ARGUMENT",
+        "MCP_DENIED",
+        "MCP_OFFLINE",
+        "MCP_EXPIRED",
+        "MCP_STOP",
+        "MCP_UNKNOWN"
+      ],
+      "examples": [
+        "打开回放后点击导出 MF4 和图表",
+        "调用 replay_report 并在桌面核对后批准"
+      ],
+      "tests": [
+        {
+          "path": "crates/desktop-source/src/report.rs",
+          "name": "replay_report_reopens_and_detects_tampering"
+        }
+      ]
+    },
+    {
+      "id": "project.publish",
+      "domain": "project",
+      "title": "发布已预览的工程",
+      "summary": "发布由人工选择用途和路径、核对过清单的工程包。",
+      "human": [
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/settings.rs",
+          "symbol": "confirm_export",
+          "detail": "工程配置确认导出"
+        }
+      ],
+      "mcp": {
+        "status": "implemented",
+        "tool": "project_publish",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN"
+          ]
+        }
+      },
+      "cli": [],
+      "cli_note": "桌面持有预览清单和导出路径。",
+      "contract": {
+        "input": "无参数，必须有桌面已核对的导出预览。",
+        "result": "发布完整迁移包或仅信号包，返回确认消息。",
+        "errors": [
+          "MCP_ARGUMENT",
+          "MCP_DENIED",
+          "MCP_OFFLINE",
+          "MCP_EXPIRED",
+          "MCP_STOP",
+          "MCP_UNKNOWN"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "用途路径仅由桌面提供，拒绝过期预览。"
+      },
+      "operation_events": {
+        "status": "partial",
+        "current": "桌面协作栏显示导出意图、人工确认与回执。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+      },
+      "diagnostics": [
+        "MCP_ARGUMENT",
+        "MCP_DENIED",
+        "MCP_OFFLINE",
+        "MCP_EXPIRED",
+        "MCP_STOP",
+        "MCP_UNKNOWN"
+      ],
+      "examples": [
+        "在工程配置中生成预览后确认导出",
+        "预览后调用 project_publish 并在桌面确认本次"
+      ],
+      "tests": [
+        {
+          "path": "crates/desktop-source/tests/project_export.rs",
+          "name": "migration_preview_export_and_empty_import_round_trip_without_original_paths"
+        },
+        {
+          "path": "crates/desktop-source/tests/project_export.rs",
+          "name": "signal_profile_whitelists_content_and_binds_local_definitions"
+        }
+      ]
     }
   ]
 }
