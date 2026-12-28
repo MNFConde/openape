@@ -458,9 +458,27 @@ mod tests {
                 while !flag.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            // 请求可能分段到达。未读完就关闭连接可能触发 TCP RST。
+                            // Windows 接受的套接字会继承监听端的非阻塞模式。
+                            stream.set_nonblocking(false).expect("测试连接使用阻塞读取");
+                            if stream
+                                .set_read_timeout(Some(Duration::from_millis(500)))
+                                .is_err()
+                            {
+                                continue;
+                            }
                             let mut buf = [0u8; 512];
-                            let _ = stream.read(&mut buf);
-                            let _ = stream.write_all(body.as_bytes());
+                            let mut used = 0;
+                            while let Ok(n) = stream.read(&mut buf[used..]) {
+                                if n == 0 {
+                                    break;
+                                }
+                                used += n;
+                                if buf[..used].windows(4).any(|end| end == b"\r\n\r\n") {
+                                    let _ = stream.write_all(body.as_bytes());
+                                    break;
+                                }
+                            }
                         }
                         Err(_) => std::thread::sleep(Duration::from_millis(5)),
                     }
@@ -490,6 +508,30 @@ mod tests {
         assert_ne!(free_port(port, 1), Some(port), "被占的端口不能给出去");
         drop(held);
         assert_eq!(free_port(port, 1), Some(port), "放开后同一个端口可用");
+    }
+
+    #[test]
+    fn stub_waits_for_the_complete_health_request() {
+        let daemon = StubDaemon::start("200 OK");
+        let mut client = TcpStream::connect(&daemon.addr).expect("连接测试服务");
+        client
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("设置读取时限");
+        client
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n")
+            .expect("发送请求首段");
+        let mut status = [0; 13];
+        let error = client.read(&mut status).expect_err("请求头尚未结束");
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("设置响应时限");
+        client.write_all(b"\r\n").expect("完成请求头");
+        client.read_exact(&mut status).expect("收到状态码");
+        assert_eq!(&status, b"HTTP/1.1 200 ");
     }
 
     #[test]
