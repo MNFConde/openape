@@ -53,6 +53,7 @@ pub enum Event {
 pub struct Workbench {
     pages: Vec<pages::Page>,
     active: usize,
+    page_history: pages::PageHistory,
     status: Status,
     daq: u64,
     rejected: u64,
@@ -118,6 +119,7 @@ impl Workbench {
         Self {
             pages: vec![pages::Page::new("工况 1")],
             active: 0,
+            page_history: pages::PageHistory::default(),
             status: Status::Waiting,
             daq: 0,
             rejected: 0,
@@ -168,6 +170,7 @@ impl Workbench {
             .iter()
             .position(|current| current == id)
         {
+            self.record_page_edit();
             self.pages[self.active].signals.remove(i);
             self.pages[self.active]
                 .shared
@@ -177,12 +180,21 @@ impl Workbench {
         if !self.index.contains_key(id) {
             return false;
         }
+        self.record_page_edit();
         self.pages[self.active].signals.push(id.to_owned());
         true
     }
 
     /// 删除一条曲线，不丢弃其历史。
     pub fn remove(&mut self, id: &str) {
+        if !self.pages[self.active]
+            .signals
+            .iter()
+            .any(|current| current == id)
+        {
+            return;
+        }
+        self.record_page_edit();
         self.pages[self.active]
             .signals
             .retain(|current| current != id);
@@ -193,6 +205,11 @@ impl Workbench {
 
     /// 恢复空选择，保留全部信号和历史。
     pub fn clear(&mut self) {
+        let page = &self.pages[self.active];
+        if page.signals.is_empty() && page.shared.is_empty() {
+            return;
+        }
+        self.record_page_edit();
         self.pages[self.active].signals.clear();
         self.pages[self.active].shared.clear();
     }

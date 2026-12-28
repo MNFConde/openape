@@ -1,9 +1,11 @@
 //! 工况页只保留对共享历史的有序引用。
 use crate::Workbench;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 const MAX_PAGE_CALIBRATIONS: usize = 256;
+const MAX_PAGE_HISTORY: usize = 64;
 
+#[derive(Clone)]
 pub(super) struct Page {
     name: String,
     pub(super) signals: Vec<String>,
@@ -32,6 +34,32 @@ impl Page {
     }
 }
 
+#[derive(Clone)]
+struct PageLayout {
+    pages: Vec<Page>,
+    active: usize,
+}
+
+#[derive(Default)]
+pub(super) struct PageHistory {
+    undo: VecDeque<PageLayout>,
+    redo: VecDeque<PageLayout>,
+}
+
+impl PageHistory {
+    fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+}
+
+fn push_layout(history: &mut VecDeque<PageLayout>, layout: PageLayout) {
+    if history.len() >= MAX_PAGE_HISTORY {
+        history.pop_front();
+    }
+    history.push_back(layout);
+}
+
 fn validate_calibration_symbols(symbols: &[String]) -> Result<(), String> {
     if symbols.len() > MAX_PAGE_CALIBRATIONS {
         return Err(format!(
@@ -56,6 +84,56 @@ fn validate_calibration_symbols(symbols: &[String]) -> Result<(), String> {
 }
 
 impl Workbench {
+    fn page_layout(&self) -> PageLayout {
+        PageLayout {
+            pages: self.pages.clone(),
+            active: self.active,
+        }
+    }
+
+    fn restore_page_layout(&mut self, layout: PageLayout) {
+        self.pages = layout.pages;
+        self.active = layout.active;
+    }
+
+    pub(super) fn record_page_edit(&mut self) {
+        let layout = self.page_layout();
+        push_layout(&mut self.page_history.undo, layout);
+        self.page_history.redo.clear();
+    }
+
+    /// 撤销最近一次工况页布局或成员编辑，只还原页面元数据与活跃页。
+    pub fn undo_page_edit(&mut self) -> bool {
+        let Some(layout) = self.page_history.undo.pop_back() else {
+            return false;
+        };
+        let current = self.page_layout();
+        push_layout(&mut self.page_history.redo, current);
+        self.restore_page_layout(layout);
+        true
+    }
+
+    /// 重做最近一次撤销的工况页编辑，不改采样历史。
+    pub fn redo_page_edit(&mut self) -> bool {
+        let Some(layout) = self.page_history.redo.pop_back() else {
+            return false;
+        };
+        let current = self.page_layout();
+        push_layout(&mut self.page_history.undo, current);
+        self.restore_page_layout(layout);
+        true
+    }
+
+    /// 是否存在可撤销的工况页编辑。
+    pub fn can_undo_page_edit(&self) -> bool {
+        !self.page_history.undo.is_empty()
+    }
+
+    /// 是否存在可重做的工况页编辑。
+    pub fn can_redo_page_edit(&self) -> bool {
+        !self.page_history.redo.is_empty()
+    }
+
     /// 页名按显示次序排列。
     pub fn page_names(&self) -> impl ExactSizeIterator<Item = &str> {
         self.pages.iter().map(|p| p.name.as_str())
@@ -72,6 +150,7 @@ impl Workbench {
         if name.is_empty() || self.page_names().any(|n| n == name) {
             return false;
         }
+        self.record_page_edit();
         self.active = self.pages.len();
         self.pages.push(Page::new(name));
         true
@@ -98,6 +177,10 @@ impl Workbench {
         {
             return false;
         }
+        if self.pages[self.active].name == name {
+            return true;
+        }
+        self.record_page_edit();
         self.pages[self.active].name = name.to_owned();
         true
     }
@@ -107,6 +190,10 @@ impl Workbench {
         if index >= self.pages.len() {
             return false;
         }
+        if index == self.active {
+            return true;
+        }
+        self.record_page_edit();
         let page = self.pages.remove(self.active);
         self.pages.insert(index, page);
         self.active = index;
@@ -118,6 +205,7 @@ impl Workbench {
         if self.pages.len() == 1 {
             return false;
         }
+        self.record_page_edit();
         self.pages.remove(self.active);
         self.active = self.active.min(self.pages.len() - 1);
         true
@@ -128,6 +216,14 @@ impl Workbench {
         if !self.can_transfer_selection(target) {
             return false;
         }
+        if self.pages[self.active]
+            .signals
+            .iter()
+            .all(|id| self.pages[target].signals.contains(id))
+        {
+            return true;
+        }
+        self.record_page_edit();
         let selected = self.pages[self.active].signals.clone();
         let target_signals = &mut self.pages[target].signals;
         for id in selected {
@@ -143,6 +239,7 @@ impl Workbench {
         if !self.can_transfer_selection(target) {
             return false;
         }
+        self.record_page_edit();
         let selected = std::mem::take(&mut self.pages[self.active].signals);
         self.pages[self.active].shared.clear();
         let target_signals = &mut self.pages[target].signals;
@@ -160,10 +257,15 @@ impl Workbench {
             return false;
         }
         if move_item {
-            let source = &mut self.pages[self.active];
-            let Some(index) = source.signals.iter().position(|current| current == id) else {
+            let Some(index) = self.pages[self.active]
+                .signals
+                .iter()
+                .position(|current| current == id)
+            else {
                 return false;
             };
+            self.record_page_edit();
+            let source = &mut self.pages[self.active];
             source.signals.remove(index);
             source.shared.retain(|current| current != id);
             let target_signals = &mut self.pages[target].signals;
@@ -179,10 +281,15 @@ impl Workbench {
         if !selected && !self.index.contains_key(id) {
             return false;
         }
-        let target_signals = &mut self.pages[target].signals;
-        if target_signals.iter().any(|current| current == id) {
+        if self.pages[target]
+            .signals
+            .iter()
+            .any(|current| current == id)
+        {
             return false;
         }
+        self.record_page_edit();
+        let target_signals = &mut self.pages[target].signals;
         target_signals.push(id.to_owned());
         true
     }
@@ -196,6 +303,12 @@ impl Workbench {
     /// 当前页显式共轴的成员，未列入的信号保持独立纵轴。
     pub fn shared_members(&self) -> &[String] {
         &self.pages[self.active].shared
+    }
+
+    /// 当前页没有任何信号和标定量，允许执行“删除空页”。
+    pub fn page_is_empty(&self) -> bool {
+        let page = &self.pages[self.active];
+        page.signals.is_empty() && page.calibrations_a.is_empty() && page.calibrations_b.is_empty()
     }
 
     /// 当前页指定通道（A/B）的有序标定量符号；未知通道返回空。
@@ -213,6 +326,10 @@ impl Workbench {
             return Err(format!("标定通道必须是 A 或 B：{channel}"));
         }
         validate_calibration_symbols(&symbols)?;
+        if self.pages[self.active].calibrations(channel) == symbols.as_slice() {
+            return Ok(());
+        }
+        self.record_page_edit();
         let page = &mut self.pages[self.active];
         if channel == "A" {
             page.calibrations_a = symbols;
@@ -224,11 +341,14 @@ impl Workbench {
 
     /// 切换当前页一条选中信号的共轴归属；未选中的信号不进入共享组。
     pub fn toggle_shared(&mut self, id: &str) -> bool {
-        let page = &mut self.pages[self.active];
+        let page = &self.pages[self.active];
         if !page.signals.iter().any(|current| current == id) {
             return false;
         }
-        if let Some(index) = page.shared.iter().position(|current| current == id) {
+        let index = page.shared.iter().position(|current| current == id);
+        self.record_page_edit();
+        let page = &mut self.pages[self.active];
+        if let Some(index) = index {
             page.shared.remove(index);
             return false;
         }
@@ -365,6 +485,7 @@ impl Workbench {
             })
             .collect();
         self.active = active;
+        self.page_history.clear();
         Ok(())
     }
 
@@ -966,5 +1087,378 @@ mod tests {
         assert_eq!(w.counts(), counts);
         assert_eq!(w.table().row_count(), 4);
         assert_eq!(w.curve("can:a").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn undo_and_redo_restore_all_page_edits_atomically() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        seed(&mut w, &["can:a", "can:b", "can:c", "A/rpm", "B/rpm"]);
+        let mut states = vec![state(&w)];
+
+        assert!(w.toggle("can:a"));
+        states.push(state(&w));
+        assert!(w.toggle("can:b"));
+        states.push(state(&w));
+        assert!(w.toggle_shared("can:a"));
+        states.push(state(&w));
+        w.set_page_calibrations("A", vec!["speed".into(), "torque".into()])
+            .unwrap();
+        states.push(state(&w));
+        w.set_page_calibrations("B", vec!["rpm".into()]).unwrap();
+        states.push(state(&w));
+
+        assert!(w.add_page("高速"));
+        states.push(state(&w));
+        assert!(w.toggle("A/rpm"));
+        states.push(state(&w));
+        assert!(w.toggle("B/rpm"));
+        states.push(state(&w));
+        assert!(w.toggle_shared("B/rpm"));
+        states.push(state(&w));
+        w.set_page_calibrations("A", vec!["cal_a".into()]).unwrap();
+        states.push(state(&w));
+
+        assert!(w.transfer_signal("B/rpm", 0, false));
+        states.push(state(&w));
+        assert!(w.transfer_signal("B/rpm", 0, true));
+        states.push(state(&w));
+        assert!(w.copy_selected_to_page(0));
+        states.push(state(&w));
+
+        assert!(w.add_page("冷车"));
+        states.push(state(&w));
+        assert!(w.toggle("can:c"));
+        states.push(state(&w));
+        assert!(w.copy_selected_to_page(1));
+        states.push(state(&w));
+        assert!(w.move_selected_to_page(1));
+        states.push(state(&w));
+
+        assert!(w.toggle("can:a"));
+        states.push(state(&w));
+        w.remove("can:a");
+        states.push(state(&w));
+        assert!(w.toggle("can:b"));
+        states.push(state(&w));
+        assert!(w.toggle_shared("can:b"));
+        states.push(state(&w));
+        assert!(!w.toggle_shared("can:b"));
+        states.push(state(&w));
+
+        assert!(w.move_page(0));
+        states.push(state(&w));
+        assert!(w.rename_page("冷车工况"));
+        states.push(state(&w));
+        assert!(!w.toggle("can:b"));
+        states.push(state(&w));
+        assert!(w.toggle("can:c"));
+        states.push(state(&w));
+        w.clear();
+        states.push(state(&w));
+        assert!(w.close_page());
+        states.push(state(&w));
+
+        let table_rows = w.table().row_count();
+        let counts = w.counts();
+        assert_eq!(table_rows, 5);
+        assert_eq!(counts, (0, 0));
+
+        for expected in states.iter().rev().skip(1) {
+            assert!(w.can_undo_page_edit());
+            assert!(w.undo_page_edit());
+            assert_eq!(&state(&w), expected);
+        }
+        assert!(!w.can_undo_page_edit());
+        assert!(!w.undo_page_edit());
+        assert!(w.can_redo_page_edit());
+        assert_eq!(&state(&w), &states[0]);
+        assert_eq!(w.table().row_count(), table_rows);
+        assert_eq!(w.counts(), counts);
+
+        for expected in states.iter().skip(1) {
+            assert!(w.can_redo_page_edit());
+            assert!(w.redo_page_edit());
+            assert_eq!(&state(&w), expected);
+        }
+        assert!(!w.can_redo_page_edit());
+        assert!(!w.redo_page_edit());
+        assert_eq!(&state(&w), states.last().unwrap());
+        assert_eq!(w.table().row_count(), table_rows);
+        assert_eq!(w.counts(), counts);
+    }
+
+    #[test]
+    fn show_page_is_not_recorded_and_keeps_redo_available() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        seed(&mut w, &["can:a"]);
+        assert!(w.add_page("目标"));
+        assert!(w.toggle("can:a"));
+        assert!(w.show_page(0));
+        assert!(w.show_page(1));
+        assert!(w.show_page(0));
+
+        assert!(w.undo_page_edit());
+        assert_eq!(w.page_names().collect::<Vec<_>>(), ["工况 1", "目标"]);
+        assert_eq!(w.active_page(), 1);
+        assert!(w.selected().is_empty());
+
+        assert!(w.undo_page_edit());
+        assert_eq!(w.page_names().collect::<Vec<_>>(), ["工况 1"]);
+        assert_eq!(w.active_page(), 0);
+        assert!(!w.can_undo_page_edit());
+        assert!(w.can_redo_page_edit());
+
+        assert!(w.show_page(0));
+        assert!(w.can_redo_page_edit());
+        assert!(w.redo_page_edit());
+        assert_eq!(w.page_names().collect::<Vec<_>>(), ["工况 1", "目标"]);
+        assert_eq!(w.active_page(), 1);
+        assert!(w.can_redo_page_edit());
+        assert!(w.redo_page_edit());
+        // 重做恢复撤销前浏览的页，选量仍归目标页。
+        assert_eq!(w.active_page(), 0);
+        assert!(w.page_is_empty());
+        assert!(w.show_page(1));
+        assert_eq!(w.selected(), ["can:a"]);
+        assert!(!w.can_redo_page_edit());
+    }
+
+    #[test]
+    fn failed_and_noop_page_edits_do_not_pollute_history() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        seed(&mut w, &["can:a", "can:b"]);
+
+        assert!(!w.add_page(""));
+        assert!(!w.add_page("工况 1"));
+        assert!(!w.show_page(1));
+        assert!(!w.rename_page(""));
+        assert!(!w.move_page(1));
+        assert!(!w.close_page());
+        assert!(!w.toggle("missing"));
+        w.remove("missing");
+        w.clear();
+        assert!(!w.toggle_shared("can:a"));
+        assert!(!w.copy_selected_to_page(1));
+        assert!(!w.move_selected_to_page(1));
+        assert!(!w.transfer_signal("can:a", 0, false));
+        assert!(w.set_page_calibrations("C", vec!["x".into()]).is_err());
+        assert!(
+            w.set_page_calibrations("A", vec!["bad symbol".into()])
+                .is_err()
+        );
+        assert!(w.set_page_calibrations("A", Vec::new()).is_ok());
+        assert!(!w.can_undo_page_edit());
+        assert!(!w.can_redo_page_edit());
+
+        assert!(w.toggle("can:a"));
+        assert!(w.add_page("目标"));
+        assert!(w.undo_page_edit());
+        assert!(w.can_undo_page_edit());
+        assert!(w.can_redo_page_edit());
+
+        let before = state(&w);
+        assert!(!w.add_page("工况 1"));
+        assert!(w.rename_page(" 工况 1 "));
+        assert!(w.show_page(0));
+        assert!(w.move_page(0));
+        w.remove("missing");
+        assert!(!w.toggle_shared("can:b"));
+        assert!(!w.copy_selected_to_page(0));
+        assert!(!w.copy_selected_to_page(2));
+        assert!(!w.move_selected_to_page(0));
+        assert!(!w.move_selected_to_page(2));
+        assert!(!w.transfer_signal("can:a", 0, false));
+        assert!(!w.transfer_signal("missing", 0, false));
+        assert!(w.set_page_calibrations("A", Vec::new()).is_ok());
+        assert!(
+            w.set_page_calibrations("A", vec!["dup".into(), "dup".into()])
+                .is_err()
+        );
+        assert_eq!(state(&w), before);
+        assert!(w.can_undo_page_edit());
+        assert!(w.can_redo_page_edit());
+
+        assert!(w.redo_page_edit());
+        assert_eq!(w.page_names().collect::<Vec<_>>(), ["工况 1", "目标"]);
+        assert!(!w.can_redo_page_edit());
+        assert!(w.undo_page_edit());
+        assert!(w.undo_page_edit());
+        assert!(!w.can_undo_page_edit());
+        w.clear();
+        assert!(!w.can_undo_page_edit());
+
+        assert!(w.toggle("can:a"));
+        assert!(w.add_page("副本"));
+        assert!(w.toggle("can:a"));
+        assert!(w.show_page(0));
+        let before_copy = state(&w);
+        assert!(w.copy_selected_to_page(1));
+        assert_eq!(state(&w), before_copy);
+        assert!(w.undo_page_edit());
+        assert!(w.undo_page_edit());
+        assert!(w.undo_page_edit());
+        assert!(!w.can_undo_page_edit());
+        assert_eq!(w.page_names().collect::<Vec<_>>(), ["工况 1"]);
+        assert!(w.selected().is_empty());
+    }
+
+    #[test]
+    fn page_history_is_bounded_and_new_edit_discards_redo() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        seed(&mut w, &["can:a"]);
+        assert!(w.add_page("起始"));
+        for index in 0..(MAX_PAGE_HISTORY + 8) {
+            assert!(w.rename_page(&format!("p{index}")));
+        }
+        let final_state = state(&w);
+
+        let mut undone = 0;
+        while w.undo_page_edit() {
+            undone += 1;
+        }
+        assert_eq!(undone, MAX_PAGE_HISTORY);
+        assert!(!w.can_undo_page_edit());
+        assert!(w.can_redo_page_edit());
+        assert_eq!(w.page_names().collect::<Vec<_>>(), ["工况 1", "p7"]);
+        assert_eq!(w.active_page(), 1);
+
+        let mut redone = 0;
+        while w.redo_page_edit() {
+            redone += 1;
+        }
+        assert_eq!(redone, MAX_PAGE_HISTORY);
+        assert_eq!(state(&w), final_state);
+        assert!(!w.can_redo_page_edit());
+
+        assert!(w.undo_page_edit());
+        assert!(w.can_redo_page_edit());
+        assert!(w.rename_page("新名称"));
+        assert!(!w.can_redo_page_edit());
+        assert!(w.undo_page_edit());
+        assert_eq!(w.page_names().collect::<Vec<_>>(), ["工况 1", "p70"]);
+        assert!(w.can_undo_page_edit());
+        assert!(w.can_redo_page_edit());
+    }
+
+    #[test]
+    fn restore_project_clears_page_history() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        seed(&mut w, &["can:a", "can:b"]);
+        assert!(w.toggle("can:a"));
+        assert!(w.add_page("目标"));
+        assert!(w.undo_page_edit());
+        assert!(w.can_undo_page_edit());
+        assert!(w.can_redo_page_edit());
+        let before = state(&w);
+
+        assert!(
+            w.restore_pages_with_shared(
+                vec![
+                    ("甲".into(), vec!["can:a".into()]),
+                    ("乙".into(), vec!["can:b".into()]),
+                ],
+                vec![vec!["can:b".into()]],
+                0,
+            )
+            .is_err()
+        );
+        assert_eq!(state(&w), before);
+        assert!(w.can_undo_page_edit());
+        assert!(w.can_redo_page_edit());
+
+        w.restore_pages_with_shared_and_calibrations(
+            vec![
+                ("甲".into(), vec!["can:a".into()]),
+                ("乙".into(), vec!["can:b".into()]),
+            ],
+            vec![vec!["can:a".into()], Vec::new()],
+            vec![vec!["cal_a".into()], Vec::new()],
+            vec![Vec::new(), vec!["cal_b".into()]],
+            1,
+        )
+        .unwrap();
+        assert!(!w.can_undo_page_edit());
+        assert!(!w.can_redo_page_edit());
+        assert!(!w.undo_page_edit());
+        assert!(!w.redo_page_edit());
+        assert_eq!(w.page_names().collect::<Vec<_>>(), ["甲", "乙"]);
+        assert_eq!(w.active_page(), 1);
+
+        assert!(w.toggle("can:a"));
+        assert!(w.can_undo_page_edit());
+        w.restore_pages(vec![("旧页".into(), vec!["can:b".into()])], 0)
+            .unwrap();
+        assert!(!w.can_undo_page_edit());
+        assert!(!w.can_redo_page_edit());
+    }
+
+    #[test]
+    fn undo_redo_preserves_live_history_and_pause_state() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        seed(&mut w, &["can:a", "can:b", "can:c"]);
+        assert!(w.toggle("can:a"));
+        w.set_preview_paused(true);
+        w.apply(Event::Value(
+            "can:a".into(),
+            Point {
+                time_us: 9,
+                raw: Raw::Can(9),
+                value: 9.,
+            },
+        ));
+        w.apply(Event::DaqReceived);
+        let counts = w.counts();
+        assert_eq!(counts, (1, 0));
+
+        assert!(w.add_page("目标"));
+        assert!(w.toggle("can:b"));
+        assert!(w.toggle_shared("can:b"));
+        w.set_page_calibrations("A", vec!["cal".into()]).unwrap();
+        assert!(w.transfer_signal("can:b", 0, true));
+
+        for _ in 0..6 {
+            assert!(w.preview_paused());
+            assert_eq!(w.counts(), counts);
+            assert_eq!(w.table().row_count(), 3);
+            assert_eq!(w.curve("can:a").unwrap().len(), 1);
+            assert!(w.undo_page_edit());
+        }
+        assert!(!w.can_undo_page_edit());
+        for _ in 0..6 {
+            assert!(w.preview_paused());
+            assert_eq!(w.counts(), counts);
+            assert_eq!(w.table().row_count(), 3);
+            assert_eq!(w.curve("can:a").unwrap().len(), 1);
+            assert!(w.redo_page_edit());
+        }
+        assert!(!w.can_redo_page_edit());
+        assert!(w.preview_paused());
+        assert_eq!(w.counts(), counts);
+        assert_eq!(w.curve("can:a").unwrap().len(), 1);
+
+        w.set_preview_paused(false);
+        assert_eq!(w.curve("can:a").unwrap().len(), 2);
+        assert_eq!(w.counts(), counts);
+        assert_eq!(w.table().row_count(), 3);
+
+        for _ in 0..5 {
+            assert!(w.undo_page_edit());
+        }
+        assert_eq!(w.page_names().collect::<Vec<_>>(), ["工况 1"]);
+        assert_eq!(w.selected(), ["can:a"]);
+        assert!(w.toggle("can:b"));
+        assert_eq!(w.curve("can:b").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn calibration_only_page_is_not_empty_on_either_channel() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        for channel in ["A", "B"] {
+            assert!(w.page_is_empty());
+            w.set_page_calibrations(channel, vec!["gain".into()])
+                .unwrap();
+            assert!(!w.page_is_empty());
+            assert!(w.undo_page_edit());
+        }
     }
 }

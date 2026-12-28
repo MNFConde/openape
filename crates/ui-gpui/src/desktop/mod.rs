@@ -592,17 +592,20 @@ impl Render for Workspace {
                         }
                         row
                     })
-                    .when(count > 1 && selected == 0, |row| {
-                        row.child(Button::new("close-page").label("删除空页").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.model.update(cx, |m, cx| {
-                                    if m.selected().is_empty() && m.data.close_page() {
-                                        cx.notify();
-                                    }
-                                });
-                            }),
-                        ))
-                    })
+                    .when(
+                        count > 1 && self.model.read(cx).data.page_is_empty(),
+                        |row| {
+                            row.child(Button::new("close-page").label("删除空页").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.model.update(cx, |m, cx| {
+                                        if m.data.page_is_empty() && m.data.close_page() {
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                            ))
+                        },
+                    )
                     .flex_wrap()
                     .child(
                         Button::new("preview-pause")

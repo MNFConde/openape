@@ -294,6 +294,18 @@ impl Reader {
         Ok(channel.values()?)
     }
 
+    /// 按名取通道的物理单位。文件未声明单位时返回空字符串；通道不存在时报错。
+    pub fn unit(&self, name: &str) -> Result<String, Error> {
+        let channel = self
+            .mdf
+            .find_channel(name, None)?
+            .ok_or_else(|| Error::MissingChannel {
+                requested: name.to_owned(),
+                available: self.all_channel_names(),
+            })?;
+        Ok(channel.unit()?.unwrap_or_default())
+    }
+
     /// 整份文件的行：时间列还原成微秒，各列按 [`Self::channel_names`]
     /// 顺序排齐。列长不齐（第三方文件）以时间列为准明确报错。
     pub fn rows(&self) -> Result<Vec<Row>, Error> {
@@ -335,3 +347,39 @@ impl Reader {
 /// 时间主通道的固定名。写出端 [`Writer::create`] 落这个名字，读端按它取
 /// 时间列；第三方文件不守这个约定时，`rows` 报错并点名可用通道。
 const TIME_CHANNEL: &str = "time";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reader_unit_reads_channel_metadata_and_rejects_missing_channel()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir =
+            std::env::temp_dir().join(format!("openape-format-mf4-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("units.mf4");
+        let channels = [
+            ChannelSpec::new("speed"),
+            ChannelSpec::new("temp"),
+            ChannelSpec::new("raw"),
+        ];
+        let mut writer = Writer::create_with_units(&path, &channels, &["rpm", "°C", ""])?;
+        writer.write_row(0.25, &[1500.0, 23.5, 7.0])?;
+        writer.finish()?;
+
+        let reader = Reader::open(&path)?;
+        assert_eq!(reader.unit("speed")?, "rpm");
+        assert_eq!(reader.unit("temp")?, "°C");
+        assert_eq!(reader.unit("raw")?, "");
+        assert_eq!(reader.unit(TIME_CHANNEL)?, "");
+        assert!(matches!(
+            reader.unit("missing"),
+            Err(Error::MissingChannel { .. })
+        ));
+
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+}

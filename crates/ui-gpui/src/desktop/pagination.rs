@@ -2,7 +2,7 @@ use super::WorkspaceModel;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     component::{
-        ActiveTheme as _, Sizable as _, WindowExt,
+        ActiveTheme as _, Disableable as _, Sizable as _, WindowExt,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, InputEvent, InputState},
@@ -89,26 +89,7 @@ impl Pages {
             return;
         }
         panel.update(cx, |panel, cx| {
-            let (active, count, name) = {
-                let model = panel.model.read(cx);
-                let active = model.data.active_page();
-                let count = model.data.page_names().len();
-                let name = model
-                    .data
-                    .page_names()
-                    .nth(active)
-                    .unwrap_or_default()
-                    .to_owned();
-                (active, count, name)
-            };
-            panel
-                .rename
-                .update(cx, |input, cx| input.set_value(name, window, cx));
-            panel.target = if count > 1 {
-                Some((active + 1) % count)
-            } else {
-                None
-            };
+            panel.sync_page(window, cx);
             panel.notice.clear();
             panel.sync_filter(cx);
             cx.notify();
@@ -120,6 +101,52 @@ impl Pages {
                 .overlay_closable(false)
                 .child(panel.clone())
         });
+    }
+
+    fn sync_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (active, count, name) = {
+            let model = self.model.read(cx);
+            let active = model.data.active_page();
+            let count = model.data.page_names().len();
+            let name = model
+                .data
+                .page_names()
+                .nth(active)
+                .unwrap_or_default()
+                .to_owned();
+            (active, count, name)
+        };
+        self.rename
+            .update(cx, |input, cx| input.set_value(name, window, cx));
+        self.target = if count > 1 {
+            Some((active + 1) % count)
+        } else {
+            None
+        };
+    }
+
+    fn restore_layout(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let changed = self.model.update(cx, |model, cx| {
+            let changed = if redo {
+                model.data.redo_page_edit()
+            } else {
+                model.data.undo_page_edit()
+            };
+            if changed {
+                cx.notify();
+            }
+            changed
+        });
+        if changed {
+            self.sync_page(window, cx);
+            self.notice = if redo {
+                "已重做工况编辑"
+            } else {
+                "已撤销工况编辑"
+            }
+            .into();
+            cx.notify();
+        }
     }
 
     fn sync_filter(&mut self, cx: &mut Context<Self>) {
@@ -444,6 +471,24 @@ impl Render for Pages {
                             .xsmall()
                             .label("下移")
                             .on_click(cx.listener(|this, _, _, cx| this.move_current(1, cx))),
+                    )
+                    .child(
+                        Button::new("page-undo")
+                            .xsmall()
+                            .label("撤销")
+                            .disabled(!self.model.read(cx).data.can_undo_page_edit())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.restore_layout(false, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("page-redo")
+                            .xsmall()
+                            .label("重做")
+                            .disabled(!self.model.read(cx).data.can_redo_page_edit())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.restore_layout(true, window, cx)
+                            })),
                     ),
             )
             .child(

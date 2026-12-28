@@ -295,3 +295,16 @@ Windows 实窗跨读暂存 cal_kp=1.6 和 cal_mode=2，核对前零写入，提�
 独立干净检出下，Linux 和 Windows GNU 分别完成 62 秒混合负载。各 6201 行、零丢失、采样积压峰值为零、两轮突发及恢复、56 条审计、两段 MF4。最大窗口 P99 上界分别为 3.7 和 17.3 ms。双端各五轮原生与脚本 UDP 对照、30 秒资源短测及百次重连均通过。Linux 五轮回环平均 13531 帧/秒，内核丢包为零，daemon 与模拟 ECU 合计 CPU 平均 28.32%。证据目录为 `tmp/verify29/tmp/perf29b` 与 `tmp/verify29/tmp/winperf29b`。Windows 首轮 WSL 通信超时未计入通过轮次。四小时结论仍限 65d6788。
 
 Linux 本地临时代理通过 TLS 1.3、HTTP/2、缺少和无效认证拒绝、最小只读 ACL、流取消后归还名额及日志脱敏，见 `tmp/gateway29.log`。该结果只适用于本次环回代理配置。首次双端打包时工作区诊断规则正在变更，`tmp/diag29` 无效。
+
+### 2026-12-28 原包复核与性能阻断（ab9e268）
+
+双端各 79 项诊断通过，tmp/validate29.log 已复核用例 ID、预期、日志和包内文件。Linux 与 Windows 的 SHA256SUMS 摘要分别为 73b23c5013307ddacd62a4baad52a5dd0a221bf0e68328d510aa016dfb730b5c 和 d674dab9daab771a7de88f45880b6e0f1bea6d47d7a800a7583eaa52ca041f78。两端原生 Python 运行随包指南，模拟 ECU 写入、核对与恢复通过，见 tmp/linux-guide30.log、tmp/win-guide30.log。
+
+相对 55c14b7 的 CAN FD 十信号耗时比为 1.184、1.208、1.153，三轮均超限。MF4 编码有噪声，见 tmp/criterion29z.json 和 tmp/criterion29z.log。四档各五轮均完成，CPU 最大最小比超过 1.10，见 tmp/matrix29z/summary.json。本版不能冻结。
+Windows 实窗（`tmp/user29z`）通过：侧车强杀重启、空工程与混合回放、独立/共轴及暂停恢复、跨页复制移动、双轨 MF4 重开双游标并回实时；`cal_map` 4×3 反向拖选 2×2、跨读暂存确认前均零写入，提交后审计、快照与释放后读回一致；连续录制收 1026、写 630、暂停 396、丢弃 0；导出/导入 DBC 并拒绝覆盖、事件切换、A/B 同名与 125% 实际缩放及 100/125/150% 模拟 DPI 消息。
+
+`tmp/web29z.log` 通过 gRPC-Web 流、曲线、租约、取消、校验写入与释放；`tmp/gateway29z.log` 通过 TLS 1.3/HTTP2、认证拒绝、只读 ACL、流取消归还名额与日志脱敏。以上仅为 `ab9e268` 分项证据，不构成 P11 冻结或 M8-06/M10 准入结论。
+
+### 工况与回放复验
+
+在工况管理窗口使用“撤销”和“重做”。仅切换页面不会消耗撤销步骤。仅含标定量的页面不再显示“删除空页”。工作台的 48 项测试通过，见 tmp/pages30b.log。Windows 曲线 12 项、Linux 数据源 39 项和 MF4 单位测试通过，见 tmp/check30.log。CAN FD 分配优化后的专项测量约 18.3 ns，见 tmp/bench30.log，正式结论以固定版本配对复测为准。

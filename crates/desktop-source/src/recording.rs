@@ -50,6 +50,8 @@ pub struct Playback {
     pub path: PathBuf,
     /// 稳定观测量 ID。
     pub id: String,
+    /// 录制文件通道声明的物理单位；文件未声明时为空。
+    pub unit: String,
     /// 相对时间（微秒）与物理量。
     pub points: Vec<(u64, f64)>,
 }
@@ -155,7 +157,7 @@ fn write_checked_track(
     }
     writer.finish()?;
     let playback = reopen(path)?;
-    if playback.id != id || playback.points != points {
+    if playback.id != id || playback.unit != unit || playback.points != points {
         return Err(format!("重开数据不一致：{}", path.display()).into());
     }
     Ok(playback)
@@ -353,6 +355,7 @@ pub fn reopen(path: &Path) -> Result<Playback, Box<dyn std::error::Error>> {
     let [id] = reader.channel_names() else {
         return Err("需要单通道 MF4".into());
     };
+    let unit = reader.unit(id)?;
     let mut points = Vec::new();
     for row in reader.rows()? {
         let [value] = row.values.as_slice() else {
@@ -363,6 +366,7 @@ pub fn reopen(path: &Path) -> Result<Playback, Box<dyn std::error::Error>> {
     Ok(Playback {
         path: path.to_owned(),
         id: id.clone(),
+        unit,
         points,
     })
 }
@@ -567,7 +571,10 @@ mod tests {
     fn unit_aware_saves_round_trip_and_preserve_legacy_apis() -> Result<(), BoxError> {
         let root = test_root("units");
         let window = save_window_with_unit(&root, "xcp:rpm", &[(100, 1.5)], "rev/min")?;
-        assert_eq!(reopen(&window.path)?.points, [(100, 1.5)]);
+        assert_eq!(window.unit, "rev/min");
+        let reopened_window = reopen(&window.path)?;
+        assert_eq!(reopened_window.points, [(100, 1.5)]);
+        assert_eq!(reopened_window.unit, "rev/min");
         assert!(contains_bytes(&std::fs::read(&window.path)?, b"rev/min"));
 
         let mut units = HashMap::new();
@@ -585,6 +592,9 @@ mod tests {
             assert_eq!(&playback.id, id);
             assert_eq!(&playback.points, points);
         }
+        assert_eq!(saved[0].unit, "unit-alpha");
+        assert_eq!(saved[1].unit, "unit-beta");
+        assert_eq!(saved[2].unit, "");
         let a_bytes = std::fs::read(&saved[0].path)?;
         let b_bytes = std::fs::read(&saved[1].path)?;
         let c_bytes = std::fs::read(&saved[2].path)?;
@@ -595,15 +605,46 @@ mod tests {
         assert!(!contains_bytes(&c_bytes, b"unit-alpha"));
         assert!(!contains_bytes(&c_bytes, b"unit-beta"));
         let dir = saved[0].path.parent().ok_or("缺少录制目录")?;
-        assert_eq!(reopen_tracks(dir)?.len(), tracks.len());
+        let reopened_tracks = reopen_tracks(dir)?;
+        assert_eq!(reopened_tracks.len(), tracks.len());
+        assert_eq!(reopened_tracks[0].unit, "unit-alpha");
+        assert_eq!(reopened_tracks[1].unit, "unit-beta");
+        assert_eq!(reopened_tracks[2].unit, "");
 
         let legacy_window = save_window(&root, "xcp:legacy-window", &[(0, 1.0)])?;
         assert_eq!(reopen(&legacy_window.path)?.points, [(0, 1.0)]);
+        assert_eq!(reopen(&legacy_window.path)?.unit, "");
         let legacy_tracks = save_tracks(&root, &[("xcp:legacy-track".to_owned(), vec![(0, 1.0)])])?;
         let legacy_dir = legacy_tracks[0].path.parent().ok_or("缺少录制目录")?;
         let legacy_reopened = reopen_tracks(legacy_dir)?;
         assert_eq!(legacy_reopened.len(), 1);
         assert_eq!(legacy_reopened[0].points, [(0, 1.0)]);
+        assert_eq!(legacy_reopened[0].unit, "");
+
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_reads_units_from_external_mf4_metadata() -> Result<(), BoxError> {
+        let root = test_root("external-units");
+        std::fs::create_dir_all(&root)?;
+
+        let path = root.join("external.mf4");
+        let mut writer =
+            Writer::create_with_units(&path, &[ChannelSpec::new("xcp:temp")], &["°C"])?;
+        writer.write_row(0.5, &[23.5])?;
+        writer.finish()?;
+        let playback = reopen(&path)?;
+        assert_eq!(playback.id, "xcp:temp");
+        assert_eq!(playback.unit, "°C");
+        assert_eq!(playback.points, [(500_000, 23.5)]);
+
+        let no_unit_path = root.join("no-unit.mf4");
+        let mut writer = Writer::create(&no_unit_path, &[ChannelSpec::new("xcp:raw")])?;
+        writer.write_row(0.0, &[1.0])?;
+        writer.finish()?;
+        assert_eq!(reopen(&no_unit_path)?.unit, "");
 
         std::fs::remove_dir_all(&root)?;
         Ok(())

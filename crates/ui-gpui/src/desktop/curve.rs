@@ -10,6 +10,7 @@ use gpui::{
     },
     *,
 };
+use openape_desktop_source::recording::Playback;
 use openape_workbench::{Point as SamplePoint, Workbench};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -867,7 +868,6 @@ impl Render for CurvePanel {
             );
             let name = format!("MF4 回放 · {} 路 · Ctrl 拖动 A，Alt 拖动 B", tracks.len());
             let pointer = hover.map(|x| window.time_at(f64::from(x)));
-            let pointer_time = pointer.map_or_else(|| "—".to_owned(), |us| format!("{us} µs"));
             let mut readouts = v_flex()
                 .id("mf4-readouts")
                 .max_h(px(146.))
@@ -891,21 +891,7 @@ impl Render for CurvePanel {
                     .child(summary),
             );
             for (index, t) in tracks.iter().enumerate() {
-                // 外部 MF4 可能来自另一工程，不能借用当前同名信号的单位和周期。
-                let at = |time: Option<u64>| {
-                    time.map_or_else(
-                        || "—".to_string(),
-                        |us| playback_value_at(&t.points, us, 0, ""),
-                    )
-                };
-                let label = format!(
-                    "{}    指针 {}  {}    A {}    B {}",
-                    t.id,
-                    pointer_time,
-                    at(pointer),
-                    at(self.cursors[0]),
-                    at(self.cursors[1])
-                );
+                let label = playback_track_readout(t, pointer, self.cursors);
                 readouts = readouts.child(
                     div()
                         .text_xs()
@@ -1708,7 +1694,58 @@ fn sample_at(points: &[(u64, f64)], time_us: u64) -> Option<(u64, f64)> {
     end.checked_sub(1).map(|index| points[index])
 }
 
-fn playback_value_at(points: &[(u64, f64)], time_us: u64, period_us: u32, unit: &str) -> String {
+/// 从录制时间间隔推断标称采样周期。
+///
+/// 至少需要三个正间隔且其中不少于一半落在同一量级，才认为周期已知；
+/// 样本不足、间隔混杂或暂停占多数时返回 `None`，调用方不得据此猜测缺测。
+fn playback_period_us(points: &[(u64, f64)]) -> Option<u64> {
+    const MIN_INTERVALS: usize = 3;
+    const MIN_MATCHES: usize = 2;
+
+    // 鼠标移动会触发重绘，均匀抽取至多 128 个相邻间隔，避免反复扫描整段录制。
+    let mut buffer = [0_u64; 128];
+    let stride = points.len().saturating_sub(1).div_ceil(buffer.len()).max(1);
+    let mut used = 0;
+    for pair in points.windows(2).step_by(stride) {
+        let delta = pair[1].0.saturating_sub(pair[0].0);
+        if delta > 0 {
+            buffer[used] = delta;
+            used += 1;
+        }
+    }
+    let intervals = &mut buffer[..used];
+    if intervals.len() < MIN_INTERVALS {
+        return None;
+    }
+    let quartile = (intervals.len() - 1) / 4;
+    let (_, typical, _) = intervals.select_nth_unstable(quartile);
+    let typical = *typical;
+    let lower = typical.saturating_mul(2).div_ceil(3);
+    let upper = typical.saturating_mul(3) / 2;
+    let total = intervals.len();
+    let mut count = 0;
+    for index in 0..total {
+        let delta = intervals[index];
+        if (lower..=upper).contains(&delta) {
+            intervals[count] = delta;
+            count += 1;
+        }
+    }
+    let matched = &mut intervals[..count];
+    if matched.len() < MIN_MATCHES || matched.len().saturating_mul(2) < total {
+        return None;
+    }
+    let middle = matched.len() / 2;
+    let (_, period, _) = matched.select_nth_unstable(middle);
+    Some(*period)
+}
+
+fn playback_value_at(
+    points: &[(u64, f64)],
+    time_us: u64,
+    period_us: Option<u64>,
+    unit: &str,
+) -> String {
     let Some((last_time, _)) = points.last() else {
         return "缺测".into();
     };
@@ -1723,7 +1760,8 @@ fn playback_value_at(points: &[(u64, f64)], time_us: u64, period_us: u32, unit: 
     } else {
         format!(" {}", unit.trim())
     };
-    let stale = period_us > 0 && time_us.saturating_sub(sample_time) > u64::from(period_us);
+    let stale =
+        period_us.is_some_and(|period| period > 0 && time_us.saturating_sub(sample_time) > period);
     if stale {
         format!(
             "缺测 · 末次 {}{} @ {} µs",
@@ -1734,6 +1772,29 @@ fn playback_value_at(points: &[(u64, f64)], time_us: u64, period_us: u32, unit: 
     } else {
         format!("{}{} @ {} µs", format_number(value), unit, sample_time)
     }
+}
+
+fn playback_track_readout(
+    track: &Playback,
+    pointer: Option<u64>,
+    cursors: [Option<u64>; 2],
+) -> String {
+    let period_us = playback_period_us(&track.points);
+    let at = |time: Option<u64>| {
+        time.map_or_else(
+            || "—".to_string(),
+            |us| playback_value_at(&track.points, us, period_us, &track.unit),
+        )
+    };
+    let pointer_time = pointer.map_or_else(|| "—".to_owned(), |us| format!("{us} µs"));
+    format!(
+        "{}    指针 {}  {}    A {}    B {}",
+        track.id,
+        pointer_time,
+        at(pointer),
+        at(cursors[0]),
+        at(cursors[1])
+    )
 }
 
 fn build_hover_rows(
@@ -2408,13 +2469,16 @@ pub(super) fn curve_color(index: usize, dark: bool) -> Rgba {
 mod tests {
     use super::{
         PLOT_BOTTOM, PLOT_LEFT, PLOT_RIGHT, PLOT_TOP, SignalMeta, TimeWindow, Viewport,
-        build_hover_rows, combined_points_domain, padded_domain, playback_value_at, plot_bounds,
-        plot_fraction, shared_axis_warning, visible_samples,
+        build_hover_rows, combined_points_domain, padded_domain, playback_period_us,
+        playback_track_readout, playback_value_at, plot_bounds, plot_fraction, shared_axis_warning,
+        visible_samples,
     };
     use gpui::{Bounds, point, px, size};
+    use openape_desktop_source::recording::Playback;
     use openape_workbench::{Event, Point as SamplePoint, Raw, Workbench};
     use std::collections::VecDeque;
     use std::num::NonZeroUsize;
+    use std::path::PathBuf;
 
     fn sample(time_us: u64, value: f64) -> SamplePoint {
         SamplePoint {
@@ -2510,14 +2574,124 @@ mod tests {
     #[test]
     fn playback_readout_reports_sample_time_and_marks_gaps() {
         let points = [(0, 1.0), (10, 2.0), (40, 3.0)];
-        assert_eq!(playback_value_at(&points, 0, 10, "rpm"), "1 rpm @ 0 µs");
-        assert_eq!(playback_value_at(&points, 15, 10, "rpm"), "2 rpm @ 10 µs");
         assert_eq!(
-            playback_value_at(&points, 25, 10, "rpm"),
+            playback_value_at(&points, 0, Some(10), "rpm"),
+            "1 rpm @ 0 µs"
+        );
+        assert_eq!(
+            playback_value_at(&points, 15, Some(10), "rpm"),
+            "2 rpm @ 10 µs"
+        );
+        assert_eq!(
+            playback_value_at(&points, 25, Some(10), "rpm"),
             "缺测 · 末次 2 rpm @ 10 µs"
         );
-        assert_eq!(playback_value_at(&points, 45, 10, "rpm"), "缺测");
-        assert_eq!(playback_value_at(&points, 5, 0, ""), "1 @ 0 µs");
+        assert_eq!(playback_value_at(&points, 45, Some(10), "rpm"), "缺测");
+        assert_eq!(playback_value_at(&points, 5, None, ""), "1 @ 0 µs");
+        assert_eq!(playback_value_at(&points, 25, None, "rpm"), "2 rpm @ 10 µs");
+    }
+
+    #[test]
+    fn playback_period_inference_requires_stable_intervals() {
+        assert_eq!(
+            playback_period_us(&[(0, 0.0), (10, 0.0), (20, 0.0), (30, 0.0)]),
+            Some(10)
+        );
+        assert_eq!(
+            playback_period_us(&[
+                (0, 0.0),
+                (10, 0.0),
+                (20, 0.0),
+                (1020, 0.0),
+                (1030, 0.0),
+                (1040, 0.0),
+            ]),
+            Some(10)
+        );
+        assert_eq!(
+            playback_period_us(&[(0, 0.0), (0, 1.0), (10, 0.0), (20, 0.0), (30, 0.0)]),
+            Some(10)
+        );
+        assert_eq!(playback_period_us(&[(0, 0.0), (10, 0.0)]), None);
+        assert_eq!(
+            playback_period_us(&[(0, 0.0), (10, 0.0), (1000, 0.0)]),
+            None
+        );
+        assert_eq!(
+            playback_period_us(&[(0, 0.0), (10, 0.0), (27, 0.0), (60, 0.0), (130, 0.0)]),
+            None
+        );
+    }
+
+    #[test]
+    fn playback_readout_marks_obvious_pause_gaps_without_extrapolation() {
+        let points = [
+            (0, 1.0),
+            (10, 2.0),
+            (20, 3.0),
+            (1020, 4.0),
+            (1030, 5.0),
+            (1040, 6.0),
+        ];
+        let period = playback_period_us(&points);
+        assert_eq!(period, Some(10));
+        assert_eq!(
+            playback_value_at(&points, 20, period, "rpm"),
+            "3 rpm @ 20 µs"
+        );
+        assert_eq!(
+            playback_value_at(&points, 25, period, "rpm"),
+            "3 rpm @ 20 µs"
+        );
+        assert_eq!(
+            playback_value_at(&points, 31, period, "rpm"),
+            "缺测 · 末次 3 rpm @ 20 µs"
+        );
+        assert_eq!(
+            playback_value_at(&points, 500, period, "rpm"),
+            "缺测 · 末次 3 rpm @ 20 µs"
+        );
+        assert_eq!(
+            playback_value_at(&points, 1020, period, "rpm"),
+            "4 rpm @ 1020 µs"
+        );
+        assert_eq!(playback_value_at(&points, 1041, period, "rpm"), "缺测");
+        assert_eq!(
+            playback_value_at(&points, 500, None, "rpm"),
+            "3 rpm @ 20 µs"
+        );
+    }
+
+    #[test]
+    fn playback_track_readout_uses_recorded_unit() {
+        let track = Playback {
+            path: PathBuf::new(),
+            id: "xcp:rpm".to_owned(),
+            unit: "rev/min".to_owned(),
+            points: vec![
+                (0, 1.0),
+                (10, 2.0),
+                (20, 3.0),
+                (1020, 4.0),
+                (1030, 5.0),
+                (1040, 6.0),
+            ],
+        };
+        assert_eq!(
+            playback_track_readout(&track, Some(500), [Some(1020), Some(25)]),
+            "xcp:rpm    指针 500 µs  缺测 · 末次 3 rev/min @ 20 µs    A 4 rev/min @ 1020 µs    B 3 rev/min @ 20 µs"
+        );
+
+        let unknown_period = Playback {
+            path: PathBuf::new(),
+            id: "xcp:rpm".to_owned(),
+            unit: "V".to_owned(),
+            points: vec![(0, 1.0), (10, 2.0), (1000, 3.0)],
+        };
+        assert_eq!(
+            playback_track_readout(&unknown_period, Some(500), [None, None]),
+            "xcp:rpm    指针 500 µs  2 V @ 10 µs    A —    B —"
+        );
     }
 
     #[test]

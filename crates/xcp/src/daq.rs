@@ -157,13 +157,13 @@ impl DaqLayout {
     /// 按绝对 ODT 编号切一帧 DTO。编号不认识或载荷不足时返回 `None`。
     pub fn decode<'a>(&self, pid: u8, payload: &'a [u8]) -> Option<Vec<&'a [u8]>> {
         let slices = self.odts.get(&pid)?;
-        slices
-            .iter()
-            .map(|slice| {
-                let end = slice.offset + usize::from(slice.len.get());
-                payload.get(slice.offset..end)
-            })
-            .collect::<Option<Vec<_>>>()
+        // 已知 ODT 条目数，避免 Option 收集时按需扩容。
+        let mut parts = Vec::with_capacity(slices.len());
+        for slice in slices {
+            let end = slice.offset + usize::from(slice.len.get());
+            parts.push(payload.get(slice.offset..end)?);
+        }
+        Some(parts)
     }
 
     /// 已登记的 ODT 个数。
