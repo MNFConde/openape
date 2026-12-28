@@ -14,12 +14,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const A2L_BYTES: &[u8] = b"ASAP2_VERSION 1 71\n/begin PROJECT ECU \"\"\n/end PROJECT\n";
-const DBC_BYTES: &[u8] = b"VERSION \"\"\n\nNS_ :\n\nBU_: ECU\n";
-const ELF_BYTES: &[u8] = &[
-    0x7f, b'E', b'L', b'F', 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
-const CONFIG: &str = r#"schema_version = 1
+const A2L_BYTES: &[u8] = include_bytes!("../../../fixtures/a2l/elf-export-golden.a2l");
+const DBC_BYTES: &[u8] = include_bytes!("../../../fixtures/dbc/typical.dbc");
+const ELF_BYTES: &[u8] = include_bytes!("../../../fixtures/elf/test.elf");
+const CONFIG: &str = r#"schema_version = 2
 a2l = "fixtures/ecu.a2l"
 dbc = "fixtures/car.dbc"
 elf = "fixtures/ecu.elf"
@@ -143,6 +141,11 @@ fn assert_layout(config: &str) {
 }
 
 fn assert_materialized(target: &Path, project: &PortableProject) {
+    openape_daemon::config::BootConfig::resolve(
+        Some(&target.join("project.toml")),
+        &openape_daemon::config::CliOverrides::default(),
+    )
+    .expect("导入的工程配置必须能由 daemon 装载");
     assert_eq!(
         fs::read_to_string(target.join("project.toml")).expect("读取提取配置"),
         project.config.as_str()

@@ -161,4 +161,80 @@ mod tests {
             assert!(r.get(&a, 50).is_none());
         }
     }
+
+    #[test]
+    fn hidden_pages_and_charts_share_history_until_last_reference_detaches() {
+        let generation = Generation {
+            instance: 1,
+            epoch: 1,
+            revision: 1,
+        };
+        for kind in [Kind::Can, Kind::Observation, Kind::Calibration] {
+            let key = DataKey {
+                project: "p".into(),
+                source: "ecu".into(),
+                channel: "A".into(),
+                kind,
+                object: "rpm".into(),
+            };
+            let mut registry = Registry::default();
+            let mut created = 0;
+            let page_views = [1, 2, 3];
+            let chart_views = [11, 12];
+
+            assert!(registry.attach(key.clone(), generation, page_views[0], || {
+                created += 1;
+                Vec::new()
+            }));
+            for view in page_views.into_iter().skip(1).chain(chart_views) {
+                assert!(registry.attach(key.clone(), generation, view, || unreachable!()));
+            }
+            assert_eq!(created, 1);
+            assert!(registry.get(&key, 99).is_none());
+
+            registry
+                .receive(&key, generation)
+                .unwrap()
+                .extend([10_u64, 20, 30]);
+            let expected = vec![10_u64, 20, 30];
+            for view in page_views.into_iter().chain(chart_views) {
+                assert_eq!(registry.get(&key, view), Some(&expected));
+            }
+
+            assert_eq!(registry.detach(&key, chart_views[0]), None);
+            assert!(registry.get(&key, chart_views[0]).is_none());
+            assert_eq!(registry.get(&key, page_views[0]), Some(&expected));
+            assert!(registry.attach(key.clone(), generation, chart_views[0], || unreachable!()));
+            assert_eq!(registry.get(&key, chart_views[0]), Some(&expected));
+
+            assert_eq!(registry.detach(&key, page_views[1]), None);
+            registry.receive(&key, generation).unwrap().push(40);
+            let expected = vec![10_u64, 20, 30, 40];
+            for view in [page_views[0], page_views[2], chart_views[0]] {
+                assert_eq!(registry.get(&key, view), Some(&expected));
+            }
+
+            assert_eq!(registry.detach(&key, chart_views[1]), None);
+            assert_eq!(registry.detach(&key, page_views[0]), None);
+            assert_eq!(registry.detach(&key, page_views[2]), None);
+            assert_eq!(registry.get(&key, chart_views[0]), Some(&expected));
+            assert_eq!(
+                registry.detach(&key, chart_views[0]),
+                Some(expected.clone())
+            );
+            assert!(registry.get(&key, chart_views[0]).is_none());
+
+            assert!(registry.attach(key.clone(), generation, 99, || {
+                created += 1;
+                Vec::new()
+            }));
+            assert_eq!(created, 2);
+            assert!(
+                registry
+                    .get(&key, 99)
+                    .expect("重新打开图表应创建新共享节点")
+                    .is_empty()
+            );
+        }
+    }
 }

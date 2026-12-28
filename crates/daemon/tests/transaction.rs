@@ -5,8 +5,8 @@ use clap::Parser;
 use openape_daemon::{boot, server};
 use openape_diag::Metrics;
 use openape_proto::{
-    self as p, calibration_client::CalibrationClient, session_client::SessionClient,
-    write_client::WriteClient, write_lease_client::WriteLeaseClient,
+    self as p, calibration_client::CalibrationClient, recording_client::RecordingClient,
+    session_client::SessionClient, write_client::WriteClient, write_lease_client::WriteLeaseClient,
 };
 use openape_sim_ecu::{FaultPoint, ScenarioFault, SimEcu, SimEcuConfig, SimScenario};
 use openape_xcp::eth::HeaderMode;
@@ -17,6 +17,7 @@ use std::{
 };
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
+use tokio_stream::StreamExt;
 use tonic::{Code, Request, transport::Channel};
 
 type Trace = Arc<Mutex<Vec<Command>>>;
@@ -1028,6 +1029,402 @@ async fn mixed_calibrations_commit_once_and_read_back_individually() {
     harness.stop().await;
 }
 
+const MIXED_READ_CHUNK: usize = 7;
+const MIXED_WRITE_CHUNK: usize = 6;
+const MIXED_FAILURE_INDEX: usize = 12;
+
+struct MixedEntry {
+    address: u32,
+    original: Vec<u8>,
+    replacement: Vec<u8>,
+    request: p::WriteRequest,
+}
+
+fn write_bytes(address: u32, data: &[u8]) -> p::WriteRequest {
+    p::WriteRequest {
+        actor: "伪造".into(),
+        address: format!("{address:#010x}"),
+        len: u32::try_from(data.len()).expect("夹具长度"),
+        data_hex: openape_cal_core::hex::encode(data),
+        ..Default::default()
+    }
+}
+
+fn patterned_bytes(index: u8, len: usize, base: u8) -> Vec<u8> {
+    (0..len)
+        .map(|offset| {
+            let chunk = u8::try_from(offset / MIXED_WRITE_CHUNK).expect("块号放得进 u8");
+            base + index + chunk
+        })
+        .collect()
+}
+
+fn mixed_entries(ecu: &mut SimEcu) -> Vec<MixedEntry> {
+    use openape_sim_ecu::calibration::fixtures;
+    let entries = fixtures()
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let index = u8::try_from(index).expect("夹具编号放得进 u8");
+            let len = item.byte_len();
+            let original = patterned_bytes(index, len, 0x10);
+            let replacement = patterned_bytes(index, len, 0x80);
+            ecu.poke(item.address, &original);
+            MixedEntry {
+                address: item.address,
+                request: write_bytes(item.address, &replacement),
+                original,
+                replacement,
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(entries.len(), 24, "混合批量应覆盖全部 24 项夹具");
+    entries
+}
+
+fn uploads_before_verify(entries: &[MixedEntry], target: usize) -> usize {
+    // 已成功项各做写前读、写后校验读和最终读回；每段按 UPLOAD 7 字节切块。
+    let prior = entries[..target]
+        .iter()
+        .map(|entry| {
+            let len = entry.replacement.len();
+            if len > MIXED_READ_CHUNK {
+                len.div_ceil(MIXED_READ_CHUNK) * 3
+            } else {
+                0
+            }
+        })
+        .sum::<usize>();
+    let target_len = entries[target].replacement.len();
+    assert!(
+        target_len > MIXED_READ_CHUNK,
+        "读回不符目标必须走 UPLOAD 分块"
+    );
+    prior + target_len.div_ceil(MIXED_READ_CHUNK)
+}
+
+fn downloads_before_chunk(entries: &[MixedEntry], target: usize, chunk: usize) -> usize {
+    // 经典/UDP 帧装不下 SHORT_DOWNLOAD，所有写入都走 SET_MTA + 6 字节 DOWNLOAD。
+    let prior = entries[..target]
+        .iter()
+        .map(|entry| entry.replacement.len().div_ceil(MIXED_WRITE_CHUNK))
+        .sum::<usize>();
+    prior + chunk
+}
+
+fn assert_mixed_download_order(
+    operations: &[(u32, Vec<u8>)],
+    entries: &[MixedEntry],
+    target: usize,
+) -> Vec<usize> {
+    let new_positions = (0..=target)
+        .map(|index| {
+            let len = entries[index].replacement.len().min(MIXED_WRITE_CHUNK);
+            operation_index(
+                operations,
+                entries[index].address,
+                &entries[index].replacement[..len],
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        new_positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "新值必须按批次顺序写入：{new_positions:?}"
+    );
+    let restore_positions = (0..=target)
+        .map(|index| {
+            let len = entries[index].original.len().min(MIXED_WRITE_CHUNK);
+            operation_index(
+                operations,
+                entries[index].address,
+                &entries[index].original[..len],
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        restore_positions.windows(2).all(|pair| pair[0] > pair[1]),
+        "回滚必须按已写项逆序写入：{restore_positions:?}"
+    );
+    let last_new = new_positions.last().copied().expect("至少下发一项新值");
+    let first_restore = restore_positions.last().copied().expect("至少恢复一项");
+    assert!(
+        last_new < first_restore,
+        "回滚必须发生在失败之后：{operations:02x?}"
+    );
+    for (index, entry) in entries.iter().enumerate().skip(target + 1) {
+        assert!(
+            !operations
+                .iter()
+                .any(|(address, _)| *address == entry.address),
+            "失败后的项不应继续下发：{index}"
+        );
+    }
+    restore_positions
+}
+
+fn assert_mixed_snapshots(dir: &std::path::Path, entries: &[MixedEntry], target: usize) {
+    let mut paths = std::fs::read_dir(dir.join("snapshots"))
+        .expect("读取快照目录")
+        .map(|entry| entry.expect("读取快照项").path())
+        .collect::<Vec<_>>();
+    paths.sort();
+    assert_eq!(paths.len(), target + 1, "每项写前都应留下快照");
+    let mut by_address = std::collections::BTreeMap::new();
+    for path in paths {
+        let snapshot = openape_session::read_snapshot(&path).expect("快照可读回");
+        let snapshot_entries = snapshot.entries();
+        assert_eq!(snapshot_entries.len(), 1, "单项写前快照只含一项");
+        by_address.insert(
+            snapshot_entries[0].address().get(),
+            snapshot_entries[0].raw().to_vec(),
+        );
+    }
+    assert_eq!(by_address.len(), target + 1, "快照地址不应重复");
+    for entry in &entries[..=target] {
+        assert_eq!(
+            by_address.get(&entry.address),
+            Some(&entry.original),
+            "写前快照应保留该项原值：{:#010x}",
+            entry.address
+        );
+    }
+    for (index, entry) in entries.iter().enumerate().skip(target + 1) {
+        assert!(
+            !by_address.contains_key(&entry.address),
+            "失败后的项不应生成写前快照：{index}"
+        );
+    }
+}
+
+fn assert_mixed_audit(
+    audit: &p::AuditList,
+    entries: &[MixedEntry],
+    target: usize,
+    holder: &str,
+    target_rollback_before: &[u8],
+) {
+    let mut observed = Vec::with_capacity(audit.entries.len());
+    let rollback_actor = format!("{holder} (回滚)");
+    for entry in &audit.entries {
+        let index = entries
+            .iter()
+            .position(|item| format!("{:#010x}", item.address) == entry.address)
+            .unwrap_or_else(|| panic!("审计地址不在夹具中：{}", entry.address));
+        assert!(index <= target, "失败后的项不应有审计：{index}");
+        let is_rollback = entry.actor == rollback_actor;
+        assert!(
+            is_rollback || entry.actor.as_str() == holder,
+            "审计主体应来自持权者或回滚：{}",
+            entry.actor
+        );
+        let before = compact_hex(&entry.before_hex);
+        let after = compact_hex(&entry.after_hex);
+        if is_rollback {
+            assert_eq!(
+                after,
+                openape_cal_core::hex::encode(&entries[index].original),
+                "回滚后读回应为原值：{index}"
+            );
+            let expected_before = if index == target {
+                target_rollback_before
+            } else {
+                entries[index].replacement.as_slice()
+            };
+            assert_eq!(
+                before,
+                openape_cal_core::hex::encode(expected_before),
+                "回滚前值应反映当前设备状态：{index}"
+            );
+        } else {
+            assert_eq!(
+                before,
+                openape_cal_core::hex::encode(&entries[index].original),
+                "写前值应为原值：{index}"
+            );
+            assert_eq!(
+                after,
+                openape_cal_core::hex::encode(&entries[index].replacement),
+                "写后读回应为新值：{index}"
+            );
+        }
+        observed.push((index, is_rollback));
+    }
+    let expected = (0..target)
+        .map(|index| (index, false))
+        .chain((0..=target).rev().map(|index| (index, true)))
+        .collect::<Vec<_>>();
+    assert_eq!(observed, expected, "审计应先记录已写项，再按逆序记录回滚");
+}
+
+async fn assert_mixed_original_readback(
+    reader: &mut SessionClient<Channel>,
+    entries: &[MixedEntry],
+) {
+    for entry in entries {
+        let address = format!("{:#010x}", entry.address);
+        let len = u32::try_from(entry.original.len()).expect("夹具长度");
+        assert_eq!(
+            read_hex(reader, &address, len).await,
+            openape_cal_core::hex::encode(&entry.original),
+            "恢复后原值读回不一致：{address}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_calibrations_readback_mismatch_restores_in_reverse_order() {
+    let mut ecu = SimEcu::new(SimEcuConfig::default_ids());
+    let entries = mixed_entries(&mut ecu);
+    let target = MIXED_FAILURE_INDEX;
+    let skip = uploads_before_verify(&entries, target);
+    ecu = ecu.with_scenario(SimScenario::new().with_fault(FaultPoint::once(
+        CommandCode::Upload,
+        skip,
+        ScenarioFault::MismatchRead {
+            offset: 0,
+            xor: 0x80,
+        },
+    )));
+    let harness = start(ecu, "mixed-mismatch").await;
+    let mut clients = connect_clients(&harness.url).await;
+    let grant = clients
+        .lease_a
+        .acquire(actor("human"))
+        .await
+        .expect("写权")
+        .into_inner();
+    let holder = grant.holder.clone().expect("租约带持有者").actor;
+    let token = grant.token;
+    let writes = entries
+        .iter()
+        .map(|entry| entry.request.clone())
+        .collect::<Vec<_>>();
+    let result = clients
+        .calibration_a
+        .write_batch(signed(batch(writes), &token))
+        .await
+        .expect("读回不符返回结构化结果")
+        .into_inner();
+    assert!(!result.committed, "读回不符不能误报已提交");
+    assert!(result.failure.contains("读回不一致"), "{}", result.failure);
+    assert!(result.written.is_empty(), "失败批次不能返回成功项");
+    assert!(result.unrestored.is_empty(), "{:?}", result.unrestored);
+
+    let operations = downloads(&harness.trace);
+    assert_mixed_download_order(&operations, &entries, target);
+    assert_mixed_snapshots(&harness.dir, &entries, target);
+    let audit = clients
+        .writer
+        .list_audit(Request::new(p::Empty {}))
+        .await
+        .expect("查询审计")
+        .into_inner();
+    assert_mixed_audit(
+        &audit,
+        &entries,
+        target,
+        &holder,
+        &entries[target].replacement,
+    );
+    assert_mixed_original_readback(&mut clients.reader, &entries).await;
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_calibrations_unknown_result_restores_without_replaying_batch() {
+    let mut ecu = SimEcu::new(SimEcuConfig::default_ids());
+    let entries = mixed_entries(&mut ecu);
+    let target = MIXED_FAILURE_INDEX;
+    let skip = downloads_before_chunk(&entries, target, 1);
+    // 第一块已写入后，第二块的三次传输都丢响应，当前项处于部分写入的未知态。
+    ecu = ecu.with_scenario(SimScenario::new().with_fault(FaultPoint::times(
+        CommandCode::Download,
+        skip,
+        3,
+        ScenarioFault::DropResponse,
+    )));
+    let harness = start(ecu, "mixed-unknown").await;
+    let mut clients = connect_clients(&harness.url).await;
+    let grant = clients
+        .lease_a
+        .acquire(actor("human"))
+        .await
+        .expect("写权")
+        .into_inner();
+    let holder = grant.holder.clone().expect("租约带持有者").actor;
+    let token = grant.token;
+    let writes = entries
+        .iter()
+        .map(|entry| entry.request.clone())
+        .collect::<Vec<_>>();
+    let result = clients
+        .calibration_a
+        .write_batch(signed(batch(writes), &token))
+        .await
+        .expect("响应丢失返回结构化结果")
+        .into_inner();
+    assert!(!result.committed, "结果未知不能误报已提交");
+    assert!(result.failure.contains("超时"), "{}", result.failure);
+    assert!(result.written.is_empty(), "失败批次不能返回成功项");
+    assert!(result.unrestored.is_empty(), "{:?}", result.unrestored);
+
+    let operations = downloads(&harness.trace);
+    let restore_positions = assert_mixed_download_order(&operations, &entries, target);
+    let failed_chunk = &entries[target].replacement[MIXED_WRITE_CHUNK..MIXED_WRITE_CHUNK * 2];
+    let attempts = operations
+        .iter()
+        .filter(|(address, data)| {
+            *address == entries[target].address && data.as_slice() == failed_chunk
+        })
+        .count();
+    assert_eq!(
+        attempts, 3,
+        "应答丢失只能做协议层有限重发，不能自动重放整批"
+    );
+    let first_restore = restore_positions.last().copied().expect("至少回滚一项");
+    let replacement_bytes = entries
+        .iter()
+        .flat_map(|entry| entry.replacement.iter().copied())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(
+        operations[first_restore..]
+            .iter()
+            .all(|(_, data)| data.iter().all(|byte| !replacement_bytes.contains(byte))),
+        "回滚开始后不得再重放批次新值"
+    );
+    let mut target_before_rollback = entries[target].original.clone();
+    target_before_rollback[..MIXED_WRITE_CHUNK]
+        .copy_from_slice(&entries[target].replacement[..MIXED_WRITE_CHUNK]);
+    assert_mixed_snapshots(&harness.dir, &entries, target);
+    let audit = clients
+        .writer
+        .list_audit(Request::new(p::Empty {}))
+        .await
+        .expect("查询审计")
+        .into_inner();
+    assert_mixed_audit(&audit, &entries, target, &holder, &target_before_rollback);
+    assert_mixed_original_readback(&mut clients.reader, &entries).await;
+
+    // 丢弃原客户端，重建连接后从 ECU 独立读取全部项目，核对没有重放。
+    drop(clients);
+    let mut control = p::control_client::ControlClient::connect(harness.url.clone())
+        .await
+        .expect("连接控制服务");
+    control.disconnect(p::Empty {}).await.expect("断开 ECU");
+    assert!(
+        control
+            .connect_ecu(p::Empty {})
+            .await
+            .expect("重新连接 ECU")
+            .into_inner()
+            .linked
+    );
+    let mut fresh = connect_clients(&harness.url).await;
+    assert_mixed_original_readback(&mut fresh.reader, &entries).await;
+    assert_eq!(downloads(&harness.trace), operations, "重连不能重放写入");
+    harness.stop().await;
+}
+
 #[tokio::test]
 async fn named_event_switch_does_not_rebuild_daq_or_accept_stale_layout() {
     let harness = start_with_samples(
@@ -1088,6 +1485,292 @@ async fn named_event_switch_does_not_rebuild_daq_or_accept_stale_layout() {
                 .filter(|cmd| matches!(cmd, Command::SetDaqListMode { event: 1, .. }))
                 .count(),
             1
+        );
+    }
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn event_switch_mode_failure_rolls_back_and_original_token_stays_valid() {
+    // 启动配置会写一次 SET_DAQ_LIST_MODE；skip=1 命中切换目标事件的那一次。
+    let scenario = SimScenario::new().with_fault(FaultPoint::once(
+        CommandCode::SetDaqListMode,
+        1,
+        ScenarioFault::RejectUnlock(ErrorCode::AccessDenied),
+    ));
+    let ecu = SimEcu::new(SimEcuConfig::default_ids()).with_scenario(scenario);
+    let harness = start_with_samples(
+        ecu,
+        "event-switch-mode-fail",
+        vec![boot::SampleSpec {
+            address: 0x2000,
+            len: 2,
+        }],
+    )
+    .await;
+    let mut events = p::daq_events_client::DaqEventsClient::connect(harness.url.clone())
+        .await
+        .expect("连接事件服务");
+    let mut session = SessionClient::connect(harness.url.clone())
+        .await
+        .expect("连接会话服务");
+    let directory = events
+        .query(p::Empty {})
+        .await
+        .expect("查询事件")
+        .into_inner();
+    assert_eq!(directory.list_events, [0]);
+    let original_token = directory.layout_token.clone();
+    assert!(
+        session
+            .get_session(Request::new(p::Empty {}))
+            .await
+            .expect("读取会话")
+            .into_inner()
+            .capturing,
+        "切换前采集应处于活动状态"
+    );
+    harness.trace.lock().expect("轨迹").clear();
+
+    let request = p::EventSwitch {
+        list_index: 0,
+        event: 1,
+        name: "sim-slow".into(),
+        layout_token: original_token.clone(),
+    };
+    let failure = events
+        .switch(request.clone())
+        .await
+        .expect_err("目标事件下发失败");
+    assert!(
+        failure.message().contains("已恢复原事件"),
+        "失败提示应说明已回滚：{failure:?}"
+    );
+    {
+        let commands = harness.trace.lock().expect("轨迹");
+        assert!(!commands.iter().any(|cmd| matches!(cmd, Command::FreeDaq)));
+        let modes: Vec<_> = commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                Command::SetDaqListMode {
+                    event, prescaler, ..
+                } => Some((*event, *prescaler)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            modes,
+            [(1, 1), (0, 1)],
+            "目标事件下发失败后必须把原事件与原预分频写回"
+        );
+        let starts: Vec<_> = commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                Command::StartStopDaqList { mode, daq_list: 0 } => Some(*mode),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, [0, 0, 1], "目标列表先停一次，回滚再停并重新启动");
+    }
+
+    let refreshed = events
+        .query(p::Empty {})
+        .await
+        .expect("刷新事件")
+        .into_inner();
+    assert_eq!(refreshed.list_events, [0], "失败后活动事件仍是原事件");
+    assert_eq!(
+        refreshed.layout_token, original_token,
+        "回滚后列表快照一致，原布局令牌应继续有效"
+    );
+    assert!(
+        session
+            .get_session(Request::new(p::Empty {}))
+            .await
+            .expect("读取会话")
+            .into_inner()
+            .capturing,
+        "回滚后原采集应保持活动"
+    );
+
+    events
+        .switch(request)
+        .await
+        .expect("故障耗尽后用原令牌重试应成功");
+    let switched = events
+        .query(p::Empty {})
+        .await
+        .expect("切换后查询")
+        .into_inner();
+    assert_eq!(switched.list_events, [1]);
+    assert_ne!(switched.layout_token, original_token);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn event_switch_start_failure_after_mode_change_restores_the_old_event() {
+    // 启动配置有一次 START_STOP_DAQ_LIST；skip=2 命中切换目标事件后启动列表的那一次。
+    let scenario = SimScenario::new().with_fault(FaultPoint::once(
+        CommandCode::StartStopDaqList,
+        2,
+        ScenarioFault::RejectUnlock(ErrorCode::AccessDenied),
+    ));
+    let ecu = SimEcu::new(SimEcuConfig::default_ids()).with_scenario(scenario);
+    let harness = start_with_samples(
+        ecu,
+        "event-switch-start-fail",
+        vec![boot::SampleSpec {
+            address: 0x2000,
+            len: 2,
+        }],
+    )
+    .await;
+    let mut events = p::daq_events_client::DaqEventsClient::connect(harness.url.clone())
+        .await
+        .expect("连接事件服务");
+    let mut session = SessionClient::connect(harness.url.clone())
+        .await
+        .expect("连接会话服务");
+    let directory = events
+        .query(p::Empty {})
+        .await
+        .expect("查询事件")
+        .into_inner();
+    assert_eq!(directory.list_events, [0]);
+    let original_token = directory.layout_token;
+    harness.trace.lock().expect("轨迹").clear();
+
+    let failure = events
+        .switch(p::EventSwitch {
+            list_index: 0,
+            event: 1,
+            name: "sim-slow".into(),
+            layout_token: original_token.clone(),
+        })
+        .await
+        .expect_err("目标事件已写入后启动失败");
+    assert!(
+        failure.message().contains("已恢复原事件"),
+        "启动失败后应恢复原事件：{failure:?}"
+    );
+    {
+        let commands = harness.trace.lock().expect("轨迹");
+        assert!(!commands.iter().any(|cmd| matches!(cmd, Command::FreeDaq)));
+        let modes: Vec<_> = commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                Command::SetDaqListMode {
+                    event, prescaler, ..
+                } => Some((*event, *prescaler)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            modes,
+            [(1, 1), (0, 1)],
+            "目标事件已写入后失败，回滚必须把旧事件写回"
+        );
+    }
+
+    let refreshed = events
+        .query(p::Empty {})
+        .await
+        .expect("刷新事件")
+        .into_inner();
+    assert_eq!(refreshed.list_events, [0]);
+    assert_eq!(refreshed.layout_token, original_token);
+    assert!(
+        session
+            .get_session(Request::new(p::Empty {}))
+            .await
+            .expect("读取会话")
+            .into_inner()
+            .capturing
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn event_switch_rollback_failure_stops_capture_and_closes_subscription() {
+    // 启动配置消耗第一次 SET_DAQ_LIST_MODE；skip=1 起连续两次命中目标与回滚。
+    let scenario = SimScenario::new().with_fault(FaultPoint::times(
+        CommandCode::SetDaqListMode,
+        1,
+        2,
+        ScenarioFault::RejectUnlock(ErrorCode::AccessDenied),
+    ));
+    let ecu = SimEcu::new(SimEcuConfig::default_ids()).with_scenario(scenario);
+    let harness = start_with_samples(
+        ecu,
+        "event-switch-rollback-fail",
+        vec![boot::SampleSpec {
+            address: 0x2000,
+            len: 2,
+        }],
+    )
+    .await;
+    let mut events = p::daq_events_client::DaqEventsClient::connect(harness.url.clone())
+        .await
+        .expect("连接事件服务");
+    let mut session = SessionClient::connect(harness.url.clone())
+        .await
+        .expect("连接会话服务");
+    let mut recording = RecordingClient::connect(harness.url.clone())
+        .await
+        .expect("连接录制服务");
+    let mut samples = recording
+        .stream_samples(p::StreamRequest {})
+        .await
+        .expect("订阅样本流")
+        .into_inner();
+    let directory = events
+        .query(p::Empty {})
+        .await
+        .expect("查询事件")
+        .into_inner();
+    assert_eq!(directory.list_events, [0]);
+    harness.trace.lock().expect("轨迹").clear();
+
+    let failure = events
+        .switch(p::EventSwitch {
+            list_index: 0,
+            event: 1,
+            name: "sim-slow".into(),
+            layout_token: directory.layout_token,
+        })
+        .await
+        .expect_err("目标事件与回滚都失败");
+    assert!(
+        failure.message().contains("原事件恢复失败，采集已停止"),
+        "不可恢复时必须明确报告停采：{failure:?}"
+    );
+
+    let report = session
+        .get_session(Request::new(p::Empty {}))
+        .await
+        .expect("读取会话")
+        .into_inner();
+    assert!(report.linked, "失败后连接仍在，不重启进程");
+    assert!(!report.capturing, "回滚失败后采集必须停止");
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(2), samples.next())
+        .await
+        .expect("停泵后订阅应结束");
+    assert!(ended.is_none(), "停泵后客户端订阅必须收到流结束");
+    {
+        let commands = harness.trace.lock().expect("轨迹");
+        let modes: Vec<_> = commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                Command::SetDaqListMode { event, .. } => Some(*event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(modes, [1, 0], "目标事件与回滚旧事件各尝试下发一次");
+        assert!(
+            !commands
+                .iter()
+                .any(|cmd| matches!(cmd, Command::FreeDaq | Command::AllocDaq { .. })),
+            "事件切换失败恢复不能整表重建 DAQ"
         );
     }
     harness.stop().await;

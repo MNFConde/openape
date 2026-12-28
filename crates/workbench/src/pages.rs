@@ -503,7 +503,7 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Event, Point, Raw};
+    use crate::{Event, Point, Raw, Status};
 
     #[test]
     fn pages_share_one_history_and_keep_separate_order() {
@@ -554,6 +554,199 @@ mod tests {
                 },
             ));
         }
+    }
+
+    fn can_point(time_us: u64, value: i32) -> Point {
+        Point {
+            time_us,
+            raw: Raw::Can(i64::from(value)),
+            value: f64::from(value),
+        }
+    }
+
+    fn daq_point(time_us: u64, value: f64) -> Point {
+        Point {
+            time_us,
+            raw: Raw::Daq(value),
+            value,
+        }
+    }
+
+    fn history_times(w: &Workbench, id: &str) -> Vec<u64> {
+        w.curve(id)
+            .expect("共享历史存在")
+            .iter()
+            .map(|point| point.time_us)
+            .collect()
+    }
+
+    #[test]
+    fn shared_pages_and_hidden_charts_keep_one_continuous_history() {
+        let mut w = Workbench::new(16.try_into().unwrap());
+        w.apply(Event::Value("can:rpm".into(), can_point(10, 1000)));
+        w.apply(Event::Value("xcp:rpm".into(), daq_point(10, 10.0)));
+        assert!(w.toggle("can:rpm"));
+        assert!(w.toggle("xcp:rpm"));
+        assert!(w.toggle_shared("can:rpm"));
+        assert!(w.toggle_shared("xcp:rpm"));
+
+        assert!(w.add_page("对比"));
+        assert!(w.toggle("xcp:rpm"));
+        assert!(w.toggle("can:rpm"));
+
+        assert!(w.add_page("归档"));
+        assert!(w.toggle("can:rpm"));
+        assert!(w.toggle("xcp:rpm"));
+        assert!(w.toggle_shared("can:rpm"));
+
+        w.apply(Event::Value("can:rpm".into(), can_point(20, 2000)));
+        w.apply(Event::Value("xcp:rpm".into(), daq_point(20, 20.0)));
+        w.apply(Event::DaqReceived);
+        assert_eq!(w.counts(), (1, 0));
+
+        for (page, expected) in [
+            (0, ["can:rpm", "xcp:rpm"]),
+            (1, ["xcp:rpm", "can:rpm"]),
+            (2, ["can:rpm", "xcp:rpm"]),
+        ] {
+            assert!(w.show_page(page));
+            assert_eq!(w.selected(), expected);
+            assert_eq!(history_times(&w, "can:rpm"), [10, 20]);
+            assert_eq!(history_times(&w, "xcp:rpm"), [10, 20]);
+            assert_eq!(w.table().row_count(), 2);
+        }
+
+        assert!(w.show_page(2));
+        w.remove("xcp:rpm");
+        w.clear();
+        assert!(w.selected().is_empty());
+        assert_eq!(history_times(&w, "can:rpm"), [10, 20]);
+
+        assert!(w.show_page(0));
+        assert!(w.close_page());
+        assert_eq!(w.page_names().collect::<Vec<_>>(), ["对比", "归档"]);
+        assert_eq!(w.selected(), ["xcp:rpm", "can:rpm"]);
+        assert!(w.shared_members().is_empty());
+
+        w.apply(Event::Value("can:rpm".into(), can_point(30, 3000)));
+        w.apply(Event::Value("xcp:rpm".into(), daq_point(30, 30.0)));
+        w.apply(Event::DaqReceived);
+        assert_eq!(w.counts(), (2, 0));
+        assert_eq!(history_times(&w, "can:rpm"), [10, 20, 30]);
+        assert_eq!(history_times(&w, "xcp:rpm"), [10, 20, 30]);
+        assert_eq!(w.table().row_count(), 2);
+
+        w.set_preview_paused(true);
+        w.apply(Event::Value("can:rpm".into(), can_point(40, 4000)));
+        w.apply(Event::Value("xcp:rpm".into(), daq_point(40, 40.0)));
+        w.apply(Event::DaqReceived);
+        assert_eq!(w.counts(), (3, 0));
+        assert_eq!(history_times(&w, "can:rpm"), [10, 20, 30]);
+        assert_eq!(w.table().row_count(), 2);
+
+        assert!(w.show_page(1));
+        assert!(w.selected().is_empty());
+        assert!(w.toggle("xcp:rpm"));
+        assert!(w.toggle("can:rpm"));
+        assert_eq!(history_times(&w, "can:rpm"), [10, 20, 30]);
+
+        w.set_preview_paused(false);
+        assert_eq!(history_times(&w, "can:rpm"), [10, 20, 30, 40]);
+        assert_eq!(history_times(&w, "xcp:rpm"), [10, 20, 30, 40]);
+        assert_eq!(w.table().row_count(), 2);
+        assert_eq!(w.counts(), (3, 0));
+        assert_eq!(w.selected(), ["xcp:rpm", "can:rpm"]);
+
+        assert!(w.show_page(0));
+        assert_eq!(w.selected(), ["xcp:rpm", "can:rpm"]);
+        assert_eq!(history_times(&w, "can:rpm"), [10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn hidden_pages_closed_charts_and_paused_preview_keep_background_capture_running() {
+        let mut w = Workbench::new(16.try_into().unwrap());
+        w.apply(Event::Value("can:rpm".into(), can_point(10, 1000)));
+        w.apply(Event::Value("xcp:rpm".into(), daq_point(10, 10.0)));
+        assert!(w.toggle("can:rpm"));
+        assert!(w.toggle("xcp:rpm"));
+        assert!(w.toggle_shared("can:rpm"));
+        assert!(w.toggle_shared("xcp:rpm"));
+
+        assert!(w.add_page("隐藏页"));
+        assert!(w.toggle("can:rpm"));
+        assert!(w.toggle("xcp:rpm"));
+        assert!(w.add_page("空图页"));
+        assert!(w.selected().is_empty());
+        assert_eq!(w.counts(), (0, 0));
+
+        assert!(w.show_page(1));
+        w.clear();
+        assert!(w.show_page(2));
+        w.apply(Event::Value("can:rpm".into(), can_point(20, 2000)));
+        w.apply(Event::Value("xcp:rpm".into(), daq_point(20, 20.0)));
+        w.apply(Event::DaqReceived);
+        assert_eq!(w.status(), &Status::Live);
+        assert_eq!(w.counts(), (1, 0));
+        assert_eq!(history_times(&w, "can:rpm"), [10, 20]);
+        assert_eq!(history_times(&w, "xcp:rpm"), [10, 20]);
+
+        assert!(w.show_page(0));
+        assert_eq!(w.selected(), ["can:rpm", "xcp:rpm"]);
+        w.remove("xcp:rpm");
+        assert_eq!(w.selected(), ["can:rpm"]);
+        assert_eq!(w.shared_members(), ["can:rpm"]);
+        w.apply(Event::Value("can:rpm".into(), can_point(30, 3000)));
+        w.apply(Event::Value("xcp:rpm".into(), daq_point(30, 30.0)));
+        w.apply(Event::DaqReceived);
+        assert_eq!(w.counts(), (2, 0));
+        assert_eq!(w.table().row_count(), 2);
+
+        w.set_preview_paused(true);
+        w.apply(Event::Value("can:rpm".into(), can_point(40, 4000)));
+        w.apply(Event::Value("xcp:rpm".into(), daq_point(40, 40.0)));
+        w.apply(Event::DaqReceived);
+        assert_eq!(w.counts(), (3, 0));
+        assert_eq!(history_times(&w, "can:rpm"), [10, 20, 30]);
+        assert_eq!(w.table().row(0), Some(("can:rpm", can_point(30, 3000))));
+        assert_eq!(w.table().row(1), Some(("xcp:rpm", daq_point(30, 30.0))));
+
+        assert!(w.show_page(1));
+        assert!(w.selected().is_empty());
+        w.apply(Event::Value("can:rpm".into(), can_point(50, 5000)));
+        w.apply(Event::Value("xcp:rpm".into(), daq_point(50, 50.0)));
+        w.apply(Event::DaqReceived);
+        assert_eq!(w.counts(), (4, 0));
+        assert_eq!(history_times(&w, "can:rpm"), [10, 20, 30]);
+
+        assert!(w.show_page(0));
+        w.remove("can:rpm");
+        assert!(w.selected().is_empty());
+        assert!(w.shared_members().is_empty());
+        w.apply(Event::Value("can:rpm".into(), can_point(60, 6000)));
+        w.apply(Event::Value("xcp:rpm".into(), daq_point(60, 60.0)));
+        w.apply(Event::DaqReceived);
+        assert_eq!(w.status(), &Status::Live);
+        assert_eq!(w.counts(), (5, 0));
+        assert_eq!(history_times(&w, "can:rpm"), [10, 20, 30]);
+
+        w.set_preview_paused(false);
+        assert_eq!(history_times(&w, "can:rpm"), [10, 20, 30, 40, 50, 60]);
+        assert_eq!(history_times(&w, "xcp:rpm"), [10, 20, 30, 40, 50, 60]);
+        assert_eq!(w.table().row_count(), 2);
+        assert_eq!(w.table().row(0), Some(("can:rpm", can_point(60, 6000))));
+        assert_eq!(w.table().row(1), Some(("xcp:rpm", daq_point(60, 60.0))));
+
+        assert!(w.toggle("can:rpm"));
+        assert!(w.toggle("xcp:rpm"));
+        assert_eq!(w.selected(), ["can:rpm", "xcp:rpm"]);
+        assert_eq!(history_times(&w, "can:rpm"), [10, 20, 30, 40, 50, 60]);
+
+        assert!(w.show_page(1));
+        assert!(w.selected().is_empty());
+        assert!(w.toggle("can:rpm"));
+        assert!(w.toggle("xcp:rpm"));
+        assert_eq!(history_times(&w, "xcp:rpm"), [10, 20, 30, 40, 50, 60]);
+        assert_eq!(w.counts(), (5, 0));
     }
 
     type PageState = (String, Vec<String>, Vec<String>, Vec<String>, Vec<String>);

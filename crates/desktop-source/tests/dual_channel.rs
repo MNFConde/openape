@@ -319,3 +319,60 @@ async fn two_demo_channels_keep_same_named_editor_and_signal_state_isolated() {
     drop(events_b);
     daemon_b.stop().await;
 }
+
+async fn record_rpm(
+    events: &mut mpsc::Receiver<Event>,
+    recorder: &mut openape_desktop_source::recording::live::Recorder,
+    prefix: &str,
+) -> (u64, f64) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await.expect("订阅提前关闭") {
+                Event::Value(id, point) if id == "xcp:obs_rpm" => {
+                    let sample = (point.time_us, point.value);
+                    recorder.observe(&Event::Value(format!("{prefix}/{id}"), point));
+                    return sample;
+                }
+                Event::Value(..) | Event::DaqReceived => {}
+                Event::End | Event::Failed(_) => panic!("取得转速前订阅终止"),
+            }
+        }
+    })
+    .await
+    .expect("限时内取得转速")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recording_keeps_same_named_tracks_separate_after_one_subscription_closes() {
+    use openape_desktop_source::recording::{live::Recorder, open_playback};
+
+    let a = DemoHarness::start("record-a").await;
+    let b = DemoHarness::start("record-b").await;
+    let mut left = subscribe(a.port, vec![]);
+    let mut right = subscribe(b.port, vec![]);
+    let ids = ["A/xcp:obs_rpm".to_owned(), "B/xcp:obs_rpm".to_owned()];
+    let mut recorder =
+        Recorder::start(b.dir.clone().expect("录制目录"), &ids).expect("开始双路录制");
+    let first = record_rpm(&mut left, &mut recorder, "A").await;
+    let mut continuing = vec![record_rpm(&mut right, &mut recorder, "B").await];
+    drop(left);
+    a.stop().await;
+    // 清掉掉线前可能积压的旧值，核验 B 仍在产生新样本。
+    while right.try_recv().is_ok() {}
+    for _ in 0..3 {
+        continuing.push(record_rpm(&mut right, &mut recorder, "B").await);
+    }
+    assert!(continuing[3].0 > continuing[0].0);
+    let done = recorder.finish().expect("正常收尾");
+    assert_eq!(done.counts.received, 5);
+    assert_eq!(done.counts.written, 5);
+    assert_eq!(done.counts.dropped, 0);
+    let tracks = open_playback(&done.dir).expect("重开双路录制");
+    assert_eq!(tracks.len(), 2);
+    assert_eq!(tracks[0].id, ids[0]);
+    assert_eq!(tracks[0].points, [first]);
+    assert_eq!(tracks[1].id, ids[1]);
+    assert_eq!(tracks[1].points, continuing);
+    drop(right);
+    b.stop().await;
+}

@@ -1980,10 +1980,11 @@ fn shared_axis_warning(units: &[String], ranges: &[Option<(f64, f64)>]) -> Optio
         let unit = unit.trim();
         if unit.is_empty() {
             missing_unit = true;
-        } else if !distinct_units
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(unit))
-        {
+        } else if !distinct_units.iter().any(|existing| {
+            // SI 前缀区分大小写。只对转速缩写保留旧工程的大小写兼容。
+            *existing == unit
+                || (unit.eq_ignore_ascii_case("rpm") && existing.eq_ignore_ascii_case("rpm"))
+        }) {
             distinct_units.push(unit);
         }
     }
@@ -2695,6 +2696,61 @@ mod tests {
     }
 
     #[test]
+    fn playback_dual_cursor_marks_missing_values_and_preserves_order() {
+        let track = Playback {
+            path: PathBuf::new(),
+            id: "xcp:rpm".to_owned(),
+            unit: " rev/min ".to_owned(),
+            points: vec![
+                (0, 1.0),
+                (10, 2.0),
+                (20, 3.0),
+                (1020, 4.0),
+                (1030, 5.0),
+                (1040, 6.0),
+            ],
+        };
+        assert_eq!(
+            playback_track_readout(&track, Some(500), [Some(500), Some(1040)]),
+            "xcp:rpm    指针 500 µs  缺测 · 末次 3 rev/min @ 20 µs    A 缺测 · 末次 3 rev/min @ 20 µs    B 6 rev/min @ 1040 µs"
+        );
+        assert_eq!(
+            playback_track_readout(&track, Some(1040), [Some(1030), Some(500)]),
+            "xcp:rpm    指针 1040 µs  6 rev/min @ 1040 µs    A 5 rev/min @ 1030 µs    B 缺测 · 末次 3 rev/min @ 20 µs"
+        );
+        assert_eq!(
+            playback_track_readout(&track, Some(1041), [Some(1041), None]),
+            "xcp:rpm    指针 1041 µs  缺测    A 缺测    B —"
+        );
+        assert_eq!(
+            playback_track_readout(&track, None, [None, Some(1041)]),
+            "xcp:rpm    指针 —  —    A —    B 缺测"
+        );
+
+        let delayed = Playback {
+            path: PathBuf::new(),
+            id: "can:late".to_owned(),
+            unit: "V".to_owned(),
+            points: vec![(100, 1.0), (110, 2.0), (120, 3.0), (130, 4.0)],
+        };
+        assert_eq!(
+            playback_track_readout(&delayed, Some(50), [Some(50), Some(120)]),
+            "can:late    指针 50 µs  缺测    A 缺测    B 3 V @ 120 µs"
+        );
+
+        let empty = Playback {
+            path: PathBuf::new(),
+            id: "xcp:empty".to_owned(),
+            unit: "V".to_owned(),
+            points: Vec::new(),
+        };
+        assert_eq!(
+            playback_track_readout(&empty, Some(0), [Some(0), Some(10)]),
+            "xcp:empty    指针 0 µs  缺测    A 缺测    B 缺测"
+        );
+    }
+
+    #[test]
     fn playback_domain_covers_every_track() {
         let first = [(0, -2.0), (10, 4.0)];
         let second = [(0, 100.0), (10, 200.0)];
@@ -2754,6 +2810,10 @@ mod tests {
 
     #[test]
     fn shared_axis_warning_reports_unit_and_range_conflicts() {
+        assert!(
+            shared_axis_warning(&["mV".into(), "MV".into()], &[])
+                .is_some_and(|warning| warning.contains("单位不同"))
+        );
         assert_eq!(
             shared_axis_warning(
                 &["rpm".into(), "rpm".into()],
@@ -2776,6 +2836,92 @@ mod tests {
             )
             .unwrap()
             .contains("量程")
+        );
+    }
+
+    #[test]
+    fn shared_axis_warning_handles_empty_case_missing_and_precedence() {
+        assert_eq!(shared_axis_warning(&[], &[]), None);
+        assert_eq!(
+            shared_axis_warning(&["rpm".into()], &[Some((-5.0, 5.0))]),
+            None
+        );
+        assert_eq!(
+            shared_axis_warning(&[" rpm ".into(), "RPM".into()], &[Some((0.0, 1.0)), None]),
+            None
+        );
+        assert_eq!(shared_axis_warning(&["".into(), "  ".into()], &[]), None);
+        assert!(
+            shared_axis_warning(
+                &["rpm".into(), " ".into()],
+                &[Some((0.0, 1.0)), Some((0.0, 2.0))]
+            )
+            .unwrap()
+            .contains("未声明单位")
+        );
+
+        let warning = shared_axis_warning(
+            &["rpm".into(), "km/h".into(), "".into()],
+            &[Some((0.0, 1.0)), Some((0.0, 1_000.5)), Some((0.0, 2.0))],
+        )
+        .unwrap();
+        assert!(warning.contains("单位不同"));
+        assert!(!warning.contains("量程"));
+        assert!(!warning.contains("未声明单位"));
+    }
+
+    #[test]
+    fn shared_axis_warning_uses_strict_ratio_and_ignores_degenerate_ranges() {
+        assert_eq!(
+            shared_axis_warning(
+                &["rpm".into(), "rpm".into()],
+                &[Some((0.0, 1.0)), Some((1_000.0, 0.0))]
+            ),
+            None
+        );
+        assert!(
+            shared_axis_warning(
+                &["rpm".into(), "rpm".into()],
+                &[Some((0.0, 1.0)), Some((0.0, 1_000.5))]
+            )
+            .unwrap()
+            .contains("量程差异超过 1000×")
+        );
+        assert_eq!(
+            shared_axis_warning(
+                &["rpm".into(), "rpm".into(), "rpm".into(), "rpm".into()],
+                &[
+                    Some((0.0, 1.0)),
+                    Some((5.0, 5.0)),
+                    Some((0.0, f64::INFINITY)),
+                    Some((f64::NAN, 1.0)),
+                ]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn shared_axis_domain_ignores_empty_and_non_finite_series() {
+        let empty: [&[(u64, f64)]; 0] = [];
+        assert_eq!(combined_points_domain(empty), (-1.0, 1.0));
+
+        let empty_series: &[(u64, f64)] = &[];
+        assert_eq!(combined_points_domain([empty_series]), (-1.0, 1.0));
+
+        let non_finite: [(u64, f64); 2] = [(0, f64::NAN), (10, f64::INFINITY)];
+        assert_eq!(combined_points_domain([non_finite.as_slice()]), (-1.0, 1.0));
+
+        let constant: [(u64, f64); 2] = [(0, 5.0), (10, 5.0)];
+        assert_eq!(
+            combined_points_domain([constant.as_slice()]),
+            padded_domain(5.0, 5.0)
+        );
+
+        let valid: [(u64, f64); 2] = [(0, -2.0), (10, 4.0)];
+        assert_eq!(
+            combined_points_domain([empty_series, valid.as_slice()]),
+            padded_domain(-2.0, 4.0)
         );
     }
 

@@ -258,3 +258,56 @@ fn continuous_recording_segments_reopen_and_match_last_segment() {
     assert_eq!(done.last[0].path, playbacks[1].path);
     assert_eq!(done.last[0].points, playbacks[1].points);
 }
+
+#[test]
+fn killed_recorder_preserves_completed_segment_and_marks_unfinished_tail() {
+    const CHILD_ROOT: &str = "OPENAPE_TEST_KILLED_RECORDER_ROOT";
+    if let Some(root) = env::var_os(CHILD_ROOT) {
+        let root = PathBuf::from(root);
+        let mut recorder = Recorder::start(root.clone(), &[ID.to_owned()]).expect("开始录制");
+        for time in 0..SEGMENT_POINTS as u64 {
+            recorder.observe(&value_event(ID, time, sample_value(time)));
+        }
+        let dir = wait_for_recording_dir(&root);
+        let segment = wait_for_segment_dir(&dir);
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        while segment.join("incomplete").exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(POLL_INTERVAL);
+        }
+        recorder.observe(&value_event(ID, SEGMENT_POINTS as u64, 42.0));
+        fs::write(root.join("ready"), b"pending").expect("通知父进程");
+        thread::sleep(WAIT_TIMEOUT);
+        panic!("父进程没有按时终止录制");
+    }
+    let (_cleanup, root) = temp_dir("kill");
+    let mut child = process::Command::new(env::current_exe().expect("测试入口"))
+        .args([
+            "--exact",
+            "killed_recorder_preserves_completed_segment_and_marks_unfinished_tail",
+        ])
+        .env(CHILD_ROOT, &root)
+        .spawn()
+        .expect("启动独立录制进程");
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    while !root.join("ready").is_file() && Instant::now() < deadline {
+        assert!(
+            child.try_wait().expect("检查录制进程").is_none(),
+            "录制进程提前退出"
+        );
+        thread::sleep(POLL_INTERVAL);
+    }
+    child.kill().expect("强制终止录制进程");
+    assert!(!child.wait().expect("回收录制进程").success());
+    assert!(root.join("ready").is_file(), "首段未在期限内写完");
+    let dir = wait_for_recording_dir(&root);
+    assert!(!dir.join("counts.json").exists());
+    let tracks = openape_desktop_source::recording::open_playback(&dir).expect("强退后重开");
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].id, ID);
+    assert_eq!(tracks[0].points.len(), SEGMENT_POINTS);
+    for (time, point) in (0_u64..).zip(&tracks[0].points) {
+        assert_eq!(*point, (time, sample_value(time)));
+    }
+    assert!(dir.join("incomplete").is_file());
+}
