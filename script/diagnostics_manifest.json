@@ -565,12 +565,12 @@
         {
           "path": "crates/daemon/tests/runtime_e2e.rs",
           "format": "text",
-          "sha256": "13c033acc97f8e4401818f5b0884a950d2315c2d90641772e3be6d09e9499fc2"
+          "sha256": "b7ea8aa1a380068354f6dcfaa35c27ff7634652187820f8fb00472f481c57efe"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
           "format": "text",
-          "sha256": "ba36c49bc04247dcb1aa2edb295e049e056fcc071cfeee619b3538dd41854589"
+          "sha256": "092d164b5d4d976002b682bf6592f2d7556994f9f4041e1a5c6eab4cc38ddb36"
         },
         {
           "path": "fixtures/a2l/elf-export-golden.a2l",
@@ -583,7 +583,7 @@
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
         }
       ],
-      "fixture_sha256": "a4a9351e5e8d68a2ef8d5cf96a0130cc6dfb06b0bbb220d25df511c3af503ae1",
+      "fixture_sha256": "7bedb3619073dfd1d565ec2184887e277a3575e646ca4d0091a831137cd344d8",
       "injection": "OPENAPE_TEST_DAEMON 启动真实 openaped --demo；写入/录制完成后强杀进程再以同 state dir 重启",
       "expectation": {
         "verdict": "passed",
@@ -806,12 +806,12 @@
         {
           "path": "crates/daemon/tests/runtime_e2e.rs",
           "format": "text",
-          "sha256": "13c033acc97f8e4401818f5b0884a950d2315c2d90641772e3be6d09e9499fc2"
+          "sha256": "b7ea8aa1a380068354f6dcfaa35c27ff7634652187820f8fb00472f481c57efe"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
           "format": "text",
-          "sha256": "ba36c49bc04247dcb1aa2edb295e049e056fcc071cfeee619b3538dd41854589"
+          "sha256": "092d164b5d4d976002b682bf6592f2d7556994f9f4041e1a5c6eab4cc38ddb36"
         },
         {
           "path": "fixtures/a2l/elf-export-golden.a2l",
@@ -819,7 +819,7 @@
           "sha256": "dd90c4a3b7a42ce352b75aecd609ae7d16c2fa9f7899f1db4c0b46f92a373573"
         }
       ],
-      "fixture_sha256": "ea6c08edf7ef3d23e5aea446495adde1341ac0f839347dc9dbfa0f6531172192",
+      "fixture_sha256": "cb3c02464e5d799f2e0c54fa7220e78d2d500fc67a940003d09a2533588bedb7",
       "injection": "OPENAPE_TEST_DAEMON 启动真实 openaped 子进程 + 回环 UDP SimEcu + 临时 A2L 工程",
       "expectation": {
         "verdict": "passed",
@@ -1087,7 +1087,7 @@
         {
           "path": "crates/daemon/tests/support/mod.rs",
           "format": "text",
-          "sha256": "ba36c49bc04247dcb1aa2edb295e049e056fcc071cfeee619b3538dd41854589"
+          "sha256": "092d164b5d4d976002b682bf6592f2d7556994f9f4041e1a5c6eab4cc38ddb36"
         },
         {
           "path": "fixtures/elf/test.elf",
@@ -1095,7 +1095,7 @@
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
         }
       ],
-      "fixture_sha256": "bffa45ca2da7515b3779d9f3a22bc48b0b3c3fd6097047f76826c3f2d5d1d39f",
+      "fixture_sha256": "20e0e865d7782307bd85ba40cb3e20ca5188472d98962b75f175c835cef855f1",
       "injection": "回环 UDP SimEcu + fixtures/elf/test.elf；分别注入无令牌、错代次、越界地址、错误长度意图",
       "expectation": {
         "verdict": "passed",
@@ -1130,7 +1130,7 @@
         {
           "path": "crates/daemon/tests/support/mod.rs",
           "format": "text",
-          "sha256": "ba36c49bc04247dcb1aa2edb295e049e056fcc071cfeee619b3538dd41854589"
+          "sha256": "092d164b5d4d976002b682bf6592f2d7556994f9f4041e1a5c6eab4cc38ddb36"
         },
         {
           "path": "fixtures/elf/test.elf",
@@ -1138,7 +1138,7 @@
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
         }
       ],
-      "fixture_sha256": "bffa45ca2da7515b3779d9f3a22bc48b0b3c3fd6097047f76826c3f2d5d1d39f",
+      "fixture_sha256": "20e0e865d7782307bd85ba40cb3e20ca5188472d98962b75f175c835cef855f1",
       "injection": "回环 UDP SimEcu + fixtures/elf/test.elf；持有效写权与代次提交 2 字节意图",
       "expectation": {
         "verdict": "passed",
@@ -1173,7 +1173,7 @@
         {
           "path": "crates/daemon/tests/support/mod.rs",
           "format": "text",
-          "sha256": "ba36c49bc04247dcb1aa2edb295e049e056fcc071cfeee619b3538dd41854589"
+          "sha256": "092d164b5d4d976002b682bf6592f2d7556994f9f4041e1a5c6eab4cc38ddb36"
         },
         {
           "path": "fixtures/elf/test.elf",
@@ -1181,7 +1181,7 @@
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
         }
       ],
-      "fixture_sha256": "bffa45ca2da7515b3779d9f3a22bc48b0b3c3fd6097047f76826c3f2d5d1d39f",
+      "fixture_sha256": "20e0e865d7782307bd85ba40cb3e20ca5188472d98962b75f175c835cef855f1",
       "injection": "回环 UDP SimEcu + fixtures/elf/test.elf；提交前中止从站使写入应答不明",
       "expectation": {
         "verdict": "passed",

@@ -39,7 +39,10 @@ fn runtime_directories_are_exclusive_and_cleaned_independently() {
     let first = TestDir::create("runtime-e2e");
     let second = TestDir::create("runtime-e2e");
     assert_ne!(first.path(), second.path());
+    let previous = first.path().to_owned();
     first.cleanup().expect("清理首个目录");
+    let next = TestDir::create("runtime-e2e");
+    assert_ne!(next.path(), previous, "不复用刚清理的目录名");
     assert!(second.path().is_dir());
     second.cleanup().expect("清理第二个目录");
 }

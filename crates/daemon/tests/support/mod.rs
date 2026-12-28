@@ -1,11 +1,14 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) struct TestDir(PathBuf);
 
 impl TestDir {
     pub(super) fn create(suite: &str) -> Self {
-        // Windows 并发启动时可能读到相同墙钟值。只有原子创建成功才能拥有目录。
-        for index in 0..1024 {
+        // Windows 可能仍在删除上一用例的目录。进程内不复用名字，跨进程仍靠原子创建。
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        for _ in 0..1024 {
+            let index = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir()
                 .join(format!("openape-{suite}-{}-{index}", std::process::id()));
             match std::fs::create_dir(&path) {
@@ -22,7 +25,7 @@ impl TestDir {
     }
 
     pub(super) fn cleanup(mut self) -> std::io::Result<()> {
-        // 删除成功后其他测试可以立刻复用这个名字，Drop 不能再删一次。
+        // 显式清理成功后，Drop 不能再次删除该路径。
         std::fs::remove_dir_all(&self.0)?;
         self.0.clear();
         Ok(())
