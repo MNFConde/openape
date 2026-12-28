@@ -4,7 +4,7 @@
 
 | 脚本 | 用途 | 门禁挂点 |
 |---|---|---|
-| [diagnostics.py](diagnostics.py) | 通过 qualify.py diagnostics 在 release prepare 和打包后执行固定软件诊断，gate 逐平台复算测试程序和原包清单摘要、用例和日志。 | M9-06 软件子集，非硬件证明 |
+| [diagnostics.py](diagnostics.py) | 通过 qualify.py diagnostics 在 release prepare 和打包后按 [独立预期清单](diagnostics_manifest.json) 校验夹具、注入点、禁止副作用和清理条件并执行软件诊断，gate 逐平台复算测试程序和原包清单摘要、用例和日志。 | M9-06 软件子集，非硬件证明 |
 | [test_diagnostics.py](test_diagnostics.py) | `diagnostics.py` 纯标准库单测：随包指南回执脱敏、版本恢复与失败分支 | 同下方 Python 单测入口 |
 | [stress_report.py](stress_report.py) | 输入同一期望 SHA 的 Linux、Windows 四小时压测解压产物目录、两个不同的 GitHub run ID，以及各自 GitHub API 导出的 run 元数据文件；核验 `conclusion=success`、`status=completed`、`head_sha`、平台工作流路径（含名称时一并核对）和 `workflow_dispatch` 手动事件。独立复算 240 个分钟窗口加终态行、时长与频率、累计行数、240 轮突发/恢复/6720 条审计、丢失、采样计数与文件摘要；CPU 比例、绝对 RSS/增长、P99、最大延迟和积压仅输出原值与非产品指标提示，不作硬门槛。短测、缺字段、物理矛盾或计数错误拒绝；始终输出 JSON，退出码 0/1，可用 `--output` 保存。仅标准库。[单测](test_stress_report.py) | P4.05 四小时压测独立验收报告 |
 | [qualify.py](qualify.py) | 同一 --root 和 --commit 下，prepare 固定测试程序，soak 执行资源与重连测试，desktop 验 Windows 包，gate 汇总工作流前置任务和实测证据。gate --local-dual 以本机双端原包实测替代缺席或跳过的两项专用作业，--commit 须为完整 SHA，RESULTS 仍须提供同提交其余 CI 结果。正式包用 prepare --release，短测用 soak --seconds 30。[单测](test_qualify.py) | M8-01、03、06 |

@@ -287,3 +287,11 @@ Windows 实窗跨读暂存 cal_kp=1.6 和 cal_mode=2，核对前零写入，提�
 | 配置包导入导出、事件切换、两通道同名、游标拖动与三档合成缩放 | 各独立流程通过，宿主实际缩放仍为 125% | `tmp/pack29.log`、`tmp/events29.log`、`tmp/dual29.log`、`tmp/cursor29.log`、`tmp/dpi29.log` |
 
 本机工作区 Rust 回归 1202 项通过，3 项默认忽略。Chrome 与 XCPlite 单独补跑通过，见 `tmp/chrome29.log`、`tmp/xc29b.log`。另一个忽略项为设备锁测试的子进程入口。以上不替代固定提交的双端 CI。
+
+### ada52f9 同版双端短测
+
+[普通 CI 52179507215](https://github.com/MNFConde/openape/actions/runs/52179507215) 成功。下载的 `tmp/ci29/summary.json` 确认 Linux 和 Windows 合计 1745 项通过，零失败、零跳过。独立 Web 通过，见 `tmp/web29.log`。双端互导工程包摘要相同，见 `tmp/ex29.log`。
+
+独立干净检出下，Linux 和 Windows GNU 分别完成 62 秒混合负载。各 6201 行、零丢失、采样积压峰值为零、两轮突发及恢复、56 条审计、两段 MF4。最大窗口 P99 上界分别为 3.7 和 17.3 ms。双端各五轮原生与脚本 UDP 对照、30 秒资源短测及百次重连均通过。Linux 五轮回环平均 13531 帧/秒，内核丢包为零，daemon 与模拟 ECU 合计 CPU 平均 28.32%。证据目录为 `tmp/verify29/tmp/perf29b` 与 `tmp/verify29/tmp/winperf29b`。Windows 首轮 WSL 通信超时未计入通过轮次。四小时结论仍限 65d6788。
+
+Linux 本地临时代理通过 TLS 1.3、HTTP/2、缺少和无效认证拒绝、最小只读 ACL、流取消后归还名额及日志脱敏，见 `tmp/gateway29.log`。该结果只适用于本次环回代理配置。首次双端打包时工作区诊断规则正在变更，`tmp/diag29` 无效。

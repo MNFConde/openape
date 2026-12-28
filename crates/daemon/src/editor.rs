@@ -130,6 +130,16 @@ fn attach_read_metadata(
             .metadata_mut()
             .insert("x-openape-ascii", MetadataValue::from_static("1"));
     }
+    if let Some(unit) = var.semantics().unit() {
+        let unit = unit.as_str();
+        if unit.len() > 256 || unit.chars().any(char::is_control) {
+            return Err(Status::invalid_argument("标定单位过长或含控制字符"));
+        }
+        response.metadata_mut().insert_bin(
+            "x-openape-unit-bin",
+            MetadataValue::from_bytes(unit.as_bytes()),
+        );
+    }
     if data.len() <= RAW_HEX_LIMIT {
         insert_metadata(response, "x-openape-raw-hex", spaced_hex(data))?;
     }
@@ -445,9 +455,21 @@ mod tests {
         assert!(response.metadata().get("x-openape-min").is_none());
         assert!(response.metadata().get("x-openape-max").is_none());
 
-        let boundary = variable(vec![128], Semantics::none());
+        assert!(response.metadata().get_bin("x-openape-unit-bin").is_none());
+        let unit = openape_cal_core::Unit::new("°C").expect("单位");
+        let boundary = variable(vec![128], Semantics::none().with_unit(unit));
         let bytes: Vec<u8> = vec![0x5a; 128];
         let response = read_response(&boundary, "boundary".into(), &bytes).expect("128 字节可读");
+        assert_eq!(
+            response
+                .metadata()
+                .get_bin("x-openape-unit-bin")
+                .expect("单位")
+                .to_bytes()
+                .expect("字节")
+                .as_ref(),
+            "°C".as_bytes()
+        );
         let expected = spaced_hex(&bytes);
         assert_eq!(
             metadata(&response, "x-openape-raw-hex"),

@@ -211,8 +211,13 @@ impl Sheet {
         let metadata = self.metadata.borrow();
         let raw = metadata.raw_hex().unwrap_or_else(|| "-".to_owned());
         let mut detail = format!(
-            "完整维度 {} ｜ 量程 {} ｜ 原始 {raw}",
+            "完整维度 {} ｜ 单位 {} ｜ 量程 {} ｜ 原始 {raw}",
             self.shape_label(),
+            if metadata.unit().is_empty() {
+                "-"
+            } else {
+                metadata.unit()
+            },
             metadata.range_label()
         );
         if let Some(result) = ascii {
@@ -1658,6 +1663,6 @@ mod tests {
         let plain = Sheet::new("plain", &[1], &[1.0], None, CalibrationMetadata::default())
             .expect("普通表");
         let detail = plain.header_detail(None);
-        assert_eq!(detail, "完整维度 1 ｜ 量程 - ｜ 原始 -");
+        assert_eq!(detail, "完整维度 1 ｜ 单位 - ｜ 量程 - ｜ 原始 -");
     }
 }

@@ -1092,3 +1092,51 @@ async fn named_event_switch_does_not_rebuild_daq_or_accept_stale_layout() {
     }
     harness.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_map_mid_transfer_fault_restores_every_byte() {
+    // 先成功下载 16 块，在下一块只接收一个字节，故障仅触发一次。
+    let scenario = SimScenario::new().with_fault(FaultPoint::once(
+        CommandCode::Download,
+        16,
+        ScenarioFault::PartialWrite {
+            accepted: 1,
+            error: ErrorCode::AccessDenied,
+        },
+    ));
+    let mut ecu = SimEcu::new(SimEcuConfig::default_ids()).with_scenario(scenario);
+    let original: Vec<_> = (0..4096u16).flat_map(u16::to_le_bytes).collect();
+    ecu.poke(0x4000, &original);
+    let harness = start(ecu, "map-partial").await;
+    let mut clients = connect_clients(&harness.url).await;
+    let grant = clients
+        .lease_a
+        .acquire(actor("human"))
+        .await
+        .expect("写权")
+        .into_inner();
+    let before = read_hex(&mut clients.reader, "0x4000", 8192).await;
+    assert_eq!(before.len(), 16384);
+    let mut request = raw_write("0x4000", &"a5".repeat(8192));
+    request.len = 8192;
+    let result = clients
+        .calibration_a
+        .write_batch(signed(batch(vec![request]), &grant.token))
+        .await
+        .expect("结构化错误")
+        .into_inner();
+    assert!(!result.committed && !result.failure.is_empty());
+    assert!(result.unrestored.is_empty(), "{:?}", result.unrestored);
+    let ops = downloads(&harness.trace);
+    assert!(ops.len() > 17, "应有故障后的恢复下载");
+    assert!(
+        ops[..17]
+            .iter()
+            .all(|(_, data)| data.iter().all(|&byte| byte == 0xa5))
+    );
+    assert!(
+        read_hex(&mut clients.reader, "0x4000", 8192).await == before,
+        "整表未恢复"
+    );
+    harness.stop().await;
+}

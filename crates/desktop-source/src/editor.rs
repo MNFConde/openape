@@ -34,6 +34,7 @@ const MAX_RAW_METADATA_BYTES: usize = 4096;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CalibrationMetadata {
     ascii: bool,
+    unit: String,
     raw: Option<Vec<u8>>,
     min: Option<f64>,
     max: Option<f64>,
@@ -44,10 +45,16 @@ impl CalibrationMetadata {
     pub fn new(ascii: bool, raw: Option<Vec<u8>>, min: Option<f64>, max: Option<f64>) -> Self {
         Self {
             ascii,
+            unit: String::new(),
             raw,
             min: min.filter(|value| value.is_finite()),
             max: max.filter(|value| value.is_finite()),
         }
+    }
+
+    /// 从此次读回取得的物理单位，未声明时为空。
+    pub fn unit(&self) -> &str {
+        &self.unit
     }
 
     /// 是否为 ASCII 标定量。
@@ -559,7 +566,7 @@ fn signed<T>(message: T, token: &str) -> Result<Request<T>, String> {
 
 fn response_metadata<T>(response: &tonic::Response<T>) -> CalibrationMetadata {
     let metadata = response.metadata();
-    CalibrationMetadata::new(
+    let mut details = CalibrationMetadata::new(
         metadata
             .get(ASCII_HEADER)
             .and_then(|value| value.to_str().ok())
@@ -576,7 +583,17 @@ fn response_metadata<T>(response: &tonic::Response<T>) -> CalibrationMetadata {
             .get(MAX_HEADER)
             .and_then(|value| value.to_str().ok())
             .and_then(parse_metadata_number),
-    )
+    );
+    if let Some(bytes) = metadata
+        .get_bin("x-openape-unit-bin")
+        .and_then(|v| v.to_bytes().ok())
+        && bytes.len() <= 256
+        && let Ok(unit) = std::str::from_utf8(&bytes)
+        && !unit.chars().any(char::is_control)
+    {
+        details.unit = unit.to_owned();
+    }
+    details
 }
 
 fn parse_metadata_number(text: &str) -> Option<f64> {
@@ -1005,7 +1022,12 @@ mod tests {
         response
             .metadata_mut()
             .insert(MAX_HEADER, MetadataValue::from_static("255"));
+        response.metadata_mut().insert_bin(
+            "x-openape-unit-bin",
+            MetadataValue::from_bytes("°C".as_bytes()),
+        );
         let meta = response_metadata(&response);
+        assert_eq!(meta.unit(), "°C");
         assert!(meta.ascii());
         assert_eq!(meta.raw(), Some(&b"OPE\0"[..]));
         assert_eq!(meta.range(), Some((-40.0, 255.0)));

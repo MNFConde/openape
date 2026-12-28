@@ -148,7 +148,8 @@ impl Form {
                                     for name in names.split_whitespace() {
                                         if let Some(meta) = editor.metadata(name) {
                                             let raw = meta.raw_hex().unwrap_or_else(|| "-".into());
-                                            report.push_str(&format!("\n{name} · 量程 {} · 原始字节 {raw}",meta.range_label()));
+                                            let unit = if meta.unit().is_empty() { "-" } else {meta.unit()};
+                                            report.push_str(&format!("\n{name} · 单位 {unit} · 量程 {} · 原始字节 {raw}",meta.range_label()));
                                         }
                                     }
                                     report

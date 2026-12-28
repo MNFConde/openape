@@ -15,10 +15,11 @@ import unittest
 from unittest.mock import patch
 
 import diagnostics
+import package_release as release
 
 
 ROOT = Path(__file__).resolve().parents[1]
-RELEASE_CRATES = ("daemon", "session", "script", "desktop-source")
+RELEASE_CRATES = ("daemon", "session", "script", "desktop-source", "xcp")
 ORIGINAL = "a" * 64
 CHANGED = "b" * 64
 OTHER = "c" * 64
@@ -224,6 +225,512 @@ def function_attributes(source: str, name: str) -> str:
     return "\n".join(reversed(blocks))
 
 
+def manifest_fixture_digest(path: Path, fmt: str) -> str:
+    data = path.read_bytes()
+    if fmt == "text":
+        data = data.decode("utf-8").replace("\r\n", "\n").encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
+
+def manifest_set_digest(entries: list[dict[str, str]]) -> str:
+    lines = "".join(
+        f"{entry['path']}\t{entry['format']}\t{entry['sha256']}\n"
+        for entry in sorted(entries, key=lambda item: item["path"])
+    )
+    return hashlib.sha256(lines.encode("utf-8")).hexdigest()
+
+
+def sync_manifest_counts(document: dict[str, object]) -> None:
+    cases = document["cases"]
+    document["case_count"] = len(cases)
+    document["platform_case_counts"] = {
+        platform: sum(platform in case["platforms"] for case in cases)
+        for platform in diagnostics.PLATFORMS
+    }
+
+
+def make_symlink(target: Path, link: Path) -> bool:
+    try:
+        os.symlink(target, link)
+    except (AttributeError, NotImplementedError, OSError):
+        return False
+    return True
+
+
+def minimal_manifest(root: Path) -> dict[str, object]:
+    source = root / "crates" / "cli" / "SKILL.md"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("guide fixture\n", encoding="utf-8")
+    entry = {
+        "path": "crates/cli/SKILL.md",
+        "format": "text",
+        "sha256": manifest_fixture_digest(source, "text"),
+    }
+    return {
+        "schema_version": 1,
+        "scope": "M9-software",
+        "excluded_scopes": ["M10-HW"],
+        "platforms": ["linux", "windows"],
+        "layers": ["design", "compile", "integration", "package"],
+        "simulations": [
+            "software", "virtual-bus", "udp-sim-ecu",
+            "native-fake", "udp-probe", "replay",
+        ],
+        "package_paths": {"crates/cli/SKILL.md": "skills/openape-session/SKILL.md"},
+        "case_count": 1,
+        "platform_case_counts": {"linux": 1, "windows": 1},
+        "cases": [{
+            "scope": "M9-software",
+            "step": "M9-04",
+            "target": "session-guide",
+            "test": "guide_and_reacquire",
+            "platforms": ["linux", "windows"],
+            "layer": "package",
+            "simulation": "software",
+            "fixtures": [entry],
+            "fixture_sha256": manifest_set_digest([entry]),
+            "injection": "写入临时指南夹具",
+            "expectation": {
+                "verdict": "passed",
+                "outcome": "指南哈希与固定操作可独立复算",
+                "ops": ["effective", "exit"],
+                "summary": {
+                    "request_ids": [1, 2],
+                    "revisions": [0, 1, 2],
+                    "probe": "probe_unavailable",
+                    "restored": True,
+                    "reacquired": True,
+                },
+            },
+            "forbidden_side_effects": ["不得越出临时目录"],
+            "cleanup": ["删除临时清单与指南夹具"],
+        }],
+    }
+
+
+class ManifestTests(unittest.TestCase):
+    def setUp(self):
+        tmp = ROOT / "tmp"
+        tmp.mkdir(exist_ok=True)
+        folder = tempfile.TemporaryDirectory(dir=tmp, prefix="diagnostics-manifest-test-")
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+
+    @staticmethod
+    def manifest() -> dict[str, object]:
+        return copy.deepcopy(diagnostics.load_manifest())
+
+    def test_manifest_is_separate_cwd_independent_and_frozen(self):
+        self.assertEqual(diagnostics.MANIFEST_PATH.name, "diagnostics_manifest.json")
+        self.assertEqual(
+            diagnostics.MANIFEST_PATH.parent,
+            Path(diagnostics.__file__).resolve().parent,
+        )
+        self.assertTrue(diagnostics.MANIFEST_PATH.is_absolute())
+        before = Path.cwd()
+        os.chdir(self.root)
+        try:
+            loaded = diagnostics.load_manifest()
+        finally:
+            os.chdir(before)
+        self.assertEqual(loaded, diagnostics.load_manifest())
+        self.assertEqual(loaded["schema_version"], 1)
+        self.assertEqual(loaded["scope"], "M9-software")
+        self.assertEqual(loaded["excluded_scopes"], ["M10-HW"])
+        self.assertEqual(loaded["platforms"], ["linux", "windows"])
+        self.assertEqual(loaded["layers"], ["design", "compile", "integration", "package"])
+        self.assertEqual(loaded["simulations"], [
+            "software", "virtual-bus", "udp-sim-ecu",
+            "native-fake", "udp-probe", "replay",
+        ])
+        self.assertEqual(loaded["case_count"], 79)
+        self.assertEqual(loaded["platform_case_counts"], {"linux": 79, "windows": 79})
+        self.assertEqual(len(loaded["cases"]), 79)
+
+    def test_manifest_cases_have_unique_keys_complete_fields_and_recomputable_fixtures(self):
+        manifest = self.manifest()
+        cases = manifest["cases"]
+        keys = [(case["step"], case["target"], case["test"]) for case in cases]
+        self.assertEqual(len(keys), len(set(keys)))
+        platform_keys = [
+            (case["step"], case["target"], case["test"], platform)
+            for case in cases
+            for platform in case["platforms"]
+        ]
+        self.assertEqual(len(platform_keys), len(set(platform_keys)))
+        self.assertEqual(len(platform_keys), 158)
+        self.assertIn("M5-30.03", {case["step"] for case in cases})
+
+        for case in cases:
+            for field in (
+                "scope", "step", "target", "test", "platforms", "layer", "simulation",
+                "fixtures", "fixture_sha256", "injection", "expectation",
+                "forbidden_side_effects", "cleanup",
+            ):
+                self.assertIn(field, case, f"{case['target']}::{case['test']}")
+            self.assertEqual(case["scope"], "M9-software")
+            self.assertNotIn("M10-HW", case["step"])
+            self.assertRegex(case["step"], r"^(?:M5-30|M9(?:-\d{2})?)(?:\.\d{2})?$")
+            self.assertEqual(case["platforms"], ["linux", "windows"])
+            self.assertIn(case["layer"], manifest["layers"])
+            self.assertIn(case["simulation"], manifest["simulations"])
+            self.assertTrue(case["fixtures"])
+            self.assertEqual(
+                len({entry["path"] for entry in case["fixtures"]}),
+                len(case["fixtures"]),
+            )
+            for entry in case["fixtures"]:
+                path = ROOT.joinpath(*entry["path"].split("/"))
+                actual = manifest_fixture_digest(path, entry["format"])
+                self.assertEqual(actual, entry["sha256"], f"{case['test']}: {entry['path']}")
+                self.assertEqual(
+                    diagnostics.fixture_file_digest(path, entry["format"]),
+                    actual,
+                )
+            self.assertEqual(
+                case["fixture_sha256"],
+                manifest_set_digest(case["fixtures"]),
+            )
+            self.assertEqual(
+                diagnostics.fixture_set_digest(case["fixtures"]),
+                case["fixture_sha256"],
+            )
+            self.assertTrue(case["injection"].strip())
+            self.assertEqual(case["expectation"]["verdict"], "passed")
+            self.assertTrue(case["expectation"]["outcome"].strip())
+            self.assertTrue(case["forbidden_side_effects"])
+            self.assertTrue(case["cleanup"])
+            self.assertTrue(all(item.strip() for item in case["forbidden_side_effects"]))
+            self.assertTrue(all(item.strip() for item in case["cleanup"]))
+
+        guide = [case for case in cases if case["target"] == diagnostics.GUIDE]
+        self.assertEqual(len(guide), 1)
+        self.assertEqual((guide[0]["step"], guide[0]["test"]), ("M9-04", "guide_and_reacquire"))
+        self.assertEqual(guide[0]["layer"], "package")
+        self.assertEqual(guide[0]["simulation"], "software")
+        self.assertEqual(guide[0]["expectation"]["ops"], list(diagnostics.GUIDE_OPS))
+        self.assertEqual(diagnostics.SUMMARY, guide[0]["expectation"]["summary"])
+        self.assertEqual(
+            diagnostics.CASES,
+            tuple(
+                (case["step"], case["target"], case["test"])
+                for case in cases if case["target"] != diagnostics.GUIDE
+            ),
+        )
+        self.assertEqual(
+            diagnostics.RECOVERY,
+            {case["test"]: case["recovery"] for case in cases if "recovery" in case},
+        )
+
+    def test_manifest_rejects_missing_extra_duplicate_and_platform_count_drift(self):
+        base = self.manifest()
+
+        missing = copy.deepcopy(base)
+        missing["cases"].pop(1)
+        with self.assertRaisesRegex(ValueError, "数量"):
+            diagnostics.validate_manifest(missing)
+
+        extra = copy.deepcopy(base)
+        extra_case = copy.deepcopy(extra["cases"][1])
+        extra_case["test"] = "extra_manifest_case"
+        extra["cases"].append(extra_case)
+        with self.assertRaisesRegex(ValueError, "数量"):
+            diagnostics.validate_manifest(extra)
+
+        duplicate = copy.deepcopy(base)
+        duplicate["cases"].append(copy.deepcopy(duplicate["cases"][1]))
+        sync_manifest_counts(duplicate)
+        with self.assertRaisesRegex(ValueError, "重复"):
+            diagnostics.validate_manifest(duplicate)
+
+        duplicate_platform = copy.deepcopy(base)
+        duplicate_platform["cases"][1]["platforms"] = ["linux", "linux"]
+        with self.assertRaisesRegex(ValueError, "platforms"):
+            diagnostics.validate_manifest(duplicate_platform)
+
+        wrong_order = copy.deepcopy(base)
+        wrong_order["cases"][1]["platforms"] = ["windows", "linux"]
+        with self.assertRaisesRegex(ValueError, "顺序"):
+            diagnostics.validate_manifest(wrong_order)
+
+        platform_drift = copy.deepcopy(base)
+        platform_drift["cases"][1]["platforms"] = ["linux"]
+        with self.assertRaisesRegex(ValueError, "平台用例数量"):
+            diagnostics.validate_manifest(platform_drift)
+
+        no_guide = copy.deepcopy(base)
+        no_guide["cases"] = [
+            case for case in no_guide["cases"] if case["target"] != diagnostics.GUIDE
+        ]
+        sync_manifest_counts(no_guide)
+        with self.assertRaisesRegex(ValueError, "随包指南用例缺失或重复"):
+            diagnostics.validate_manifest(no_guide)
+
+        two_guides = copy.deepcopy(base)
+        second_guide = copy.deepcopy(two_guides["cases"][-1])
+        second_guide["test"] = "guide_extra"
+        two_guides["cases"].append(second_guide)
+        sync_manifest_counts(two_guides)
+        with self.assertRaisesRegex(ValueError, "随包指南用例缺失或重复"):
+            diagnostics.validate_manifest(two_guides)
+
+    def test_manifest_rejects_missing_extra_fields_scope_and_invalid_values(self):
+        base = self.manifest()
+        mutations = (
+            ("missing_field", lambda case: case.pop("injection"), "缺少字段"),
+            ("extra_field", lambda case: case.__setitem__("unexpected", True), "多余字段"),
+            ("wrong_scope", lambda case: case.__setitem__("scope", "M10-HW"), "scope"),
+            ("wrong_step", lambda case: case.__setitem__("step", "M10-HW.01"), "step"),
+            ("wrong_platform", lambda case: case.__setitem__("platforms", ["linux", "vendor"]),
+             "platforms"),
+            ("wrong_layer", lambda case: case.__setitem__("layer", "vendor"), "layer"),
+            ("wrong_simulation", lambda case: case.__setitem__("simulation", "vendor"),
+             "simulation"),
+            ("empty_injection", lambda case: case.__setitem__("injection", ""), "injection"),
+            ("empty_outcome", lambda case: case["expectation"].__setitem__("outcome", ""),
+             "outcome"),
+            ("wrong_verdict", lambda case: case["expectation"].__setitem__("verdict", "skipped"),
+             "verdict"),
+            ("empty_forbidden",
+             lambda case: case.__setitem__("forbidden_side_effects", []),
+             "forbidden_side_effects"),
+            ("duplicate_cleanup",
+             lambda case: case.__setitem__("cleanup", ["同一项", "同一项"]),
+             "cleanup"),
+        )
+        for name, mutate, message in mutations:
+            with self.subTest(name=name):
+                document = copy.deepcopy(base)
+                mutate(document["cases"][1])
+                with self.assertRaisesRegex(ValueError, message):
+                    diagnostics.validate_manifest(document)
+
+        top_level = (
+            ("wrong_scope", lambda doc: doc.__setitem__("scope", "M10-HW"), "scope"),
+            ("missing_exclusion", lambda doc: doc.__setitem__("excluded_scopes", ["M9-software"]),
+             "M10-HW"),
+            ("bad_case_count", lambda doc: doc.__setitem__("case_count", True), "case_count"),
+            ("bad_platform_counts",
+             lambda doc: doc.__setitem__("platform_case_counts", {"linux": 61}),
+             "platform_case_counts"),
+        )
+        for name, mutate, message in top_level:
+            with self.subTest(name=name):
+                document = copy.deepcopy(base)
+                mutate(document)
+                with self.assertRaisesRegex(ValueError, message):
+                    diagnostics.validate_manifest(document)
+
+        guide_mutations = (
+            ("guide_layer",
+             lambda case: case.__setitem__("layer", "integration"),
+             "随包指南执行层或模拟链路不符"),
+            ("guide_source", lambda case: (case.__setitem__("fixtures", [
+                {
+                    "path": "fixtures/elf/test.elf",
+                    "format": "binary",
+                    "sha256": manifest_fixture_digest(ROOT / "fixtures/elf/test.elf", "binary"),
+                },
+            ]), case.__setitem__("fixture_sha256", manifest_set_digest(case["fixtures"]))),
+             "随包指南用例缺少指南源文件"),
+        )
+        for name, mutate, message in guide_mutations:
+            with self.subTest(name=name):
+                document = copy.deepcopy(base)
+                mutate(document["cases"][-1])
+                with self.assertRaisesRegex(ValueError, message):
+                    diagnostics.validate_manifest(document)
+
+        package_mutations = (
+            ("guide_mapping", lambda doc: doc["package_paths"].pop(diagnostics.GUIDE_SOURCE),
+             "随包指南路径映射不符"),
+            ("duplicate_destination", lambda doc: doc["package_paths"].__setitem__(
+                "fixtures/elf/test.elf", "demo/typical.dbc"), "包内夹具路径重复"),
+            ("unused_mapping", lambda doc: doc["package_paths"].__setitem__(
+                "fixtures/mf4/golden.minimal.mf4", "demo/golden.minimal.mf4"),
+             "未冻结的夹具"),
+        )
+        for name, mutate, message in package_mutations:
+            with self.subTest(name=name):
+                document = copy.deepcopy(base)
+                mutate(document)
+                with self.assertRaisesRegex(ValueError, message):
+                    diagnostics.validate_manifest(document)
+
+    def test_manifest_rejects_tampered_fixture_digests_conflicts_and_unsafe_paths(self):
+        base = self.manifest()
+        mutations = (
+            ("fixture_sha", lambda case: case["fixtures"][0].__setitem__("sha256", "0" * 64),
+             "夹具摘要不匹配"),
+            ("case_fixture_sha", lambda case: case.__setitem__("fixture_sha256", "0" * 64),
+             "fixture_sha256"),
+            ("parent", lambda case: case["fixtures"][0].__setitem__("path", "../outside.txt"),
+             "非法"),
+            ("absolute", lambda case: case["fixtures"][0].__setitem__("path", "/tmp/outside.txt"),
+             "非法"),
+            ("backslash",
+             lambda case: case["fixtures"][0].__setitem__("path", "fixtures\\elf\\test.elf"),
+             "非法"),
+            ("drive", lambda case: case["fixtures"][0].__setitem__("path", "C:/fixtures/test.elf"),
+             "非法"),
+            ("dot", lambda case: case["fixtures"][0].__setitem__("path", "fixtures/./x"),
+             "非法"),
+            ("empty_fixtures", lambda case: case.__setitem__("fixtures", []), "fixtures"),
+        )
+        for name, mutate, message in mutations:
+            with self.subTest(name=name):
+                document = copy.deepcopy(base)
+                mutate(document["cases"][1])
+                with self.assertRaisesRegex(ValueError, message):
+                    diagnostics.validate_manifest(document)
+
+        conflict = copy.deepcopy(base)
+        first_index, second_index = next(
+            (first, second)
+            for first, left in enumerate(conflict["cases"])
+            for second, right in enumerate(conflict["cases"])
+            if first < second
+            and len(left["fixtures"]) == 1
+            and len(right["fixtures"]) == 1
+            and left["fixtures"][0]["path"] == right["fixtures"][0]["path"]
+        )
+        conflict["cases"][second_index]["fixtures"][0]["format"] = (
+            "binary" if conflict["cases"][first_index]["fixtures"][0]["format"] == "text"
+            else "text"
+        )
+        with self.assertRaisesRegex(ValueError, "夹具格式冲突"):
+            diagnostics.validate_manifest(conflict)
+
+        minimal = minimal_manifest(self.root)
+        diagnostics.validate_manifest(minimal, root=self.root)
+        fixture = self.root / "crates" / "cli" / "SKILL.md"
+        target = self.root / "real-skill.md"
+        target.write_bytes(fixture.read_bytes())
+        fixture.unlink()
+        if make_symlink(target, fixture):
+            with self.assertRaisesRegex(ValueError, "符号链接"):
+                diagnostics.validate_manifest(minimal, root=self.root)
+
+    def test_load_manifest_rejects_malformed_duplicate_nonfinite_and_symlink(self):
+        minimal = minimal_manifest(self.root)
+        valid = self.root / "manifest.json"
+        valid.write_text(json.dumps(minimal), encoding="utf-8")
+        self.assertEqual(diagnostics.load_manifest(valid, root=self.root), minimal)
+
+        nonfinite = copy.deepcopy(minimal)
+        nonfinite["cases"][0]["recovery"] = {"value": float("nan")}
+        invalid = {
+            "malformed": "{broken",
+            "nonfinite": json.dumps(nonfinite),
+            "duplicate_key": json.dumps(minimal)[:-1] + ', "scope": "M9-software"}',
+            "non_utf8": b"\xff\xfe",
+        }
+        for name, content in invalid.items():
+            with self.subTest(name=name):
+                path = self.root / f"{name}.json"
+                if isinstance(content, bytes):
+                    path.write_bytes(content)
+                else:
+                    path.write_text(content, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    diagnostics.load_manifest(path, root=self.root)
+
+        with self.assertRaisesRegex(ValueError, "缺少诊断预期清单"):
+            diagnostics.load_manifest(self.root / "missing.json", root=self.root)
+        link = self.root / "manifest-link.json"
+        if make_symlink(valid, link):
+            with self.assertRaisesRegex(ValueError, "符号链接"):
+                diagnostics.load_manifest(link, root=self.root)
+
+    def test_text_fixture_digest_normalizes_crlf_but_binary_digest_does_not(self):
+        lf = self.root / "fixture.txt"
+        lf.write_bytes(b"line1\nline2\n")
+        crlf = self.root / "fixture-crlf.txt"
+        crlf.write_bytes(b"line1\r\nline2\r\n")
+        self.assertEqual(
+            diagnostics.fixture_file_digest(lf, "text"),
+            diagnostics.fixture_file_digest(crlf, "text"),
+        )
+        self.assertNotEqual(
+            diagnostics.fixture_file_digest(lf, "binary"),
+            diagnostics.fixture_file_digest(crlf, "binary"),
+        )
+        non_utf8 = self.root / "fixture.bin"
+        non_utf8.write_bytes(b"\xff\xfe")
+        with self.assertRaisesRegex(ValueError, "UTF-8"):
+            diagnostics.fixture_file_digest(non_utf8, "text")
+
+    def test_package_paths_match_release_layout_and_verify_packaged_fixtures(self):
+        manifest = self.manifest()
+        layout = {
+            source.relative_to(ROOT).as_posix(): f"skills/{name}/SKILL.md"
+            for name, source in release.SKILLS.items()
+        }
+        layout.update({
+            source.relative_to(ROOT).as_posix(): f"demo/{name}"
+            for name, source in release.FIXTURES.items()
+        })
+        for source, destination in manifest["package_paths"].items():
+            with self.subTest(source=source):
+                self.assertIn(source, layout)
+                self.assertEqual(destination, layout[source])
+                self.assertIn(destination, release.REQUIRED)
+                self.assertTrue((ROOT / source).is_file())
+        self.assertEqual(
+            manifest["package_paths"][diagnostics.GUIDE_SOURCE],
+            diagnostics.GUIDE_PACKAGE_PATH,
+        )
+        for source in (
+            "fixtures/a2l/elf-export-golden.a2l",
+            "fixtures/dbc/typical.dbc",
+            "fixtures/elf/test.elf",
+        ):
+            self.assertEqual(manifest["package_paths"][source], layout[source])
+
+        package = self.root / "package"
+        for source, destination in manifest["package_paths"].items():
+            target = package.joinpath(*destination.split("/"))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((ROOT / source).read_bytes())
+        diagnostics.verify_package_fixtures(package, manifest["cases"])
+
+        text_fixture = package / "demo" / "typical.dbc"
+        original_text = text_fixture.read_bytes()
+        text_fixture.write_bytes(original_text + b"tampered\n")
+        with self.assertRaisesRegex(ValueError, "候选包夹具摘要"):
+            diagnostics.verify_package_fixtures(package, manifest["cases"])
+        text_fixture.write_bytes(original_text)
+
+        binary_fixture = package / "demo" / "test.elf"
+        original_binary = binary_fixture.read_bytes()
+        binary_fixture.write_bytes(original_binary + b"\x00")
+        with self.assertRaisesRegex(ValueError, "候选包夹具摘要"):
+            diagnostics.verify_package_fixtures(package, manifest["cases"])
+        binary_fixture.write_bytes(original_binary)
+
+        skill = package / "skills" / "openape-session" / "SKILL.md"
+        original_skill = skill.read_bytes()
+        skill.unlink()
+        with self.assertRaisesRegex(ValueError, "不存在"):
+            diagnostics.verify_package_fixtures(package, manifest["cases"])
+        skill.write_bytes(original_skill)
+
+        symlink_target = package / "demo" / "real-typical.dbc"
+        symlink_target.write_bytes(original_text)
+        symlink_path = package / "demo" / "typical.dbc"
+        symlink_path.unlink()
+        if make_symlink(symlink_target, symlink_path):
+            with self.assertRaisesRegex(ValueError, "符号链接"):
+                diagnostics.verify_package_fixtures(package, manifest["cases"])
+            symlink_path.unlink()
+        symlink_path.write_bytes(original_text)
+
+        link = self.root / "package-link"
+        if make_symlink(package, link):
+            with self.assertRaisesRegex(ValueError, "候选包目录无效"):
+                diagnostics.verify_package_fixtures(link, manifest["cases"])
+
+
 class CatalogTests(unittest.TestCase):
     def test_cases_are_unique_and_targets_are_sorted(self):
         self.assertEqual(diagnostics.CASES, tuple(dict.fromkeys(diagnostics.CASES)))
@@ -310,15 +817,28 @@ class PlanTests(unittest.TestCase):
 
     def test_plan_marks_expanded_targets_and_execution_conditions(self):
         package_hash = "f" * 64
+        manifest = diagnostics.load_manifest()
+        frozen = {(case["target"], case["test"]): case for case in manifest["cases"]}
         rows = diagnostics.plan(self.root, self.platform, self.commit, package_hash)
+        self.assertEqual(len(rows), manifest["case_count"])
         self.assertEqual(len(rows), len(diagnostics.CASES) + 1)
         by_key = {(row["target"], row["expected"]): row for row in rows}
         for step, target, name in diagnostics.CASES:
             row = by_key[(target, name)]
+            case = frozen[(target, name)]
             self.assertEqual(row["case_id"], f"{step}/{target}/{name}/{self.platform}")
+            self.assertEqual(row["scope"], case["scope"])
+            self.assertEqual(row["step"], step)
             self.assertEqual(row["layer"], "package" if target == "runtime_e2e" else "integration")
             self.assertEqual(row["attachment"], f"{target}-{name}.log")
             self.assertEqual(row["manifest_sha256"], package_hash)
+            self.assertEqual(row["fixtures"], case["fixtures"])
+            self.assertEqual(row["fixture_sha256"], case["fixture_sha256"])
+            self.assertEqual(row["injection"], case["injection"])
+            self.assertEqual(row["expectation"], case["expectation"])
+            self.assertEqual(row["forbidden_side_effects"], case["forbidden_side_effects"])
+            self.assertEqual(row["cleanup"], case["cleanup"])
+            self.assertEqual(row.get("recovery"), case.get("recovery"))
             self.assertEqual(
                 row["input_sha256"],
                 hashlib.sha256(target.encode()).hexdigest(),
@@ -335,10 +855,32 @@ class PlanTests(unittest.TestCase):
             by_key[("recording", "missing_file_is_not_found")]["simulation"],
             "software",
         )
+        crash = (
+            "runtime_e2e",
+            "crash_preserves_completed_recording_and_audit_without_replaying_writes",
+        )
+        self.assertEqual(by_key[crash]["simulation"], "virtual-bus")
+        self.assertEqual(
+            by_key[("runtime_e2e", "dynamic_udp_session_records_and_reopens_mf4")]["simulation"],
+            "udp-sim-ecu",
+        )
         guide = by_key[(diagnostics.GUIDE, "guide_and_reacquire")]
+        guide_case = frozen[(diagnostics.GUIDE, "guide_and_reacquire")]
         self.assertEqual(guide["layer"], "package")
         self.assertEqual(guide["simulation"], "software")
         self.assertEqual(guide["input_sha256"], package_hash)
+        self.assertEqual(guide["expectation"], guide_case["expectation"])
+        self.assertEqual(guide["fixtures"], guide_case["fixtures"])
+
+    def test_plan_does_not_depend_on_cwd(self):
+        rows = diagnostics.plan(self.root, self.platform, self.commit, "f" * 64)
+        cwd = Path.cwd()
+        os.chdir(self.root)
+        try:
+            again = diagnostics.plan(self.root, self.platform, self.commit, "f" * 64)
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(again, rows)
 
     def test_fixture_digest_tracks_matching_test_binary(self):
         before = diagnostics.plan(self.root, self.platform, self.commit, "f" * 64)
@@ -387,6 +929,15 @@ class PlanTests(unittest.TestCase):
 
 
 class RunTests(unittest.TestCase):
+    @staticmethod
+    def run_fixtures():
+        path = ROOT / "crates" / "script" / "tests" / "isolation.rs"
+        return [{
+            "path": "crates/script/tests/isolation.rs",
+            "format": "text",
+            "sha256": manifest_fixture_digest(path, "text"),
+        }]
+
     def test_run_injects_package_daemon_and_script_worker(self):
         tmp = ROOT / "tmp"
         tmp.mkdir(exist_ok=True)
@@ -406,6 +957,7 @@ class RunTests(unittest.TestCase):
                 "expected": "compile_failure_stays_local",
                 "attachment": "isolation-compile_failure_stays_local.log",
                 "input_sha256": hashlib.sha256(b"test").hexdigest(),
+                "fixtures": self.run_fixtures(),
             }]
             with (
                 patch.object(diagnostics, "plan", return_value=cases),
@@ -440,6 +992,7 @@ class RunTests(unittest.TestCase):
                 "expected": "compile_failure_stays_local",
                 "attachment": "isolation-compile_failure_stays_local.log",
                 "input_sha256": hashlib.sha256(b"test").hexdigest(),
+                "fixtures": self.run_fixtures(),
             }
             with patch.object(diagnostics, "verify", return_value=1), \
                     patch.object(diagnostics.subprocess, "run") as run:
@@ -453,6 +1006,29 @@ class RunTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         diagnostics.run(root, "linux", "a" * 40)
                 run.assert_not_called()
+
+    def test_run_rejects_tampered_package_fixture_before_execution(self):
+        tmp = ROOT / "tmp"
+        tmp.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=tmp, prefix="diagnostics-run-test-") as folder:
+            root = Path(folder)
+            package = root / "linux"
+            package.mkdir()
+            (package / "SHA256SUMS").write_text("manifest", encoding="utf8")
+            (package / "COMMIT").write_text("a" * 40, encoding="utf8")
+            skill = package / "skills" / "openape-session" / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("tampered\n", encoding="utf8")
+            guide = next(
+                case for case in diagnostics.load_manifest()["cases"]
+                if case["target"] == diagnostics.GUIDE
+            )
+            row = {"target": diagnostics.GUIDE, "fixtures": guide["fixtures"]}
+            with patch.object(diagnostics, "plan", return_value=[row]), \
+                    patch.object(diagnostics.subprocess, "run") as run:
+                with self.assertRaisesRegex(ValueError, "候选包夹具摘要"):
+                    diagnostics.run(root, "linux", "a" * 40)
+            run.assert_not_called()
 
 
 class GuideTests(unittest.TestCase):
@@ -720,6 +1296,44 @@ class EvidenceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.verify()
 
+    def test_rejects_manifest_missing_and_extra_cases_in_plan_and_results(self):
+        manifest = copy.deepcopy(diagnostics.load_manifest())
+        missing = copy.deepcopy(manifest)
+        missing["cases"] = [
+            case for case in missing["cases"]
+            if case["test"] != "missing_file_is_not_found"
+        ]
+        sync_manifest_counts(missing)
+        missing_path = self.root / "missing-manifest.json"
+        missing_path.write_text(json.dumps(missing), encoding="utf8")
+        with patch.object(diagnostics, "MANIFEST_PATH", missing_path):
+            with self.assertRaises(ValueError):
+                self.verify()
+
+        extra = copy.deepcopy(manifest)
+        added = copy.deepcopy(extra["cases"][1])
+        added["test"] = "extra_manifest_case"
+        extra["cases"].append(added)
+        sync_manifest_counts(extra)
+        extra_path = self.root / "extra-manifest.json"
+        extra_path.write_text(json.dumps(extra), encoding="utf8")
+        with patch.object(diagnostics, "MANIFEST_PATH", extra_path):
+            with self.assertRaises(ValueError):
+                self.verify()
+
+    def test_rejects_tampered_package_fixtures(self):
+        package = self.root / self.platform
+        package.mkdir()
+        manifest = diagnostics.load_manifest()
+        for source, destination in manifest["package_paths"].items():
+            target = package.joinpath(*destination.split("/"))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((ROOT / source).read_bytes())
+        tampered = package / "demo" / "test.elf"
+        tampered.write_bytes(tampered.read_bytes() + b"\x00")
+        with self.assertRaisesRegex(ValueError, "候选包夹具摘要"):
+            self.verify()
+
     def test_rejects_cross_package_commit_platform_and_fixture_mismatches(self):
         self.restore()
         with self.assertRaises(ValueError):
@@ -749,8 +1363,16 @@ class EvidenceTests(unittest.TestCase):
             "expected": "forged_test",
             "input_sha256": "0" * 64,
             "manifest_sha256": "1" * 64,
+            "scope": "M10-HW",
+            "step": "M10-HW.01",
             "layer": "package",
             "simulation": "vendor",
+            "fixtures": [],
+            "fixture_sha256": "0" * 64,
+            "injection": "forged",
+            "expectation": {"verdict": "passed", "outcome": "forged"},
+            "forbidden_side_effects": ["forged"],
+            "cleanup": ["forged"],
             "attachment": "other.log",
             "case_id": "M9/demo/forged/linux",
         }

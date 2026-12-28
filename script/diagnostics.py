@@ -1,8 +1,14 @@
-"""冻结软件诊断清单，执行并复核逐项证据。"""
+"""冻结软件诊断清单，执行并复核逐项证据。
+
+预期用例、夹具摘要与独立期望由同目录 diagnostics_manifest.json 冻结；
+本模块只读取、校验和执行清单，不从通过结果反推预期。
+"""
+import copy
 import hashlib
 import json
 import math
 import os
+from pathlib import Path
 import re
 import socket
 import subprocess
@@ -10,93 +16,36 @@ import tempfile
 import time
 
 
-CASES = (
-    ("M9-04.13", "desktop_session", "desktop_takeover_revokes_cli_without_replaying_changes"),
-    ("M9-03.17", "lifecycle", "concurrent_same_key_compiles_once"),
-    ("M5-30.03", "native_xcp", "a_native_device_runs_connect_read_write_daq_and_disconnect_without_a_bus"),
-    ("M9-01", "native_xcp", "a_native_source_refuses_raw_frames_and_dbc_instead_of_faking_can"),
-    ("M9-02.08", "config_tx", "a_dry_run_check_opens_nothing_writes_nothing_and_keeps_the_revision"),
-    ("M9-02.08", "config_tx", "a_stale_or_mismatched_request_is_refused_with_zero_dispatch_and_zero_publish"),
-    ("M9-02", "config_tx", "rollback_returns_to_the_previous_effective_config_and_bumps_the_revision"),
-    ("M9-02", "config_tx", "a_failed_snapshot_write_dispatches_and_publishes_nothing"),
-    ("M9-02", "config_tx", "the_startup_scan_closes_software_intents_and_freezes_device_ones"),
-    ("M9-03", "lifecycle", "deadline_drops_late_results_without_committing"),
-    ("M9-03", "lifecycle", "hot_swap_stateful_rejects_incompatible_state_and_keeps_old"),
-    ("M9-03", "lifecycle", "stateful_pauses_on_gap_and_resumes_only_at_safe_point"),
-    ("M9-04.13", "lease", "interaction_lease_blocks_anonymous_operations_and_human_takeover_resets_write_lease"),
-    ("M9-05.09", "native_xcp", "a_reconnect_rebuilds_the_link_and_read_only_subscriptions_only"),
-    ("M9-06.03", "native_xcp", "a_restore_that_comes_back_with_another_layout_stops_the_capture"),
-    ("M9-06.03", "transaction", "rollback_failure_reports_the_only_unrestored_hex_address"),
-    ("M9-06.05", "runtime_e2e", "crash_preserves_completed_recording_and_audit_without_replaying_writes"),
-    ("M9-04.10", "transaction", "replayed_batch_write_downloads_once_audits_each_item_and_rejects_changed_params"),
-    ("M9-05.09", "control", "disconnect_cancels_connect_waiting_for_first_ecu_reply_without_restoring_write_lease"),
-    ("M9-07", "transaction", "udp_simulation_restores_original_and_reconnects_without_replaying_writes"),
-    ("M9-07", "demo", "demo_loads_the_fixture_project_and_streams_a_moving_curve"),
-    ("M9-07", "demo", "demo_project_catalog_and_configuration_use_existing_services"),
-    ("M9-07", "runtime_e2e", "dynamic_udp_session_records_and_reopens_mf4"),
-    ("M9-07", "transaction", "write_batch_respects_lease_protection_pages_readback_and_audit"),
-    ("M9-07", "transaction", "partial_second_write_rolls_back_both_addresses_in_reverse_order"),
-    ("M9-07", "demo", "demo_calibration_write_reads_back_through_the_service"),
-    ("M9-07", "demo", "demo_can_restart_its_private_loopback_after_disconnect"),
-    ("M9-07", "demo", "restart_keeps_past_audit_without_replaying_its_write"),
-    ("M9-05", "lifecycle", "upstream_loss_pauses_stateful_scripts_even_when_local_batch_ids_are_contiguous"),
-    ("M9-03.04", "script_intent", "rejections_never_touch_the_device"),
-    ("M9-03.04", "script_intent", "accepted_intent_goes_through_the_write_entry_and_leaves_audit"),
-    ("M9-03.04", "script_intent", "unknown_device_outcome_is_unconfirmed_and_not_replayed"),
-    ("M9-03.02", "vectors", "compile_error_carries_phase_code_and_location"),
-    ("M9-03.02", "vectors", "missing_entry_is_reported_at_compile_time"),
-    ("M9-03.03", "vectors", "wire_roundtrip_and_rejections"),
-    ("M9-03.03", "vectors", "batch_order_and_generation_are_enforced"),
-    ("M9-03.03", "vectors", "escalation_intent_is_rejected_without_commit"),
-    ("M9-03.03", "vectors", "snapshot_and_options_roundtrip"),
-    ("M9-03.07", "isolation", "infinite_loop_is_killed_and_host_continues"),
-    ("M9-03.07", "isolation", "memory_exhaustion_is_a_contained_error"),
-    ("M9-03.07", "isolation", "compile_failure_stays_local"),
-    ("M9-03.07", "isolation", "state_and_engine_survive_a_worker_kill"),
-    ("M9-03.07", "isolation", "engine_limits_are_enforced_in_process"),
-    ("M9-03.07", "isolation", "replayed_batch_after_worker_kill_is_rejected"),
-    ("M9-03.07", "isolation", "memory_limit_survives_reinstantiation"),
-    ("M9-03.07", "sandbox", "escape_attempts_all_fail_without_side_effects"),
-    ("M9-03.07", "sandbox", "compile_and_run_are_separate_roles"),
-    ("M9-03.17", "lifecycle", "cache_hits_after_first_compile"),
-    ("M9-03.17", "lifecycle", "corrupted_artifact_is_recompiled_and_never_executed"),
-    ("M9-03.17", "lifecycle", "version_platform_and_mapping_changes_recompile"),
-    ("M9-03.18", "lifecycle", "hot_swap_switches_stateless_between_batches"),
-    ("M9-03.18", "lifecycle", "rollback_with_open_intents_disables_pending_review"),
-    ("M9-03.14", "lifecycle", "stateless_keeps_only_the_latest_pending_batch"),
-    ("M9-06.03", "mixed", "one_log_one_clock_and_one_catalog"),
-    ("M9-06.03", "mixed", "telemetry_projects_daq_with_can_filter_applied_only_to_can"),
-    ("M9-06.03", "mixed", "telemetry_rejects_can_filter_without_dbc_or_capture"),
-    ("M9-06.03", "mixed", "dbc_only_does_not_invent_a_calibration_target"),
-    ("M9-06.03", "recording", "a_recording_file_streams_points_for_the_named_channel"),
-    ("M9-06.03", "recording", "unknown_channel_names_the_available_ones"),
-    ("M9-06.03", "recording", "missing_file_is_not_found"),
-)
-RECOVERY = {
-    "demo_calibration_write_reads_back_through_the_service": dict(
-        before="00 00 c0 3f", written="00 00 20 40", restored="00 00 c0 3f", audits=2),
-    "udp_simulation_restores_original_and_reconnects_without_replaying_writes": dict(
-        before="1234", written="abcd", restored="1234", audits=2, downloads=2, reconnected=True),
-}
-TARGETS = sorted({target for _, target, _ in CASES})
+ROOT = Path(__file__).resolve().parents[1]
+MANIFEST_PATH = Path(__file__).resolve().with_name("diagnostics_manifest.json")
+SCHEMA_VERSION = 1
+SCOPE = "M9-software"
+EXCLUDED_SCOPES = ("M10-HW",)
+PLATFORMS = ("linux", "windows")
+LAYERS = ("design", "compile", "integration", "package")
+SIMULATIONS = ("software", "virtual-bus", "udp-sim-ecu", "native-fake",
+               "udp-probe", "replay")
 GUIDE = "session-guide"
-SUMMARY = dict(request_ids=list(range(1, 10)), revisions=[0, 1, 2],
-               probe="probe_unavailable", restored=True, reacquired=True)
-SIMULATION = {"demo": "virtual-bus", "transaction": "udp-sim-ecu",
-              "runtime_e2e": "udp-sim-ecu", "native_xcp": "native-fake",
-              "lease": "udp-sim-ecu", "control": "udp-probe",
-              "script_intent": "udp-sim-ecu", "mixed": "replay"}
-GUIDE_OPS = (
-    "capabilities",
-    "effective",
-    "check",
-    "probe",
-    "apply",
-    "effective",
-    "rollback",
-    "effective",
-    "exit",
-)
+GUIDE_TEST = "guide_and_reacquire"
+GUIDE_SOURCE = "crates/cli/SKILL.md"
+GUIDE_PACKAGE_PATH = "skills/openape-session/SKILL.md"
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+STEP_PATTERN = re.compile(r"^(?:M5-30|M9(?:-\d{2})?)(?:\.\d{2})?$")
+TARGET_PATTERN = re.compile(r"^[a-z][a-z0-9_-]*$")
+TEST_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+TOP_KEYS = {
+    "schema_version", "scope", "excluded_scopes", "platforms", "layers",
+    "simulations", "package_paths", "case_count", "platform_case_counts",
+    "cases",
+}
+CASE_KEYS = {
+    "scope", "step", "target", "test", "platforms", "layer", "simulation",
+    "fixtures", "fixture_sha256", "injection", "expectation",
+    "forbidden_side_effects", "cleanup",
+}
+CASE_OPTIONAL = {"recovery"}
+FIXTURE_KEYS = {"path", "format", "sha256"}
+EXPECTATION_KEYS = {"verdict", "outcome"}
 
 
 def executable(platform, name):
@@ -109,9 +58,270 @@ def require(condition, message="诊断证据与预期不符"):
 
 
 def digest(path):
+    path = Path(path)
     require(path.is_file() and not path.is_symlink())
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _relative_parts(raw, label):
+    require(isinstance(raw, str) and raw, f"{label}路径为空")
+    require("\0" not in raw and ":" not in raw and "\\" not in raw
+            and not raw.startswith("/"), f"非法{label}路径: {raw!r}")
+    parts = raw.split("/")
+    require(all(part not in ("", ".", "..") for part in parts), f"非法{label}路径: {raw!r}")
+    return parts
+
+
+def _safe_file(root, raw, label):
+    parts = _relative_parts(raw, label)
+    root = Path(root).resolve()
+    current = root
+    for part in parts:
+        current = current / part
+        require(not current.is_symlink(), f"{label}不能使用符号链接: {raw}")
+    try:
+        resolved = current.resolve(strict=True)
+    except OSError as error:
+        raise ValueError(f"{label}不存在: {raw}") from error
+    require(root in resolved.parents and resolved.is_file(),
+            f"{label}不是普通文件或越界: {raw}")
+    return current
+
+
+def fixture_file_digest(path, fmt):
+    require(fmt in ("text", "binary"), "夹具格式无效")
+    with Path(path).open("rb") as stream:
+        data = stream.read()
+    if fmt == "text":
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"文本夹具不是 UTF-8: {path}") from error
+        data = data.replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
+
+
+def fixture_set_digest(entries):
+    lines = "".join(
+        f"{entry['path']}\t{entry['format']}\t{entry['sha256']}\n"
+        for entry in sorted(entries, key=lambda item: item["path"])
+    )
+    return hashlib.sha256(lines.encode("utf-8")).hexdigest()
+
+
+def _check_keys(value, required, optional=(), label="对象"):
+    require(isinstance(value, dict), f"{label}不是对象")
+    keys = set(value)
+    missing = set(required) - keys
+    require(not missing, f"{label}缺少字段: {', '.join(sorted(missing))}")
+    extra = keys - set(required) - set(optional)
+    require(not extra, f"{label}包含多余字段: {', '.join(sorted(extra))}")
+
+
+def _check_string_list(value, label):
+    require(isinstance(value, list) and value, f"{label}不能为空")
+    require(all(isinstance(item, str) and item.strip() for item in value),
+            f"{label}必须是非空字符串列表")
+    require(len(value) == len(set(value)), f"{label}不能重复")
+
+
+def _check_string_sequence(value, label):
+    require(isinstance(value, list) and value, f"{label}不能为空")
+    require(all(isinstance(item, str) and item.strip() for item in value),
+            f"{label}必须是非空字符串列表")
+
+
+def _check_exact_set(value, expected, label):
+    _check_string_list(value, label)
+    require(set(value) == set(expected), f"{label}必须包含: {', '.join(expected)}")
+
+
+def _validate_guide_summary(summary, ops_count, label):
+    require(isinstance(summary, dict), f"{label}.summary 必须是对象")
+    _check_keys(summary, {"request_ids", "revisions", "probe", "restored", "reacquired"},
+                label=f"{label}.summary")
+    request_ids = summary["request_ids"]
+    require(isinstance(request_ids, list) and len(request_ids) == ops_count
+            and all(type(item) is int for item in request_ids)
+            and request_ids == list(range(1, ops_count + 1)),
+            f"{label}.summary.request_ids 非法")
+    revisions = summary["revisions"]
+    require(isinstance(revisions, list) and len(revisions) == 3
+            and all(type(item) is int for item in revisions),
+            f"{label}.summary.revisions 非法")
+    require(isinstance(summary["probe"], str) and summary["probe"].strip(),
+            f"{label}.summary.probe 非法")
+    require(type(summary["restored"]) is bool and summary["restored"] is True,
+            f"{label}.summary.restored 必须为 true")
+    require(type(summary["reacquired"]) is bool and summary["reacquired"] is True,
+            f"{label}.summary.reacquired 必须为 true")
+
+
+def _reject_constant(value):
+    raise ValueError(f"预期清单包含非有限数值: {value}")
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"预期清单包含重复键: {key}")
+        result[key] = value
+    return result
+
+
+def validate_manifest(document, root=ROOT):
+    root = Path(root)
+    _check_keys(document, TOP_KEYS, label="预期清单")
+    require(type(document["schema_version"]) is int
+            and document["schema_version"] == SCHEMA_VERSION,
+            "预期清单 schema_version 不符")
+    require(document["scope"] == SCOPE, "预期清单 scope 必须为 M9 软件范围")
+    _check_string_list(document["excluded_scopes"], "excluded_scopes")
+    require(set(document["excluded_scopes"]) == set(EXCLUDED_SCOPES),
+            "M10-HW 必须单列排除")
+    require(document["platforms"] == list(PLATFORMS), "预期清单平台集合不符")
+    _check_exact_set(document["layers"], LAYERS, "layers")
+    _check_exact_set(document["simulations"], SIMULATIONS, "simulations")
+
+    package_paths = document["package_paths"]
+    require(isinstance(package_paths, dict) and package_paths, "package_paths 不能为空")
+    destinations = set()
+    for source, destination in package_paths.items():
+        _relative_parts(source, "夹具来源")
+        _relative_parts(destination, "包内夹具")
+        require(destination not in destinations, "包内夹具路径重复")
+        destinations.add(destination)
+    require(package_paths.get(GUIDE_SOURCE) == GUIDE_PACKAGE_PATH, "随包指南路径映射不符")
+
+    case_count = document["case_count"]
+    require(type(case_count) is int and case_count > 0, "预期清单 case_count 非法")
+    platform_counts = document["platform_case_counts"]
+    require(isinstance(platform_counts, dict) and set(platform_counts) == set(PLATFORMS),
+            "platform_case_counts 必须覆盖全部冻结平台")
+    for platform in PLATFORMS:
+        count = platform_counts[platform]
+        require(type(count) is int and count > 0,
+                f"platform_case_counts.{platform} 非法")
+
+    cases = document["cases"]
+    require(isinstance(cases, list) and cases, "预期清单 cases 不能为空")
+    require(len(cases) == case_count, "预期用例数量不符")
+    seen = set()
+    used = set()
+    fixture_formats = {}
+    observed_counts = {platform: 0 for platform in PLATFORMS}
+    for index, case in enumerate(cases):
+        label = f"cases[{index}]"
+        _check_keys(case, CASE_KEYS, CASE_OPTIONAL, label)
+        require(case["scope"] == SCOPE, f"{label}.scope 必须为 M9-software")
+        require(isinstance(case["step"], str) and STEP_PATTERN.fullmatch(case["step"]),
+                f"{label}.step 非法或不属于 M9: {case['step']!r}")
+        require(isinstance(case["target"], str) and TARGET_PATTERN.fullmatch(case["target"]),
+                f"{label}.target 非法")
+        require(isinstance(case["test"], str) and TEST_PATTERN.fullmatch(case["test"]),
+                f"{label}.test 非法")
+        key = (case["step"], case["target"], case["test"])
+        require(key not in seen, f"预期用例重复: {'/'.join(key)}")
+        seen.add(key)
+        platforms = case["platforms"]
+        require(isinstance(platforms, list) and platforms, f"{label}.platforms 不能为空")
+        require(len(platforms) == len(set(platforms))
+                and all(item in PLATFORMS for item in platforms),
+                f"{label}.platforms 非法")
+        require(platforms == [item for item in PLATFORMS if item in platforms],
+                f"{label}.platforms 顺序与冻结平台不符")
+        for platform in platforms:
+            observed_counts[platform] += 1
+        require(case["layer"] in LAYERS, f"{label}.layer 非法")
+        require(case["simulation"] in SIMULATIONS, f"{label}.simulation 非法")
+
+        fixtures = case["fixtures"]
+        require(isinstance(fixtures, list) and fixtures, f"{label}.fixtures 不能为空")
+        paths = set()
+        for fixture_index, entry in enumerate(fixtures):
+            fixture_label = f"{label}.fixtures[{fixture_index}]"
+            _check_keys(entry, FIXTURE_KEYS, label=fixture_label)
+            require(entry["format"] in ("text", "binary"), f"{fixture_label}.format 非法")
+            require(isinstance(entry["sha256"], str) and HEX64.fullmatch(entry["sha256"]),
+                    f"{fixture_label}.sha256 非法")
+            _relative_parts(entry["path"], fixture_label)
+            require(entry["path"] not in paths, f"{fixture_label}.path 重复: {entry['path']}")
+            paths.add(entry["path"])
+            previous_format = fixture_formats.get(entry["path"])
+            require(previous_format is None or previous_format == entry["format"],
+                    f"夹具格式冲突: {entry['path']}")
+            fixture_formats[entry["path"]] = entry["format"]
+            path = _safe_file(root, entry["path"], fixture_label)
+            require(fixture_file_digest(path, entry["format"]) == entry["sha256"],
+                    f"夹具摘要不匹配: {entry['path']}")
+        used.update(paths)
+        require(isinstance(case["fixture_sha256"], str)
+                and HEX64.fullmatch(case["fixture_sha256"])
+                and case["fixture_sha256"] == fixture_set_digest(fixtures),
+                f"{label}.fixture_sha256 不匹配")
+        require(isinstance(case["injection"], str) and case["injection"].strip(),
+                f"{label}.injection 不能为空")
+
+        expectation = case["expectation"]
+        require(isinstance(expectation, dict), f"{label}.expectation 必须是对象")
+        if case["target"] == GUIDE:
+            _check_keys(expectation, EXPECTATION_KEYS | {"ops", "summary"},
+                        label=f"{label}.expectation")
+            _check_string_sequence(expectation["ops"], f"{label}.expectation.ops")
+            _validate_guide_summary(expectation["summary"], len(expectation["ops"]), label)
+        else:
+            _check_keys(expectation, EXPECTATION_KEYS, label=f"{label}.expectation")
+        require(expectation["verdict"] == "passed", f"{label}.expectation.verdict 必须为 passed")
+        require(isinstance(expectation["outcome"], str) and expectation["outcome"].strip(),
+                f"{label}.expectation.outcome 不能为空")
+        _check_string_list(case["forbidden_side_effects"], f"{label}.forbidden_side_effects")
+        _check_string_list(case["cleanup"], f"{label}.cleanup")
+        if "recovery" in case:
+            require(isinstance(case["recovery"], dict) and case["recovery"],
+                    f"{label}.recovery 必须是非空对象")
+
+    require(observed_counts == platform_counts, "平台用例数量与冻结清单不符")
+    guides = [case for case in cases if case["target"] == GUIDE]
+    require(len(guides) == 1, "随包指南用例缺失或重复")
+    guide = guides[0]
+    require(guide["step"] == "M9-04" and guide["test"] == GUIDE_TEST,
+            "随包指南唯一键不符")
+    require(guide["layer"] == "package" and guide["simulation"] == "software",
+            "随包指南执行层或模拟链路不符")
+    require(GUIDE_SOURCE in {entry["path"] for entry in guide["fixtures"]},
+            "随包指南用例缺少指南源文件")
+    require(set(package_paths) <= used, "包内夹具映射引用了未冻结的夹具")
+    return document
+
+
+def load_manifest(path=None, root=None):
+    manifest_path = Path(MANIFEST_PATH if path is None else path)
+    root_path = Path(ROOT if root is None else root)
+    require(not manifest_path.is_symlink(), "预期清单不能是符号链接")
+    require(manifest_path.is_file(), "缺少诊断预期清单")
+    try:
+        document = json.loads(manifest_path.read_text(encoding="utf-8"),
+                              object_pairs_hook=_unique_object,
+                              parse_constant=_reject_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("诊断预期清单不是合法 UTF-8 JSON") from error
+    return validate_manifest(document, root_path)
+
+
+_MANIFEST = load_manifest()
+CASES = tuple(
+    (case["step"], case["target"], case["test"])
+    for case in _MANIFEST["cases"] if case["target"] != GUIDE
+)
+RECOVERY = {
+    case["test"]: copy.deepcopy(case["recovery"])
+    for case in _MANIFEST["cases"] if "recovery" in case
+}
+TARGETS = sorted({target for _, target, _ in CASES})
+_GUIDE_CASE = next(case for case in _MANIFEST["cases"] if case["target"] == GUIDE)
+GUIDE_OPS = tuple(_GUIDE_CASE["expectation"]["ops"])
+SUMMARY = copy.deepcopy(_GUIDE_CASE["expectation"]["summary"])
 
 
 def plan(root, platform, commit, package_hash):
@@ -121,24 +331,82 @@ def plan(root, platform, commit, package_hash):
     require(build.is_file() and not build.is_symlink(), "缺少测试构建清单")
     require(json.loads(build.read_bytes()) == dict(commit=commit, platform=platform),
             "测试夹具与提交或平台不匹配")
+    manifest = load_manifest()
+    require(platform in manifest["platforms"], "诊断平台不在冻结清单中")
     inputs = {t: digest(tests / executable(platform, t)) for t in TARGETS}
     inputs[GUIDE] = package_hash
-    steps = (*CASES, ("M9-04", GUIDE, "guide_and_reacquire"))
-    identifiers = [f"{step}/{target}/{name}" for step, target, name in steps]
-    attachments = [f"{target}-{name}.log" for _, target, name in steps]
+    cases = [case for case in manifest["cases"] if platform in case["platforms"]]
+    require(cases, "诊断平台没有预期用例")
+    require(len(cases) == manifest["platform_case_counts"][platform],
+            "诊断平台用例数量与冻结清单不符")
+    identifiers = [
+        f"{case['step']}/{case['target']}/{case['test']}/{platform}"
+        for case in cases
+    ]
+    attachments = [f"{case['target']}-{case['test']}.log" for case in cases]
     require(len(identifiers) == len(set(identifiers)), "诊断用例重复")
     require(len(attachments) == len(set(attachments)), "诊断附件重复")
     require(GUIDE not in TARGETS, "随包指南与测试夹具重名")
-    return [
-        dict(schema_version=1, case_id=f"{step}/{target}/{name}/{platform}",
-             commit=commit, platform=platform, target=target, expected=name,
-             layer="package" if target in (GUIDE, "runtime_e2e") else "integration",
-             simulation=SIMULATION.get(target, "software"),
-             input_sha256=inputs[target], manifest_sha256=package_hash,
-             attachment=f"{target}-{name}.log",
-             **({"recovery": RECOVERY[name]} if name in RECOVERY else {}))
-        for step, target, name in steps
-    ]
+    rows = []
+    for case in cases:
+        target = case["target"]
+        row = dict(
+            schema_version=SCHEMA_VERSION,
+            case_id=f"{case['step']}/{target}/{case['test']}/{platform}",
+            scope=case["scope"],
+            step=case["step"],
+            commit=commit,
+            platform=platform,
+            target=target,
+            expected=case["test"],
+            layer=case["layer"],
+            simulation=case["simulation"],
+            fixtures=copy.deepcopy(case["fixtures"]),
+            fixture_sha256=case["fixture_sha256"],
+            injection=case["injection"],
+            expectation=copy.deepcopy(case["expectation"]),
+            forbidden_side_effects=list(case["forbidden_side_effects"]),
+            cleanup=list(case["cleanup"]),
+            input_sha256=inputs[target],
+            manifest_sha256=package_hash,
+            attachment=f"{target}-{case['test']}.log",
+        )
+        if "recovery" in case:
+            row["recovery"] = copy.deepcopy(case["recovery"])
+        rows.append(row)
+    return rows
+
+
+def verify_package_fixtures(package, cases):
+    require(isinstance(cases, list) and cases
+            and all(isinstance(row, dict) for row in cases),
+            "诊断用例列表无效")
+    raw_package = Path(package)
+    require(raw_package.is_dir() and not raw_package.is_symlink(), "候选包目录无效")
+    package_root = raw_package.resolve()
+    manifest = load_manifest()
+    used = {
+        entry["path"]
+        for row in cases
+        for entry in row.get("fixtures", [])
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+    }
+    require(used, "诊断用例缺少夹具摘要")
+    if any(row.get("target") == GUIDE for row in cases):
+        require(GUIDE_SOURCE in used, "随包指南用例缺少夹具摘要")
+    known = {
+        entry["path"]: (entry["sha256"], entry["format"])
+        for case in manifest["cases"]
+        for entry in case["fixtures"]
+    }
+    for source, relative in manifest["package_paths"].items():
+        if source not in used:
+            continue
+        require(source in known, f"夹具 {source} 未冻结摘要")
+        expected, fmt = known[source]
+        path = _safe_file(package_root, relative, "候选包夹具")
+        require(fixture_file_digest(path, fmt) == expected,
+                f"候选包夹具摘要与冻结清单不符: {relative}")
 
 
 def redact(rows):
@@ -193,7 +461,7 @@ def discover_guide(package, platform, address):
     require(re.search(r"\bsession\s+--guide\b", top), "顶层帮助未提示 session --guide")
     session_help = run("session", "--help")
     require("--guide" in session_help, "session 帮助未列出 --guide")
-    skill = package / "skills/openape-session/SKILL.md"
+    skill = package.joinpath(*GUIDE_PACKAGE_PATH.split("/"))
     require(skill.is_file() and not skill.is_symlink(), "随包指南文件缺失")
     expected = skill.read_text(encoding="utf8")
     output = run(f"--via-daemon=http://{address}", "session", "--guide")
@@ -239,7 +507,8 @@ def guide(package, platform, daemon):
 
 def recovery_evidence(case, log):
     entries = [line for line in log.splitlines() if line.startswith("OPENAPE_RECOVERY")]
-    if case["expected"] not in RECOVERY:
+    expected = case.get("recovery", RECOVERY.get(case["expected"]))
+    if expected is None:
         require(not entries, "非恢复用例包含恢复证据")
         return {}
     require(len(entries) == 1 and entries[0].startswith("OPENAPE_RECOVERY "), "恢复证据条数不符")
@@ -247,7 +516,7 @@ def recovery_evidence(case, log):
         measured = json.loads(entries[0][len("OPENAPE_RECOVERY "):])
     except json.JSONDecodeError as error:
         raise ValueError("恢复实测记录不是合法 JSON") from error
-    require(json.dumps(measured, sort_keys=True) == json.dumps(RECOVERY[case["expected"]], sort_keys=True))
+    require(json.dumps(measured, sort_keys=True) == json.dumps(expected, sort_keys=True))
     return {"observed": measured}
 
 
@@ -282,6 +551,7 @@ def run(root, platform, commit):
     worker = package / executable(platform, "openape-script-worker")
     manifest = digest(package / "SHA256SUMS")
     cases = plan(root, platform, commit, manifest)
+    verify_package_fixtures(package, cases)
     directory = root / ("diagnostics-" + platform)
     directory.mkdir()
     (directory / "plan.json").write_text(json.dumps(cases, indent=2))
@@ -296,7 +566,7 @@ def run(root, platform, commit):
             require(digest(binary) == row["input_sha256"], "测试夹具摘要与预期结果不匹配")
             # Windows 的 WSL 共享目录不支持系统文件锁。临时状态使用执行端本地卷。
             with path.open("xb") as output, tempfile.TemporaryDirectory(prefix="openape-diag-") as scratch:
-                display = ["--show-output"] if row["expected"] in RECOVERY else []
+                display = ["--show-output"] if "recovery" in row else []
                 subprocess.run([binary, "--exact", row["expected"], "--color", "never", *display],
                                env=dict(os.environ, TMPDIR=scratch, TMP=scratch, TEMP=scratch,
                                         OPENAPE_TEST_DAEMON=str(daemon),
@@ -320,6 +590,10 @@ def verify(root, platform, commit, package_hash):
         return json.loads(path.read_bytes())
 
     cases = plan(root, platform, commit, package_hash)
+    package = root / platform
+    if package.exists() or package.is_symlink():
+        require(package.is_dir() and not package.is_symlink(), "候选包目录无效")
+        verify_package_fixtures(package.resolve(), cases)
     require(read("plan.json") == cases)
     rows = read("results.json")
     require(isinstance(rows, list) and len(rows) == len(cases))
@@ -335,7 +609,7 @@ def verify(root, platform, commit, package_hash):
         require(row == dict(case, elapsed=elapsed, status="passed", exit_code=0, sha256=expected_hash,
                             **observed))
         if case["target"] == GUIDE:
-            require(log == json.dumps(SUMMARY, sort_keys=True))
+            require(log == json.dumps(case["expectation"]["summary"], sort_keys=True))
         else:
             test_log_ok(case, log)
     return len(cases)
