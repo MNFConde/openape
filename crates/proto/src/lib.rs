@@ -18,3 +18,25 @@ pub mod v1 {
 }
 
 pub use v1::*;
+
+/// 本机 MCP 请求。设备地址、授权及操作者均由桌面持有。
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(
+    tag = "name",
+    content = "arguments",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum AssistedAction {
+    /// 当前写权和标定目录。
+    SessionStatus {},
+    /// 仅限一个有名的标量，提交前核对原值。
+    CalibrationWrite {
+        /// 工程内符号。
+        symbol: String,
+        /// 用户确认的原物理值。
+        expected: f64,
+        /// 目标物理值。
+        value: f64,
+    },
+}

@@ -90,7 +90,7 @@ enum Command {
         #[command(subcommand)]
         action: ScriptAction,
     },
-    /// 以 MCP 服务方式跑在标准输入输出上，暴露脚本相关工具
+    /// 以 MCP 服务方式跑在标准输入输出上，暴露脚本工具与桌面协作请求
     Mcp,
 }
 

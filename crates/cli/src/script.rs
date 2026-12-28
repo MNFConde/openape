@@ -151,7 +151,11 @@ pub fn mcp_server() -> i32 {
         let id = request.get("id").cloned();
         let method = request.get("method").and_then(|m| m.as_str()).unwrap_or("");
         // 通知（没有 id）不需要响应。
-        if id.is_none() && method.starts_with("notifications/") {
+        if id.is_none()
+            || id
+                .as_ref()
+                .is_some_and(|id| !id.is_string() && !id.is_number())
+        {
             continue;
         }
         let response = match method {
@@ -191,7 +195,7 @@ pub fn mcp_server() -> i32 {
 }
 
 fn tool_list() -> Vec<serde_json::Value> {
-    vec![
+    let mut list = vec![
         serde_json::json!({
             "name": "script_capabilities",
             "description": "查询脚本运行能力：后端、版本、ABI、资源上限与被禁用的逃逸接口",
@@ -229,7 +233,9 @@ fn tool_list() -> Vec<serde_json::Value> {
             "description": "列出共用适配向量用例与手算期望，便于对照自己要写的脚本",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
         }),
-    ]
+    ];
+    list.extend(crate::assisted::tools());
+    list
 }
 
 fn call_tool(request: &serde_json::Value) -> Result<String, String> {
@@ -242,6 +248,7 @@ fn call_tool(request: &serde_json::Value) -> Result<String, String> {
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
     match name {
+        "session_status" | "calibration_write" => crate::assisted::call(name, arguments),
         "script_capabilities" => Ok(capabilities()),
         "script_samples" => Ok(samples()),
         "adapter_vector_cases" => Ok(vector_cases_json()),

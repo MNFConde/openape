@@ -4,10 +4,12 @@ param(
     [string]$OutputDirectory = '',
     [switch]$VerifyEditor,
     [switch]$VerifyWorkspace,
+    [switch]$VerifyAssist,
     [switch]$VerifyAdvanced
 )
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+if ($VerifyAssist -and ($VerifyEditor -or $VerifyAdvanced -or $VerifyWorkspace)) { throw 'VerifyAssist requires a separate demo session' }
 if ($VerifyEditor) { $VerifyWorkspace = $true }
 if ($VerifyAdvanced) { $VerifyWorkspace = $true }
 $script:utf8 = New-Object System.Text.UTF8Encoding($false)
@@ -94,6 +96,11 @@ public static class SmokeWindow {
         RowPoint origin = new RowPoint();
         if (!ClientToScreen(window, ref origin)) throw new Exception("ClientToScreen failed");
         return origin.Y;
+    }
+    public static int[] LocalPoint(IntPtr window, int x, int y) {
+        RowPoint origin = new RowPoint();
+        if (!ClientToScreen(window, ref origin)) throw new Exception("ClientToScreen failed");
+        return new int[] {x-origin.X,y-origin.Y};
     }
     public static int[] ClientSize(IntPtr window) { Rect rectangle; return GetClientRect(window, out rectangle) ? new int[] { rectangle.Right, rectangle.Bottom } : new int[0]; }
     public static bool Capture(IntPtr window, IntPtr dc) { return PrintWindow(window, dc, 3); }
@@ -715,6 +722,66 @@ function Char-EditorWindow($UiRecord, $DaemonRecord, [IntPtr]$Window, [int]$Char
     if (-not [SmokeWindow]::Char($Window, $Character)) { throw "Local character $Character failed for verified UI PID $($UiRecord.Id)" }
     Start-Sleep -Milliseconds 50
 }
+function Convert-RectToClient([IntPtr]$Window, $Rect) {
+    if ($Rect.Width -le 0 -or $Rect.Height -le 0) {
+        throw 'Cannot map an empty UIA rectangle'
+    }
+    [SmokeWindow]::DpiAware()
+    $screenX = [int]($Rect.X + $Rect.Width / 2.0)
+    $screenY = [int]($Rect.Y + $Rect.Height / 2.0)
+    $local = [SmokeWindow]::LocalPoint($Window, $screenX, $screenY)
+    if ($local.Length -ne 2) { throw 'ScreenToClient returned an unexpected result' }
+    $size = [SmokeWindow]::ClientSize($Window)
+    if ($size.Length -ne 2) { throw 'GetClientRect failed while mapping a UIA point' }
+    if ($local[0] -lt 0 -or $local[1] -lt 0 -or
+        $local[0] -ge [int]$size[0] -or $local[1] -ge [int]$size[1]) {
+        throw "UIA point ($screenX,$screenY) maps outside the client area at ($($local[0]),$($local[1]))"
+    }
+    return [pscustomobject]@{ X = [int]$local[0]; Y = [int]$local[1] }
+}
+
+function Get-UiaRoot([IntPtr]$Window) {
+    [SmokeWindow]::DpiAware()
+    return [System.Windows.Automation.AutomationElement]::FromHandle($Window)
+}
+
+function Find-UiaElement([IntPtr]$Window, [string]$Label) {
+    [SmokeWindow]::DpiAware()
+    $root = Get-UiaRoot $Window
+    if ($null -eq $root) { return $null }
+    try {
+        $condition = New-Object System.Windows.Automation.PropertyCondition -ArgumentList @(
+            [System.Windows.Automation.AutomationElement]::NameProperty, $Label)
+        $found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
+        foreach ($element in $found) {
+            $current = $element.Current
+            $rect = $current.BoundingRectangle
+            if (-not $current.IsOffscreen -and $rect.Width -gt 0 -and $rect.Height -gt 0) {
+                return [pscustomobject]@{ Element = $element; Rect = $rect; Label = $Label }
+            }
+        }
+    } catch {
+    }
+    return $null
+}
+
+function Wait-UiaElement($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$Label, [int]$Seconds = 8) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        Assert-EditorWindow $UiRecord $DaemonRecord $Window
+        $hit = Find-UiaElement $Window $Label
+        if ($hit) { return $hit }
+        Start-Sleep -Milliseconds 120
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Missing or hidden UIA element: $Label"
+}
+
+function Click-UiaLabel($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$Label, [int]$Seconds = 8) {
+    $hit = Wait-UiaElement $UiRecord $DaemonRecord $Window $Label $Seconds
+    $point = Convert-RectToClient $Window $hit.Rect
+    Click-EditorWindow $UiRecord $DaemonRecord $Window $point.X $point.Y
+}
+
 function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$StateDir, [string]$Prefix) {
     Assert-EditorWindow $UiRecord $DaemonRecord $Window
     Start-Sleep -Seconds 2
@@ -1045,13 +1112,22 @@ try {
         $a2lPath = Resolve-SmokeInput $resolvedBin 'elf-export-golden.a2l' 'fixtures\a2l\elf-export-golden.a2l'
     }
     $editorState = $null; $uiRecord = $null
-    if ($VerifyEditor) {
+    if ($VerifyEditor -or $VerifyAssist) {
         $editorState = "$prefix.editor-state"
         if (Test-Path -LiteralPath $editorState) { throw "Editor state directory already exists: $editorState" }
         [void](New-Item -ItemType Directory -Path $editorState)
         Log "VerifyEditor state directory $editorState"
     }
     Log "BinDir=$resolvedBin"; Add-WindowHelper
+    if ($VerifyAssist) {
+        Add-Type -AssemblyName UIAutomationClient
+        Add-Type -AssemblyName UIAutomationTypes
+        $cliPath = Join-Path $resolvedBin 'openape.exe'
+        $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        $probe.Start()
+        $env:OPENAPE_ASSIST_PORT = [string]$probe.LocalEndpoint.Port
+        $probe.Stop()
+    }
     do {
         $script:listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
         $script:listener.ExclusiveAddressUse = $true; $script:listener.Start()
@@ -1063,14 +1139,14 @@ try {
     try {
         [Environment]::SetEnvironmentVariable('OPENAPE_PORT', [string]$script:occupied, 'Process')
         [Environment]::SetEnvironmentVariable('OPENAPE_DAEMON', $null, 'Process'); [Environment]::SetEnvironmentVariable('OPENAPE_UI_DIR', $null, 'Process')
-        $uiArgs = if ($VerifyEditor) { '--demo --state-dir "{0}"' -f $editorState } else { '--demo' }
+        $uiArgs = if ($VerifyEditor -or $VerifyAssist) { '--demo --state-dir "{0}"' -f $editorState } else { '--demo' }
         $script:ui = Start-Process -FilePath $uiPath -ArgumentList $uiArgs -WorkingDirectory $resolvedBin `
             -RedirectStandardOutput "$prefix.ui.stdout.log" -RedirectStandardError "$prefix.ui.stderr.log" -PassThru
     } finally {
         foreach ($name in @('OPENAPE_PORT', 'OPENAPE_DAEMON', 'OPENAPE_UI_DIR')) { [Environment]::SetEnvironmentVariable($name, $script:saved[$name], 'Process') }
     }
     Log -Level PASS -Message "Started UI PID $($script:ui.Id) with $uiArgs"
-    if ($VerifyEditor) {
+    if ($VerifyEditor -or $VerifyAssist) {
         $deadline = [DateTime]::UtcNow.AddSeconds(5)
         do {
             $owned = Proc $script:ui.Id $uiPath
@@ -1086,6 +1162,30 @@ try {
     $initial = WaitHealthy $script:ui.Id; Log -Level PASS -Message "Sidecar PID $($initial.Record.Id), healthy port $($initial.Port)"
     if (-not (StopOwned $initial.Record)) { throw "Unable to kill verified sidecar PID $($initial.Record.Id)" }; Log -Level PASS -Message "Killed verified sidecar PID $($initial.Record.Id)"
     $restarted = WaitHealthy -ParentId $script:ui.Id -OldPid $initial.Record.Id; Log -Level PASS -Message "Replacement sidecar PID $($restarted.Record.Id), healthy port $($restarted.Port)"
+    if ($VerifyAssist) {
+        $auditPath = Join-Path $editorState 'write-audit.jsonl'
+        foreach ($case in @("reject","status","write")){
+            Click-UiaLabel $uiRecord $restarted.Record $script:win '允许一次请求'
+            Start-Sleep -Milliseconds 300
+            $params=@{name='calibration_write';arguments=@{symbol='cal_kp';expected=1.5;value=2.5}}
+            if ($case -eq 'status') { $params=@{name='session_status';arguments=@{}} }
+            $req=@{jsonrpc='2.0';id=1;method='tools/call';params=$params}|ConvertTo-Json -Depth 6 -Compress
+            [IO.File]::WriteAllText("$prefix.$case.in",$req+[Environment]::NewLine,$script:utf8)
+            $mcp=Start-Process -FilePath $cliPath -ArgumentList 'mcp' -WorkingDirectory $resolvedBin -RedirectStandardInput "$prefix.$case.in" -RedirectStandardOutput "$prefix.$case.out" -PassThru
+            $choice='确认本次'
+            if ($case -eq 'reject') { $choice='拒绝' }
+            Click-UiaLabel $uiRecord $restarted.Record $script:win $choice
+            if (-not $mcp.WaitForExit(12000)) { throw 'mcp timeout' }
+            $row=Get-Content -Encoding UTF8 "$prefix.$case.out" |ConvertFrom-Json
+            if ($row.id -ne 1 -or $row.result.isError -ne ($case -eq 'reject')) {throw "unexpected result $case"}
+            if ($case -ne 'write'){if (Test-Path $auditPath) { throw "unexpected audit $case" }}
+            Log -Level PASS -Message "MCP $case"
+        }
+        $entries = @(Get-Content -Encoding UTF8 $auditPath | ForEach-Object { $_ | ConvertFrom-Json })
+        if ($entries.Count -ne 1 -or $entries[0].actor -notlike 'ai:mcp@*' -or
+            $entries[0].symbol -ne 'cal_kp' -or $entries[0].before -ne '0000c03f' -or
+            $entries[0].after -ne '00002040') { throw 'Unexpected MCP audit' }
+    }
     if ($VerifyEditor) { Verify-Editor $uiRecord $restarted.Record $script:win $editorState $prefix }
     if (-not [SmokeWindow]::Owned($script:win, $script:ui.Id) -or -not [SmokeWindow]::Responsive($script:win)) { throw 'Main window stopped responding after restart' }
     if (-not [SmokeWindow]::Close($script:win)) { throw 'PostMessage(WM_CLOSE) failed' }

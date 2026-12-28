@@ -39,6 +39,7 @@ pub struct AuditRecord {
 /// 追加式审计日志。
 #[derive(Debug, Clone)]
 pub struct AuditLog {
+    transaction: Option<String>,
     path: PathBuf,
 }
 
@@ -48,12 +49,24 @@ impl AuditLog {
         std::fs::create_dir_all(dir).map_err(|err| io_fault(dir, &err))?;
         Ok(Self {
             path: dir.join(AUDIT_FILE),
+            transaction: None,
         })
     }
 
     /// 直接指定日志文件路径。
     pub fn at(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            transaction: None,
+        }
+    }
+
+    pub(crate) fn tag(&mut self, id: &str) {
+        self.transaction = Some(id.to_owned());
+    }
+
+    pub(crate) fn transaction(&self) -> Option<&str> {
+        self.transaction.as_deref()
     }
 
     /// 日志文件路径。
@@ -63,7 +76,9 @@ impl AuditLog {
 
     /// 追加一条。写文件失败即故障——审计丢了，这次写入就不该算成功。
     pub fn append(&self, record: &AuditRecord) -> Result<(), Fault> {
-        let line = serde_json::to_string(&record.to_wire()).map_err(|err| {
+        let mut wire = record.to_wire();
+        wire.transaction.clone_from(&self.transaction);
+        let line = serde_json::to_string(&wire).map_err(|err| {
             fault(
                 crate::seq::AUDIT,
                 Severity::Error,
@@ -80,6 +95,11 @@ impl AuditLog {
 
     /// 读回全部记录。坏行跳过并计次，不让一行坏数据挡住整份日志。
     pub fn records(&self) -> Result<Vec<AuditRecord>, Fault> {
+        Ok(self.tagged_records()?.into_iter().map(|(_, r)| r).collect())
+    }
+
+    /// 读取可选事务标识，旧记录和单项写入无标识。
+    pub fn tagged_records(&self) -> Result<Vec<(Option<String>, AuditRecord)>, Fault> {
         let file = match std::fs::File::open(&self.path) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -92,10 +112,11 @@ impl AuditLog {
                 continue;
             }
             // 坏行跳过：审计日志的价值在于"能读到其余部分"，宁可少一条并记账。
-            if let Ok(wire) = serde_json::from_str::<AuditWire>(&line)
-                && let Some(record) = wire.into_record()
-            {
-                records.push(record);
+            if let Ok(mut wire) = serde_json::from_str::<AuditWire>(&line) {
+                let id = wire.transaction.take();
+                if let Some(record) = wire.into_record() {
+                    records.push((id, record));
+                }
             }
         }
         Ok(records)
@@ -105,6 +126,7 @@ impl AuditLog {
 impl AuditRecord {
     fn to_wire(&self) -> AuditWire {
         AuditWire {
+            transaction: None,
             at_unix_ms: self.at.unix_ms(),
             actor: self.actor.clone(),
             symbol: self.symbol.to_string(),
@@ -118,6 +140,8 @@ impl AuditRecord {
 
 #[derive(Serialize, Deserialize)]
 struct AuditWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transaction: Option<String>,
     at_unix_ms: u64,
     actor: String,
     symbol: String,

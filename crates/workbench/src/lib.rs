@@ -3,9 +3,12 @@ pub mod downsample;
 pub mod identity;
 mod pages;
 pub mod selection;
+pub mod takeover;
 pub mod timeline;
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
+
+pub use takeover::Safety;
 
 /// 保留 CAN 原始整数的全部精度，同时接受 DAQ 浮点量。
 #[derive(Clone, Copy, Debug, PartialEq)]

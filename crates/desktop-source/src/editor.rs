@@ -20,7 +20,11 @@ const ASCII_HEADER: &str = "x-openape-ascii";
 const RAW_HEX_HEADER: &str = "x-openape-raw-hex";
 const MIN_HEADER: &str = "x-openape-min";
 const MAX_HEADER: &str = "x-openape-max";
+const REASON_HEADER: &str = "x-openape-reason";
+const LEASE_EXPIRED_REASON: &str = "lease_expired";
 const ACTOR_NAME: &str = "desktop";
+const MCP_ACTOR_KIND: &str = "ai";
+const MCP_ACTOR_NAME: &str = "mcp";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BATCH_ITEMS: usize = 256;
@@ -205,7 +209,7 @@ pub fn ascii_values_from_text(text: &str, cells: usize) -> Result<Vec<f64>, Asci
 pub enum Action {
     /// 查询写权持有人和工程标定量列表。
     Inspect,
-    /// 以 `human` 身份申请写权，不执行接管。
+    /// 以已配置的 actor 身份申请写权，不执行接管；重新申请保留本地草稿。
     Acquire,
     /// 释放当前写权。
     Release,
@@ -218,6 +222,8 @@ pub enum Action {
 /// 标定编辑状态。持有本机端口、写权令牌、首次读取的原始形状与值，以及有序暂存修改。
 pub struct Editor {
     port: u16,
+    actor_kind: &'static str,
+    actor_name: &'static str,
     token: Option<String>,
     drafts: HashMap<String, p::CalibrationValues>,
     metadata: HashMap<String, CalibrationMetadata>,
@@ -229,10 +235,21 @@ impl Editor {
     pub fn new(port: u16) -> Self {
         Self {
             port,
+            actor_kind: "human",
+            actor_name: ACTOR_NAME,
             token: None,
             drafts: HashMap::new(),
             metadata: HashMap::new(),
             staged: Vec::new(),
+        }
+    }
+
+    /// 创建以 AI 身份申请写权的编辑器，供 MCP 调用并与人工审计区分。
+    pub fn for_mcp(port: u16) -> Self {
+        Self {
+            actor_kind: MCP_ACTOR_KIND,
+            actor_name: MCP_ACTOR_NAME,
+            ..Self::new(port)
         }
     }
 
@@ -372,11 +389,19 @@ impl Editor {
 
     async fn acquire(&mut self) -> Result<String, String> {
         let channel = self.channel().await?;
-        let mut client = WriteLeaseClient::new(channel);
+        let grant = self.request_lease(&channel).await?;
+        Ok(match grant.holder {
+            Some(holder) => format!("已取得写权: {}", render_holder(&holder)),
+            None => "已取得写权".to_owned(),
+        })
+    }
+
+    async fn request_lease(&mut self, channel: &Channel) -> Result<p::LeaseGrant, String> {
+        let mut client = WriteLeaseClient::new(channel.clone());
         let grant = client
             .acquire(Request::new(p::ActorRequest {
-                kind: "human".to_owned(),
-                name: ACTOR_NAME.to_owned(),
+                kind: self.actor_kind.to_owned(),
+                name: self.actor_name.to_owned(),
             }))
             .await
             .map_err(|error| error.to_string())?
@@ -384,12 +409,8 @@ impl Editor {
         if grant.token.is_empty() {
             return Err("daemon 返回了空写权令牌".to_owned());
         }
-        self.token = Some(grant.token);
-        self.clear_edits();
-        Ok(match grant.holder {
-            Some(holder) => format!("已取得写权: {}", render_holder(&holder)),
-            None => "已取得写权".to_owned(),
-        })
+        self.token = Some(grant.token.clone());
+        Ok(grant)
     }
 
     async fn release(&mut self) -> Result<String, String> {
@@ -412,31 +433,44 @@ impl Editor {
             return Err("一次最多读取 256 项".into());
         }
         let channel = self.channel().await?;
-        let mut client = CalibrationViewClient::new(channel);
+        match self.read_responses(&channel, &symbols, &token).await {
+            Ok(responses) => self.apply_read(responses),
+            Err(RpcError::LeaseExpired) => {
+                Err("写权已过期，未读取；本地草稿已保留，请重新申请写权后再读取".to_owned())
+            }
+            Err(RpcError::Other(error)) => Err(error),
+        }
+    }
+
+    async fn read_responses(
+        &self,
+        channel: &Channel,
+        symbols: &[String],
+        token: &str,
+    ) -> Result<Vec<(p::CalibrationValues, CalibrationMetadata)>, RpcError> {
+        let mut client = CalibrationViewClient::new(channel.clone());
         let mut responses = Vec::with_capacity(symbols.len());
         for symbol in symbols {
             let request = signed(
                 p::CalibrationSymbol {
                     symbol: symbol.clone(),
                 },
-                &token,
-            )?;
-            let response = client
-                .read_values(request)
-                .await
-                .map_err(|error| error.to_string())?;
+                token,
+            )
+            .map_err(RpcError::Other)?;
+            let response = client.read_values(request).await.map_err(classify_status)?;
             let metadata = response_metadata(&response);
             let response = response.into_inner();
-            if response.symbol != symbol {
-                return Err(format!(
+            if response.symbol != *symbol {
+                return Err(RpcError::Other(format!(
                     "读取响应符号 {:?} 与请求 {symbol:?} 不一致",
                     response.symbol
-                ));
+                )));
             }
-            validate_calibration_values(&response)?;
+            validate_calibration_values(&response).map_err(RpcError::Other)?;
             responses.push((response, metadata));
         }
-        self.apply_read(responses)
+        Ok(responses)
     }
 
     fn apply_read(
@@ -491,36 +525,136 @@ impl Editor {
     }
 
     async fn commit(&mut self, input: String) -> Result<String, String> {
-        let token = self.require_lease()?;
+        self.commit_checked(input, || Ok(())).await
+    }
+
+    pub(crate) async fn commit_checked(
+        &mut self,
+        input: String,
+        before_send: impl FnOnce() -> Result<(), String>,
+    ) -> Result<String, String> {
+        self.require_lease()?;
         let values = parse_commit(&input, &self.drafts, &self.metadata)?;
         self.validate_staged_commit(&values)?;
         let channel = self.channel().await?;
 
+        let (writes, token) = self.preflight_commit(&channel, &values).await?;
+        let batch = signed(p::BatchWriteRequest { writes }, &token)?;
+        // 最后一个异步预检结束后再确认授权。在途写入必须等待回执。
+        before_send()?;
+        match CalibrationClient::new(channel).write_batch(batch).await {
+            Ok(result) => {
+                self.clear_edits();
+                render_commit(result.into_inner())
+            }
+            Err(status) if is_lease_expired(&status) => Err(format!(
+                "写权已过期，批次未写入；本地草稿已保留，请重新申请写权并核对后重试：{status}"
+            )),
+            Err(status) => {
+                // 批次一旦发出，结果可能未知或已部分写入，不能再复用这批旧草稿。
+                self.clear_edits();
+                Err(format!(
+                    "批量写入结果未知，禁止直接重试；请重新读取并核对设备状态与审计：{status}"
+                ))
+            }
+        }
+    }
+
+    async fn preflight_commit(
+        &mut self,
+        channel: &Channel,
+        values: &[p::CalibrationValues],
+    ) -> Result<(Vec<p::WriteRequest>, String), String> {
+        let token = self.require_lease()?;
+        match self.verify_commit_baseline(channel, values, &token).await {
+            Ok(()) => {}
+            Err(RpcError::LeaseExpired) => {
+                return Err(
+                    "写权已过期，已阻止写入；本地草稿已保留，请重新申请写权并重新读取核对后再提交"
+                        .to_owned(),
+                );
+            }
+            Err(RpcError::Other(error)) => return Err(error),
+        }
+        match self.prepare_writes(channel, values, &token).await {
+            Ok(writes) => Ok((writes, token)),
+            Err(RpcError::LeaseExpired) => Err(
+                "写权已过期，已阻止写入；本地草稿已保留，请重新申请写权并重新读取核对后再提交"
+                    .to_owned(),
+            ),
+            Err(RpcError::Other(error)) => Err(error),
+        }
+    }
+
+    async fn verify_commit_baseline(
+        &self,
+        channel: &Channel,
+        values: &[p::CalibrationValues],
+        token: &str,
+    ) -> Result<(), RpcError> {
+        let mut client = CalibrationViewClient::new(channel.clone());
+        for value in values {
+            let symbol = value.symbol.clone();
+            let request = signed(
+                p::CalibrationSymbol {
+                    symbol: symbol.clone(),
+                },
+                token,
+            )
+            .map_err(RpcError::Other)?;
+            let response = client.read_values(request).await.map_err(classify_status)?;
+            let metadata = response_metadata(&response);
+            let current = response.into_inner();
+            if current.symbol != symbol {
+                return Err(RpcError::Other(format!(
+                    "提交前重读响应符号 {:?} 与请求 {symbol:?} 不一致，已阻止写入",
+                    current.symbol
+                )));
+            }
+            validate_calibration_values(&current)
+                .map_err(|error| RpcError::Other(format!("提交前重读失败，已阻止写入：{error}")))?;
+            let Some(baseline) = self.drafts.get(&symbol) else {
+                return Err(RpcError::Other(format!(
+                    "缺少 {symbol} 的读取基线，已阻止写入；请重新读取后再提交"
+                )));
+            };
+            if current.shape != baseline.shape || current.values != baseline.values {
+                return Err(RpcError::Other(format!(
+                    "{symbol} 的设备值已在本地编辑期间被外部修改，存在冲突，已阻止覆盖；请重新读取并核对后再提交"
+                )));
+            }
+            let baseline_metadata = self.metadata.get(&symbol).cloned().unwrap_or_default();
+            if metadata != baseline_metadata {
+                return Err(RpcError::Other(format!(
+                    "{symbol} 的定义或元数据已在本地编辑期间改变，存在冲突，已阻止覆盖；请重新读取并核对后再提交"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn prepare_writes(
+        &self,
+        channel: &Channel,
+        values: &[p::CalibrationValues],
+        token: &str,
+    ) -> Result<Vec<p::WriteRequest>, RpcError> {
         let mut view = CalibrationViewClient::new(channel.clone());
         let mut writes = Vec::with_capacity(values.len());
         for value in values {
             let symbol = value.symbol.clone();
+            let request = signed(value.clone(), token).map_err(RpcError::Other)?;
             let write = view
-                .prepare(signed(value, &token)?)
+                .prepare(request)
                 .await
-                .map_err(|error| error.to_string())?
+                .map_err(classify_status)?
                 .into_inner();
             if write.symbol != symbol {
-                return Err("预检返回了其它符号，取消提交".into());
+                return Err(RpcError::Other("预检返回了其它符号，取消提交".into()));
             }
             writes.push(write);
         }
-        let batch = signed(p::BatchWriteRequest { writes }, &token)?;
-        // 批次一旦发出，结果可能未知或已部分写入，不能再复用这批旧草稿。
-        self.clear_edits();
-        let result = CalibrationClient::new(channel)
-            .write_batch(batch)
-            .await
-            .map_err(|error| {
-                format!("批量写入结果未知，禁止直接重试；请重新读取并核对设备状态与审计：{error}")
-            })?
-            .into_inner();
-        render_commit(result)
+        Ok(writes)
     }
 
     fn clear_edits(&mut self) {
@@ -562,6 +696,27 @@ fn signed<T>(message: T, token: &str) -> Result<Request<T>, String> {
     let mut request = Request::new(message);
     request.metadata_mut().insert(LEASE_HEADER, value);
     Ok(request)
+}
+
+enum RpcError {
+    LeaseExpired,
+    Other(String),
+}
+
+fn classify_status(status: tonic::Status) -> RpcError {
+    if is_lease_expired(&status) {
+        RpcError::LeaseExpired
+    } else {
+        RpcError::Other(status.to_string())
+    }
+}
+
+fn is_lease_expired(status: &tonic::Status) -> bool {
+    status
+        .metadata()
+        .get(REASON_HEADER)
+        .and_then(|value| value.to_str().ok())
+        == Some(LEASE_EXPIRED_REASON)
 }
 
 fn response_metadata<T>(response: &tonic::Response<T>) -> CalibrationMetadata {

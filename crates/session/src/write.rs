@@ -50,6 +50,18 @@ impl WriteContext {
         })
     }
 
+    /// 将批次审计与快照绑定到同一标识，不能含路径分隔符。
+    pub fn tag_transaction(&mut self, id: &str) -> Result<(), Fault> {
+        if id.is_empty()
+            || id.len() > 96
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(snapshot_fault("写事务编号无效"));
+        }
+        self.audit.tag(id);
+        Ok(())
+    }
+
     /// 审计日志。
     pub fn audit(&self) -> &AuditLog {
         &self.audit
@@ -271,7 +283,11 @@ impl Session {
             .expect("字节长度已在上面校验过非零");
         let snapshot = Dataset::new(context.mode(), Timestamp::now(), vec![entry])
             .map_err(|err| snapshot_fault(err.to_string()))?;
-        let snapshot_path = persist_snapshot(context.snapshot_dir(), &snapshot)?;
+        let snapshot_path = persist_tagged(
+            context.snapshot_dir(),
+            &snapshot,
+            context.audit().transaction(),
+        )?;
 
         self.write_raw(address, value).await?;
         let after = self.read(address, expected).await?;
@@ -420,7 +436,16 @@ fn check_range(target: &Variable, value: &[u8]) -> Result<RangeVerdict, Fault> {
 
 /// 快照落盘。文件名带时刻与符号，同一次会话里不会互相覆盖。
 pub fn persist_snapshot(dir: &Path, snapshot: &Dataset) -> Result<PathBuf, Fault> {
+    persist_tagged(dir, snapshot, None)
+}
+
+fn persist_tagged(
+    dir: &Path,
+    snapshot: &Dataset,
+    transaction: Option<&str>,
+) -> Result<PathBuf, Fault> {
     let stamp = snapshot.taken_at().unix_ms();
+    let prefix = transaction.map(|id| format!("{id}_")).unwrap_or_default();
     let label = snapshot
         .entries()
         .first()
@@ -432,7 +457,7 @@ pub fn persist_snapshot(dir: &Path, snapshot: &Dataset) -> Result<PathBuf, Fault
         } else {
             format!("-{index}")
         };
-        let path = dir.join(format!("{stamp}-{label}{suffix}.json"));
+        let path = dir.join(format!("{stamp}-{prefix}{label}{suffix}.json"));
         match std::fs::File::create_new(&path) {
             Ok(mut file) => {
                 file.write_all(snapshot.to_json().as_bytes())

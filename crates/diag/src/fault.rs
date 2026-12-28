@@ -3,10 +3,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// 故障所属域。编号与 CLI 退出码都按域分段，段之间不共享号码。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Domain {
     /// 总线与硬件链路。
@@ -45,6 +45,18 @@ impl Domain {
     pub const fn exit_base(self) -> u8 {
         self.bases().1
     }
+
+    /// 由编号的千位段反解域。未知段返回 `None`，供反序列化等入口拒绝非法编号。
+    const fn from_code_multiple(multiple: u32) -> Option<Self> {
+        match multiple {
+            1 => Some(Self::Bus),
+            2 => Some(Self::Xcp),
+            3 => Some(Self::Source),
+            4 => Some(Self::Session),
+            9 => Some(Self::Internal),
+            _ => None,
+        }
+    }
 }
 
 /// 故障编号：`域段 + 域内序号`，例如 `2011` 是 XCP 域第 11 号。
@@ -80,6 +92,22 @@ impl FaultCode {
         }
     }
 
+    /// 从原始编号还原：只接受落在已知域段且域内序号在 `1..=999` 的编号。
+    ///
+    /// 反序列化与外部协议解析都必须走这里，不能让 `1000`、`5000`、`9000`
+    /// 这类编号绕过 [`Self::new`] 的域段与序号约束。
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        let domain = match Domain::from_code_multiple(raw / 1_000) {
+            Some(domain) => domain,
+            None => return None,
+        };
+        let seq = raw - domain.code_base();
+        if seq == 0 || seq > Self::MAX_SEQ {
+            return None;
+        }
+        Some(Self(raw))
+    }
+
     /// 原始编号。
     pub const fn get(self) -> u32 {
         self.0
@@ -87,12 +115,9 @@ impl FaultCode {
 
     /// 反解所属域。
     pub const fn domain(self) -> Domain {
-        match self.0 / 1_000 {
-            1 => Domain::Bus,
-            2 => Domain::Xcp,
-            3 => Domain::Source,
-            4 => Domain::Session,
-            _ => Domain::Internal,
+        match Domain::from_code_multiple(self.0 / 1_000) {
+            Some(domain) => domain,
+            None => Domain::Internal,
         }
     }
 }
@@ -103,8 +128,22 @@ impl fmt::Display for FaultCode {
     }
 }
 
+impl<'de> Deserialize<'de> for FaultCode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = u32::deserialize(deserializer)?;
+        Self::from_raw(raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "故障编号 {raw} 不在已知域段（1000/2000/3000/4000/9000）的 1..=999 序号内"
+            ))
+        })
+    }
+}
+
 /// 严重度。只有 `Error` 与 `Fatal` 会让 CLI 以非零码退出。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
     /// 可继续运行的信息级异常。
@@ -153,6 +192,15 @@ impl Fault {
     /// 读一个上下文字段。没有就是 `None`——缺证据不当成默认值。
     pub fn context(&self, key: &str) -> Option<&str> {
         self.context.get(key).map(String::as_str)
+    }
+
+    /// 按键顺序迭代全部上下文字段。
+    ///
+    /// 结构化诊断映射需要无损带走既有上下文；只提供单键读取会让映射方漏字段。
+    pub fn context_entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.context
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()))
     }
 
     /// 附加可操作建议。上层可直接展示，无需自己拼话术。
@@ -280,6 +328,71 @@ mod tests {
             assert_eq!(code.domain(), domain);
             assert_eq!(code.get(), domain.code_base() + 7);
         }
+    }
+
+    #[test]
+    fn from_raw_accepts_only_known_domain_segments() {
+        for domain in [
+            Domain::Bus,
+            Domain::Xcp,
+            Domain::Source,
+            Domain::Session,
+            Domain::Internal,
+        ] {
+            assert_eq!(
+                Domain::from_code_multiple(domain.code_base() / 1_000),
+                Some(domain),
+                "域段基址与反解映射必须一致"
+            );
+            for seq in [1, 7, FaultCode::MAX_SEQ] {
+                let code = FaultCode::new(domain, seq).expect("合法");
+                assert_eq!(FaultCode::from_raw(code.get()), Some(code));
+                assert_eq!(
+                    FaultCode::from_raw(code.get()).expect("可还原").domain(),
+                    domain
+                );
+            }
+            assert_eq!(
+                FaultCode::from_raw(domain.code_base()),
+                None,
+                "域段基址对应序号 0，不合法"
+            );
+        }
+        for raw in [0, 999, 5_000, 8_000, 10_000, u32::MAX] {
+            assert_eq!(FaultCode::from_raw(raw), None, "{raw} 不在已知域段");
+        }
+    }
+
+    #[test]
+    fn deserialization_rejects_codes_outside_valid_domains() {
+        let valid: FaultCode =
+            serde_json::from_value(serde_json::json!(2011)).expect("合法编号可反序列化");
+        assert_eq!(valid.get(), 2011);
+        assert_eq!(
+            serde_json::to_value(valid).expect("可序列化"),
+            serde_json::json!(2011)
+        );
+
+        for raw in [
+            0,
+            999,
+            1_000,
+            2_000,
+            3_000,
+            4_000,
+            5_000,
+            8_000,
+            9_000,
+            10_000,
+            u32::MAX,
+        ] {
+            assert!(
+                serde_json::from_value::<FaultCode>(serde_json::json!(raw)).is_err(),
+                "非法编号 {raw} 必须被拒绝"
+            );
+        }
+        assert!(serde_json::from_value::<FaultCode>(serde_json::json!(-1)).is_err());
+        assert!(serde_json::from_value::<FaultCode>(serde_json::json!("2011")).is_err());
     }
 
     #[test]

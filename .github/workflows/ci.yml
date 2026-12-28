@@ -87,6 +87,11 @@ jobs:
         run: |
           python3 -B script/check-ui-boundary.py
           python3 -B script/test_ui_boundary.py
+      - name: 验证能力清单与 MCP 工具契约
+        run: |
+          cargo build --locked -p openape-cli
+          python3 -B script/check-capabilities.py --openape target/debug/openape
+          python3 -B script/test_check_capabilities.py
       - name: 验证会话层不依赖具体总线后端
         run: |
           tree=$(cargo tree -p openape-session --locked --prefix none)

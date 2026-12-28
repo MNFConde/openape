@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""Validate script/capabilities.json against real MCP tools, entries and tests."""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CAPABILITIES = Path("script/capabilities.json")
+
+ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$")
+TOOL_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+SYMBOL_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*$")
+TEST_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+HUMAN_KINDS = frozenset({
+    "cli",
+    "daemon",
+    "desktop-source",
+    "desktop-ui",
+    "library",
+    "script",
+})
+MCP_STATUSES = frozenset({"implemented", "gap", "exempt"})
+EVENT_STATUSES = frozenset({"present", "partial", "gap"})
+REQUIRED_PERMISSIONS = ("interaction_lease", "write_lease", "human_confirmation")
+FIRST_TOOLS = ("session_status", "calibration_write")
+FIRST_TOOL_HUMAN_ENTRY = "crates/desktop-source/src/editor.rs"
+FIRST_TOOL_HUMAN_SYMBOL = "Editor::run"
+
+
+def _non_empty(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _resolve(root, relative):
+    if not _non_empty(relative) or Path(relative).is_absolute():
+        return None
+    base = root.resolve()
+    path = (base / relative).resolve()
+    try:
+        path.relative_to(base)
+    except ValueError:
+        return None
+    return path
+
+
+def _symbol_present(text, symbol):
+    if not isinstance(symbol, str) or not SYMBOL_PATTERN.fullmatch(symbol):
+        return False
+    if "::" in symbol:
+        owner, method = symbol.split("::", 1)
+        type_declared = re.search(
+            rf"\b(?:struct|enum|trait|type)\s+{re.escape(owner)}\b",
+            text,
+        ) or re.search(
+            rf"\bimpl\b[^{{]*\b{re.escape(owner)}\b[^{{]*\{{",
+            text,
+        )
+        method_declared = re.search(rf"\bfn\s+{re.escape(method)}\b", text)
+        return bool(type_declared and method_declared)
+    return bool(
+        re.search(
+            rf"\b(?:fn|struct|enum|trait|type)\s+{re.escape(symbol)}\b",
+            text,
+        )
+    )
+
+
+def _test_present(text, name):
+    if not isinstance(name, str) or not TEST_PATTERN.fullmatch(name):
+        return False
+    return bool(re.search(rf"\bfn\s+{re.escape(name)}\b", text))
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _validate_entry(root, entry, label, errors):
+    if not isinstance(entry, dict):
+        errors.append(f"{label}: 入口必须是对象")
+        return
+    kind = entry.get("kind")
+    if kind not in HUMAN_KINDS:
+        errors.append(f"{label}: 未知入口类型 {kind!r}")
+    path = _resolve(root, entry.get("entry"))
+    if path is None or not path.is_file():
+        errors.append(f"{label}: 入口文件不存在或越出仓库 {entry.get('entry')!r}")
+        return
+    symbol = entry.get("symbol")
+    if not SYMBOL_PATTERN.fullmatch(symbol or ""):
+        errors.append(f"{label}: 符号格式无效 {symbol!r}")
+        return
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        errors.append(f"{label}: 无法读取 {entry.get('entry')}: {exc}")
+        return
+    if not _symbol_present(text, symbol):
+        errors.append(f"{label}: 入口 {entry.get('entry')} 中找不到符号 {symbol}")
+    if not _non_empty(entry.get("detail")):
+        errors.append(f"{label}: 缺少入口说明 detail")
+
+
+def _validate_test(root, test, label, errors):
+    if not isinstance(test, dict):
+        errors.append(f"{label}: 测试映射必须是对象")
+        return
+    path = _resolve(root, test.get("path"))
+    if path is None or not path.is_file():
+        errors.append(f"{label}: 测试文件不存在或越出仓库 {test.get('path')!r}")
+        return
+    name = test.get("name")
+    if not TEST_PATTERN.fullmatch(name or ""):
+        errors.append(f"{label}: 测试名格式无效 {name!r}")
+        return
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        errors.append(f"{label}: 无法读取 {test.get('path')}: {exc}")
+        return
+    if not _test_present(text, name):
+        errors.append(f"{label}: {test.get('path')} 中找不到测试 {name}")
+
+
+def _validate_contract(contract, label, errors):
+    if not isinstance(contract, dict):
+        errors.append(f"{label}: contract 必须是对象")
+        return
+    for key in ("input", "result"):
+        if not _non_empty(contract.get(key)):
+            errors.append(f"{label}: contract.{key} 不能为空")
+    errors_list = contract.get("errors")
+    if (
+        not isinstance(errors_list, list)
+        or not errors_list
+        or not all(_non_empty(item) for item in errors_list)
+    ):
+        errors.append(f"{label}: contract.errors 须为非空字符串列表")
+
+
+def _validate_permissions(permissions, label, errors):
+    if not isinstance(permissions, dict):
+        errors.append(f"{label}: permissions 必须是对象")
+        return
+    for key in REQUIRED_PERMISSIONS:
+        if not isinstance(permissions.get(key), bool):
+            errors.append(f"{label}: permissions.{key} 必须是布尔值")
+    if not _non_empty(permissions.get("notes")):
+        errors.append(f"{label}: permissions.notes 不能为空")
+
+
+def _validate_events(events, label, errors):
+    if not isinstance(events, dict):
+        errors.append(f"{label}: operation_events 必须是对象")
+        return
+    status = events.get("status")
+    if status not in EVENT_STATUSES:
+        errors.append(f"{label}: operation_events.status 无效 {status!r}")
+    if not _non_empty(events.get("current")):
+        errors.append(f"{label}: operation_events.current 不能为空")
+    if status in ("partial", "gap"):
+        for key in ("gap", "owner", "note"):
+            if not _non_empty(events.get(key)):
+                errors.append(f"{label}: operation_events.{key} 不能为空")
+
+
+def _validate_special_schema(tool, schema, label, errors):
+    if not isinstance(schema, dict):
+        errors.append(f"{label}: inputSchema 必须是对象")
+        return
+    if schema.get("type") != "object":
+        errors.append(f"{label}: inputSchema.type 必须是 object")
+    if not isinstance(schema.get("properties"), dict):
+        errors.append(f"{label}: inputSchema.properties 必须是对象")
+    if tool == "session_status":
+        if schema.get("properties") != {}:
+            errors.append(f"{label}: session_status 必须无参数")
+        if schema.get("additionalProperties") is not False:
+            errors.append(f"{label}: session_status 必须禁用额外参数")
+        if schema.get("required") not in (None, []):
+            errors.append(f"{label}: session_status 不得声明必需参数")
+    elif tool == "calibration_write":
+        properties = schema.get("properties")
+        expected = {
+            "symbol": {"type": "string"},
+            "expected": {"type": "number"},
+            "value": {"type": "number"},
+        }
+        if properties != expected:
+            errors.append(
+                f"{label}: calibration_write 参数须恰为 symbol:string/expected:number/value:number"
+            )
+        required = schema.get("required")
+        if (
+            not isinstance(required, list)
+            or len(required) != 3
+            or not all(isinstance(item, str) for item in required)
+            or set(required) != set(expected)
+        ):
+            errors.append(
+                f"{label}: calibration_write 必须且只能要求 symbol/expected/value 三个参数"
+            )
+        if schema.get("additionalProperties") is not False:
+            errors.append(f"{label}: calibration_write 必须禁用额外参数")
+
+
+def _validate_capability(root, cap, seen_ids, declared_tools, errors):
+    if not isinstance(cap, dict):
+        errors.append("能力条目必须是对象")
+        return
+    raw_id = cap.get("id")
+    if not isinstance(raw_id, str) or not ID_PATTERN.fullmatch(raw_id):
+        errors.append(f"能力 ID 非法: {raw_id!r}")
+        cap_id = repr(raw_id)
+    else:
+        cap_id = raw_id
+        if raw_id in seen_ids:
+            errors.append(f"能力 ID 重复: {raw_id}")
+        seen_ids.add(raw_id)
+    label = f"能力 {cap_id}"
+
+    domain = cap.get("domain")
+    if not _non_empty(domain):
+        errors.append(f"{label}: 缺少 domain")
+    elif isinstance(raw_id, str) and raw_id.split(".", 1)[0] != domain:
+        errors.append(f"{label}: domain {domain!r} 与 ID 首段不一致")
+    for key in ("title", "summary"):
+        if not _non_empty(cap.get(key)):
+            errors.append(f"{label}: {key} 不能为空")
+
+    human = cap.get("human")
+    if not isinstance(human, list):
+        errors.append(f"{label}: human 必须是列表")
+    elif not human:
+        if cap.get("human_gap") != "P10.14":
+            errors.append(f"{label}: 缺少人工入口时必须登记 human_gap=P10.14")
+        if not _non_empty(cap.get("human_note")):
+            errors.append(f"{label}: 缺少人工入口时必须说明 human_note")
+    else:
+        for index, entry in enumerate(human):
+            _validate_entry(root, entry, f"{label} human[{index}]", errors)
+
+    cli = cap.get("cli")
+    if not isinstance(cli, list):
+        errors.append(f"{label}: cli 必须是列表")
+    elif not cli:
+        if not _non_empty(cap.get("cli_note")):
+            errors.append(f"{label}: cli 为空时必须说明 cli_note")
+    else:
+        for index, entry in enumerate(cli):
+            if not isinstance(entry, dict) or not _non_empty(entry.get("command")):
+                errors.append(f"{label} cli[{index}]: 缺少 command")
+                continue
+            _validate_entry(root, entry, f"{label} cli[{index}]", errors)
+
+    _validate_contract(cap.get("contract"), label, errors)
+    permissions = cap.get("permissions")
+    _validate_permissions(permissions, label, errors)
+    _validate_events(cap.get("operation_events"), label, errors)
+
+    for key in ("diagnostics", "examples"):
+        values = cap.get(key)
+        if (
+            not isinstance(values, list)
+            or not values
+            or not all(_non_empty(item) for item in values)
+        ):
+            errors.append(f"{label}: {key} 须为非空字符串列表")
+
+    tests = cap.get("tests")
+    if not isinstance(tests, list) or not tests:
+        errors.append(f"{label}: tests 须为非空映射列表")
+    else:
+        for index, test in enumerate(tests):
+            _validate_test(root, test, f"{label} tests[{index}]", errors)
+
+    mcp = cap.get("mcp")
+    if not isinstance(mcp, dict):
+        errors.append(f"{label}: mcp 必须是对象")
+        return
+    status = mcp.get("status")
+    if status not in MCP_STATUSES:
+        errors.append(f"{label}: mcp.status 无效 {status!r}")
+        return
+    tool = mcp.get("tool")
+    if status == "implemented":
+        if not isinstance(tool, str) or not TOOL_PATTERN.fullmatch(tool):
+            errors.append(f"{label}: 已实现 MCP 工具名无效 {tool!r}")
+            return
+        if not isinstance(human, list) or not human:
+            errors.append(f"{label}: 已实现 MCP 工具必须有对应人工入口")
+        if tool in FIRST_TOOLS:
+            expected_entry = _resolve(root, FIRST_TOOL_HUMAN_ENTRY)
+            mapped = isinstance(human, list) and any(
+                isinstance(entry, dict)
+                and entry.get("kind") == "desktop-source"
+                and entry.get("symbol") == FIRST_TOOL_HUMAN_SYMBOL
+                and _resolve(root, entry.get("entry")) == expected_entry
+                for entry in human
+            )
+            if not mapped:
+                errors.append(
+                    f"{label}: 首批工具 {tool} 必须映射人工入口 desktop-source "
+                    f"{FIRST_TOOL_HUMAN_SYMBOL}（{FIRST_TOOL_HUMAN_ENTRY}）"
+                )
+        if tool in declared_tools:
+            errors.append(
+                f"{label}: MCP 工具 {tool} 已登记到能力 {declared_tools[tool]['id']}"
+            )
+        contract = mcp.get("contract")
+        if not isinstance(contract, dict):
+            errors.append(f"{label}: mcp.contract 必须是对象")
+            return
+        schema = contract.get("input_schema")
+        _validate_special_schema(tool, schema, f"{label} 工具 {tool}", errors)
+        if contract.get("result_type") != "text":
+            errors.append(f"{label}: MCP 工具 {tool} 结果类型必须为 text")
+        if not isinstance(contract.get("scalar_only"), bool):
+            errors.append(f"{label}: mcp.contract.scalar_only 必须是布尔值")
+        tool_errors = contract.get("errors")
+        if (
+            not isinstance(tool_errors, list)
+            or not tool_errors
+            or not all(_non_empty(item) for item in tool_errors)
+        ):
+            errors.append(f"{label}: mcp.contract.errors 须为非空字符串列表")
+        if isinstance(permissions, dict):
+            if tool == "session_status" and permissions.get("human_confirmation") is not True:
+                errors.append(f"{label}: session_status 必须要求人工确认")
+            if tool == "calibration_write":
+                if contract.get("scalar_only") is not True:
+                    errors.append(f"{label}: calibration_write 必须声明 scalar_only=true")
+                if permissions.get("human_confirmation") is not True:
+                    errors.append(f"{label}: calibration_write 必须要求人工确认")
+                if permissions.get("write_lease") is not True:
+                    errors.append(f"{label}: calibration_write 必须申请写权租约")
+        declared_tools[tool] = {
+            "id": cap_id,
+            "schema": schema,
+            "label": label,
+        }
+    else:
+        if tool is not None:
+            errors.append(f"{label}: 非 implemented 能力不得声明 MCP 工具名")
+        owner = mcp.get("owner")
+        if not _non_empty(owner):
+            errors.append(f"{label}: mcp.owner 不能为空")
+        reason = mcp.get("reason")
+        if not _non_empty(reason):
+            errors.append(f"{label}: mcp.reason 不能为空")
+        if status == "gap" and mcp.get("gap") != "P10.14":
+            errors.append(f"{label}: MCP 缺口必须登记为 P10.14")
+        if status == "exempt":
+            if mcp.get("exemption") != "pure_visual":
+                errors.append(f"{label}: MCP 豁免类型必须为 pure_visual")
+            if not _non_empty(reason) or len(reason.strip()) < 8:
+                errors.append(f"{label}: 纯视觉豁免必须逐项写明理由")
+            if mcp.get("gap") is not None:
+                errors.append(f"{label}: 豁免能力不得再登记 MCP 缺口")
+
+
+def _parse_tools(tools, errors):
+    if not isinstance(tools, list):
+        errors.append("tools/list 结果缺少 tools 列表")
+        return {}
+    actual = {}
+    for index, tool in enumerate(tools):
+        if not isinstance(tool, dict):
+            errors.append(f"tools/list[{index}] 必须是对象")
+            continue
+        name = tool.get("name")
+        schema = tool.get("inputSchema")
+        if not isinstance(name, str) or not TOOL_PATTERN.fullmatch(name):
+            errors.append(f"tools/list[{index}] 工具名无效 {name!r}")
+            continue
+        if name in actual:
+            errors.append(f"tools/list 工具重复: {name}")
+            continue
+        if not isinstance(schema, dict):
+            errors.append(f"tools/list 工具 {name} 缺少 inputSchema 对象")
+            continue
+        actual[name] = schema
+    return actual
+
+
+def check(root, data, tools):
+    root = Path(root)
+    errors = []
+    if not isinstance(data, dict):
+        return ["能力清单顶层必须是 JSON 对象"]
+    version = data.get("schema_version")
+    if isinstance(version, bool) or version != 1:
+        errors.append("schema_version 必须为整数 1")
+    capabilities = data.get("capabilities")
+    if not isinstance(capabilities, list) or not capabilities:
+        errors.append("capabilities 必须是非空列表")
+        capabilities = []
+
+    seen_ids = set()
+    declared_tools = {}
+    for cap in capabilities:
+        _validate_capability(root, cap, seen_ids, declared_tools, errors)
+
+    actual_tools = _parse_tools(tools, errors)
+    for tool, meta in declared_tools.items():
+        if tool not in actual_tools:
+            errors.append(
+                f"能力 {meta['id']} 声明的 MCP 工具 {tool} 未出现在 tools/list"
+            )
+            continue
+        if _canonical(meta["schema"]) != _canonical(actual_tools[tool]):
+            errors.append(
+                f"能力 {meta['id']} 的 MCP 工具 {tool} 契约与 tools/list 不一致"
+            )
+    for tool in actual_tools:
+        if tool not in declared_tools:
+            errors.append(f"tools/list 工具 {tool} 未在能力清单登记")
+    for tool in FIRST_TOOLS:
+        if tool not in actual_tools:
+            errors.append(f"tools/list 缺少首批 MCP 工具 {tool}")
+        else:
+            _validate_special_schema(
+                tool,
+                actual_tools[tool],
+                f"tools/list 工具 {tool}",
+                errors,
+            )
+
+    unique = []
+    for error in errors:
+        if error not in unique:
+            unique.append(error)
+    return unique
+
+
+def _extract_tools(payload):
+    if isinstance(payload, list):
+        if payload and all(isinstance(item, dict) and "result" in item for item in payload):
+            for item in payload:
+                result = item.get("result")
+                if isinstance(result, dict) and isinstance(result.get("tools"), list):
+                    return result["tools"]
+            raise ValueError("JSON-RPC 输出中没有 tools 列表")
+        return payload
+    if isinstance(payload, dict):
+        result = payload.get("result")
+        if isinstance(result, dict) and isinstance(result.get("tools"), list):
+            return result["tools"]
+        if isinstance(payload.get("tools"), list):
+            return payload["tools"]
+    raise ValueError("无法从 JSON 中提取 tools 列表")
+
+
+def load_tools_json(path):
+    return _extract_tools(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+def load_tools_from_openape(binary):
+    requests = "\n".join([
+        json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "check-capabilities", "version": "1"},
+            },
+        }),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    ]) + "\n"
+    try:
+        completed = subprocess.run(
+            [str(binary), "mcp"],
+            input=requests,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"无法运行 {binary} mcp: {exc}") from exc
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or f"退出码 {completed.returncode}"
+        raise ValueError(f"{binary} mcp 失败: {detail}")
+    responses = []
+    for line in completed.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{binary} mcp 输出非 JSON: {exc}") from exc
+        responses.append(item)
+    for item in responses:
+        if item.get("id") == 2 and isinstance(item.get("result"), dict):
+            tools = item["result"].get("tools")
+            if isinstance(tools, list):
+                return tools
+    raise ValueError(f"{binary} mcp 未返回 tools/list 响应")
+
+
+def _default_binary(root):
+    for name in ("target/debug/openape", "target/release/openape"):
+        candidate = root / name
+        if candidate.is_file():
+            return candidate
+        windows = candidate.with_suffix(".exe")
+        if windows.is_file():
+            return windows
+    return None
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="校验 script/capabilities.json、MCP tools/list、人工入口与测试映射"
+    )
+    parser.add_argument("--root", default=str(ROOT), help="仓库根目录")
+    parser.add_argument(
+        "--capabilities",
+        default=str(CAPABILITIES),
+        help="能力清单路径（相对仓库根或绝对路径）",
+    )
+    parser.add_argument("--openape", help="openape 可执行文件，运行 mcp 获取 tools/list")
+    parser.add_argument("--tools-json", help="预采集的 tools/list JSON 文件")
+    args = parser.parse_args(argv)
+
+    root = Path(args.root).resolve()
+    capabilities_path = Path(args.capabilities)
+    if not capabilities_path.is_absolute():
+        capabilities_path = root / capabilities_path
+    try:
+        data = json.loads(capabilities_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"ERROR: 读取能力清单失败: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        if args.tools_json:
+            tools = load_tools_json(args.tools_json)
+        else:
+            binary = Path(args.openape) if args.openape else _default_binary(root)
+            if binary is None:
+                print(
+                    "ERROR: 需要 --openape 或 --tools-json，或先构建 target/debug/openape",
+                    file=sys.stderr,
+                )
+                return 2
+            tools = load_tools_from_openape(binary)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    errors = check(root, data, tools)
+    for error in errors:
+        print(f"VIOLATION: {error}")
+    if errors:
+        print(f"FAIL: {len(errors)} capability violation(s)")
+        return 1
+    implemented = sorted(
+        cap["mcp"]["tool"]
+        for cap in data["capabilities"]
+        if cap.get("mcp", {}).get("status") == "implemented"
+    )
+    print(
+        f"OK: {len(data['capabilities'])} capabilities, "
+        f"{len(implemented)} MCP tools verified"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

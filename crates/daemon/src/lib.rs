@@ -22,3 +22,4 @@ pub mod script;
 pub mod server;
 pub mod service;
 mod telemetry;
+mod write_tx;

@@ -1,3 +1,4 @@
+mod assist;
 mod channels;
 mod curve;
 mod editor;
@@ -325,6 +326,7 @@ impl WorkspaceModel {
 }
 
 struct Workspace {
+    assist: assist::Panel,
     model: Entity<WorkspaceModel>,
     area: Entity<DockArea>,
     settings: Entity<settings::Settings>,
@@ -426,6 +428,7 @@ impl Workspace {
 
         let model_observer = cx.observe(&model, |_, _, cx| cx.notify());
         Self {
+            assist: assist::Panel::default(),
             model,
             area,
             settings,
@@ -451,6 +454,10 @@ impl Render for Workspace {
             active + 1,
             count
         );
+        let assist_port = std::env::var("OPENAPE_ASSIST_PORT")
+            .ok()
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|p| *p > 0);
         let theme = cx.theme();
         let (rows, selected, daq, rejected, status) = {
             let model = self.model.read(cx);
@@ -468,6 +475,9 @@ impl Render for Workspace {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .when_some(assist_port, |row, port| {
+                row.child(self.assist_bar(port, cx))
+            })
             .child(
                 h_flex()
                     .h(px(54.))

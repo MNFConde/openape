@@ -1,0 +1,45 @@
+//! 本机桌面代理。只发一次，超时或连接中断不得重发。
+use openape_proto::AssistedAction;
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, SocketAddrV4, TcpStream},
+    time::Duration,
+};
+
+pub(crate) fn tools() -> [Value; 2] {
+    [
+        json!({"name":"session_status","description":"请求桌面确认并查询主通道写权和标定目录","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"calibration_write","description":"请求人工确认主通道单个标量写入并回读。原值须匹配，未知结果禁止重试。","inputSchema":{"type":"object","properties":{"symbol":{"type":"string"},"expected":{"type":"number"},"value":{"type":"number"}},"required":["symbol","expected","value"],"additionalProperties":false}}),
+    ]
+}
+
+pub(crate) fn call(name: &str, arguments: Value) -> Result<String, String> {
+    let action: AssistedAction = serde_json::from_value(json!({"name":name,"arguments":arguments}))
+        .map_err(|e| format!("MCP_ARGUMENT: {e}"))?;
+    let port = std::env::var("OPENAPE_ASSIST_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .ok_or("MCP_OFFLINE: 请先启用桌面协作并设置 OPENAPE_ASSIST_PORT")?;
+    let stream = TcpStream::connect_timeout(
+        &SocketAddrV4::new(Ipv4Addr::LOCALHOST, port).into(),
+        Duration::from_secs(2),
+    )
+    .map_err(|e| format!("MCP_OFFLINE: {e}"))?;
+    exchange(stream, &action)
+        .map_err(|e| format!("MCP_UNKNOWN: {e}，请核对桌面记录，禁止自动重试"))?
+}
+
+fn exchange(
+    mut stream: TcpStream,
+    action: &AssistedAction,
+) -> std::io::Result<Result<String, String>> {
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(90)))?;
+    serde_json::to_writer(&stream, action)?;
+    stream.write_all(b"\n")?;
+    let mut response = String::new();
+    BufReader::new(stream.take(1024 * 1024)).read_line(&mut response)?;
+    Ok(serde_json::from_str(&response)?)
+}

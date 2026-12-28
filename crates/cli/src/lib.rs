@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod assisted;
 pub mod calibration;
 pub mod commands;
 mod lease;

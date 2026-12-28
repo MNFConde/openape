@@ -174,6 +174,8 @@ pub struct AppState {
     pub(crate) mode: SourceMode,
     /// 写入上下文：审计日志与快照目录。
     write_context: Option<WriteContext>,
+    /// 标定批量写事务账本（P3.03）。状态目录可用时才有。
+    write_journal: Option<crate::write_tx::WriteTxJournal>,
     /// 最近的故障。只存 `openape_diag::Fault` 的映射结果，不另造类型。
     faults: Arc<std::sync::Mutex<Vec<proto::FaultEvent>>>,
     /// 脚本运行时句柄（M9-03）。没有 `--script` 就是空的。
@@ -225,6 +227,7 @@ impl AppState {
             tree: None,
             mode: SourceMode::ElfOnly,
             write_context: None,
+            write_journal: None,
             faults: Arc::new(std::sync::Mutex::new(Vec::new())),
             script: std::sync::OnceLock::new(),
         }
@@ -292,6 +295,7 @@ impl AppState {
             tree: None,
             mode: SourceMode::ElfOnly,
             write_context: None,
+            write_journal: None,
             faults: Arc::new(std::sync::Mutex::new(Vec::new())),
             script: std::sync::OnceLock::new(),
         }
@@ -344,9 +348,24 @@ impl AppState {
         self.interaction.bind(dir);
         let ledger = openape_session::ConfigLedger::open(dir)?;
         let pending = crate::adapter_config::scan_on_startup(&snapshots, &ledger)?;
+        let journal = crate::write_tx::WriteTxJournal::open(dir)?;
+        let audit = openape_session::AuditLog::open(dir)?;
+        let pending_writes = journal.scan_pending(&dir.join("snapshots"), &audit)?;
+        for pending_write in &pending_writes {
+            tracing::warn!(
+                tx_id = %pending_write.tx_id,
+                actor = %pending_write.actor,
+                unrestored = pending_write.unrestored.len(),
+                "启动扫描到未闭合的标定写事务：只读上报，禁止自动重试整批"
+            );
+            for fault in pending_write.faults() {
+                self.record_fault(&fault);
+            }
+        }
         let tx = self.config_tx.get_mut();
         tx.snapshots = Some(snapshots);
         tx.ledger = Some(ledger);
+        self.write_journal = Some(journal);
         if let Some(intent) = pending.first() {
             tx.gate.freeze(format!(
                 "上一次配置事务 {} 未闭合：须比对快照与独立读回后核查结案",
@@ -423,6 +442,11 @@ impl AppState {
     /// 写入上下文。
     pub fn write_context(&self) -> Option<&WriteContext> {
         self.write_context.as_ref()
+    }
+
+    /// 标定批量写事务账本。
+    pub(crate) fn write_journal(&self) -> Option<&crate::write_tx::WriteTxJournal> {
+        self.write_journal.as_ref()
     }
 
     /// 审计日志记录。
@@ -1270,7 +1294,42 @@ impl proto::calibration_server::Calibration for OpenApeService {
                     }
                     let mut guard = link.exclusive().await?;
                     let (_lease, actor) = service.authorize(token).await?;
-                    let result = guard.write_batch(&inputs, &context.with_actor(actor)).await;
+                    let mut context = context.with_actor(actor);
+                    let journal = state.write_journal().cloned();
+                    let tx_id = if let Some(journal) = &journal {
+                        let items = inputs
+                            .iter()
+                            .map(|(target, value)| crate::write_tx::ItemIntent {
+                                symbol: target.symbol().to_string(),
+                                address: target.address().get(),
+                                len: value.len(),
+                            })
+                            .collect();
+                        Some(
+                            journal
+                                .begin(context.actor(), context.mode(), items)
+                                .map_err(to_status)?,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(id) = &tx_id {
+                        context.tag_transaction(id).map_err(to_status)?;
+                    }
+                    let result = guard.write_batch(&inputs, &context).await;
+                    if let (Some(journal), Some(tx_id)) = (&journal, tx_id.as_deref()) {
+                        let (committed, failure, unrestored) = match &result {
+                            Ok(_) => (true, String::new(), Vec::new()),
+                            Err(err) => (false, err.failure.clone(), err.unrestored.clone()),
+                        };
+                        if let Err(err) = journal.finish(tx_id, committed, &failure, &unrestored) {
+                            tracing::error!(
+                                tx_id,
+                                %err,
+                                "标定写事务结果未落盘，重启后将按未闭合核查"
+                            );
+                        }
+                    }
                     let response = match result {
                         Ok(items) => proto::BatchWriteResult {
                             committed: true,
