@@ -435,10 +435,10 @@
         {
           "path": "crates/daemon/tests/lease.rs",
           "format": "text",
-          "sha256": "ada099048f8c438b67beca9e1df2d4c6ba24114ef1edf26efac06335c02f8339"
+          "sha256": "0c399c3e84dab864de1faab40d08951398ee46f2824aad9939c77007bb5e7117"
         }
       ],
-      "fixture_sha256": "0c1da3cc08344f212d8ced0f403e8a41153ba7a2ccb3caddc8225b998b90ff5a",
+      "fixture_sha256": "769fda2e645bf832d71f1c8763cc168913aa5496185f9b3eeb5cd531f2ad0aa9",
       "injection": "回环 UDP SimEcu + 真实 gRPC 服务；CLI 申请交互/写权后人工接管并植入 takeover.pending 重启",
       "expectation": {
         "verdict": "passed",
@@ -532,10 +532,10 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "16bb416bec9ef07c408e51dbbba5dc6e1af1c4dc1a4f562df9851961904db2e2"
+          "sha256": "82b193cbe863913b7c915075cb8c91d48f572cb39d385925c01bf73aecf18d81"
         }
       ],
-      "fixture_sha256": "5c7b92aed37c6d6fcdce84d357e0cb6d5d8622290690a6d99dfc50263e9d0c30",
+      "fixture_sha256": "37e2e1df9054489d98b4ee97fc34dc3184b4b36e3b437ffa461ef1a17b27cc05",
       "injection": "SimScenario 在第 1、3 次 DOWNLOAD 注入 PartialWrite(accepted=1, AccessDenied)",
       "expectation": {
         "verdict": "passed",
@@ -613,10 +613,10 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "16bb416bec9ef07c408e51dbbba5dc6e1af1c4dc1a4f562df9851961904db2e2"
+          "sha256": "82b193cbe863913b7c915075cb8c91d48f572cb39d385925c01bf73aecf18d81"
         }
       ],
-      "fixture_sha256": "5c7b92aed37c6d6fcdce84d357e0cb6d5d8622290690a6d99dfc50263e9d0c30",
+      "fixture_sha256": "37e2e1df9054489d98b4ee97fc34dc3184b4b36e3b437ffa461ef1a17b27cc05",
       "injection": "回环 UDP SimEcu + gRPC；同 request_id=7 重复提交相同批写后提交同号异参批写",
       "expectation": {
         "verdict": "passed",
@@ -679,10 +679,10 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "16bb416bec9ef07c408e51dbbba5dc6e1af1c4dc1a4f562df9851961904db2e2"
+          "sha256": "82b193cbe863913b7c915075cb8c91d48f572cb39d385925c01bf73aecf18d81"
         }
       ],
-      "fixture_sha256": "5c7b92aed37c6d6fcdce84d357e0cb6d5d8622290690a6d99dfc50263e9d0c30",
+      "fixture_sha256": "37e2e1df9054489d98b4ee97fc34dc3184b4b36e3b437ffa461ef1a17b27cc05",
       "injection": "回环 UDP SimEcu 初始 0x1000=1234；受控写 abcd 后写回 1234，再断开重连",
       "expectation": {
         "verdict": "passed",
@@ -849,10 +849,10 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "16bb416bec9ef07c408e51dbbba5dc6e1af1c4dc1a4f562df9851961904db2e2"
+          "sha256": "82b193cbe863913b7c915075cb8c91d48f572cb39d385925c01bf73aecf18d81"
         }
       ],
-      "fixture_sha256": "5c7b92aed37c6d6fcdce84d357e0cb6d5d8622290690a6d99dfc50263e9d0c30",
+      "fixture_sha256": "37e2e1df9054489d98b4ee97fc34dc3184b4b36e3b437ffa461ef1a17b27cc05",
       "injection": "受保护 SimEcu 双页内存 + 两个租约客户端；无令牌/竞争/人工接管/越界批次/受保护页/切页批量写",
       "expectation": {
         "verdict": "passed",
@@ -882,10 +882,10 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "16bb416bec9ef07c408e51dbbba5dc6e1af1c4dc1a4f562df9851961904db2e2"
+          "sha256": "82b193cbe863913b7c915075cb8c91d48f572cb39d385925c01bf73aecf18d81"
         }
       ],
-      "fixture_sha256": "5c7b92aed37c6d6fcdce84d357e0cb6d5d8622290690a6d99dfc50263e9d0c30",
+      "fixture_sha256": "37e2e1df9054489d98b4ee97fc34dc3184b4b36e3b437ffa461ef1a17b27cc05",
       "injection": "SimScenario 对第 2 次 DOWNLOAD 注入 PartialWrite(accepted=1, AccessDenied)",
       "expectation": {
         "verdict": "passed",
@@ -2220,7 +2220,7 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "16bb416bec9ef07c408e51dbbba5dc6e1af1c4dc1a4f562df9851961904db2e2"
+          "sha256": "82b193cbe863913b7c915075cb8c91d48f572cb39d385925c01bf73aecf18d81"
         }
       ],
       "injection": "8192 字节 Map 第 17 次下载仅接受首字节",
@@ -2234,7 +2234,7 @@
       "cleanup": [
         "停止测试进程与本地服务，清理隔离状态目录"
       ],
-      "fixture_sha256": "5c7b92aed37c6d6fcdce84d357e0cb6d5d8622290690a6d99dfc50263e9d0c30"
+      "fixture_sha256": "37e2e1df9054489d98b4ee97fc34dc3184b4b36e3b437ffa461ef1a17b27cc05"
     },
     {
       "scope": "M9-software",

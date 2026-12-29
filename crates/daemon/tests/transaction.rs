@@ -16,6 +16,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_stream::StreamExt;
 use tonic::{Code, Request, transport::Channel};
@@ -1990,6 +1991,259 @@ async fn large_map_mid_transfer_fault_restores_every_byte() {
     assert!(
         read_hex(&mut clients.reader, "0x4000", 8192).await == before,
         "整表未恢复"
+    );
+    harness.stop().await;
+}
+
+async fn serve_udp_pausing_first_download(
+    mut ecu: SimEcu,
+    socket: Arc<UdpSocket>,
+    trace: Trace,
+    paused: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+) {
+    let mode = HeaderMode::Headerless;
+    let mut buffer = vec![0u8; 4096];
+    let mut counter = 0u16;
+    let mut paused = Some(paused);
+    let mut release = Some(release);
+    loop {
+        let (received, peer) = socket.recv_from(&mut buffer).await.expect("模拟 ECU 收包");
+        let message = mode.unwrap(&buffer[..received]).expect("无头 UDP 载荷");
+        let mut first_download = false;
+        if let Ok(command) = Command::decode(message) {
+            first_download = matches!(&command, Command::Download { .. });
+            trace.lock().expect("记录 XCP 命令").push(command);
+        }
+        if first_download && let Some(notify) = paused.take() {
+            let _ = notify.send(());
+            release
+                .take()
+                .expect("首个 Download 需要释放屏障")
+                .await
+                .expect("首个 Download 屏障发送方不得提前丢弃");
+        }
+        let Some(response) = ecu.handle_scenario(message) else {
+            continue;
+        };
+        counter = counter.wrapping_add(1);
+        let packet = mode.wrap(&response.encode(), counter);
+        socket.send_to(&packet, peer).await.expect("模拟 ECU 回包");
+    }
+}
+
+async fn start_paused(
+    ecu: SimEcu,
+    case: &str,
+) -> (Harness, oneshot::Receiver<()>, oneshot::Sender<()>) {
+    let socket = Arc::new(
+        UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("模拟 ECU 绑端口"),
+    );
+    let endpoint = socket.local_addr().expect("模拟 ECU 地址").to_string();
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let slave_trace = Arc::clone(&trace);
+    let (paused_tx, paused_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let slave = tokio::spawn(async move {
+        serve_udp_pausing_first_download(ecu, socket, slave_trace, paused_tx, release_rx).await;
+    });
+
+    let dir =
+        std::env::temp_dir().join(format!("openape-transaction-{}-{case}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_dir = dir.to_string_lossy().into_owned();
+    let args = boot::Args::parse_from([
+        "openaped",
+        "--xcp-udp",
+        endpoint.as_str(),
+        "--state-dir",
+        state_dir.as_str(),
+    ]);
+    let state = boot::build_state(&args, Arc::new(Metrics::new()))
+        .await
+        .expect("启动 daemon");
+    let app = server::build_router(state, &dir.join("empty"));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("gRPC 绑端口");
+    let url = format!("http://{}", listener.local_addr().expect("gRPC 监听地址"));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("gRPC 服务");
+    });
+
+    (
+        Harness {
+            url,
+            dir,
+            server,
+            slave,
+            trace,
+        },
+        paused_rx,
+        release_tx,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn human_takeover_during_inflight_batch_records_committed_transaction() {
+    let mut ecu = SimEcu::new(SimEcuConfig::default_ids());
+    ecu.poke(0x1000, &[0x10, 0x20]);
+    let (harness, paused, release) = start_paused(ecu, "takeover-inflight").await;
+    let mut clients = connect_clients(&harness.url).await;
+    let mut cli_interaction =
+        p::interaction_client::InteractionClient::connect(harness.url.clone())
+            .await
+            .expect("连接 CLI 交互");
+    let mut human_interaction =
+        p::interaction_client::InteractionClient::connect(harness.url.clone())
+            .await
+            .expect("连接人工交互");
+    let cli_grant = cli_interaction
+        .acquire(actor("cli"))
+        .await
+        .expect("申请交互会话")
+        .into_inner();
+    let lease = clients
+        .lease_a
+        .acquire(interactive(actor("cli"), &cli_grant.token))
+        .await
+        .expect("申请同主写权")
+        .into_inner();
+    let mut calibration = CalibrationClient::connect(harness.url.clone())
+        .await
+        .expect("连接批写");
+
+    let batch_token = cli_grant.token.clone();
+    let lease_token = lease.token.clone();
+    let batch_task = tokio::spawn(async move {
+        calibration
+            .write_batch(batch_request(
+                vec![raw_write("0x1000", "aa bb")],
+                &batch_token,
+                &lease_token,
+                23,
+            ))
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), paused)
+        .await
+        .expect("等待首个 Download 超时")
+        .expect("模拟 ECU 应暂停在首个 Download");
+
+    let takeover = tokio::spawn(async move { human_interaction.take_over(actor("human")).await });
+
+    let pending_path = harness.dir.join("takeover.pending");
+    let pending = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&pending_path)
+                && let Ok(record) = serde_json::from_str::<serde_json::Value>(&text)
+                && let Some(operations) = record
+                    .get("operations")
+                    .and_then(serde_json::Value::as_object)
+                && operations.values().any(|operation| {
+                    operation.get("method").and_then(serde_json::Value::as_str)
+                        == Some("/openape.v1.Calibration/WriteBatch")
+                        && operation
+                            .get("transaction")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|transaction| !transaction.is_empty())
+                })
+            {
+                break record;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("等待 takeover.pending 含真实 transaction 超时");
+    assert!(!takeover.is_finished(), "在途批写未结束时人工接管不得完成");
+    let (operation_id, pending_transaction) = {
+        let operations = pending["operations"]
+            .as_object()
+            .expect("takeover.pending operations");
+        assert_eq!(operations.len(), 1, "接管登记应只有一笔在途批写");
+        let (operation_id, pending_operation) = operations.iter().next().expect("在途批写登记");
+        let pending_transaction = pending_operation["transaction"]
+            .as_str()
+            .expect("takeover.pending transaction")
+            .to_owned();
+        assert!(
+            !pending_transaction.is_empty(),
+            "takeover.pending 必须含真实 transaction"
+        );
+        (operation_id.clone(), pending_transaction)
+    };
+
+    release.send(()).expect("释放首个 Download 屏障");
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), batch_task)
+        .await
+        .expect("批写完成超时")
+        .expect("批写任务")
+        .expect("批写应成功");
+    let response_transaction = response
+        .metadata()
+        .get(p::TRANSACTION_HEADER)
+        .expect("响应批次头")
+        .to_str()
+        .expect("响应批次头文本")
+        .to_owned();
+    assert_eq!(
+        response_transaction, pending_transaction,
+        "takeover.pending 记录的批次号应与响应头一致"
+    );
+    let result = response.into_inner();
+    assert!(result.committed, "批写应成功提交");
+    assert!(result.failure.is_empty(), "成功批写不应有失败原因");
+    assert_eq!(result.written.len(), 1);
+
+    let grant = tokio::time::timeout(std::time::Duration::from_secs(5), takeover)
+        .await
+        .expect("人工接管完成超时")
+        .expect("人工接管任务")
+        .expect("在途批写完成后人工接管应成功")
+        .into_inner();
+    assert_eq!(
+        interactive_read_hex(&mut clients.reader, &grant.token, "0x1000", 2).await,
+        "aabb",
+        "接管完成后应能读回批写结果"
+    );
+
+    let audit_text =
+        std::fs::read_to_string(harness.dir.join("takeover.jsonl")).expect("读取 takeover.jsonl");
+    let lines = audit_text.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 1, "本次接管应写入一条审计");
+    let audit = serde_json::from_str::<serde_json::Value>(lines[0]).expect("解析 takeover.jsonl");
+    let operation = audit
+        .get("operations")
+        .and_then(|operations| operations.get(operation_id.as_str()))
+        .expect("takeover.jsonl 应保留在途批写操作");
+    assert_eq!(
+        operation
+            .get("transaction")
+            .and_then(serde_json::Value::as_str),
+        Some(response_transaction.as_str()),
+        "takeover.jsonl 的 transaction 必须等于响应头"
+    );
+    assert_eq!(
+        operation.get("outcome").and_then(serde_json::Value::as_str),
+        Some("committed"),
+        "接管审计的 outcome 应为 committed"
+    );
+    assert_eq!(
+        audit
+            .get("requires_review")
+            .and_then(serde_json::Value::as_bool),
+        Some(false),
+        "已提交批写不需要人工复核"
+    );
+    assert!(
+        !harness.dir.join("takeover.pending").exists(),
+        "接管完成后应闭合 takeover.pending"
+    );
+    assert_eq!(
+        downloads(&harness.trace),
+        vec![(0x1000, vec![0xaa, 0xbb])],
+        "真实批写只能向设备下载一次"
     );
     harness.stop().await;
 }

@@ -458,12 +458,75 @@ async fn interaction_lease_blocks_anonymous_operations_and_human_takeover_resets
         "--state-dir",
         dir.to_str().expect("目录"),
     ]);
-    let _isolated = boot::build_state(&restart, Arc::new(Metrics::new()))
+    let isolated = boot::build_state(&restart, Arc::new(Metrics::new()))
         .await
         .expect("隔离启动");
     assert_eq!(
         probe.try_recv(&mut [0; 32]).expect_err("零下发").kind(),
         std::io::ErrorKind::WouldBlock
     );
+    let isolated_app = server::build_router(isolated, &dir.join("empty"));
+    let isolated_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("隔离绑定");
+    let isolated_url = format!(
+        "http://{}",
+        isolated_listener.local_addr().expect("隔离地址")
+    );
+    let isolated_task = tokio::spawn(async move {
+        axum::serve(isolated_listener, isolated_app)
+            .await
+            .expect("隔离服务")
+    });
+    let mut isolated_session = SessionClient::connect(isolated_url.clone())
+        .await
+        .expect("隔离会话");
+    let mut isolated_control = ControlClient::connect(isolated_url.clone())
+        .await
+        .expect("隔离控制");
+    let mut isolated_write = WriteClient::connect(isolated_url.clone())
+        .await
+        .expect("隔离写入");
+    let mut isolated_lease = WriteLeaseClient::connect(isolated_url.clone())
+        .await
+        .expect("隔离写权");
+    let mut isolated_interaction = InteractionClient::connect(isolated_url)
+        .await
+        .expect("隔离交互");
+    let health = isolated_session
+        .health(p::Empty {})
+        .await
+        .expect("隔离期健康检查可查")
+        .into_inner();
+    assert!(health.ok);
+    assert!(!health.version.is_empty());
+    let audit = isolated_write
+        .list_audit(p::Empty {})
+        .await
+        .expect("隔离期审计可查")
+        .into_inner();
+    assert_eq!(audit.entries.len(), 1);
+    assert_eq!(audit.entries[0].actor, cli_holder);
+    let err = isolated_control
+        .connect_ecu(p::Empty {})
+        .await
+        .expect_err("隔离期禁止主动连接");
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    let err = isolated_lease
+        .take_over(signed(actor("human"), &write_token))
+        .await
+        .expect_err("隔离期拒绝旧写权接管");
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    let err = isolated_interaction
+        .acquire(actor("human"))
+        .await
+        .expect_err("隔离期拒绝交互申请");
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert_eq!(
+        probe.try_recv(&mut [0; 32]).expect_err("仍零下发").kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    isolated_task.abort();
+    let _ = isolated_task.await;
     std::fs::remove_dir_all(dir).expect("清理");
 }

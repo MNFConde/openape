@@ -254,4 +254,18 @@ offset = 3.0
 
 代理须原样透传变更编号 `x-openape-request-id` 和桌面接管确认的 `x-openape-expected-session`。后者只用于比对公开会话 ID，身份和接管权限仍由网关验证。接管时若持有者已变，刷新状态后重新确认。
 
-状态目录的 `interaction.jsonl` 记录交互归属与带编号请求的 RPC 收尾。RPC 成功只说明服务端返回了业务结果，仍要核对是否提交、未恢复项和写审计。接管前先写 `takeover.pending`，排空在途操作后归档至 `takeover.jsonl`。若重启时仍有待核查记录，daemon 跳过自动建链并拒绝主动操作。先确认旧执行单元已经停止，按记录中的来源和在途操作对照快照、配置事务、写审计及独立读回。确认安全后由操作员停服、留存并移出待核查记录，再重新启动。未确认时禁止重发写操作。
+状态目录的 `interaction.jsonl` 记录交互归属与带编号请求的 RPC 收尾。RPC 成功仅表示服务端已返回业务结果，还要核对提交状态、未恢复项和写审计。
+
+人工接管会阻止新操作，并在等待前独占创建并同步 `takeover.pending`。其中 `instance`、`sources`、`human`、`previous` 分别标识实例、来源、接管人和原持有者。`operations` 按操作号索引，普通操作的值为方法名，批写则记录方法 `method`、事务号 `transaction`（可能为空）和结果 `outcome`。
+
+| 批写结果 | 含义 |
+| --- | --- |
+| `not_dispatched` | 尚未下发 |
+| `unknown` | 已进入下发阶段，结果未核清 |
+| `committed` | 已提交 |
+| `failed_no_unrestored` | 失败，无未恢复项 |
+| `unrestored` | 存在未恢复项 |
+
+排空后，daemon 核对登记原文，将最终快照和 `requires_review` 追加到 `takeover.jsonl`。任一结果为 `unknown` 或 `unrestored` 时，该字段为真，拒绝接管。超时、取消、登记变化、审计失败或无法删除登记时也保持隔离。即使 `requires_review` 为假，仍须成功写入交互接管审计并删除登记才会解除隔离。
+
+重启时若仍有 `takeover.pending`，daemon 跳过自动建链并拒绝主动操作。人工恢复须先确认旧执行单元已停止，按来源、操作号和事务号对照快照、配置事务、写审计及独立读回。未核清前禁止重发。确认安全后由操作员停服、留存并移出待核查记录，再重新启动。

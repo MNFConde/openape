@@ -1347,6 +1347,10 @@ impl proto::calibration_server::Calibration for OpenApeService {
                             .ok_or_else(|| Status::invalid_argument("批次核查码无效"))
                     })
                     .transpose()?;
+                let permit = request
+                    .extensions()
+                    .get::<Arc<crate::interaction::Permit>>()
+                    .cloned();
                 let reqs = request.into_inner().writes;
                 if reqs.is_empty() || reqs.len() > 256 {
                     return Err(Status::invalid_argument("批次须包含 1 至 256 项"));
@@ -1419,6 +1423,17 @@ impl proto::calibration_server::Calibration for OpenApeService {
                     if let Some(id) = &tx_id {
                         context.tag_transaction(id).map_err(to_status)?;
                     }
+                    if let Some(permit) = &permit
+                        && let Err(status) =
+                            permit.begin_batch(&state.interaction, tx_id.as_deref())
+                    {
+                        if let (Some(journal), Some(id)) = (&journal, tx_id.as_deref()) {
+                            journal
+                                .finish(id, false, "接管中，批次未下发", &[])
+                                .map_err(to_status)?;
+                        }
+                        return Err(status);
+                    }
                     let mut recovered = Vec::new();
                     let result = guard
                         .write_batch_timed(&inputs, &context, &mut recovered)
@@ -1438,6 +1453,12 @@ impl proto::calibration_server::Calibration for OpenApeService {
                                 "批次 {tx_id} 结果未落盘，请核查设备与审计，禁止重试"
                             )));
                         }
+                    }
+                    if let Some(permit) = &permit {
+                        permit.finish_batch(
+                            result.is_ok(),
+                            result.as_ref().is_err_and(|e| !e.unrestored.is_empty()),
+                        );
                     }
                     let readback_us = result
                         .as_ref()

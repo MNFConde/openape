@@ -42,7 +42,106 @@ pub(crate) struct InteractionState {
     expiry: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
 }
 
-type Active = Arc<std::sync::Mutex<std::collections::BTreeMap<u64, String>>>;
+const BATCH_PATH: &str = "/openape.v1.Calibration/WriteBatch";
+
+type Active = Arc<std::sync::Mutex<std::collections::BTreeMap<u64, Operation>>>;
+
+#[derive(Clone, Debug)]
+struct Operation {
+    method: String,
+    batch: Option<Arc<std::sync::Mutex<BatchState>>>,
+}
+
+#[derive(Debug, Default)]
+struct BatchState {
+    transaction: Option<String>,
+    outcome: BatchOutcome,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+enum BatchOutcome {
+    #[default]
+    NotDispatched,
+    Unknown,
+    Committed,
+    FailedNoUnrestored,
+    Unrestored,
+}
+
+impl BatchOutcome {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NotDispatched => "not_dispatched",
+            Self::Unknown => "unknown",
+            Self::Committed => "committed",
+            Self::FailedNoUnrestored => "failed_no_unrestored",
+            Self::Unrestored => "unrestored",
+        }
+    }
+}
+
+impl Operation {
+    fn snapshot(&self) -> (serde_json::Value, bool) {
+        let Some(batch) = &self.batch else {
+            return (serde_json::Value::String(self.method.clone()), false);
+        };
+        let batch = batch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            serde_json::json!({"method": self.method, "transaction": batch.transaction, "outcome": batch.outcome.label()}),
+            matches!(
+                batch.outcome,
+                BatchOutcome::Unknown | BatchOutcome::Unrestored
+            ),
+        )
+    }
+}
+
+impl Permit {
+    // 与接管快照共用短锁。设备下发前必须先能在快照中定位事务。
+    pub(crate) fn begin_batch(
+        &self,
+        gate: &InteractionState,
+        transaction: Option<&str>,
+    ) -> Result<(), Status> {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gate.check()?;
+        let batch = active
+            .get(&self.id)
+            .and_then(|op| op.batch.as_ref())
+            .ok_or_else(|| Status::internal("缺少批次准入登记"))?;
+        *batch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = BatchState {
+            transaction: transaction.map(str::to_owned),
+            outcome: BatchOutcome::Unknown,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn finish_batch(&self, committed: bool, unrestored: bool) {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(batch) = active.get(&self.id).and_then(|op| op.batch.as_ref()) {
+            let mut state = batch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.outcome = if unrestored {
+                BatchOutcome::Unrestored
+            } else if committed {
+                BatchOutcome::Committed
+            } else {
+                BatchOutcome::FailedNoUnrestored
+            };
+        }
+    }
+}
 
 pub(crate) struct Permit {
     _guard: tokio::sync::OwnedRwLockReadGuard<()>,
@@ -195,7 +294,13 @@ impl InteractionState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.check()?;
         let id = self.serial.fetch_add(1, Ordering::Relaxed);
-        active.insert(id, method.to_owned());
+        active.insert(
+            id,
+            Operation {
+                method: method.to_owned(),
+                batch: (method == BATCH_PATH).then(Default::default),
+            },
+        );
         Ok(Permit {
             _guard: permit,
             active: self.active.clone(),
@@ -296,7 +401,7 @@ fn active(path: &str) -> Option<bool> {
 
 pub(crate) async fn guard(
     State(state): State<Arc<AppState>>,
-    req: HttpRequest,
+    mut req: HttpRequest,
     next: Next,
 ) -> HttpResponse {
     let path = req.uri().path();
@@ -321,6 +426,10 @@ pub(crate) async fn guard(
             return err.into_http();
         }
     };
+    let permit = Arc::new(permit);
+    if path == BATCH_PATH {
+        req.extensions_mut().insert(Arc::clone(&permit));
+    }
     // 客户端取消等待不应让接管与在途命令重叠。
     tokio::spawn(async move {
         let _permit = permit;
@@ -427,24 +536,26 @@ impl OpenApeService {
             let mut file = std::fs::File::create_new(&path)
                 .map_err(|_| Status::failed_precondition("无法登记接管"))?;
             use std::io::Write;
-            gate.blocked.store(true, Ordering::Release);
+            let operations = {
+                let active = gate
+                    .active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                gate.blocked.store(true, Ordering::Release);
+                active.clone()
+            };
             drop(book);
-            let operations = gate
-                .active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
             let record = serde_json::json!({
                 "instance": self.state.sources.instance().to_string(),
                 "sources": self.state.sources.sources().iter().map(ToString::to_string).collect::<Vec<_>>(),
                 "human": actor.name(),
                 "previous": match current { LeaseState::Held(v) => Some(v.audit_label()), LeaseState::Free => None },
-                "operations": operations,
+                "operations": operations.iter().map(|(id, op)| (id.to_string(), op.snapshot().0)).collect::<serde_json::Map<_, _>>(),
             });
             writeln!(file, "{record}")
                 .and_then(|()| file.sync_all())
                 .map_err(|_| Status::internal("接管记录未同步"))?;
-            Some(path)
+            Some((path, operations, record))
         } else {
             None
         };
@@ -454,6 +565,10 @@ impl OpenApeService {
         if !force {
             gate.check()?;
         }
+        // 换代后到关闭登记之间不能再有异步取消点。
+        let mut receipts = tokio::time::timeout_at(deadline, gate.receipts.lock())
+            .await
+            .map_err(|_| expired())?;
         let mut writes = tokio::time::timeout_at(deadline, self.state.leases.lock())
             .await
             .map_err(|_| expired())?;
@@ -467,31 +582,49 @@ impl OpenApeService {
             gate.check()?;
         }
         let now = Instant::now();
-        let grant = if let Some(path) = pending {
-            let grant = book.take_over(actor, now).map_err(error)?;
-            *writes = WriteLeaseBook::default();
+        let (grant, pending_path) = if let Some((path, operations, mut record)) = pending {
+            let pending_record =
+                std::fs::read(&path).map_err(|_| Status::internal("接管记录不可读"))?;
+            if pending_record != format!("{record}\n").as_bytes() {
+                return Err(Status::failed_precondition("接管登记已变化，须人工核查"));
+            }
+            let mut review = false;
+            for (id, op) in operations {
+                let (final_state, unresolved) = op.snapshot();
+                review |= unresolved;
+                record["operations"][id.to_string()] = final_state;
+            }
+            record["requires_review"] = review.into();
             let audit = path.with_file_name("takeover.jsonl");
-            let record = std::fs::read(&path).map_err(|_| Status::internal("接管记录不可读"))?;
             use std::io::Write;
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(audit)
                 .and_then(|mut file| {
-                    file.write_all(&record)?;
+                    writeln!(file, "{record}")?;
                     file.sync_all()
                 })
                 .map_err(|_| Status::internal("接管审计未同步"))?;
-            std::fs::remove_file(path).map_err(|_| Status::internal("接管记录未闭合"))?;
-            gate.blocked.store(false, Ordering::Release);
-            grant
+            if review {
+                return Err(Status::failed_precondition(
+                    "在途批次未核清，保留接管登记，请核对读回与审计",
+                ));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(expired());
+            }
+            let grant = book.take_over(actor, Instant::now()).map_err(error)?;
+            *writes = WriteLeaseBook::default();
+            (grant, Some(path))
         } else {
             if matches!(writes.status(now), LeaseState::Held(_)) {
                 return Err(Status::failed_precondition("请先释放现有 ECU 写权"));
             }
-            book.acquire(actor, now).map_err(error)?
+            (book.acquire(actor, now).map_err(error)?, None)
         };
-        *gate.receipts.lock().await = Default::default();
+        *receipts = Default::default();
+        drop(receipts);
         if let Err(status) = gate.record(
             if force { "takeover" } else { "acquire" },
             &grant.view().audit_label(),
@@ -500,6 +633,13 @@ impl OpenApeService {
         ) {
             let _ = book.release(grant.token(), Instant::now());
             return Err(status);
+        }
+        if let Some(path) = pending_path {
+            if std::fs::remove_file(path).is_err() {
+                let _ = book.release(grant.token(), Instant::now());
+                return Err(Status::internal("接管记录未闭合"));
+            }
+            gate.blocked.store(false, Ordering::Release);
         }
         InteractionState::watch_expiry(&self.state, grant.view());
         tracing::info!(actor=%grant.view().audit_label(),force,"获得独占交互权");
@@ -619,4 +759,73 @@ async fn timed_out_takeover_stays_blocked_after_completion_and_restart() {
     restarted.bind(&dir);
     assert!(restarted.admit(None, "restart").await.is_err());
     std::fs::remove_dir_all(dir).expect("清理");
+}
+
+#[tokio::test]
+#[allow(clippy::expect_used)]
+async fn takeover_keeps_unconfirmed_batches_quarantined() {
+    use std::time::Duration;
+    for outcome in ["unknown", "unrestored", "changed"] {
+        let mut state = AppState::idle(Arc::new(openape_diag::Metrics::new()));
+        let dir =
+            std::env::temp_dir().join(format!("openape-review-{outcome}-{}", state.instance()));
+        std::fs::create_dir(&dir).expect("独占目录");
+        state.interaction.bind(&dir);
+        let state = Arc::new(state);
+        let service = OpenApeService::new(state.clone());
+        let gate = &state.interaction;
+        let permit = gate.admit(None, BATCH_PATH).await.expect("批次准入");
+        permit
+            .begin_batch(gate, Some("write-42"))
+            .expect("开始批写");
+        let request = Request::new(p::ActorRequest {
+            kind: "human".into(),
+            name: "operator".into(),
+        });
+        let pending = dir.join("takeover.pending");
+        let finish = async {
+            while !gate.blocked.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                std::fs::read_to_string(&pending)
+                    .expect("待核查登记")
+                    .contains("write-42")
+            );
+            match outcome {
+                "changed" => {
+                    std::fs::write(&pending, "replacement").expect("替换登记");
+                    permit.finish_batch(true, false);
+                }
+                "unrestored" => permit.finish_batch(false, true),
+                _ => {}
+            }
+            drop(permit);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(service.interaction_grant(request, true), finish)
+        })
+        .await
+        .expect("接管不死锁");
+        assert_eq!(
+            result.expect_err("禁止交接").code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert!(pending.exists());
+        assert!(gate.admit(None, BATCH_PATH).await.is_err());
+        assert!(matches!(
+            gate.book.lock().await.status(Instant::now()),
+            LeaseState::Free
+        ));
+        if outcome != "changed" {
+            let audit: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(dir.join("takeover.jsonl")).expect("核查审计"),
+            )
+            .expect("解析核查记录");
+            assert_eq!(audit["requires_review"], true);
+            assert_eq!(audit["operations"]["0"]["transaction"], "write-42");
+            assert_eq!(audit["operations"]["0"]["outcome"], outcome);
+        }
+        std::fs::remove_dir_all(dir).expect("清理");
+    }
 }

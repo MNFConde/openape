@@ -732,3 +732,468 @@ async fn oversized_receipt_is_reported_to_retry_without_replaying_device() {
     assert!(error.message().contains("回执过大"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+fn empty_with_token(token: &str) -> Request<p::Empty> {
+    let mut request = Request::new(p::Empty {});
+    request
+        .metadata_mut()
+        .insert(HEADER, token.parse().expect("交互令牌"));
+    request
+}
+
+async fn wait_for_takeover_pending(
+    state: &InteractionState,
+    dir: &std::path::Path,
+    operation: &str,
+) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if state.blocked.load(Ordering::Acquire)
+            && let Ok(record) = std::fs::read_to_string(dir.join("takeover.pending"))
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&record)
+            && value["operations"].as_object().is_some_and(|operations| {
+                operations
+                    .values()
+                    .any(|entry| entry.as_str() == Some(operation))
+            })
+        {
+            return record;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "接管未登记包含在途操作的待核查记录"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_takeover_stays_blocked_after_late_in_flight_completion() {
+    let dir = temp_dir("cancelled-pending");
+    let mut state = AppState::idle(Arc::new(openape_diag::Metrics::new()));
+    state.interaction.bind(&dir);
+    let state = Arc::new(state);
+    let service = OpenApeService::new(state.clone());
+    let grant = service
+        .acquire(Request::new(p::ActorRequest {
+            kind: "cli".into(),
+            name: "old".into(),
+        }))
+        .await
+        .expect("申请旧交互权")
+        .into_inner();
+    let old_token = grant.token;
+    let old_holder = grant.holder.expect("旧持有者").actor;
+    let permit = state
+        .interaction
+        .admit(Some(old_token.as_str()), "old-slow-operation")
+        .await
+        .expect("旧在途操作");
+    let takeover = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .take_over(Request::new(p::ActorRequest {
+                    kind: "human".into(),
+                    name: "operator".into(),
+                }))
+                .await
+        })
+    };
+    let pending_before =
+        wait_for_takeover_pending(&state.interaction, &dir, "old-slow-operation").await;
+    let pending_json: serde_json::Value =
+        serde_json::from_str(&pending_before).expect("待核查记录可解析");
+    assert_eq!(pending_json["human"].as_str(), Some("operator"));
+    assert_eq!(pending_json["previous"].as_str(), Some(old_holder.as_str()));
+
+    takeover.abort();
+    let cancelled = tokio::time::timeout(Duration::from_secs(5), takeover)
+        .await
+        .expect("取消接管不应挂起")
+        .expect_err("接管任务应被取消");
+    assert!(cancelled.is_cancelled());
+
+    drop(permit);
+    assert!(
+        state.interaction.blocked.load(Ordering::Acquire),
+        "在途操作迟到完成不得解除待核查封锁"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("takeover.pending")).expect("保留待核查记录"),
+        pending_before
+    );
+    assert!(!dir.join("takeover.jsonl").exists(), "未完成的接管不得归档");
+    assert!(matches!(
+        state.interaction.book.lock().await.status(Instant::now()),
+        LeaseState::Held(view) if view.audit_label().as_str() == old_holder.as_str()
+    ));
+
+    let error = state
+        .interaction
+        .admit(None, "late-operation")
+        .await
+        .err()
+        .expect("取消后的迟到请求不得绕过封锁");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    let error = service
+        .heartbeat(empty_with_token(&old_token))
+        .await
+        .expect_err("旧心跳不得解除封锁或续期");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    let error = service
+        .release(empty_with_token(&old_token))
+        .await
+        .expect_err("封锁期间不得释放旧持有者");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert!(matches!(
+        state.interaction.book.lock().await.status(Instant::now()),
+        LeaseState::Held(view) if view.audit_label().as_str() == old_holder.as_str()
+    ));
+    state.interaction.cancel_expiry();
+    std::fs::remove_dir_all(dir).expect("清理");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_heartbeat_and_takeover_paths_cannot_bypass_pending_block() {
+    let dir = temp_dir("blocked-stale");
+    let mut state = AppState::idle(Arc::new(openape_diag::Metrics::new()));
+    state.interaction.bind(&dir);
+    let state = Arc::new(state);
+    let service = OpenApeService::new(state.clone());
+    let grant = service
+        .acquire(Request::new(p::ActorRequest {
+            kind: "cli".into(),
+            name: "old".into(),
+        }))
+        .await
+        .expect("申请旧交互权")
+        .into_inner();
+    let old_token = grant.token;
+    let old_holder = grant.holder.expect("旧持有者").actor;
+    let permit = state
+        .interaction
+        .admit(Some(old_token.as_str()), "blocking-operation")
+        .await
+        .expect("在途操作");
+    let takeover = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .take_over(Request::new(p::ActorRequest {
+                    kind: "human".into(),
+                    name: "operator".into(),
+                }))
+                .await
+        })
+    };
+    let pending_before =
+        wait_for_takeover_pending(&state.interaction, &dir, "blocking-operation").await;
+    let expected_session = match state.interaction.book.lock().await.status(Instant::now()) {
+        LeaseState::Held(view) => view.owner().session_id().to_wire(),
+        LeaseState::Free => panic!("旧持有者应仍在"),
+    };
+    let expires_before = match state.interaction.book.lock().await.status(Instant::now()) {
+        LeaseState::Held(view) => view.expires_at(),
+        LeaseState::Free => panic!("旧持有者应仍在"),
+    };
+
+    let error = service
+        .heartbeat(empty_with_token(&old_token))
+        .await
+        .expect_err("旧心跳不得续期");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert!(error.message().contains("人工接管待核查"));
+    let expires_after = match state.interaction.book.lock().await.status(Instant::now()) {
+        LeaseState::Held(view) => view.expires_at(),
+        LeaseState::Free => panic!("旧持有者应仍在"),
+    };
+    assert_eq!(expires_after, expires_before, "被拒绝的心跳不得续期");
+
+    let mut stale = Request::new(p::ActorRequest {
+        kind: "human".into(),
+        name: "second".into(),
+    });
+    stale.metadata_mut().insert(
+        "x-openape-expected-session",
+        expected_session.parse().expect("会话"),
+    );
+    let error = service
+        .take_over(stale)
+        .await
+        .expect_err("旧 TakeOver 不得覆盖待核查封锁");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+
+    let error = state
+        .interaction
+        .admit(Some(old_token.as_str()), "/openape.v1.WriteLease/TakeOver")
+        .await
+        .err()
+        .expect("旧入口守卫不得绕过封锁");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    let error = state
+        .interaction
+        .write_session(Some(old_token.as_str()), &human("operator"))
+        .await
+        .expect_err("旧写权接管校验不得绕过封锁");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+
+    assert_eq!(
+        std::fs::read_to_string(dir.join("takeover.pending")).expect("待核查记录仍在"),
+        pending_before
+    );
+    assert!(!dir.join("takeover.jsonl").exists());
+    assert!(matches!(
+        state.interaction.book.lock().await.status(Instant::now()),
+        LeaseState::Held(view) if view.audit_label().as_str() == old_holder.as_str()
+    ));
+
+    drop(permit);
+    let response = tokio::time::timeout(Duration::from_secs(5), takeover)
+        .await
+        .expect("接管不应死锁")
+        .expect("任务")
+        .expect("接管成功")
+        .into_inner();
+    assert!(
+        response
+            .holder
+            .expect("新持有者")
+            .actor
+            .starts_with("human:operator@")
+    );
+    assert!(!dir.join("takeover.pending").exists());
+    assert!(dir.join("takeover.jsonl").exists());
+    state.interaction.cancel_expiry();
+    std::fs::remove_dir_all(dir).expect("清理");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_preserves_pending_takeover_record_and_remains_blocked() {
+    let dir = temp_dir("restart-pending");
+    let mut first = AppState::idle(Arc::new(openape_diag::Metrics::new()));
+    first.interaction.bind(&dir);
+    let first = Arc::new(first);
+    let first_service = OpenApeService::new(first.clone());
+    let grant = first_service
+        .acquire(Request::new(p::ActorRequest {
+            kind: "cli".into(),
+            name: "before-restart".into(),
+        }))
+        .await
+        .expect("申请旧交互权")
+        .into_inner();
+    let old_token = grant.token;
+    let permit = first
+        .interaction
+        .admit(Some(old_token.as_str()), "pre-restart-operation")
+        .await
+        .expect("在途操作");
+    let takeover = {
+        let service = first_service.clone();
+        tokio::spawn(async move {
+            service
+                .take_over(Request::new(p::ActorRequest {
+                    kind: "human".into(),
+                    name: "operator".into(),
+                }))
+                .await
+        })
+    };
+    let pending =
+        wait_for_takeover_pending(&first.interaction, &dir, "pre-restart-operation").await;
+    takeover.abort();
+    tokio::time::timeout(Duration::from_secs(5), takeover)
+        .await
+        .expect("取消接管不应挂起")
+        .expect_err("接管任务应被取消");
+    drop(permit);
+    first.interaction.cancel_expiry();
+    drop(first_service);
+    drop(first);
+
+    let mut restarted = AppState::idle(Arc::new(openape_diag::Metrics::new()));
+    restarted.interaction.bind(&dir);
+    let restarted = Arc::new(restarted);
+    let service = OpenApeService::new(restarted.clone());
+    assert!(restarted.interaction.blocked.load(Ordering::Acquire));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("takeover.pending")).expect("重启后记录仍在"),
+        pending
+    );
+    let error = restarted
+        .interaction
+        .admit(None, "after-restart")
+        .await
+        .err()
+        .expect("重启不得自动解除待核查封锁");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    let error = service
+        .acquire(Request::new(p::ActorRequest {
+            kind: "cli".into(),
+            name: "after-restart".into(),
+        }))
+        .await
+        .expect_err("重启后不得申请新会话");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    let error = service
+        .heartbeat(empty_with_token(&old_token))
+        .await
+        .expect_err("重启后旧心跳不得绕过待核查");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    let error = service
+        .take_over(Request::new(p::ActorRequest {
+            kind: "human".into(),
+            name: "operator".into(),
+        }))
+        .await
+        .expect_err("重启后不得自动完成接管");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("takeover.pending")).expect("记录保持原样"),
+        pending
+    );
+    assert!(!dir.join("takeover.jsonl").exists());
+    std::fs::remove_dir_all(dir).expect("清理");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_runs_while_slow_operation_is_in_flight() {
+    let state = Arc::new(AppState::idle(Arc::new(openape_diag::Metrics::new())));
+    let service = OpenApeService::new(state.clone());
+    let grant = service
+        .acquire(Request::new(p::ActorRequest {
+            kind: "cli".into(),
+            name: "slow-operator".into(),
+        }))
+        .await
+        .expect("申请交互权")
+        .into_inner();
+    let token = grant.token;
+    let holder = grant.holder.expect("持有者").actor;
+    let slow = state
+        .interaction
+        .admit(Some(token.as_str()), "slow-device-operation")
+        .await
+        .expect("慢操作保持在途");
+    assert!(
+        state
+            .interaction
+            .active
+            .lock()
+            .expect("在途表")
+            .values()
+            .any(|operation| operation.method == "slow-device-operation"),
+        "慢操作仍在途"
+    );
+
+    let heartbeat = tokio::time::timeout(
+        Duration::from_secs(2),
+        service.heartbeat(empty_with_token(&token)),
+    )
+    .await
+    .expect("心跳不得等待慢操作完成")
+    .expect("慢操作期间心跳可执行")
+    .into_inner();
+    assert_eq!(heartbeat.actor, holder);
+    assert!(heartbeat.remaining_ms > 0);
+
+    let current = tokio::time::timeout(
+        Duration::from_secs(2),
+        service.get_holder(Request::new(p::Empty {})),
+    )
+    .await
+    .expect("状态查询不得等待慢操作完成")
+    .expect("慢操作期间可查询持有者")
+    .into_inner();
+    assert_eq!(current.actor, holder);
+    assert!(
+        state
+            .interaction
+            .active
+            .lock()
+            .expect("在途表")
+            .values()
+            .any(|operation| operation.method == "slow-device-operation"),
+        "心跳不得提前注销慢操作"
+    );
+    drop(slow);
+    assert!(
+        state
+            .interaction
+            .active
+            .lock()
+            .expect("在途表")
+            .values()
+            .all(|operation| operation.method != "slow-device-operation")
+    );
+    state.interaction.cancel_expiry();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn takeover_stays_isolated_when_interaction_audit_fails() {
+    let dir = temp_dir("audit-failure");
+    let mut state = AppState::idle(Arc::new(openape_diag::Metrics::new()));
+    state.interaction.bind(&dir);
+    let state = Arc::new(state);
+    let service = OpenApeService::new(state.clone());
+    let grant = service
+        .acquire(Request::new(p::ActorRequest {
+            kind: "cli".into(),
+            name: "before-audit-failure".into(),
+        }))
+        .await
+        .expect("申请旧交互权")
+        .into_inner();
+    let old_token = grant.token;
+    let old_holder = grant.holder.expect("旧持有者").actor;
+    let audit_path = dir.join("interaction.jsonl");
+    std::fs::remove_file(&audit_path).expect("移除交互审计");
+    std::fs::create_dir(&audit_path).expect("让交互审计不可写");
+
+    let error = service
+        .take_over(Request::new(p::ActorRequest {
+            kind: "human".into(),
+            name: "operator".into(),
+        }))
+        .await
+        .expect_err("交互审计失败必须拒绝接管");
+    assert_eq!(error.code(), Code::Internal);
+    assert!(error.message().contains("交互审计"));
+    assert!(
+        state.interaction.blocked.load(Ordering::Acquire),
+        "审计失败后必须保持隔离"
+    );
+    let pending =
+        std::fs::read_to_string(dir.join("takeover.pending")).expect("审计失败不得移除 pending");
+    let pending_json: serde_json::Value = serde_json::from_str(&pending).expect("待核查记录可解析");
+    assert_eq!(pending_json["human"].as_str(), Some("operator"));
+    assert_eq!(pending_json["previous"].as_str(), Some(old_holder.as_str()));
+    let error = state
+        .interaction
+        .admit(None, "after-audit-failure")
+        .await
+        .err()
+        .expect("隔离期拒绝新操作");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert!(error.message().contains("人工接管待核查"));
+    let error = service
+        .heartbeat(empty_with_token(&old_token))
+        .await
+        .expect_err("隔离期拒绝旧心跳");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    let error = service
+        .take_over(Request::new(p::ActorRequest {
+            kind: "human".into(),
+            name: "retry".into(),
+        }))
+        .await
+        .expect_err("pending 未核查前拒绝再次接管");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("takeover.pending")).expect("pending 仍保留"),
+        pending
+    );
+    state.interaction.cancel_expiry();
+    std::fs::remove_dir_all(dir).expect("清理");
+}
