@@ -632,6 +632,7 @@ impl proto::session_server::Session for OpenApeService {
         &self,
         _request: Request<proto::Empty>,
     ) -> Result<Response<proto::ListChannelsResponse>, Status> {
+        self.state.interaction.check()?;
         let mut response = Response::new(proto::ListChannelsResponse {
             channels: self.state.backend.enumerate(),
         });
@@ -676,6 +677,7 @@ impl proto::session_server::Session for OpenApeService {
                 }));
             }
         }
+        self.state.interaction.check()?;
         let probe = self.state.backend.probe(&channel).map_err(to_status)?;
         Ok(Response::new(proto::ChannelProbe {
             channel: probe.channel,
@@ -705,7 +707,10 @@ impl proto::session_server::Session for OpenApeService {
             .and_then(ByteLen::new)
             .ok_or_else(|| Status::invalid_argument(format!("长度 {} 不合法", request.len)))?;
 
-        let read = link.exclusive().await?.read(address, len).await;
+        let mut guard = link.exclusive().await?;
+        self.state.interaction.check()?;
+        let read = guard.read(address, len).await;
+        drop(guard);
         let data = read.map_err(to_status)?;
         let channel = link.channel().unwrap_or_default().to_owned();
         Ok(Response::new(proto::ReadResponse {
@@ -935,6 +940,7 @@ impl proto::write_server::Write for OpenApeService {
     ) -> Result<Response<proto::CalPageResponse>, Status> {
         let link = self.state.link().await;
         let mut guard = link.exclusive().await?;
+        self.state.interaction.check()?;
         let page = guard.cal_page().await.map_err(to_status)?;
         drop(guard);
         Ok(Response::new(proto::CalPageResponse {

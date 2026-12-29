@@ -259,7 +259,7 @@ impl InteractionState {
         Ok(Some(view.audit_label()))
     }
 
-    fn check(&self) -> Result<(), Status> {
+    pub(crate) fn check(&self) -> Result<(), Status> {
         if self.blocked.load(Ordering::Acquire) {
             return Err(Status::failed_precondition(
                 "人工接管待核查，已暂停设备操作",
@@ -314,6 +314,7 @@ impl InteractionState {
     ) -> Result<Option<openape_session::LeaseView>, Status> {
         self.check()?;
         let mut book = self.book.lock().await;
+        self.check()?;
         let now = Instant::now();
         match raw {
             Some(raw) => {

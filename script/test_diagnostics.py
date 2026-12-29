@@ -300,6 +300,7 @@ def minimal_manifest(root: Path) -> dict[str, object]:
                     "probe": "probe_unavailable",
                     "restored": True,
                     "reacquired": True,
+                    "demo_restored": True,
                 },
             },
             "forbidden_side_effects": ["不得越出临时目录"],
@@ -343,9 +344,9 @@ class ManifestTests(unittest.TestCase):
             "software", "virtual-bus", "udp-sim-ecu",
             "native-fake", "udp-probe", "replay",
         ])
-        self.assertEqual(loaded["case_count"], 79)
-        self.assertEqual(loaded["platform_case_counts"], {"linux": 79, "windows": 79})
-        self.assertEqual(len(loaded["cases"]), 79)
+        self.assertEqual(loaded["case_count"], 81)
+        self.assertEqual(loaded["platform_case_counts"], {"linux": 81, "windows": 81})
+        self.assertEqual(len(loaded["cases"]), 81)
 
     def test_manifest_cases_have_unique_keys_complete_fields_and_recomputable_fixtures(self):
         manifest = self.manifest()
@@ -358,7 +359,7 @@ class ManifestTests(unittest.TestCase):
             for platform in case["platforms"]
         ]
         self.assertEqual(len(platform_keys), len(set(platform_keys)))
-        self.assertEqual(len(platform_keys), 158)
+        self.assertEqual(len(platform_keys), 162)
         self.assertIn("M5-30.03", {case["step"] for case in cases})
 
         for case in cases:
@@ -1170,6 +1171,7 @@ class GuideTests(unittest.TestCase):
             return SimpleNamespace(returncode=0, stdout="\n".join(output) + "\n")
 
         with (
+            patch.object(diagnostics, "guide_write_drill") as drill,
             patch.object(diagnostics, "discover_guide", side_effect=fake_discover),
             patch.object(diagnostics.socket, "socket", FakeSocket),
             patch.object(diagnostics.socket, "create_connection", lambda *args, **kwargs: FakeSocket()),
@@ -1178,6 +1180,7 @@ class GuideTests(unittest.TestCase):
         ):
             payload = diagnostics.guide(self.package, "linux", "openaped")
 
+        drill.assert_called_once_with(self.package, "linux", "openaped")
         self.assertEqual(json.loads(payload), diagnostics.SUMMARY)
         self.assertEqual(discovered, [(self.package, "linux", "127.0.0.1:43210")])
         self.assertEqual(sessions, [self.commands, [self.commands[0], self.commands[-1]]])
@@ -1609,6 +1612,18 @@ class EvidenceTests(unittest.TestCase):
             row = next(row for row in rows if row["target"] == diagnostics.GUIDE)
             path = self.directory / row["attachment"]
             summary = dict(diagnostics.SUMMARY, reacquired=False)
+            path.write_bytes(json.dumps(summary, sort_keys=True).encode())
+            row["sha256"] = self.sha256(path)
+            self.write_results(rows)
+            with self.assertRaises(ValueError):
+                self.verify()
+
+        with self.subTest(label="forged_demo"):
+            self.restore()
+            rows = self.rows()
+            row = next(row for row in rows if row["target"] == diagnostics.GUIDE)
+            path = self.directory / row["attachment"]
+            summary = dict(diagnostics.SUMMARY, demo_restored=False)
             path.write_bytes(json.dumps(summary, sort_keys=True).encode())
             row["sha256"] = self.sha256(path)
             self.write_results(rows)

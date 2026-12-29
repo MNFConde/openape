@@ -21,6 +21,7 @@ impl p::daq_events_server::DaqEvents for OpenApeService {
     async fn query(&self, _: Request<p::Empty>) -> Result<Response<p::EventDirectory>, Status> {
         let link = self.state.link().await;
         let mut gate = link.exclusive().await?;
+        self.state.interaction.check()?;
         let events = gate
             .daq_events()
             .await
@@ -60,6 +61,7 @@ impl p::daq_events_server::DaqEvents for OpenApeService {
                     u16::try_from(req.event).map_err(|_| Status::invalid_argument("事件号越界"))?;
                 let link = self.state.link().await;
                 let mut gate = link.exclusive().await?;
+                self.state.interaction.check()?;
                 if req.layout_token != token(&self.state, &link, &gate) {
                     return Err(Status::failed_precondition(
                         "连接或列表已改变，请重新查询事件",

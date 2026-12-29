@@ -69,6 +69,7 @@ impl proto::configuration_server::Configuration for OpenApeService {
     ) -> Result<Response<proto::EffectiveConfig>, Status> {
         // 旧的离线入口：与 `AdapterConfig/Apply` 共用同一条提交路径（守卫、快照、
         // 账本、一次发布），只是拒绝时按 gRPC 状态码报，且任何变更都要求先断开。
+        self.state.interaction.check()?;
         let input = request.into_inner().toml;
         let submitted = crate::adapter_config::legacy_set_config(self, input).await?;
         Ok(Response::new(effective(
@@ -85,6 +86,7 @@ mod tests {
     use crate::service::AppState;
     use openape_diag::Metrics;
     use proto::configuration_server::Configuration as _;
+    use proto::interaction_server::Interaction as _;
     use std::sync::Arc;
     fn document(body: &str) -> Request<proto::ConfigDocument> {
         Request::new(proto::ConfigDocument {
@@ -158,5 +160,115 @@ mod tests {
                 .dto_header,
             ""
         );
+    }
+
+    #[tokio::test]
+    async fn takeover_pending_blocks_queued_set_config_before_side_effects() {
+        let mut state = AppState::idle(Arc::new(Metrics::new()));
+        let dir = std::env::temp_dir().join(format!(
+            "openape-config-rpc-takeover-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        state.bind_state_dir(&dir).expect("状态目录可用");
+        let state = Arc::new(state);
+        let service = OpenApeService::new(state.clone());
+        let before = service
+            .get_config(Request::new(proto::Empty {}))
+            .await
+            .expect("基线回读")
+            .into_inner();
+
+        let permit = state
+            .interaction
+            .script_permit()
+            .await
+            .expect("登记在途操作");
+        let queued = state.config.write().await;
+        let set = service.set_config(document("channel='vcan0'\ntx_id=0x610"));
+        tokio::pin!(set);
+        tokio::select! {
+            biased;
+            _ = &mut set => panic!("配置提交应排队等待配置写锁"),
+            () = std::future::ready(()) => {}
+        }
+        let takeover = service.take_over(Request::new(proto::ActorRequest {
+            kind: "human".into(),
+            name: "operator".into(),
+        }));
+        tokio::pin!(takeover);
+        tokio::select! {
+            biased;
+            _ = &mut takeover => panic!("在途操作退出前不得完成接管"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(dir.join("takeover.pending").exists(), "接管应登记待核查");
+        drop(queued);
+
+        let rejected = set.await.expect_err("接管待核查须拒绝排队提交");
+        assert_eq!(rejected.code(), tonic::Code::FailedPrecondition);
+        assert!(rejected.message().contains("人工接管待核查"), "{rejected}");
+        assert_eq!(
+            service
+                .get_config(Request::new(proto::Empty {}))
+                .await
+                .expect("拒绝后回读")
+                .into_inner(),
+            before
+        );
+        let snapshots = dir.join(openape_session::config_tx::SNAPSHOT_DIR);
+        assert!(
+            std::fs::read_dir(&snapshots)
+                .expect("快照目录已建")
+                .next()
+                .is_none(),
+            "排队等待后的拒绝不得先写快照"
+        );
+        let ledger = openape_session::ConfigLedger::open(&dir).expect("账本");
+        assert!(
+            ledger.records().expect("读回账本").is_empty(),
+            "拒绝不得写入意图或结果"
+        );
+
+        drop(permit);
+        takeover.await.expect("接管成功");
+        std::fs::remove_dir_all(&dir).expect("清理");
+    }
+
+    #[tokio::test]
+    async fn takeover_pending_blocks_probe_before_device_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "openape-config-rpc-probe-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建状态目录");
+        std::fs::write(dir.join("takeover.pending"), "pending").expect("登记接管");
+        let mut state = AppState::idle(Arc::new(Metrics::new()));
+        state.bind_state_dir(&dir).expect("状态目录可用");
+        let service = OpenApeService::new(Arc::new(state));
+
+        let probe = crate::adapter_config::probe_document(
+            &service,
+            "schema_version = 1\nchannel = \"vcan0\"\n",
+        )
+        .await;
+        assert!(!probe.ok);
+        assert_eq!(probe.device_lock, "released");
+        assert!(
+            probe.message.contains("人工接管待核查"),
+            "{}",
+            probe.message
+        );
+        assert!(
+            service
+                .get_config(Request::new(proto::Empty {}))
+                .await
+                .is_ok(),
+            "只读配置查询仍可用"
+        );
+        std::fs::remove_dir_all(&dir).expect("清理");
     }
 }

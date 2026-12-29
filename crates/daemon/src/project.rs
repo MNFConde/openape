@@ -33,6 +33,7 @@ impl proto::project_loader_server::ProjectLoader for OpenApeService {
             ));
         }
         let list = loaded.list.clone();
+        self.state.interaction.check()?;
         *active = Some(loaded);
         Ok(Response::new(list))
     }

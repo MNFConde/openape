@@ -69,6 +69,7 @@ impl OpenApeService {
         token: LeaseToken,
     ) -> Result<(tokio::sync::MutexGuard<'_, WriteLeaseBook>, String), Status> {
         let mut book = self.state.leases.lock().await;
+        self.state.interaction.check()?;
         let owner = book
             .authorize(&token, Instant::now())
             .map_err(error)?

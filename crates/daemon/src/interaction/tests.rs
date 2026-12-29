@@ -750,6 +750,8 @@ async fn wait_for_takeover_pending(
     loop {
         if state.blocked.load(Ordering::Acquire)
             && let Ok(record) = std::fs::read_to_string(dir.join("takeover.pending"))
+            // JSON 主体可先于行尾落盘，须等完整记录再比较原文。
+            && record.ends_with('\n')
             && let Ok(value) = serde_json::from_str::<serde_json::Value>(&record)
             && value["operations"].as_object().is_some_and(|operations| {
                 operations
@@ -1195,5 +1197,75 @@ async fn takeover_stays_isolated_when_interaction_audit_fails() {
         pending
     );
     state.interaction.cancel_expiry();
+    std::fs::remove_dir_all(dir).expect("清理");
+}
+
+#[tokio::test]
+async fn takeover_blocks_queued_write_authorization_and_grant() {
+    let state = Arc::new(AppState::idle(Arc::new(openape_diag::Metrics::new())));
+    let service = OpenApeService::new(state.clone());
+    let actor = human("queued");
+    let mut writes = state.leases.lock().await;
+    let grant = writes.acquire(actor.clone(), Instant::now()).expect("写权");
+    let book = state.interaction.book.lock().await;
+    let authorize = service.authorize(grant.token().clone());
+    let session = state.interaction.write_session(None, &actor);
+    tokio::pin!(authorize, session);
+    // 两个请求均在阻断前进入，并且已分别等待写权锁与交互锁。
+    tokio::select! {
+        biased;
+        _ = &mut authorize => panic!("写权未排队"),
+        _ = &mut session => panic!("交互权未排队"),
+        () = std::future::ready(()) => {}
+    }
+    state.interaction.blocked.store(true, Ordering::Release);
+    drop(book);
+    drop(writes);
+    assert_eq!(
+        authorize.await.expect_err("禁止写入").code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(
+        session.await.expect_err("禁止新写权").code(),
+        Code::FailedPrecondition
+    );
+}
+
+#[tokio::test]
+async fn cancelled_takeover_still_prevents_a_queued_batch_from_dispatching() {
+    let dir = temp_dir("cancel-before-dispatch");
+    let mut state = AppState::idle(Arc::new(openape_diag::Metrics::new()));
+    state.interaction.bind(&dir);
+    let state = Arc::new(state);
+    let service = OpenApeService::new(state.clone());
+    let gate = &state.interaction;
+    let permit = gate.admit(None, BATCH_PATH).await.expect("批写已排队");
+    {
+        let takeover = service.take_over(Request::new(p::ActorRequest {
+            kind: "human".into(),
+            name: "operator".into(),
+        }));
+        tokio::select! {
+            biased;
+            _ = takeover => panic!("仍有在途批写"),
+            () = std::future::ready(()) => {}
+        }
+    }
+    let pending = dir.join("takeover.pending");
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&pending).expect("接管登记")).expect("登记可读");
+    let op = &record["operations"][permit.id.to_string()];
+    assert_eq!(op["outcome"], "not_dispatched");
+    assert!(op["transaction"].is_null());
+    assert_eq!(
+        permit
+            .begin_batch(gate, Some("late"))
+            .expect_err("取消后禁止迟到下发")
+            .code(),
+        Code::FailedPrecondition
+    );
+    drop(permit);
+    assert!(gate.admit(None, BATCH_PATH).await.is_err());
+    assert!(pending.exists());
     std::fs::remove_dir_all(dir).expect("清理");
 }

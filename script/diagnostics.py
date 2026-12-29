@@ -139,7 +139,7 @@ def _check_exact_set(value, expected, label):
 
 def _validate_guide_summary(summary, ops_count, label):
     require(isinstance(summary, dict), f"{label}.summary 必须是对象")
-    _check_keys(summary, {"request_ids", "revisions", "probe", "restored", "reacquired"},
+    _check_keys(summary, {"request_ids", "revisions", "probe", "restored", "reacquired", "demo_restored"},
                 label=f"{label}.summary")
     request_ids = summary["request_ids"]
     require(isinstance(request_ids, list) and len(request_ids) == ops_count
@@ -154,6 +154,7 @@ def _validate_guide_summary(summary, ops_count, label):
             f"{label}.summary.probe 非法")
     require(type(summary["restored"]) is bool and summary["restored"] is True,
             f"{label}.summary.restored 必须为 true")
+    require(summary["demo_restored"] is True, f"{label}.summary.demo_restored 必须为 true")
     require(type(summary["reacquired"]) is bool and summary["reacquired"] is True,
             f"{label}.summary.reacquired 必须为 true")
 
@@ -427,7 +428,7 @@ def redact(rows):
     require(results[6].get("digest") == original and results[6]["config"].get("digest") == original)
     require(results[4]["config"].get("config_revision") == SUMMARY["revisions"][1])
     require(results[6]["config"].get("config_revision") == SUMMARY["revisions"][2])
-    return {k: v for k, v in SUMMARY.items() if k != "reacquired"}
+    return {k: v for k, v in SUMMARY.items() if k not in ("reacquired", "demo_restored")}
 
 
 def guide_commands(text):
@@ -469,6 +470,17 @@ def discover_guide(package, platform, address):
     return guide_commands(output)
 
 
+def _guide_wait_ready(proc, address, label):
+    for _ in range(200):
+        require(proc.poll() is None, f"{label}提前退出")
+        try:
+            with socket.create_connection(address, timeout=.2):
+                return
+        except OSError:
+            time.sleep(.05)
+    raise ValueError(f"{label}未启动")
+
+
 def guide(package, platform, daemon):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -480,15 +492,7 @@ def guide(package, platform, daemon):
         proc = subprocess.Popen([daemon, "--listen", addr, "--state-dir", state],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            for _ in range(200):
-                require(proc.poll() is None)
-                try:
-                    with socket.create_connection(address, timeout=.2):
-                        break
-                except OSError:
-                    time.sleep(.05)
-            else:
-                raise ValueError("诊断服务未启动")
+            _guide_wait_ready(proc, address, "诊断服务")
 
             def session(lines):
                 result = subprocess.run(cli, input="\n".join(lines) + "\n", encoding="utf8",
@@ -499,10 +503,132 @@ def guide(package, platform, daemon):
             again = session([commands[0], commands[-1]])
             require(len(again) == 2 and all(r["status"] == "ok" for r in again))
             require(again[0]["result"]["config_revision"] == 2 and again[1]["result"] == "exit")
-            return json.dumps(dict(report, reacquired=True), sort_keys=True).encode()
         finally:
             proc.terminate()
             proc.wait(timeout=10)
+    guide_write_drill(package, platform, daemon)
+    return json.dumps(dict(report, reacquired=True, demo_restored=True), sort_keys=True).encode()
+
+
+def guide_write_drill(package, platform, daemon):
+    ch, sym, reported = "demo", "cal_kp", "0x00002090"
+    initial, written = "00 00 c0 3f", "00 00 20 40"
+    package = package.resolve()
+    exe = package / executable(platform, "openape")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    addr = f"127.0.0.1:{port}"
+
+    def run(*args, expected=0):
+        result = subprocess.run([exe, "--json", f"--via-daemon=http://{addr}", *args],
+                                cwd=str(package), capture_output=True, timeout=30,
+                                encoding="utf8", errors="replace", check=False)
+        require(result.returncode == expected, f"指南演练退出码不符: {args[0]}")
+        return result
+
+    def rows(state, name):
+        path = Path(state) / name
+        return [json.loads(x) for x in path.read_text(encoding="utf8").splitlines()
+                if x.strip()] if path.is_file() else []
+
+    def read(value):
+        data = json.loads(run("read", "--channel", ch, "--address", "0x2090", "--len", "4").stdout)
+        require((data.get("channel"), data.get("address"), data.get("len"), data.get("data_hex"))
+                == (ch, reported, 4, value), "指南演练读回不符")
+
+    def write(value, before, after):
+        data = json.loads(run("write", "--channel", ch, "--elf", "demo/test.elf",
+                              "--a2l", "demo/elf-export-golden.a2l", "--symbol", sym,
+                              "--value", str(value), "--actor", "bench").stdout)
+        require(data.get("channel") == ch and data.get("range_checked") is False,
+                "指南演练通道或量程标志不符")
+        require((data.get("symbol"), data.get("address"), data.get("before_hex"),
+                 data.get("after_hex")) == (sym, reported, before, after)
+                and data.get("audited_at") and data.get("snapshot_path"),
+                "指南演练写入响应不符")
+        return data
+
+    with tempfile.TemporaryDirectory(prefix="openape-guide-drill-") as state:
+        proc = subprocess.Popen([daemon, "--demo", "--listen", addr, "--state-dir", state],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        session = None
+        try:
+            _guide_wait_ready(proc, ("127.0.0.1", port), "指南演练 daemon ")
+            read(initial)
+            err = Path(state) / "session.err"
+            with err.open("wb") as stderr:
+                session = subprocess.Popen(
+                    [exe, f"--via-daemon=http://{addr}", "session", "--actor", "bench"],
+                    cwd=str(package), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                    stderr=stderr, text=True, encoding="utf8", errors="replace")
+            deadline = time.monotonic() + 10
+            while "已获得独占交互权" not in err.read_text(encoding="utf8", errors="replace"):
+                require(session.poll() is None and time.monotonic() < deadline,
+                        "指南演练 session 未获得交互权")
+                time.sleep(.05)
+            acquired = [r for r in rows(state, "interaction.jsonl") if r.get("action") == "acquire"]
+            require(len(acquired) == 1 and re.fullmatch(r"cli:bench@[0-9a-f]{32}",
+                    str(acquired[0].get("actor", ""))), "交互取得审计不符")
+            holder = acquired[0]["actor"]
+            rejected = run("write", "--channel", ch, "--elf", "demo/test.elf", "--a2l",
+                           "demo/elf-export-golden.a2l", "--symbol", sym, "--value", "2.5",
+                           "--actor", "bench", expected=40)
+            fault = json.loads(rejected.stderr)
+            message = str(fault.get("message", ""))
+            require(not rejected.stdout.strip() and fault.get("code") == 4004
+                    and fault.get("severity") == "error" and holder in message
+                    and all(x in message for x in ("正在独占操作", "等待释放", "人工接管")),
+                    "交互拒绝诊断不符")
+            snaps = Path(state) / "snapshots"
+            require(not (snaps.is_dir() and any(snaps.iterdir())) and not rows(state, "write-audit.jsonl"),
+                    "拒绝写入产生快照或审计")
+            session.communicate('{"request_id":1,"op":"exit"}\n', timeout=20)
+            require(session.returncode == 0, "session 退出码不符")
+            events = rows(state, "interaction.jsonl")
+            require(any(r.get("action") == "denied" and str(r.get("method", "")).endswith("WriteLease/Acquire")
+                        for r in events)
+                    and any(r.get("action") == "release" and r.get("actor") == holder for r in events),
+                    "交互审计不符")
+            first = write("2.5", initial, written)
+            read(written)
+            second = write("1.5", written, initial)
+            read(initial)
+
+            files = {p.resolve() for p in snaps.iterdir()} if snaps.is_dir() else set()
+            audit = rows(state, "write-audit.jsonl")
+            require(len(files) == 2 and len(audit) == 2, "快照或审计条数不符")
+            paths = [Path(item["snapshot_path"]).resolve() for item in (first, second)]
+            require(set(paths) == files and all(p.parent == snaps.resolve() for p in paths),
+                    "快照路径不符")
+
+            def compact(value):
+                return str(value).replace(" ", "").lower()
+
+            for index, (before, after) in enumerate(((initial, written), (written, initial))):
+                snap = json.loads(paths[index].read_text(encoding="utf8"))
+                entries = snap.get("entries")
+                require(snap.get("schema_version") == 1 and snap.get("mode") == "with_a2l"
+                        and isinstance(entries, list) and len(entries) == 1, "快照结构不符")
+                entry, row = entries[0], audit[index]
+                require(entry.get("symbol") == sym and entry.get("address") == reported
+                        and entry.get("raw") == compact(before), "快照缺少正确的写前值")
+                require(row.get("symbol") == sym and row.get("address") == reported
+                        and row.get("mode") == "with_a2l"
+                        and re.fullmatch(r"cli:bench@[0-9a-f]{32}", str(row.get("actor", ""))),
+                        "写入审计对象或主体不符")
+                require(compact(row.get("before")) == compact(before)
+                        and compact(row.get("after")) == compact(after), "写入审计值不符")
+                for stamp in (snap.get("taken_at_unix_ms"), row.get("at_unix_ms")):
+                    require(type(stamp) is int and stamp > 0, "快照或审计时间无效")
+        finally:
+            try:
+                if session is not None and session.poll() is None:
+                    session.terminate()
+                    session.wait(timeout=10)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=10)
 
 
 def recovery_evidence(case, log):

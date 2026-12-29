@@ -44,6 +44,7 @@ impl proto::control_server::Control for OpenApeService {
                     let mut attempt = 0u8;
                     let opened = loop {
                         if cancel.has_changed().unwrap_or(true){return Err(Status::cancelled("已取消重连"));}
+                        state.interaction.check()?;
                         let opening = crate::boot::open_link(
                             args,
                             state.dbc.clone(),
@@ -100,10 +101,14 @@ impl proto::control_server::Control for OpenApeService {
             .once("disconnect", request, |_request| async move {
                 let state = self.state.clone();
                 finish(tokio::spawn(async move {
+                    state.interaction.check()?;
                     state.cancel_connect.send_replace(());
                     let _config = state.config.read().await;
                     let mut link = state.link.write().await;
-                    *state.leases.lock().await = Default::default();
+                    let mut writes = state.leases.lock().await;
+                    state.interaction.check()?;
+                    *writes = Default::default();
+                    drop(writes);
                     link.shutdown().await?;
                     let report = link.report();
                     drop(link);
@@ -173,11 +178,9 @@ impl proto::control_server::Control for OpenApeService {
                         }
                         specs.push(spec);
                     }
-                    link.exclusive()
-                        .await?
-                        .reconfigure_daq(&specs)
-                        .await
-                        .map_err(to_status)?;
+                    let mut exclusive = link.exclusive().await?;
+                    state.interaction.check()?;
+                    exclusive.reconfigure_daq(&specs).await.map_err(to_status)?;
                     Ok(Response::new(link.report()))
                 }))
                 .await

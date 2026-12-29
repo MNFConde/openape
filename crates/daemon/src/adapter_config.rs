@@ -348,6 +348,19 @@ impl OpenApeService {
         let now = Timestamp::from_unix_ms(now_unix_ms());
         let revision_after = permit.revision();
         let before = layout_refs(&self.state).await;
+        if let Err(status) = self.state.interaction.check() {
+            return self.finish(
+                &current,
+                &tx,
+                &submission,
+                Conclusion::local(
+                    "takeover_pending",
+                    status.message(),
+                    "核清接管后重新读取配置",
+                    class,
+                ),
+            );
+        }
         let changing_daq = previous.daq_options() != candidate.daq_options();
         let after = before
             .iter()
@@ -478,6 +491,36 @@ impl OpenApeService {
                 );
             }
         };
+        // 没有下发时仍可安全放弃。已确认的设备变更必须完成事务收尾。
+        if matches!(device, DeviceState::NotDispatched)
+            && let Err(status) = self.state.interaction.check()
+        {
+            if ledger
+                .append_result(
+                    &submission.operation,
+                    TxOutcome::Aborted,
+                    device,
+                    None,
+                    status.message(),
+                    now,
+                )
+                .is_err()
+            {
+                tx.gate.freeze("接管中止配置的结果未落盘，请核查账本");
+            }
+            tx.gate.close_transaction();
+            return self.finish(
+                &current,
+                &tx,
+                &submission,
+                Conclusion::local(
+                    "takeover_pending",
+                    status.message(),
+                    "核清接管后重新读取配置",
+                    class,
+                ),
+            );
+        }
         if !device.allows_publish() {
             // 保底：不可发布的设备状态一律不发布。上面已按四态返回，这里防将来分支。
             let _ = ledger.append_result(
@@ -635,6 +678,9 @@ impl OpenApeService {
             )
             .with_context("capture", "stopped")
         })?;
+        if self.state.interaction.check().is_err() {
+            return Ok(DeviceState::NotDispatched);
+        }
         exclusive.reconfigure_daq(&rebuilt).await?;
         Ok(DeviceState::Confirmed)
     }
@@ -995,6 +1041,14 @@ pub(crate) async fn probe_document(service: &OpenApeService, text: &str) -> prot
     let started = Instant::now();
     let target = channel.clone();
     // 打开即占设备锁。成功、失败、取消或超时都在 `Arc` 掉出作用域时释放。
+    if let Err(status) = service.state.interaction.check() {
+        return proto::ConfigProbe {
+            ok: false,
+            message: status.message().to_owned(),
+            device_lock: "released".to_owned(),
+            ..Default::default()
+        };
+    }
     let opened = tokio::time::timeout(budget, async move {
         openape_assembly::backend::open(backend, &target)
     })

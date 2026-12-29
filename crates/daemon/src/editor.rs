@@ -194,6 +194,7 @@ impl p::calibration_view_server::CalibrationView for OpenApeService {
             .byte_len()
             .ok_or_else(|| Status::invalid_argument("标定量过长"))?;
         let mut guard = link.exclusive().await?;
+        self.state.interaction.check()?;
         let _lease = self.authorize(token).await?;
         let data = guard.read(var.address(), len).await.map_err(to_status)?;
         read_response(&var, symbol, &data)
@@ -216,6 +217,45 @@ impl p::calibration_view_server::CalibrationView for OpenApeService {
 mod tests {
     use super::*;
     use openape_cal_core::{Address, Range, Scale, Semantics, VariableTree};
+    use openape_proto::calibration_view_server::CalibrationView as _;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountedBus {
+        sent: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl openape_bus::Bus for CountedBus {
+        fn backend(&self) -> &'static str {
+            "test"
+        }
+
+        fn channel(&self) -> &str {
+            "test0"
+        }
+
+        fn capabilities(&self) -> openape_bus::BusCapabilities {
+            openape_bus::BusCapabilities::CLASSIC_SOFT_TIMESTAMP
+        }
+
+        async fn send(&self, _frame: openape_bus::CanFrame) -> Result<(), openape_bus::BusError> {
+            self.sent.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        async fn recv(
+            &self,
+            timeout: std::time::Duration,
+        ) -> Result<openape_bus::CanFrame, openape_bus::BusError> {
+            tokio::time::sleep(timeout).await;
+            Err(openape_bus::BusError::Timeout {
+                waited_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            })
+        }
+    }
 
     fn metadata<'a>(response: &'a Response<p::CalibrationValues>, key: &str) -> Option<&'a str> {
         response
@@ -485,5 +525,94 @@ mod tests {
         assert!(response.metadata().get("x-openape-raw-hex").is_none());
         assert_eq!(metadata(&response, "x-openape-min"), Some("-2.5"));
         assert_eq!(metadata(&response, "x-openape-max"), Some("10"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_values_rechecks_interaction_before_device_access() {
+        let dir = std::env::temp_dir().join(format!(
+            "openape-editor-blocked-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        std::fs::write(dir.join("takeover.pending"), b"{}").expect("登记待核查接管");
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/a2l/elf-export-golden.a2l");
+        let mut project = openape_assembly::load_variables(None, Some(&path)).expect("工程");
+        let variable = Variable::new(
+            Symbol::new("kp").expect("符号"),
+            Address::new(4),
+            ElemType::U8,
+        )
+        .with_role(Role::Characteristic);
+        project.tree = Some(VariableTree::new(vec![variable.clone()]).expect("变量"));
+        project.a2l_tree = Some(VariableTree::new(vec![variable]).expect("变量"));
+
+        let sent = Arc::new(AtomicUsize::new(0));
+        let session = openape_session::Session::open_with_bus(
+            openape_session::SessionConfig::new("test0"),
+            Arc::new(CountedBus { sent: sent.clone() }),
+        )
+        .expect("打开会话");
+        let capture = session
+            .start_capture(openape_xcp::DaqLayout::default())
+            .expect("启动采集泵");
+        let mut state = crate::service::AppState::with_capture(
+            Arc::new(openape_diag::Metrics::new()),
+            "test0".into(),
+            session,
+            capture,
+            None,
+        );
+        state.interaction.bind(&dir);
+        *state.project.get_mut() = Some(project);
+
+        let token = {
+            let mut book = state.leases.lock().await;
+            book.acquire(
+                openape_session::Actor::cli("editor-blocked").expect("署名"),
+                std::time::Instant::now(),
+            )
+            .expect("写权租约")
+            .token()
+            .to_wire()
+        };
+        let state = Arc::new(state);
+        let service = OpenApeService::new(state.clone());
+
+        // 持有写权表，证明排队后的交互复核发生在授权与设备读取之前。
+        let held_leases = state.leases.lock().await;
+        let mut request = Request::new(p::CalibrationSymbol {
+            symbol: "kp".into(),
+        });
+        request
+            .metadata_mut()
+            .insert("x-openape-lease", token.parse().expect("租约头"));
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            service.read_values(request),
+        )
+        .await
+        .expect("接管待核查时不得卡在授权或设备操作");
+        let status = match outcome {
+            Ok(_) => panic!("接管待核查时不得读取设备"),
+            Err(status) => status,
+        };
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            status.message().contains("人工接管待核查"),
+            "{}",
+            status.message()
+        );
+        assert_eq!(sent.load(Ordering::Relaxed), 0, "不得下发设备命令");
+
+        drop(held_leases);
+        drop(service);
+        drop(state);
+        std::fs::remove_dir_all(dir).expect("清理临时目录");
     }
 }

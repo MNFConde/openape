@@ -28,10 +28,10 @@
     "fixtures/dbc/typical.dbc": "demo/typical.dbc",
     "fixtures/elf/test.elf": "demo/test.elf"
   },
-  "case_count": 79,
+  "case_count": 81,
   "platform_case_counts": {
-    "linux": 79,
-    "windows": 79
+    "linux": 81,
+    "windows": 81
   },
   "cases": [
     {
@@ -435,10 +435,10 @@
         {
           "path": "crates/daemon/tests/lease.rs",
           "format": "text",
-          "sha256": "0c399c3e84dab864de1faab40d08951398ee46f2824aad9939c77007bb5e7117"
+          "sha256": "27b965a7cdd5a2c9cbc89b53671ba6ca00d0250d77d8c366d9d052462f3acb10"
         }
       ],
-      "fixture_sha256": "769fda2e645bf832d71f1c8763cc168913aa5496185f9b3eeb5cd531f2ad0aa9",
+      "fixture_sha256": "dd9b1e40de81f92fde98dc5828244d35d52df584d950c8f2a825f6f5534828ff",
       "injection": "回环 UDP SimEcu + 真实 gRPC 服务；CLI 申请交互/写权后人工接管并植入 takeover.pending 重启",
       "expectation": {
         "verdict": "passed",
@@ -451,6 +451,37 @@
       "cleanup": [
         "测试中止 gRPC/SimEcu 任务并删除独占 state dir",
         "不得残留端口、文件锁或子进程"
+      ]
+    },
+    {
+      "scope": "M9-software",
+      "step": "M9-04.13",
+      "target": "lease",
+      "test": "restart_rejects_old_interaction_and_write_tokens_without_device_writes",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "layer": "integration",
+      "simulation": "udp-sim-ecu",
+      "fixtures": [
+        {
+          "path": "crates/daemon/tests/lease.rs",
+          "format": "text",
+          "sha256": "27b965a7cdd5a2c9cbc89b53671ba6ca00d0250d77d8c366d9d052462f3acb10"
+        }
+      ],
+      "fixture_sha256": "dd9b1e40de81f92fde98dc5828244d35d52df584d950c8f2a825f6f5534828ff",
+      "injection": "保留状态目录与回环 UDP 模拟 ECU，重建 daemon 后同名主体重新申请交互权",
+      "expectation": {
+        "verdict": "passed",
+        "outcome": "旧心跳、断链和持旧写权的请求均拒绝，原值与一条成功审计保持不变"
+      },
+      "forbidden_side_effects": [
+        "不得接受重启前的任一令牌或增加成功审计"
+      ],
+      "cleanup": [
+        "停止测试服务及模拟 ECU，清理独占状态目录"
       ]
     },
     {
@@ -548,6 +579,37 @@
       "cleanup": [
         "Harness::stop 中止 gRPC/SimEcu 并删除临时目录",
         "不得残留端口或后台任务"
+      ]
+    },
+    {
+      "scope": "M9-software",
+      "step": "M9-04.13",
+      "target": "transaction",
+      "test": "human_takeover_during_inflight_batch_records_committed_transaction",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "layer": "integration",
+      "simulation": "udp-sim-ecu",
+      "fixtures": [
+        {
+          "path": "crates/daemon/tests/transaction.rs",
+          "format": "text",
+          "sha256": "82b193cbe863913b7c915075cb8c91d48f572cb39d385925c01bf73aecf18d81"
+        }
+      ],
+      "fixture_sha256": "37e2e1df9054489d98b4ee97fc34dc3184b4b36e3b437ffa461ef1a17b27cc05",
+      "injection": "在模拟 ECU 首次 Download 暂停批写后发起人工接管，再释放下发屏障",
+      "expectation": {
+        "verdict": "passed",
+        "outcome": "接管等待批写完成，响应与接管记录事务号一致，单次下发并读回，完成后登记闭合"
+      },
+      "forbidden_side_effects": [
+        "不得提前授予接管人权限或重复下发"
+      ],
+      "cleanup": [
+        "停止测试服务及模拟 ECU，清理独占状态目录"
       ]
     },
     {
@@ -2733,7 +2795,7 @@
       "injection": "候选包内 skills/openape-session/SKILL.md、openaped 空状态服务与包内 openape session --guide/--via-daemon",
       "expectation": {
         "verdict": "passed",
-        "outcome": "CLI 帮助可发现 session --guide，包内指南与 CLI 输出一致且含 9 个固定操作；按指南执行 9 步回执符合固定摘要，重取第 1/9 步确认代次 2 与退出",
+        "outcome": "CLI 帮助可发现 session --guide，包内指南与 CLI 输出一致且含 9 个固定操作；按指南执行 9 步回执符合固定摘要，重取第 1/9 步确认代次 2 与退出，模拟 ECU 验证独占拒写、释放后写入、读回、恢复及两份快照和审计",
         "ops": [
           "capabilities",
           "effective",
@@ -2764,7 +2826,8 @@
           ],
           "probe": "probe_unavailable",
           "restored": true,
-          "reacquired": true
+          "reacquired": true,
+          "demo_restored": true
         }
       },
       "forbidden_side_effects": [

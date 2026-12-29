@@ -418,6 +418,54 @@ async fn interaction_lease_blocks_anonymous_operations_and_human_takeover_resets
             .actor,
         human_holder
     );
+    let current_write = lease
+        .acquire(interactive(actor("human"), &human_token))
+        .await
+        .expect("接管人申请写权")
+        .into_inner();
+    cli_interaction
+        .release(interactive(empty, &cli_token))
+        .await
+        .expect_err("旧会话迟到释放不能清掉新持有者");
+    assert_eq!(
+        lease
+            .get_holder(empty)
+            .await
+            .expect("新写权仍在")
+            .into_inner()
+            .actor,
+        human_holder
+    );
+    control
+        .disconnect(interactive(empty, &human_token))
+        .await
+        .expect("主动断链");
+    assert!(
+        lease
+            .get_holder(empty)
+            .await
+            .expect("断链清写权")
+            .into_inner()
+            .actor
+            .is_empty()
+    );
+    assert_eq!(
+        human_interaction
+            .heartbeat(interactive(empty, &human_token))
+            .await
+            .expect("断链保留交互心跳")
+            .into_inner()
+            .actor,
+        human_holder
+    );
+    lease
+        .release(interactive_signed(
+            empty,
+            &human_token,
+            &current_write.token,
+        ))
+        .await
+        .expect_err("断链前的写权失效");
     human_interaction
         .release(interactive(empty, &human_token))
         .await
@@ -528,5 +576,164 @@ async fn interaction_lease_blocks_anonymous_operations_and_human_takeover_resets
     );
     isolated_task.abort();
     let _ = isolated_task.await;
+    std::fs::remove_dir_all(dir).expect("清理");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_rejects_old_interaction_and_write_tokens_without_device_writes() {
+    let socket = Arc::new(
+        tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("端口"),
+    );
+    let addr = socket.local_addr().expect("地址");
+    let mut ecu = SimEcu::new(SimEcuConfig::default_ids());
+    ecu.poke(0x1000, &[7, 8]);
+    let slave = tokio::spawn(openape_sim_ecu::serve_udp(
+        ecu,
+        socket,
+        Arc::new(Metrics::new()),
+        openape_xcp::eth::HeaderMode::Headerless,
+    ));
+    let dir = std::env::temp_dir().join(format!("openape-lease-restart-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("独占临时目录");
+    let empty = p::Empty {};
+
+    let (old_interaction, old_write, holder) = {
+        let args = boot::Args::parse_from([
+            "openaped",
+            "--xcp-udp",
+            &addr.to_string(),
+            "--state-dir",
+            dir.to_str().expect("目录"),
+        ]);
+        let state = boot::build_state(&args, Arc::new(Metrics::new()))
+            .await
+            .expect("首次启动");
+        let app = server::build_router(state, &dir.join("empty"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定");
+        let url = format!("http://{}", listener.local_addr().expect("地址"));
+        let first_server =
+            tokio::spawn(async move { axum::serve(listener, app).await.expect("首次服务") });
+        let mut interaction = InteractionClient::connect(url.clone()).await.expect("交互");
+        let mut lease = WriteLeaseClient::connect(url.clone()).await.expect("写权");
+        let mut writer = WriteClient::connect(url).await.expect("写");
+        let interaction_grant = interaction
+            .acquire(actor("cli"))
+            .await
+            .expect("交互租约")
+            .into_inner();
+        let write_grant = lease
+            .acquire(interactive(actor("cli"), &interaction_grant.token))
+            .await
+            .expect("写权租约")
+            .into_inner();
+        let holder = interaction_grant.holder.expect("持有者").actor;
+        assert_eq!(write_grant.holder.expect("写权持有者").actor, holder);
+        assert_ne!(write_grant.token, interaction_grant.token);
+        let baseline = writer
+            .write_memory(interactive_signed(
+                write(),
+                &interaction_grant.token,
+                &write_grant.token,
+            ))
+            .await
+            .expect("重启前写入")
+            .into_inner();
+        assert_eq!(baseline.after_hex, "01 02");
+        drop(writer);
+        drop(lease);
+        drop(interaction);
+        first_server.abort();
+        let _ = first_server.await;
+        (interaction_grant.token, write_grant.token, holder)
+    };
+
+    let args = boot::Args::parse_from([
+        "openaped",
+        "--xcp-udp",
+        &addr.to_string(),
+        "--state-dir",
+        dir.to_str().expect("目录"),
+    ]);
+    let state = boot::build_state(&args, Arc::new(Metrics::new()))
+        .await
+        .expect("真实重启");
+    let app = server::build_router(state, &dir.join("empty"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("重启绑定");
+    let url = format!("http://{}", listener.local_addr().expect("重启地址"));
+    let restarted_server =
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("重启服务") });
+    let mut interaction = InteractionClient::connect(url.clone())
+        .await
+        .expect("重启交互");
+    let mut writer = WriteClient::connect(url.clone()).await.expect("重启写");
+    let mut reader = SessionClient::connect(url.clone()).await.expect("重启读");
+    let mut control = ControlClient::connect(url).await.expect("重启控制");
+
+    let err = interaction
+        .heartbeat(interactive(empty, &old_interaction))
+        .await
+        .expect_err("旧交互令牌心跳必须拒绝");
+    assert_eq!(err.code(), Code::PermissionDenied);
+    assert_eq!(
+        err.metadata().get("x-openape-reason").expect("原因"),
+        "lease_invalid_token"
+    );
+
+    let err = control
+        .disconnect(interactive(empty, &old_interaction))
+        .await
+        .expect_err("旧交互令牌操作必须拒绝");
+    assert_eq!(err.code(), Code::PermissionDenied);
+    assert_eq!(
+        err.metadata().get("x-openape-reason").expect("原因"),
+        "lease_invalid_token"
+    );
+
+    let fresh = interaction
+        .acquire(actor("cli"))
+        .await
+        .expect("重启后申请")
+        .into_inner();
+    let mut overwrite = write();
+    overwrite.data_hex = "0304".into();
+    let err = writer
+        .write_memory(interactive_signed(overwrite, &fresh.token, &old_write))
+        .await
+        .expect_err("旧写令牌必须拒绝");
+    assert_eq!(err.code(), Code::PermissionDenied);
+    assert_eq!(
+        err.metadata().get("x-openape-reason").expect("原因"),
+        "lease_invalid_token"
+    );
+
+    let read = reader
+        .read_memory(interactive(
+            p::ReadRequest {
+                address: "0x1000".into(),
+                len: 2,
+            },
+            &fresh.token,
+        ))
+        .await
+        .expect("重启后读回")
+        .into_inner();
+    assert_eq!(read.data_hex, "01 02", "重启后旧令牌尝试不得写入设备");
+    let audit = writer
+        .list_audit(empty)
+        .await
+        .expect("重启后审计")
+        .into_inner();
+    assert_eq!(audit.entries.len(), 1, "重启后拒绝不得追加成功写审计");
+    assert_eq!(audit.entries[0].actor, holder);
+
+    restarted_server.abort();
+    slave.abort();
+    let _ = restarted_server.await;
+    let _ = slave.await;
     std::fs::remove_dir_all(dir).expect("清理");
 }
