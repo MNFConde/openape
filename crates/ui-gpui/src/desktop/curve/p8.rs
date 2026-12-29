@@ -546,6 +546,69 @@ fn visible_window_downsampling_preserves_real_points_and_extrema() {
 }
 
 #[test]
+fn visible_window_buckets_follow_viewport_span_not_sample_extent() {
+    let mut history = VecDeque::new();
+    let flat = [
+        (0, 3.0),
+        (10, 1.0),
+        (20, 7.0),
+        (30, 2.0),
+        (40, 4.0),
+        (50, 6.0),
+    ];
+    for &(time_us, value) in &flat {
+        history.push_back(sample(time_us, value));
+    }
+    let window = TimeWindow {
+        start_us: 0,
+        end_us: 1_000,
+    };
+    let visible = visible_samples(&history, window, 8);
+
+    assert_eq!(visible, vec![(0, 3.0), (10, 1.0), (20, 7.0), (50, 6.0)]);
+    assert_eq!(visible, visible_slice(&flat, window, 8));
+    assert!(visible.iter().all(|point| flat.contains(point)));
+    assert!(visible.windows(2).all(|pair| pair[0].0 < pair[1].0));
+}
+
+#[test]
+fn downsampling_preserves_shared_history_for_recording() {
+    let mut data = live_model(4_096);
+    for index in 0..2_000_u64 {
+        ingest(&mut data, "rpm", index * 10, (index as f64).sin());
+    }
+    let before = data
+        .history("rpm")
+        .expect("共享历史")
+        .iter()
+        .copied()
+        .collect::<Vec<_>>();
+    assert_eq!(before.len(), 2_000);
+
+    let window = TimeWindow {
+        start_us: 1_000,
+        end_us: 2_000,
+    };
+    let visible = visible_samples(data.history("rpm").expect("共享历史"), window, 16);
+    assert!(!visible.is_empty());
+    assert!(visible.len() <= 16 * 4);
+    assert!(
+        visible
+            .iter()
+            .all(|&(time_us, _)| { (window.start_us..=window.end_us).contains(&time_us) })
+    );
+
+    let after = data
+        .history("rpm")
+        .expect("共享历史")
+        .iter()
+        .copied()
+        .collect::<Vec<_>>();
+    assert_eq!(after, before);
+    assert_eq!(data.table().row_count(), 1);
+}
+
+#[test]
 fn visible_samples_handles_wrapped_ring_buffer_and_duplicate_timestamps() {
     let mut history = VecDeque::new();
     for index in 0..100_u64 {

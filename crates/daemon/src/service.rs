@@ -144,6 +144,8 @@ impl ConfigTxState {
 /// daemon 的运行状态。
 #[derive(Debug)]
 pub struct AppState {
+    // 只收管网络响应的搬运任务，不包含设备事务。最后一个状态所有者退出时取消剩余任务。
+    streams: std::sync::Mutex<Option<tokio::task::JoinSet<()>>>,
     pub(crate) dbc: Option<Arc<openape_session::DbcBinding>>,
     pub(crate) interaction: crate::interaction::InteractionState,
     pub(crate) leases: tokio::sync::Mutex<openape_session::WriteLeaseBook>,
@@ -183,6 +185,31 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn spawn_stream(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let mut tasks = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(tasks) = tasks.as_mut() else { return };
+        while let Some(result) = tasks.try_join_next() {
+            if let Err(error) = result {
+                tracing::warn!(%error, "订阅发送任务异常退出");
+            }
+        }
+        tasks.spawn(task);
+    }
+
+    pub(crate) async fn stop_streams(&self) {
+        let tasks = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut tasks) = tasks {
+            tasks.shutdown().await;
+        }
+    }
+
     /// 只提供健康与指标，不碰硬件。
     pub fn idle(metrics: Arc<Metrics>) -> Self {
         let instance = openape_session::fresh_instance_id();
@@ -197,6 +224,7 @@ impl AppState {
             metrics,
             backend: default_backend(),
             cancel_connect: tokio::sync::watch::channel(()).0,
+            streams: std::sync::Mutex::new(Some(tokio::task::JoinSet::new())),
             interaction: Default::default(),
             leases: Default::default(),
             startup: None,
@@ -265,6 +293,7 @@ impl AppState {
             metrics,
             backend: default_backend(),
             cancel_connect: tokio::sync::watch::channel(()).0,
+            streams: std::sync::Mutex::new(Some(tokio::task::JoinSet::new())),
             interaction: Default::default(),
             leases: Default::default(),
             startup: None,
@@ -844,7 +873,7 @@ impl proto::recording_server::Recording for OpenApeService {
         let (rows, index) = prepared?;
 
         let (tx, rx) = tokio::sync::mpsc::channel(64);
-        tokio::spawn(async move {
+        self.state.spawn_stream(async move {
             for row in rows {
                 let point = proto::RecordingPoint {
                     timestamp_us: row.timestamp_us,
@@ -867,8 +896,13 @@ impl proto::recording_server::Recording for OpenApeService {
         let link = self.state.link().await;
         let mut reader = link.stream().subscribe();
         let (tx, rx) = tokio::sync::mpsc::channel(32);
-        tokio::spawn(async move {
-            while let Some(sample) = reader.recv().await {
+        self.state.spawn_stream(async move {
+            loop {
+                let sample = tokio::select! {
+                    biased;
+                    () = tx.closed() => break,
+                    next = reader.recv() => match next { Some(sample) => sample, None => break },
+                };
                 let message = proto::DaqSample {
                     pid: u32::from(sample.pid),
                     timestamp_us: sample.timestamp_us,
@@ -1676,5 +1710,57 @@ mod diagnostic_status_tests {
         assert_eq!(decoded.code().get(), 9001);
         assert_eq!(decoded.message(), "参数无效");
         assert!(!decoded.auto_retry_allowed());
+    }
+}
+
+#[cfg(test)]
+mod stream_ownership {
+    use super::*;
+    use proto::recording_server::Recording as _;
+
+    #[tokio::test]
+    async fn stopping_streams_closes_idle_and_late_subscriptions() {
+        use tokio_stream::StreamExt;
+        let state = Arc::new(AppState::idle(Arc::new(openape_diag::Metrics::new())));
+        let service = OpenApeService::new(state.clone());
+        for _ in 0..2 {
+            let mut rx = service
+                .stream_samples(Request::new(proto::StreamRequest::default()))
+                .await
+                .expect("订阅")
+                .into_inner();
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                state.stop_streams().await;
+                assert!(rx.next().await.is_none());
+            })
+            .await
+            .expect("停服应关闭活跃和迟到的订阅");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_idle_readers_exit_without_waiting_for_a_sample() {
+        let state = Arc::new(AppState::idle(Arc::new(openape_diag::Metrics::new())));
+        let service = OpenApeService::new(state.clone());
+        for _ in 0..32 {
+            let response = service
+                .stream_samples(Request::new(proto::StreamRequest::default()))
+                .await
+                .expect("订阅");
+            drop(response);
+        }
+        let mut tasks = state
+            .streams
+            .lock()
+            .expect("任务组")
+            .take()
+            .expect("未关停");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(task) = tasks.join_next().await {
+                task.expect("订阅正常退出");
+            }
+        })
+        .await
+        .expect("取消无需等空闲来源产生数据");
     }
 }

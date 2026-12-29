@@ -235,7 +235,7 @@ async fn timeout_counts_retries_and_reconnect_state_is_clean() {
     let scenario = SimScenario::new()
         .with_sample(0x1000, sample.clone())
         .with_fault(FaultPoint::times(
-            CommandCode::ShortUpload,
+            CommandCode::GetStatus,
             0,
             3,
             ScenarioFault::DropResponse,
@@ -246,11 +246,7 @@ async fn timeout_counts_retries_and_reconnect_state_is_clean() {
     );
     harness.master.connect(0).await.expect("建链成功");
 
-    let fault = harness
-        .master
-        .read(Address::new(0x1000), byte_len(4))
-        .await
-        .expect_err("三次尝试都被丢弃");
+    let fault = harness.master.status().await.expect_err("三次尝试都被丢弃");
     assert_eq!(
         fault.code(),
         FaultCode::new(Domain::Xcp, seq::TIMEOUT).expect("TIMEOUT 序号合法")
@@ -262,12 +258,13 @@ async fn timeout_counts_retries_and_reconnect_state_is_clean() {
         harness.events(),
         vec![
             event(CommandCode::Connect, ScenarioOutcome::Ok),
-            event(CommandCode::ShortUpload, ScenarioOutcome::Dropped),
-            event(CommandCode::ShortUpload, ScenarioOutcome::Dropped),
-            event(CommandCode::ShortUpload, ScenarioOutcome::Dropped),
+            event(CommandCode::GetStatus, ScenarioOutcome::Dropped),
+            event(CommandCode::GetStatus, ScenarioOutcome::Dropped),
+            event(CommandCode::GetStatus, ScenarioOutcome::Dropped),
         ]
     );
 
+    harness.master.status().await.expect("状态查询故障次数耗尽");
     assert_eq!(
         harness
             .master
@@ -352,6 +349,7 @@ async fn injected_disconnect_releases_resources_and_resets_reconnect_state() {
         "DTO 是 ODT 编号加固定样本字节"
     );
 
+    let before = harness.events().len();
     let fault = harness
         .master
         .read(Address::new(0x1000), byte_len(2))
@@ -367,13 +365,13 @@ async fn injected_disconnect_releases_resources_and_resets_reconnect_state() {
         "DAQ 资源释放后不再输出样本"
     );
     let events = harness.events();
-    let tail = &events[events.len() - 3..];
-    assert!(
-        tail.iter().all(|entry| {
-            entry.command == CommandCode::ShortUpload
-                && entry.outcome == ScenarioOutcome::Disconnected
-        }),
-        "首发与重发都应落在断链状态：{tail:?}"
+    assert_eq!(
+        &events[before..],
+        &[event(
+            CommandCode::ShortUpload,
+            ScenarioOutcome::Disconnected
+        )],
+        "断链后不得重发可能改变地址的读命令"
     );
 
     harness.master.connect(0).await.expect("断链后可重连");

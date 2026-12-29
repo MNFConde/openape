@@ -1503,18 +1503,35 @@ async fn mixed_calibrations_readback_mismatch_restores_in_reverse_order() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mixed_calibrations_unknown_result_restores_without_replaying_batch() {
+    verify_mixed_response_loss(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_calibrations_repeated_loss_reports_unconfirmed_restores() {
+    verify_mixed_response_loss(3).await;
+}
+
+async fn verify_mixed_response_loss(losses: usize) {
     let mut ecu = SimEcu::new(SimEcuConfig::default_ids());
     let entries = mixed_entries(&mut ecu);
     let target = MIXED_FAILURE_INDEX;
     let skip = downloads_before_chunk(&entries, target, 1);
-    // 第一块已写入后，第二块的三次传输都丢响应，当前项处于部分写入的未知态。
+    // 第一块已写入后，第二块丢响应，额外故障落到回滚命令，当前项处于部分写入的未知态。
     ecu = ecu.with_scenario(SimScenario::new().with_fault(FaultPoint::times(
         CommandCode::Download,
         skip,
-        3,
+        losses,
         ScenarioFault::DropResponse,
     )));
-    let harness = start(ecu, "mixed-unknown").await;
+    let harness = start(
+        ecu,
+        if losses == 1 {
+            "mixed-unknown"
+        } else {
+            "mixed-rollback-loss"
+        },
+    )
+    .await;
     let mut clients = connect_clients(&harness.url).await;
     let grant = clients
         .lease_a
@@ -1537,10 +1554,9 @@ async fn mixed_calibrations_unknown_result_restores_without_replaying_batch() {
     assert!(!result.committed, "结果未知不能误报已提交");
     assert!(result.failure.contains("超时"), "{}", result.failure);
     assert!(result.written.is_empty(), "失败批次不能返回成功项");
-    assert!(result.unrestored.is_empty(), "{:?}", result.unrestored);
 
     let operations = downloads(&harness.trace);
-    let restore_positions = assert_mixed_download_order(&operations, &entries, target);
+
     let failed_chunk = &entries[target].replacement[MIXED_WRITE_CHUNK..MIXED_WRITE_CHUNK * 2];
     let attempts = operations
         .iter()
@@ -1548,10 +1564,17 @@ async fn mixed_calibrations_unknown_result_restores_without_replaying_batch() {
             *address == entries[target].address && data.as_slice() == failed_chunk
         })
         .count();
-    assert_eq!(
-        attempts, 3,
-        "应答丢失只能做协议层有限重发，不能自动重放整批"
-    );
+    assert_eq!(attempts, 1, "应答丢失不得重发分块或重放整批");
+    if losses == 3 {
+        assert_eq!(result.unrestored.len(), 2, "{:?}", result.unrestored);
+        for entry in &entries[target - 1..=target] {
+            assert!(contains_address(&result.unrestored, entry.address));
+        }
+        harness.stop().await;
+        return;
+    }
+    assert!(result.unrestored.is_empty(), "{:?}", result.unrestored);
+    let restore_positions = assert_mixed_download_order(&operations, &entries, target);
     let first_restore = restore_positions.last().copied().expect("至少回滚一项");
     let replacement_bytes = entries
         .iter()

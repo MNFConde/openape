@@ -9,12 +9,14 @@
 //!    ——代次、写权、工程、地址范围再次复核，设备侧复用既有的独占事务与写入口，
 //!    审计与快照仍由那条路径写。未知结果按未确认处理，不重放。
 //! 3. **报告**：状态目录外的报告文件周期性原子重写，供真实链路对账读取。
+//! 4. **任务归属**：句柄持有喂流与报告任务的回收权；喂流只持弱状态与共享内核，
+//!    取消在安全点生效，正在执行的写事务不被强停，显式收工时等待两个任务退出。
 //!
 //! 放 daemon 而不是 `openape-script`：订阅事件流、拿写权租约、用独占事务都是
 //! daemon 的职责；脚本 crate 只认逻辑批次与意图，不认识 gRPC 与租约。
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use openape_cal_core::adapter::{AdapterEvent, EventData};
@@ -23,6 +25,7 @@ use openape_script::host::{HostConfig, IntentGate, StepOutcome};
 use openape_script::supervisor::{WorkerConfig, WorkerEngine};
 use openape_script::{BatchIn, DtoIn, LoadOptions, RawFrameIn, ScriptHost, SignalIn, TxIntent};
 use openape_session::EventReader;
+use tokio::task::JoinHandle;
 
 use crate::service::{AppState, OpenApeService};
 
@@ -135,7 +138,15 @@ struct Inner {
 
 /// 脚本运行时的可共享句柄。
 pub struct ScriptHandle {
-    inner: tokio::sync::Mutex<Inner>,
+    inner: Arc<tokio::sync::Mutex<Inner>>,
+    cancel: tokio::sync::watch::Sender<bool>,
+    tasks: tokio::sync::Mutex<ScriptTasks>,
+}
+
+/// 喂流与报告任务的回收权。任务只持弱状态和共享内核，不反向持有句柄。
+struct ScriptTasks {
+    feed: Option<JoinHandle<()>>,
+    report: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for ScriptHandle {
@@ -154,6 +165,34 @@ impl ScriptHandle {
     pub async fn report_json(&self) -> String {
         let inner = self.inner.lock().await;
         inner.report_json()
+    }
+
+    /// 在安全点停止脚本运行时，并等待喂流与报告任务回收。
+    ///
+    /// 已经开始的脚本写事务会完整走完，不会被 abort；尚未开始的意图与批次不再
+    /// 下发。重复调用是幂等的，后到的调用者也会等首次收工完成后再返回。
+    pub async fn shutdown(&self) {
+        self.cancel.send_replace(true);
+        // 等待期间保留句柄。调用者被取消时，下一次收工仍可接着等待。
+        let mut tasks = self.tasks.lock().await;
+        if let Some(feed) = tasks.feed.as_mut() {
+            if let Err(error) = feed.await {
+                tracing::warn!(%error, "脚本喂流任务异常退出");
+            }
+            tasks.feed = None;
+        }
+        {
+            let mut inner = self.inner.lock().await;
+            inner.write_report(true);
+            // 发送端关闭即报告任务的取消信号；任务会先排空最新快照再退出。
+            inner.reports = None;
+        }
+        if let Some(report) = tasks.report.as_mut()
+            && let Err(error) = report.await
+        {
+            tracing::warn!(%error, "脚本报告任务异常退出");
+        }
+        tasks.report = None;
     }
 }
 
@@ -209,7 +248,7 @@ impl Inner {
 
     /// 报告落盘：临时文件写完再 rename，读到的永远是完整的一份。
     ///
-    /// `force` 用于流关闭时的收尾：最后一拍必须落下去，不能被节流吞掉。
+    /// `force` 用于流关闭与收工时的收尾：最后一拍必须落下去，不能被节流吞掉。
     fn write_report(&mut self, force: bool) {
         let Some(reports) = &self.reports else {
             return;
@@ -225,30 +264,50 @@ impl Inner {
     }
 }
 
-// 一个写任务顺序替换报告。慢盘只合并过时的诊断快照，不占用脚本批处理线程。
-fn report_writer(path: PathBuf) -> tokio::sync::watch::Sender<String> {
+/// 起一个写任务顺序替换报告；返回发送端与任务句柄。
+///
+/// 慢盘只合并过时的诊断快照，不占用脚本批处理线程。发送端全部关闭即取消：
+/// 任务先把最新快照落盘，再退出；回收等待由 [`ScriptHandle::shutdown`] 负责。
+fn report_writer(path: PathBuf) -> (tokio::sync::watch::Sender<String>, JoinHandle<()>) {
     let (tx, mut rx) = tokio::sync::watch::channel(String::new());
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let tmp = path.with_extension("tmp");
+        let mut written = String::new();
         while rx.changed().await.is_ok() {
             let json = rx.borrow_and_update().clone();
-            if let Some(parent) = path.parent()
-                && let Err(error) = tokio::fs::create_dir_all(parent).await
-            {
-                tracing::warn!(%error, "建脚本报告目录失败");
+            if json == written {
                 continue;
             }
-            let result = async {
-                tokio::fs::write(&tmp, json).await?;
-                tokio::fs::rename(&tmp, &path).await
-            }
-            .await;
-            if let Err(error) = result {
-                tracing::warn!(%error, path = %path.display(), "写脚本报告失败");
+            if write_report_file(&path, &tmp, &json).await {
+                written = json;
             }
         }
+        // 关闭前最后一份可能还没被 changed() 观察到，退出前再排空一次。
+        let json = rx.borrow_and_update().clone();
+        if !json.is_empty() && json != written {
+            let _ = write_report_file(&path, &tmp, &json).await;
+        }
     });
-    tx
+    (tx, task)
+}
+
+async fn write_report_file(path: &Path, tmp: &Path, json: &str) -> bool {
+    if let Some(parent) = path.parent()
+        && let Err(error) = tokio::fs::create_dir_all(parent).await
+    {
+        tracing::warn!(%error, "建脚本报告目录失败");
+        return false;
+    }
+    let result = async {
+        tokio::fs::write(tmp, json).await?;
+        tokio::fs::rename(tmp, path).await
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, path = %path.display(), "写脚本报告失败");
+        return false;
+    }
+    true
 }
 
 /// 把脚本运行时挂到状态上并起喂流任务。
@@ -271,17 +330,42 @@ pub fn attach(
         tick_us: args.script_tick_us.max(100),
         stateful: args.script_stateful,
     };
-    let handle = build_handle(state, &options).map_err(|error| {
+    let load_error = |error: String| {
         openape_diag::Fault::new(
             openape_diag::FaultCode::from_const(openape_diag::Domain::Session, 46),
             openape_diag::Severity::Fatal,
             format!("脚本 {} 装载失败：{error}", path.display()),
         )
         .with_hint("先跑 `openape script check <file>` 看诊断，再改脚本")
-    })?;
-    let _ = state.script.set(handle.clone());
-    tokio::spawn(feed(state.clone(), handle.clone()));
+    };
+    let duplicate = || load_error("本实例已经挂载脚本".into());
+    if state.script.get().is_some() {
+        return Err(duplicate());
+    }
+    let handle = build_handle(state, &options).map_err(load_error)?;
+    let mut tasks = handle
+        .tasks
+        .try_lock()
+        .map_err(|_| load_error("脚本任务初始化冲突".into()))?;
+    state.script.set(handle.clone()).map_err(|_| duplicate())?;
+    let cancel = handle.cancel.subscribe();
+    let feed = tokio::spawn(feed(
+        Arc::downgrade(state),
+        Arc::clone(&handle.inner),
+        cancel,
+    ));
+    tasks.feed = Some(feed);
+    drop(tasks);
     Ok(Some(handle))
+}
+
+/// 停止挂在状态上的脚本运行时，并等待喂流与报告任务回收。
+///
+/// 当前正在执行的脚本写事务会完整结束；尚未开始的批次与意图不再下发。
+pub async fn shutdown(state: &AppState) {
+    if let Some(handle) = state.script.get() {
+        handle.shutdown().await;
+    }
 }
 
 /// 解析工作进程路径：显式给出 → 环境变量 → daemon 同目录。
@@ -335,8 +419,16 @@ fn build_handle(
     let generation = current_generation(state);
     host.init("startup", generation, 0)
         .map_err(|error| error.to_string())?;
+    let (reports, report) = match options.report.clone() {
+        Some(path) => {
+            let (sender, task) = report_writer(path);
+            (Some(sender), Some(task))
+        }
+        None => (None, None),
+    };
+    let (cancel, _) = tokio::sync::watch::channel(false);
     Ok(Arc::new(ScriptHandle {
-        inner: tokio::sync::Mutex::new(Inner {
+        inner: Arc::new(tokio::sync::Mutex::new(Inner {
             host,
             options: options.clone(),
             generation,
@@ -344,9 +436,11 @@ fn build_handle(
             report: ScriptReport::default(),
             started: Instant::now(),
             last_report: None,
-            reports: options.report.clone().map(report_writer),
+            reports,
             tick_us: options.tick_us,
-        }),
+        })),
+        cancel,
+        tasks: tokio::sync::Mutex::new(ScriptTasks { feed: None, report }),
     }))
 }
 
@@ -373,24 +467,69 @@ fn current_generation(state: &AppState) -> u64 {
     }
 }
 
+fn is_cancelled(cancel: &tokio::sync::watch::Receiver<bool>) -> bool {
+    *cancel.borrow() || cancel.is_closed()
+}
+
+async fn wait_cancelled(cancel: &mut tokio::sync::watch::Receiver<bool>) {
+    if is_cancelled(cancel) {
+        return;
+    }
+    let _ = cancel.changed().await;
+}
+
+async fn wait_or_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>, wait: Duration) -> bool {
+    if is_cancelled(cancel) {
+        return true;
+    }
+    let fired = tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel) => true,
+        _ = tokio::time::sleep(wait) => false,
+    };
+    fired || is_cancelled(cancel)
+}
+
 /// 喂流任务：等链路起来 → 订阅事件流 → 按拍冲批 → 意图执行 → 周期性写报告。
-async fn feed(state: Arc<AppState>, handle: Arc<ScriptHandle>) {
+///
+/// 只持弱状态与共享内核，不把 `AppState` 或 `ScriptHandle` 强引用留在任务里。
+async fn feed(
+    state: Weak<AppState>,
+    inner: Arc<tokio::sync::Mutex<Inner>>,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+) {
     loop {
-        let reader = {
-            let link = state.link.read().await;
-            if link.capture().is_some() {
-                Some(link.events().subscribe())
-            } else {
-                None
+        if is_cancelled(&cancel) {
+            break;
+        }
+        let Some(application) = state.upgrade() else {
+            break;
+        };
+        let reader = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel) => return,
+            link = application.link.read() => {
+                if link.capture().is_some() {
+                    Some(link.events().subscribe())
+                } else {
+                    None
+                }
             }
         };
+        drop(application);
         let Some(mut reader) = reader else {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            if wait_or_cancel(&mut cancel, Duration::from_millis(20)).await {
+                break;
+            }
             continue;
         };
-        consume(&state, &handle, &mut reader).await;
+        if consume(&state, &inner, &mut reader, &mut cancel).await {
+            break;
+        }
         // 流关闭（断链）后回到等待，重连起来再订阅。
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        if wait_or_cancel(&mut cancel, Duration::from_millis(20)).await {
+            break;
+        }
     }
 }
 
@@ -399,17 +538,30 @@ async fn feed(state: Arc<AppState>, handle: Arc<ScriptHandle>) {
 /// 批窗口按"从本批第一条事件起算"的固定期限切批，不是每次收到事件就重置——
 /// 后者在有持续流量时永远等不到静默，批会退化成"读者追上生产者就切"，不再是
 /// 一拍一批。
-async fn consume(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, reader: &mut EventReader) {
-    let tick_us = handle.inner.lock().await.tick_us;
+async fn consume(
+    state: &Weak<AppState>,
+    inner: &Arc<tokio::sync::Mutex<Inner>>,
+    reader: &mut EventReader,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    let tick_us = inner.lock().await.tick_us;
     let window = Duration::from_micros(tick_us);
     let mut pending = BatchBuilder::default();
     let mut deadline: Option<tokio::time::Instant> = None;
     loop {
+        if is_cancelled(cancel) || state.strong_count() == 0 {
+            return true;
+        }
         let wait = match deadline {
             Some(at) => at.saturating_duration_since(tokio::time::Instant::now()),
             None => window,
         };
-        match tokio::time::timeout(wait, reader.recv()).await {
+        let received = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel) => return true,
+            result = tokio::time::timeout(wait, reader.recv()) => result,
+        };
+        match received {
             Ok(Some(record)) => {
                 let event = record.event();
                 let boundary = (
@@ -420,7 +572,9 @@ async fn consume(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, reader: &mut
                     .boundary
                     .is_some_and(|previous| previous != boundary)
                 {
-                    flush(state, handle, &mut pending).await;
+                    if flush(state, inner, &mut pending, cancel).await {
+                        return true;
+                    }
                     deadline = None;
                 }
                 pending.boundary = Some(boundary);
@@ -434,19 +588,23 @@ async fn consume(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, reader: &mut
                     || pending.dtos.len() >= limits::BATCH_DTOS
                     || pending.signals.len() >= limits::BATCH_SIGNALS
                 {
-                    flush(state, handle, &mut pending).await;
+                    if flush(state, inner, &mut pending, cancel).await {
+                        return true;
+                    }
                     deadline = None;
                 }
             }
             Ok(None) => {
-                flush(state, handle, &mut pending).await;
-                handle.inner.lock().await.write_report(true);
-                return;
+                if flush(state, inner, &mut pending, cancel).await {
+                    return true;
+                }
+                inner.lock().await.write_report(true);
+                return false;
             }
             Err(_) => {
                 // 窗口到期：有东西就冲一批，没有就空转等下一拍。
-                if !pending.is_empty() {
-                    flush(state, handle, &mut pending).await;
+                if !pending.is_empty() && flush(state, inner, &mut pending, cancel).await {
+                    return true;
                 }
                 deadline = None;
             }
@@ -509,12 +667,23 @@ impl BatchBuilder {
 }
 
 /// 把攒好的批次交给脚本宿主，并执行它发出的事务意图。
-async fn flush(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, pending: &mut BatchBuilder) {
+async fn flush(
+    state: &Weak<AppState>,
+    inner: &Arc<tokio::sync::Mutex<Inner>>,
+    pending: &mut BatchBuilder,
+    cancel: &tokio::sync::watch::Receiver<bool>,
+) -> bool {
     let batch = std::mem::take(pending);
     let Some((generation, epoch)) = batch.boundary else {
-        return;
+        return is_cancelled(cancel);
     };
-    let mut inner = handle.inner.lock().await;
+    if is_cancelled(cancel) || state.strong_count() == 0 {
+        return true;
+    }
+    let mut inner = inner.lock().await;
+    if is_cancelled(cancel) {
+        return true;
+    }
     inner.report.batches += 1;
     let batch_no = inner.report.batches;
     inner.report.last_batch = batch_no;
@@ -538,7 +707,9 @@ async fn flush(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, pending: &mut 
             }
             Err(error) => {
                 inner.report.last_detail = Some(error.to_string());
-                return;
+                let stopped = is_cancelled(cancel);
+                inner.write_report(stopped);
+                return stopped;
             }
         }
     }
@@ -559,10 +730,12 @@ async fn flush(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, pending: &mut 
     };
     if let Err(error) = inner.host.submit(input) {
         inner.report.last_detail = Some(error.to_string());
-        inner.write_report(false);
-        return;
+        let stopped = is_cancelled(cancel);
+        inner.write_report(stopped);
+        return stopped;
     }
     let outcomes = inner.host.service();
+    let mut state_gone = false;
     for outcome in outcomes {
         match outcome {
             StepOutcome::Committed { .. } => {
@@ -577,11 +750,16 @@ async fn flush(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, pending: &mut 
                 // 意图逐条执行：出现未确认就停手，本批剩余的不再下发（不重放）。
                 let mut stop = false;
                 for (_, intent) in &queued {
-                    if stop {
+                    if stop || state_gone || is_cancelled(cancel) {
                         inner.report.intents_skipped += 1;
                         continue;
                     }
-                    let outcome = OpenApeService::new(Arc::clone(state))
+                    let Some(application) = state.upgrade() else {
+                        inner.report.intents_skipped += 1;
+                        state_gone = true;
+                        continue;
+                    };
+                    let outcome = OpenApeService::new(application)
                         .execute_script_intent(token.as_ref(), inner.generation, epoch, intent)
                         .await;
                     match &outcome {
@@ -606,7 +784,9 @@ async fn flush(state: &Arc<AppState>, handle: &Arc<ScriptHandle>, pending: &mut 
             }
         }
     }
-    inner.write_report(false);
+    let stopped = state_gone || is_cancelled(cancel);
+    inner.write_report(stopped);
+    stopped
 }
 
 /// 解析写权令牌。格式不对就当作没有。

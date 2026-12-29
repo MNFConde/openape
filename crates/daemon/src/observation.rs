@@ -32,7 +32,7 @@ impl p::observation_server::Observation for OpenApeService {
             .ok_or_else(|| Status::failed_precondition("CAN 采集已结束"))?;
         let mut daq = capture.stream().subscribe();
         let (tx, rx) = tokio::sync::mpsc::channel(64);
-        tokio::spawn(async move {
+        self.state.spawn_stream(async move {
             let (mut can_open, mut daq_open) = (true, true);
             while can_open || daq_open {
                 let sample = tokio::select! {

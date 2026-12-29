@@ -7,9 +7,9 @@
 use openape_assembly::backend::Backend;
 use openape_cal_core::MeasurementId;
 use openape_cal_core::adapter::{
-    AdapterEvent as DomainEvent, ConfigRevision, ConnectionEpoch, DaemonInstanceId, EventData,
-    EventIdentity, EventTime, FrameFormat, Gap, GapReason, RawCanFrame as DomainRawCan, Seq,
-    SignalValue, SourceId, TimeAnomaly, TimeOrigin, XcpDto as DomainDto, negotiate_version,
+    AdapterEvent as DomainEvent, Capability, ConfigRevision, ConnectionEpoch, DaemonInstanceId,
+    EventData, EventIdentity, EventTime, FrameFormat, Gap, GapReason, RawCanFrame as DomainRawCan,
+    Seq, SignalValue, SourceId, TimeAnomaly, TimeOrigin, XcpDto as DomainDto, negotiate_version,
     require_subset,
 };
 use openape_proto as proto;
@@ -107,6 +107,17 @@ impl proto::adapter_server::Adapter for OpenApeService {
         );
         require_subset(&requested, &declared)
             .map_err(|gap| Status::failed_precondition(gap.to_string()))?;
+        if let Some(cap) = requested.iter().find(|cap| {
+            !matches!(
+                cap,
+                Capability::RawReceive | Capability::DtoStream | Capability::SignalValues
+            )
+        }) {
+            return Err(Status::failed_precondition(format!(
+                "{} 不产生观测流，请选择 raw_receive、dto_stream 或 signal_values",
+                cap.label()
+            )));
+        }
         // 陈旧代次：请求来自重连之前，直接拒绝而不是让调用方等一条不会来的流。
         if let Some(expected) = request.expected_epoch
             && expected != metadata.epoch().get()
@@ -127,8 +138,7 @@ impl proto::adapter_server::Adapter for OpenApeService {
         drop(link);
 
         let (tx, rx) = queue::channel()?;
-        tokio::spawn(async move {
-            use openape_cal_core::adapter::Capability;
+        self.state.spawn_stream(async move {
             let mut seq = 0u64;
             loop {
                 let record = tokio::select! {
@@ -145,7 +155,9 @@ impl proto::adapter_server::Adapter for OpenApeService {
                     // 覆盖发生在过滤之前，无法推断其中有多少条匹配。
                     let mut gap = to_proto(version, &record);
                     gap.delivery_seq = seq;
-                    gap.seq = gap.seq.saturating_sub(skipped);
+                    // 过滤前的覆盖数只代表原始广播事件。没有可证明的首个源序号。
+                    gap.seq = 0;
+                    gap.device_time = None;
                     gap.payload = Some(proto::adapter_event::Payload::Gap(proto::GapSample {
                         reason: "upstream_lag_before_filter".into(),
                         skipped,

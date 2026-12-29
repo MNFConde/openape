@@ -2,57 +2,65 @@
 
 /// 按时间桶对单个连续信号段降采样，最多使用 `pixels` 个桶。
 ///
-/// 输入点按时间不递减排列；断链、重配和缺口由调用方分段后分别处理。
-/// 非空桶保留首、末、最小和最大点，按原始顺序去重；相同极值取最早出现者。
-/// 空桶不生成点，`pixels` 为零时返回空。
-pub fn envelope(points: &[(u64, f64)], pixels: usize) -> Vec<(u64, f64)> {
-    if points.is_empty() || pixels == 0 {
+/// 输入点按时间不递减排列；桶宽由显式可视时间范围
+/// `window_start_us..=window_end_us` 和 `pixels` 决定。断链、重配和缺口由调用方
+/// 分段后分别处理。非空桶保留首、末、最小和最大点，按原始顺序去重；相同极值取
+/// 最早出现者。空桶不生成点，`pixels` 为零时返回空。
+pub fn envelope_in_window<I>(
+    points: I,
+    window_start_us: u64,
+    window_end_us: u64,
+    pixels: usize,
+) -> Vec<(u64, f64)>
+where
+    I: IntoIterator<Item = (u64, f64)>,
+{
+    if pixels == 0 || window_start_us > window_end_us {
         return Vec::new();
     }
-
-    let start = points[0].0;
-    let span = points[points.len() - 1].0.saturating_sub(start);
+    let points = points.into_iter();
+    let capacity = points.size_hint().0.min(pixels.saturating_mul(4));
+    let span = window_end_us - window_start_us;
     let pixel_scale = pixels as u128;
     let last_bucket = pixel_scale - 1;
+    let mut result = Vec::with_capacity(capacity);
+    let mut current_bucket = None;
+    let mut candidates = [(0_usize, 0_u64, 0.0_f64); 4];
 
-    let mut result = Vec::with_capacity(points.len().min(pixels.saturating_mul(4)));
-    let mut current_bucket = 0;
-    let mut first_index = 0;
-    let mut last_index = 0;
-    let mut min_index = 0;
-    let mut max_index = 0;
-
-    for (index, &(time, value)) in points.iter().enumerate().skip(1) {
-        let bucket = bucket_index(time, start, span, pixel_scale, last_bucket);
-        if bucket != current_bucket {
-            emit_bucket(
-                &mut result,
-                points,
-                [first_index, last_index, min_index, max_index],
-            );
-            current_bucket = bucket;
-            first_index = index;
-            last_index = index;
-            min_index = index;
-            max_index = index;
+    for (index, (time, value)) in points.enumerate() {
+        if time < window_start_us || time > window_end_us {
             continue;
         }
-
-        last_index = index;
-        if value < points[min_index].1 {
-            min_index = index;
+        let bucket = bucket_index(time, window_start_us, span, pixel_scale, last_bucket);
+        if current_bucket != Some(bucket) {
+            if current_bucket.is_some() {
+                emit_bucket(&mut result, candidates);
+            }
+            current_bucket = Some(bucket);
+            candidates = [(index, time, value); 4];
+            continue;
         }
-        if value > points[max_index].1 {
-            max_index = index;
+        candidates[1] = (index, time, value);
+        if value < candidates[2].2 {
+            candidates[2] = (index, time, value);
+        }
+        if value > candidates[3].2 {
+            candidates[3] = (index, time, value);
         }
     }
-
-    emit_bucket(
-        &mut result,
-        points,
-        [first_index, last_index, min_index, max_index],
-    );
+    if current_bucket.is_some() {
+        emit_bucket(&mut result, candidates);
+    }
     result
+}
+
+/// 按样本首末时间范围降采样，等价于以首末时间作为可视窗口调用
+/// [`envelope_in_window`]。
+pub fn envelope(points: &[(u64, f64)], pixels: usize) -> Vec<(u64, f64)> {
+    let (Some(first), Some(last)) = (points.first(), points.last()) else {
+        return Vec::new();
+    };
+    envelope_in_window(points.iter().copied(), first.0, last.0, pixels)
 }
 
 fn bucket_index(time: u64, start: u64, span: u64, pixel_scale: u128, last_bucket: u128) -> usize {
@@ -64,15 +72,15 @@ fn bucket_index(time: u64, start: u64, span: u64, pixel_scale: u128, last_bucket
     scaled.min(last_bucket) as usize
 }
 
-fn emit_bucket(output: &mut Vec<(u64, f64)>, points: &[(u64, f64)], mut indices: [usize; 4]) {
-    indices.sort_unstable();
+fn emit_bucket(output: &mut Vec<(u64, f64)>, mut candidates: [(usize, u64, f64); 4]) {
+    candidates.sort_unstable_by_key(|candidate| candidate.0);
     let mut previous = None;
-    for index in indices {
+    for (index, time, value) in candidates {
         if previous == Some(index) {
             continue;
         }
         previous = Some(index);
-        output.push(points[index]);
+        output.push((time, value));
     }
 }
 
@@ -174,6 +182,109 @@ mod tests {
         assert_eq!(
             envelope(&points, usize::MAX),
             vec![(0, 1.0), (u64::MAX - 1, 2.0), (u64::MAX, 3.0)]
+        );
+    }
+
+    #[test]
+    fn window_bucket_width_uses_visible_range_and_skips_empty_buckets() {
+        let points = [
+            (0, 3.0),
+            (10, 1.0),
+            (20, 5.0),
+            (30, 2.0),
+            (40, 4.0),
+            (50, 2.5),
+        ];
+
+        let windowed = envelope_in_window(points.iter().copied(), 0, 1_000, 8);
+        assert_eq!(windowed, vec![(0, 3.0), (10, 1.0), (20, 5.0), (50, 2.5)]);
+        assert_eq!(envelope(&points, 8), points.to_vec());
+        assert!(windowed.iter().all(|point| points.contains(point)));
+        assert!(windowed.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(envelope_in_window(points[..0].iter().copied(), 0, 1_000, 8).is_empty());
+        assert!(envelope_in_window(points.iter().copied(), 0, 1_000, 0).is_empty());
+    }
+
+    #[test]
+    fn points_outside_window_are_filtered_and_inverted_range_is_empty() {
+        let points = [
+            (0, 99.0),
+            (50, -99.0),
+            (100, 3.0),
+            (110, 1.0),
+            (190, 5.0),
+            (200, 2.0),
+            (210, -99.0),
+            (500, 99.0),
+        ];
+
+        let windowed = envelope_in_window(points.iter().copied(), 100, 200, 4);
+        assert_eq!(
+            windowed,
+            vec![(100, 3.0), (110, 1.0), (190, 5.0), (200, 2.0)]
+        );
+        assert!(windowed.iter().all(|point| points.contains(point)));
+        assert!(windowed.windows(2).all(|pair| pair[0].0 < pair[1].0));
+
+        assert!(envelope_in_window(points.iter().copied(), 300, 400, 4).is_empty());
+        assert!(envelope_in_window(points.iter().copied(), 200, 100, 4).is_empty());
+        assert!(envelope_in_window(points[..1].iter().copied(), 100, 100, 4).is_empty());
+    }
+
+    #[test]
+    fn window_offset_aligns_buckets_without_inventing_points() {
+        let points = [
+            (1_000, 3.0),
+            (1_010, 1.0),
+            (1_900, 5.0),
+            (1_910, 2.0),
+            (1_920, 4.0),
+            (1_930, 6.0),
+        ];
+
+        let windowed = envelope_in_window(points.iter().copied(), 1_000, 2_000, 8);
+        assert_eq!(
+            windowed,
+            vec![
+                (1_000, 3.0),
+                (1_010, 1.0),
+                (1_900, 5.0),
+                (1_910, 2.0),
+                (1_930, 6.0),
+            ]
+        );
+        assert!(windowed.iter().all(|point| points.contains(point)));
+        assert!(windowed.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    }
+
+    #[test]
+    fn dense_window_output_is_bounded_and_preserves_extrema_order() {
+        let points = (0..200_000_u64)
+            .map(|index| {
+                let value = if index == 50_000 {
+                    -100.0
+                } else if index == 150_000 {
+                    100.0
+                } else {
+                    (index % 7) as f64
+                };
+                (index * 10, value)
+            })
+            .collect::<Vec<_>>();
+        let window_start = 100_000;
+        let window_end = 1_500_000;
+        let pixels = 128;
+        let windowed = envelope_in_window(points.iter().copied(), window_start, window_end, pixels);
+
+        assert!(!windowed.is_empty());
+        assert!(windowed.len() <= pixels * 4);
+        assert!(windowed.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(windowed.contains(&(500_000, -100.0)));
+        assert!(windowed.contains(&(1_500_000, 100.0)));
+        assert!(
+            windowed
+                .iter()
+                .all(|point| points[(point.0 / 10) as usize] == *point)
         );
     }
 }

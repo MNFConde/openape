@@ -102,7 +102,7 @@ impl p::telemetry_server::Telemetry for OpenApeService {
         let mut can = capture.subscribe_can();
         let mut daq = capture.stream().subscribe();
         let (tx, rx) = tokio::sync::mpsc::channel(64);
-        tokio::spawn(async move {
+        self.state.spawn_stream(async move {
             let mut daq_open = true;
             while can.is_some() || daq_open {
                 let (sample, values) = tokio::select! {

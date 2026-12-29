@@ -2,7 +2,7 @@
 type: design
 status: draft
 summary: "工作台产品交互设计与 P1～P12 验收矩阵：数据标识、便携配置、统一变更集、高级操作组合基础命令、暂停与历史"
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # 工作台产品交互设计与验收矩阵
@@ -444,3 +444,13 @@ f3ca86c 普通 CI 52509164102 成功。双端安装与各 81 项诊断通过，�
 - 真实回环 UDP 的首个 Download 阻塞时接管超时，旧心跳及主动操作持续拒绝，健康与审计可查。批写迟到失败不改变登记。服务端超时和客户端传输期限先到分别核对 DeadlineExceeded 和带超时原因的 Cancelled。Windows 见 tmp/wlate65b.log。
 - 中断接管强停真实 daemon 子进程，重启无新增设备命令；确认旧服务退出，按批次、快照和逐项审计核查。测试台架独立核对 24 项，包括分块写入的部分结果。模拟操作员停服留档后重新申请、再次读回，未自动重放或回滚。双端见 tmp/review65b.log、tmp/w65.log。硬件锁的释放和重取单独验证，Windows 见 tmp/lock65.log，忽略项是子进程辅助入口。现场授权恢复留在 M10-HW。
 - Windows 的工作台权限、GPUI 与交互单测见 tmp/w64-check.log。实窗 tmp/ux64/smoke.log 和 tmp/ux64/assist.log 覆盖编辑、空工程、回放、分页、共轴、MCP 拒绝、紧急停止、状态、分组、选量和写入。CLI 强退、接管和禁止重放由真实 CLI 与桌面数据源联动验证。持续协作历史与断线重同步仍由 P10.05b/c 验收。
+
+### 2026-12-30 P10.02 阶段回归
+
+- M9-05.02 保留 8 条控制命令、1024 个 DAQ 样本和 1024 行录制默认容量。采集泵在独占期间积压暂停和独占请求，超时后释放租约，验证迟到请求不会接管。再压满控制队列，停泵总时限仍为 SHUTDOWN_GRACE。见 session 的 capture 测试及 xcp 的 can_master、eth_framing。超时重发口径见 D-42。
+- M9-05.07 每个读者从订阅开始独立计数。正常排空后 produced 等于 delivered 加 dropped_slow_consumer，未进入队列的 rejected 另计，取消时尚未交出的数据列为 abandoned。录制使用独立队列，正常收尾以成功解码的输入行核对写出和背压丢弃。CSV 写满测试核对报错路径和已完成 MF4。见 daemon 的 adapter/queue、session 的 daq_stream 和 recorder。
+- WSL 记录见 tmp/cap67.log、tmp/check67.log、tmp/check68b.log 和 tmp/si67.log。Windows 原生记录见 tmp/w67.log，覆盖脚本挂载、收工、适配服务和录制。tmp/ui67b.log 覆盖 64 项桌面测试，降采样只读取可视窗口，首末与极值按原序去重。该轮未验跨缺口分段。
+- 继续核实传输缓存与 RSS、代理取消和重连，再对完整工作负载核对性能门。既有四小时压测不重复执行。
+- M9-05.04 静态队列、快慢端与实际占用见 [订阅短测](14-performance.md)。tmp/gateway68.log 另核对 TLS、认证拒绝、只读方法权限、取消和脱敏，尚待快慢端代理对照。
+- 批写在一个分块丢响应时逆序恢复并重连回读。连续丢三个响应时，后两次落在恢复命令，须逐项列出两个未确认地址。两种场景均核对原分块只发一次。模拟从站用 GET_STATUS 验证可重发查询，断链后的 SHORT_UPLOAD 仅发送一次。
+- 补测 tmp/w68b.log，Windows 原生共 223 项通过，含满队列停泵、双向缺口合并、连续丢响应的回滚和两种 UDP 帧头。全仓门禁见 tmp/gate68c.log。

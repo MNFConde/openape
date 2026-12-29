@@ -33,7 +33,7 @@ pub struct XcpConfig {
     pub response_id: CanId,
     /// 单次等待响应的时限。
     pub timeout: Duration,
-    /// 超时后的重发次数。
+    /// 无状态查询超时后的重发次数。有副作用或会改变从站状态的命令不重发。
     pub retries: u8,
     /// 解锁用的种子密钥算法。真实 ECU 的算法各不相同，默认是示例算法——
     /// 对着不认识它的 ECU 必然一直锁着，这是预期行为而不是缺陷。
@@ -186,7 +186,12 @@ impl CanXcpMaster {
     async fn transact(&self, command: &Command) -> Result<Vec<u8>, Fault> {
         let code = command.code() as u8;
         let frame = self.command_frame(command)?;
-        for _ in 0..=self.config.retries {
+        let retries = if retry_after_timeout(command) {
+            self.config.retries
+        } else {
+            0
+        };
+        for _ in 0..=retries {
             self.bus
                 .send(frame.clone())
                 .await
@@ -195,7 +200,7 @@ impl CanXcpMaster {
                 return Ok(payload);
             }
         }
-        Err(self.timeout_fault(code))
+        Err(self.timeout_fault(code, retries))
     }
 
     /// 把命令编成要发出去的帧。定宽载体（经典 CAN）补齐到经典上限；
@@ -229,7 +234,8 @@ impl CanXcpMaster {
         from_slave.min(from_bus).max(1)
     }
 
-    /// 等到一条属于本命令的响应。`None` 表示等到期限仍未收到（可重发）。
+    /// 等到一条属于本命令的响应。`None` 表示等到期限仍未收到；是否重发由
+    /// 调用方按命令语义决定。
     ///
     /// 同一标识符上可能混着 DAQ 的 DTO 与事件帧，它们不是命令响应，跳过继续
     /// 等——不能因为来了数据就判命令失败。
@@ -254,19 +260,40 @@ impl CanXcpMaster {
         }
     }
 
-    fn timeout_fault(&self, code: u8) -> Fault {
-        connection::fault(
-            seq::TIMEOUT,
-            Severity::Error,
+    fn timeout_fault(&self, code: u8, retries: u8) -> Fault {
+        let message = if retries == 0 {
+            format!(
+                "等待从站响应超时（{} ms，结果未确认，未自动重发）",
+                self.config.timeout.as_millis()
+            )
+        } else {
             format!(
                 "等待从站响应超时（{} ms × {} 次重发）",
                 self.config.timeout.as_millis(),
-                self.config.retries
-            ),
-        )
-        .with_context("command", format!("{code:#04x}"))
-        .with_hint("确认从站已启动、通道与两侧标识符一致")
+                retries
+            )
+        };
+        let hint = if retries == 0 {
+            "先查状态或读回确认从站实际结果，禁止直接重放该命令"
+        } else {
+            "确认从站已启动、通道与两侧标识符一致"
+        };
+        connection::fault(seq::TIMEOUT, Severity::Error, message)
+            .with_context("command", format!("{code:#04x}"))
+            .with_hint(hint)
     }
+}
+
+/// 超时后可安全重发的命令：不产生副作用，也不推进传输地址、种子或 DAQ 状态。
+fn retry_after_timeout(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::GetStatus
+            | Command::GetCommModeInfo
+            | Command::GetCalPage { .. }
+            | Command::GetDaqProcessorInfo
+            | Command::GetDaqResolutionInfo
+    )
 }
 
 /// 解析一帧响应。返回 `Ok(None)` 表示这帧不是命令响应，应当跳过。
@@ -351,7 +378,8 @@ impl XcpConnection for CanXcpMaster {
         self.require_session()?;
 
         let total = len.get() as usize;
-        // 一帧装得下就用 SHORT_UPLOAD：一条命令、不动传输地址。
+        // 一帧装得下就用 SHORT_UPLOAD：单条短载荷命令。超时仍按未确认处理，
+        // 不因响应丢失自动重发。
         if total <= MAX_SHORT_UPLOAD_LEN as usize {
             let payload = self
                 .transact(&Command::ShortUpload {
@@ -983,6 +1011,118 @@ fn parse_connect_info(payload: &[u8]) -> Result<ConnectInfo, Fault> {
 mod tests {
     use super::*;
     use openape_xcp_proto::PID_DAQ_MAX;
+
+    #[test]
+    fn timeout_retry_only_allows_commands_without_state_changes() {
+        for command in [
+            Command::GetStatus,
+            Command::GetCommModeInfo,
+            Command::GetCalPage {
+                mode: 0,
+                segment: 0,
+            },
+            Command::GetDaqProcessorInfo,
+            Command::GetDaqResolutionInfo,
+        ] {
+            assert!(
+                retry_after_timeout(&command),
+                "{command:?} 不改变从站状态，仍可重发"
+            );
+        }
+
+        for command in [
+            Command::Connect { mode: 0 },
+            Command::Disconnect,
+            Command::Synch,
+            Command::SetMta {
+                address_extension: 0,
+                address: 0,
+            },
+            Command::Upload { len: 1 },
+            Command::ShortUpload {
+                len: 1,
+                address_extension: 0,
+                address: 0,
+            },
+            Command::Download {
+                len: 1,
+                data: vec![0],
+            },
+            Command::ShortDownload {
+                len: 1,
+                address_extension: 0,
+                address: 0,
+                data: vec![0],
+            },
+            Command::SetCalPage {
+                mode: 0,
+                segment: 0,
+                page: 0,
+            },
+            Command::FreeDaq,
+            Command::AllocDaq { count: 1 },
+            Command::AllocOdt {
+                daq_list: 0,
+                odt_count: 1,
+            },
+            Command::AllocOdtEntry {
+                daq_list: 0,
+                odt: 0,
+                entries: 1,
+            },
+            Command::SetDaqPtr {
+                daq_list: 0,
+                odt: 0,
+                entry: 0,
+            },
+            Command::WriteDaq {
+                bit_offset: 0,
+                size: 1,
+                address_extension: 0,
+                address: 0,
+            },
+            Command::SetDaqListMode {
+                mode: 0,
+                daq_list: 0,
+                event: 0,
+                prescaler: 1,
+                priority: 0,
+            },
+            Command::StartStopDaqList {
+                mode: 1,
+                daq_list: 0,
+            },
+            Command::StartStopSynch { mode: 1 },
+            Command::ClearDaqList { daq_list: 0 },
+            Command::GetDaqEventInfo { event: 0 },
+            Command::GetSeed {
+                mode: 0,
+                resource: 1,
+            },
+            Command::Unlock {
+                len: 1,
+                key: vec![0],
+            },
+        ] {
+            assert!(
+                !retry_after_timeout(&command),
+                "{command:?} 会改变从站状态或游标，超时后不得自动重发"
+            );
+        }
+    }
+
+    #[test]
+    fn short_upload_is_not_retried_because_it_may_touch_mta() {
+        let command = Command::ShortUpload {
+            len: 1,
+            address_extension: 0,
+            address: 0,
+        };
+        assert!(
+            !retry_after_timeout(&command),
+            "不能假定 SHORT_UPLOAD 不改 MTA；响应丢失后禁止自动重发"
+        );
+    }
 
     #[test]
     fn first_pid_accepts_the_last_daq_number_and_rejects_the_command_range() {

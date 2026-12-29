@@ -17,11 +17,35 @@ const ITEMS: usize = 1024;
 // 为跨代次的缺口摘要保留独立空间，不能无限积攒或归到新配置。
 const NOTICE_BYTES: usize = 16 * 1024;
 
+fn notice_reservation(item: &AdapterEvent) -> usize {
+    item.encoded_len() + 20
+}
+
+fn matching_notice_skipped(
+    notice: &AdapterEvent,
+    item: &AdapterEvent,
+    reason: &str,
+) -> Option<u64> {
+    if notice.connection_epoch != item.connection_epoch
+        || notice.config_revision != item.config_revision
+        || notice.source_id != item.source_id
+    {
+        return None;
+    }
+    match &notice.payload {
+        Some(Payload::Gap(gap)) if gap.reason == reason => Some(gap.skipped),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Default)]
 struct Buffer {
     slot: Option<SemaphorePermit<'static>>,
     items: VecDeque<(AdapterEvent, usize)>,
     bytes: usize,
+    // poll_next 交出的最后一条仍占用配额，直到传输层再次拉取。
+    in_flight: usize,
+    notice_in_flight: usize,
     notices: VecDeque<AdapterEvent>,
     notice_bytes: usize,
     failure: Option<Status>,
@@ -35,76 +59,152 @@ struct Buffer {
 impl Buffer {
     fn insert(&mut self, item: AdapterEvent, count: usize, bytes: usize) -> bool {
         let data = !matches!(item.payload, Some(Payload::Gap(_)));
-        let accepted = self.enqueue(item, count, bytes);
-        if !accepted {
-            self.rejected += 1;
-        } else if data {
-            self.produced += 1;
-        }
-        accepted
-    }
-
-    fn enqueue(&mut self, item: AdapterEvent, count: usize, bytes: usize) -> bool {
         let size = item.encoded_len();
-        if size > bytes {
+        if size > bytes || count == 0 {
+            self.rejected += 1;
             self.failure = Some(Status::resource_exhausted("单个事件超过本订阅的字节上限"));
             return false;
         }
-        while self.items.len() >= count || self.bytes + size > bytes {
-            let Some((mut evicted, removed)) = self.items.pop_front() else {
+        if self.in_flight + size > bytes || (self.in_flight != 0 && count == 1) {
+            // 不能撤回已经交给传输层的事件，也不能因这条无法入队的新数据挤掉旧数据。
+            let stored = self
+                .store_notice(item, data.then_some("slow_consumer"))
+                .is_ok();
+            self.rejected += u64::from(data || !stored);
+            return stored;
+        }
+        let available = count.saturating_sub(usize::from(self.in_flight != 0));
+        while self.items.len() >= available || self.bytes + self.in_flight + size > bytes {
+            let Some((evicted, removed)) = self.items.pop_front() else {
                 return false;
             };
-            if let Some(last) = self.notices.back_mut()
-                && last.connection_epoch == evicted.connection_epoch
-                && last.config_revision == evicted.config_revision
-                && last.source_id == evicted.source_id
-                && let Some(Payload::Gap(gap)) = &mut last.payload
-                && gap.reason == "slow_consumer"
-                && !matches!(evicted.payload, Some(Payload::Gap(_)))
-                && last.delivery_seq.checked_add(gap.skipped) == Some(evicted.delivery_seq)
-            {
-                gap.skipped = gap.skipped.saturating_add(1);
-                self.bytes -= removed;
-                self.dropped_slow_consumer += 1;
-                continue;
-            }
-            // 先预留缺口空间，摘要满时保留原数据，排空后再报告终止错误。
-            let original = if matches!(evicted.payload, Some(Payload::Gap(_))) {
-                None
-            } else {
-                Some(evicted.payload.replace(Payload::Gap(GapSample {
-                    reason: "slow_consumer".into(),
-                    skipped: 1,
-                })))
-            };
-            // 合并时计数及嵌套消息长度的 varint 都可能扩宽。
-            let reservation = evicted.encoded_len() + 20;
-            if self.notice_bytes + reservation > NOTICE_BYTES {
-                if let Some(payload) = original {
-                    evicted.payload = payload;
-                }
-                self.items.push_front((evicted, removed));
-                self.failure = Some(Status::resource_exhausted("缺口摘要已满，请重新订阅"));
+            let data = !matches!(evicted.payload, Some(Payload::Gap(_)));
+            if let Err(original) = self.store_notice(evicted, data.then_some("slow_consumer")) {
+                self.rejected += 1;
+                self.items.push_front((*original, removed));
                 return false;
             }
             self.bytes -= removed;
-            if original.is_some() {
-                self.dropped_slow_consumer += 1;
-            }
-            self.notice_bytes += reservation;
-            self.notices.push_back(evicted);
+            self.dropped_slow_consumer += u64::from(data);
         }
+        self.produced += u64::from(data);
         self.items.push_back((item, size));
         self.bytes += size;
         true
     }
+
+    fn store_notice(
+        &mut self,
+        mut item: AdapterEvent,
+        reason: Option<&str>,
+    ) -> Result<(), Box<AdapterEvent>> {
+        let position = self
+            .notices
+            .partition_point(|gap| gap.delivery_seq < item.delivery_seq);
+        let merge_reason = if matches!(item.payload, Some(Payload::Gap(_))) {
+            None
+        } else {
+            reason
+        };
+        let left = merge_reason.and_then(|reason| {
+            let index = position.checked_sub(1)?;
+            let notice = self.notices.get(index)?;
+            let skipped = matching_notice_skipped(notice, &item, reason)?;
+            (notice.delivery_seq.checked_add(skipped) == Some(item.delivery_seq))
+                .then_some((index, skipped))
+        });
+        let right = merge_reason.and_then(|reason| {
+            let notice = self.notices.get(position)?;
+            let skipped = matching_notice_skipped(notice, &item, reason)?;
+            (item.delivery_seq.checked_add(1) == Some(notice.delivery_seq))
+                .then_some((position, skipped))
+        });
+        if let Some((left_index, left_skipped)) = left {
+            let left_reservation = notice_reservation(&self.notices[left_index]);
+            let right_reservation =
+                right.map_or(0, |(index, _)| notice_reservation(&self.notices[index]));
+            let right_skipped = right.map_or(0, |(_, skipped)| skipped);
+            {
+                let Some(Payload::Gap(gap)) = &mut self.notices[left_index].payload else {
+                    unreachable!("已确认左侧通知是缺口");
+                };
+                gap.skipped = left_skipped.saturating_add(1).saturating_add(right_skipped);
+            }
+            let updated = self
+                .notice_bytes
+                .saturating_sub(left_reservation)
+                .saturating_sub(right_reservation)
+                .saturating_add(notice_reservation(&self.notices[left_index]));
+            if updated.saturating_add(self.notice_in_flight) > NOTICE_BYTES {
+                if let Some(Payload::Gap(gap)) = &mut self.notices[left_index].payload {
+                    gap.skipped = left_skipped;
+                }
+                self.failure = Some(Status::resource_exhausted("缺口摘要已满，请重新订阅"));
+                return Err(Box::new(item));
+            }
+            if let Some((right_index, _)) = right {
+                self.notices.remove(right_index);
+            }
+            self.notice_bytes = updated;
+            return Ok(());
+        }
+        if let Some((right_index, right_skipped)) = right {
+            let right_reservation = notice_reservation(&self.notices[right_index]);
+            let original = reason.map(|reason| {
+                item.payload.replace(Payload::Gap(GapSample {
+                    reason: reason.into(),
+                    skipped: right_skipped.saturating_add(1),
+                }))
+            });
+            let reservation = notice_reservation(&item);
+            let updated = self
+                .notice_bytes
+                .saturating_sub(right_reservation)
+                .saturating_add(reservation);
+            if updated.saturating_add(self.notice_in_flight) > NOTICE_BYTES {
+                if let Some(payload) = original {
+                    item.payload = payload;
+                }
+                self.failure = Some(Status::resource_exhausted("缺口摘要已满，请重新订阅"));
+                return Err(Box::new(item));
+            }
+            self.notices.remove(right_index);
+            self.notice_bytes = updated;
+            self.notices.insert(right_index, item);
+            return Ok(());
+        }
+        let original = reason.map(|reason| {
+            item.payload.replace(Payload::Gap(GapSample {
+                reason: reason.into(),
+                skipped: 1,
+            }))
+        });
+        let reservation = notice_reservation(&item);
+        if self
+            .notice_bytes
+            .saturating_add(self.notice_in_flight)
+            .saturating_add(reservation)
+            > NOTICE_BYTES
+        {
+            if let Some(payload) = original {
+                item.payload = payload;
+            }
+            self.failure = Some(Status::resource_exhausted("缺口摘要已满，请重新订阅"));
+            return Err(Box::new(item));
+        }
+        self.notice_bytes += reservation;
+        self.notices.insert(position, item);
+        Ok(())
+    }
+
     fn pop(&mut self) -> Option<Result<AdapterEvent, Status>> {
-        if let Some(gap) = self.notices.pop_front() {
-            self.notice_bytes = self
-                .notices
-                .iter()
-                .map(|item| item.encoded_len() + 20)
-                .sum();
+        if self.notices.front().is_some_and(|notice| {
+            self.items
+                .front()
+                .is_none_or(|(item, _)| notice.delivery_seq <= item.delivery_seq)
+        }) && let Some(gap) = self.notices.pop_front()
+        {
+            self.notice_bytes = self.notices.iter().map(notice_reservation).sum();
             return Some(Ok(gap));
         }
         if let Some((item, size)) = self.items.pop_front() {
@@ -185,8 +285,21 @@ impl tokio_stream::Stream for Subscription {
     type Item = Result<AdapterEvent, Status>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         loop {
-            if let Some(item) = self.queue.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-                return Poll::Ready(Some(item));
+            {
+                let mut buffer = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                buffer.in_flight = 0;
+                buffer.notice_in_flight = 0;
+                let notices = buffer.notices.len();
+                if let Some(item) = buffer.pop() {
+                    if let Ok(message) = &item {
+                        if notices == buffer.notices.len() {
+                            buffer.in_flight = message.encoded_len();
+                        } else {
+                            buffer.notice_in_flight = notice_reservation(message);
+                        }
+                    }
+                    return Poll::Ready(Some(item));
+                }
             }
             match self.wake.poll_recv(cx) {
                 Poll::Ready(Some(())) => continue,
@@ -362,5 +475,384 @@ mod tests {
         assert_eq!(q.notices.len(), 1);
         assert!(!q.insert(event(3), ITEMS, size - 1));
         assert!(q.failure.is_some());
+    }
+    #[test]
+    fn full_capacity_slow_and_fast_buffers_preserve_fast_data_and_reset_budget() {
+        let budget = BYTES - NOTICE_BYTES;
+        for capacity in [1, 2, ITEMS] {
+            let mut slow = Buffer::default();
+            let mut fast = Buffer::default();
+            let total = capacity + 3;
+            for n in 1..=total {
+                let delivery_seq = n as u64;
+                assert!(
+                    slow.insert(event(delivery_seq), capacity, budget),
+                    "慢端容量 {capacity} 满负荷插入不得拒绝"
+                );
+                assert!(
+                    fast.insert(event(delivery_seq), capacity, budget),
+                    "快端容量 {capacity} 插入不得拒绝"
+                );
+                assert!(slow.items.len() <= capacity, "慢端条数越界");
+                assert!(slow.bytes <= budget, "慢端字节越界");
+                assert!(fast.items.len() <= capacity, "快端条数越界");
+                assert!(fast.bytes <= budget, "快端字节越界");
+                if n <= capacity {
+                    assert_eq!(slow.items.len(), n);
+                    assert!(slow.notices.is_empty(), "未溢出前不应生成缺口");
+                    assert_eq!(slow.dropped_slow_consumer, 0);
+                } else {
+                    assert_eq!(slow.items.len(), capacity, "慢端应保持满载");
+                    assert_eq!(slow.notices.len(), 1, "同代缺口应合并");
+                    assert!(slow.notice_bytes > 0, "慢端缺口应计入独立额度");
+                    assert_eq!(
+                        slow.dropped_slow_consumer,
+                        (n - capacity) as u64,
+                        "慢端驱逐应逐条可见"
+                    );
+                }
+                assert!(slow.bytes > 0, "慢端仍有排队数据");
+                assert_eq!(fast.items.len(), 1, "快端逐条取走");
+                let item = fast.pop().expect("快端有事件").expect("快端事件有效");
+                assert_eq!(item.delivery_seq, delivery_seq, "快端不得丢序");
+                assert!(
+                    !matches!(item.payload, Some(Payload::Gap(_))),
+                    "快端不得出现慢端缺口"
+                );
+                assert_eq!(fast.delivered, delivery_seq);
+                assert_eq!((fast.bytes, fast.notice_bytes), (0, 0));
+                assert!(fast.items.is_empty() && fast.notices.is_empty());
+            }
+
+            let gap = slow.pop().expect("慢端缺口").expect("慢端缺口有效");
+            assert_eq!(gap.delivery_seq, 1);
+            assert_eq!((gap.seq, gap.config_revision), (2, 1));
+            match gap.payload {
+                Some(Payload::Gap(sample)) => {
+                    assert_eq!(sample.reason, "slow_consumer");
+                    assert_eq!(sample.skipped, 3);
+                }
+                other => panic!("慢端应报告缺口，实际 {other:?}"),
+            }
+            for n in 4..=total {
+                let item = slow.pop().expect("慢端保留最新事件").expect("事件有效");
+                assert_eq!(item.delivery_seq, n as u64);
+                assert!(
+                    !matches!(item.payload, Some(Payload::Gap(_))),
+                    "缺口摘要后的数据不得再伪造缺口"
+                );
+            }
+            assert!(slow.pop().is_none());
+            assert!(fast.pop().is_none());
+            assert_eq!(
+                (slow.bytes, slow.notice_bytes),
+                (0, 0),
+                "慢端排空后额度必须归零"
+            );
+            assert_eq!(
+                (fast.bytes, fast.notice_bytes),
+                (0, 0),
+                "快端排空后额度必须归零"
+            );
+            assert!(slow.items.is_empty() && slow.notices.is_empty());
+            assert!(fast.items.is_empty() && fast.notices.is_empty());
+            assert_eq!(slow.produced, total as u64);
+            assert_eq!(slow.delivered, capacity as u64);
+            assert_eq!(slow.dropped_slow_consumer, 3);
+            assert_eq!(slow.rejected, 0);
+            assert_eq!(slow.produced, slow.delivered + slow.dropped_slow_consumer);
+            assert_eq!(fast.produced, total as u64);
+            assert_eq!(fast.delivered, total as u64);
+            assert_eq!(fast.dropped_slow_consumer, 0);
+            assert_eq!(fast.rejected, 0);
+            assert_eq!(fast.produced, fast.delivered);
+        }
+    }
+
+    #[tokio::test]
+    async fn full_slot_quota_cancel_close_and_drain_restore_permits_and_budget() {
+        use tokio_stream::StreamExt as _;
+        static ONE: Semaphore = Semaphore::const_new(1);
+        static TWO: Semaphore = Semaphore::const_new(2);
+        static DEFAULT: Semaphore = Semaphore::const_new(LIMIT);
+        let cases: [(usize, &'static Semaphore); 3] = [(1, &ONE), (2, &TWO), (LIMIT, &DEFAULT)];
+
+        for (capacity, slots) in cases {
+            let mut channels = Vec::new();
+            for n in 0..capacity {
+                let (tx, rx) = channel_from(slots).expect("订阅未满");
+                assert!(tx.send(event((n + 1) as u64)));
+                assert!(tx.send(event((n + 101) as u64)));
+                channels.push((tx, rx));
+            }
+            assert_eq!(slots.available_permits(), 0, "全部订阅名额应已占满");
+            assert!(
+                matches!(
+                    channel_from(slots),
+                    Err(err) if err.code() == tonic::Code::ResourceExhausted
+                ),
+                "名额耗尽必须拒绝"
+            );
+
+            let (cancelled_tx, cancelled_rx) = channels.pop().expect("已占满名额");
+            drop(cancelled_rx);
+            cancelled_tx.closed().await;
+            assert_eq!(
+                slots.available_permits(),
+                0,
+                "读端取消但发送端未退出时不得提前归还名额"
+            );
+            {
+                let queue = cancelled_tx.queue.lock().expect("取消队列");
+                assert_eq!(queue.items.len(), 2, "取消时排队数据仍由发送端持有");
+                assert!(queue.bytes > 0, "取消时字节额度未提前释放");
+                assert!(queue.slot.is_some(), "发送端存活时名额仍在队列中");
+            }
+            drop(cancelled_tx);
+            assert_eq!(slots.available_permits(), 1, "发送端退出后归还取消名额");
+
+            let (closed_tx, mut closed_rx) = channel_from(slots).expect("复用归还名额");
+            assert_eq!(slots.available_permits(), 0, "归还名额应可立即复用");
+            assert!(closed_tx.send(event(9)));
+            drop(closed_tx);
+            assert_eq!(slots.available_permits(), 0, "未排空关闭前仍占名额");
+            let item = closed_rx
+                .next()
+                .await
+                .expect("关闭前数据")
+                .expect("事件有效");
+            assert_eq!(item.delivery_seq, 9);
+            assert!(closed_rx.next().await.is_none(), "排空后应观察到流结束");
+            assert_eq!(slots.available_permits(), 1, "排空并观察关闭后名额应归还");
+            {
+                let queue = closed_rx.queue.lock().expect("关闭队列");
+                assert_eq!((queue.bytes, queue.notice_bytes), (0, 0));
+                assert_eq!(
+                    queue.produced,
+                    queue.delivered + queue.dropped_slow_consumer
+                );
+                assert!(queue.slot.is_none(), "流结束后队列不再持有名额");
+            }
+            drop(closed_rx);
+
+            for (tx, mut rx) in channels {
+                drop(tx);
+                while let Some(item) = rx.next().await {
+                    item.expect("排空有效事件");
+                }
+                {
+                    let queue = rx.queue.lock().expect("排空队列");
+                    assert_eq!(
+                        (queue.bytes, queue.notice_bytes),
+                        (0, 0),
+                        "排空后字节与缺口额度必须归零"
+                    );
+                    assert_eq!(
+                        queue.produced,
+                        queue.delivered + queue.dropped_slow_consumer,
+                        "正常排空计数必须守恒"
+                    );
+                    assert!(queue.slot.is_none(), "关闭排空后队列不再持有名额");
+                }
+                drop(rx);
+            }
+            assert_eq!(
+                slots.available_permits(),
+                capacity,
+                "全部取消与关闭后额度应回零"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn in_flight_payload_is_charged_until_next_poll_without_evicting_older_data() {
+        use tokio_stream::StreamExt as _;
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let (tx, mut rx) = channel_from(&SLOT).expect("订阅");
+        let mut large = event(1);
+        large.payload = Some(Payload::XcpDto(openape_proto::XcpDtoSample {
+            payload: vec![0; BYTES / 2],
+            ..Default::default()
+        }));
+        let size = large.encoded_len();
+        assert!(tx.send(large.clone()));
+        assert_eq!(
+            rx.next().await.expect("首条").expect("有效").delivery_seq,
+            1
+        );
+        assert!(tx.send(event(2)));
+        for seq in 3..=4 {
+            large.delivery_seq = seq;
+            assert!(tx.send(large.clone()));
+        }
+        {
+            let q = tx.queue.lock().expect("订阅");
+            assert_eq!(q.in_flight, size);
+            assert!(q.bytes + q.in_flight + q.notice_bytes <= BYTES);
+            assert_eq!((q.produced, q.rejected, q.dropped_slow_consumer), (2, 2, 0));
+        }
+        assert_eq!(
+            rx.next().await.expect("保留项").expect("有效").delivery_seq,
+            2
+        );
+        let gap = rx.next().await.expect("拒收提示").expect("有效");
+        assert_eq!(gap.delivery_seq, 3);
+        assert!(matches!(
+            gap.payload,
+            Some(Payload::Gap(GapSample { skipped: 2, .. }))
+        ));
+        drop(tx);
+        assert!(rx.next().await.is_none());
+        assert_eq!(SLOT.available_permits(), 1);
+    }
+
+    #[test]
+    fn slow_consumer_notices_merge_both_neighbors_and_release_budget() {
+        let mut q = Buffer::default();
+        q.store_notice(event(1), Some("slow_consumer"))
+            .expect("左侧通知");
+        q.store_notice(event(4), Some("slow_consumer"))
+            .expect("右侧通知");
+        assert_eq!(q.notices.len(), 2);
+        assert_eq!(
+            q.notice_bytes,
+            q.notices.iter().map(notice_reservation).sum::<usize>()
+        );
+
+        q.store_notice(event(3), Some("slow_consumer"))
+            .expect("并入右侧通知");
+        assert_eq!(q.notices.len(), 2, "右邻并入后仍为两条");
+        assert_eq!(
+            q.notices
+                .iter()
+                .map(|item| item.delivery_seq)
+                .collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        let Some(Payload::Gap(right_merged)) = &q.notices[1].payload else {
+            panic!("右邻合并应保留缺口");
+        };
+        assert_eq!(right_merged.reason, "slow_consumer");
+        assert_eq!(right_merged.skipped, 2);
+        assert_eq!(
+            q.notice_bytes,
+            q.notices.iter().map(notice_reservation).sum::<usize>(),
+            "右邻合并后预算应与现存通知一致"
+        );
+        let before_bridge = q.notice_bytes;
+
+        q.store_notice(event(2), Some("slow_consumer"))
+            .expect("并入左右两侧通知");
+        assert_eq!(q.notices.len(), 1, "双向相邻应合并为一条通知");
+        assert_eq!(q.notices[0].delivery_seq, 1);
+        let Some(Payload::Gap(merged)) = &q.notices[0].payload else {
+            panic!("双向合并不应丢失缺口");
+        };
+        assert_eq!(merged.reason, "slow_consumer");
+        assert_eq!(merged.skipped, 4);
+        assert_eq!(
+            q.notice_bytes,
+            notice_reservation(&q.notices[0]),
+            "右侧通知被移除后必须减账"
+        );
+        assert!(q.notice_bytes < before_bridge, "双向合并后摘要预算必须减少");
+
+        let gap = q.pop().expect("合并缺口").expect("有效缺口");
+        assert_eq!(gap.delivery_seq, 1);
+        assert_eq!(gap.seq, 2);
+        match gap.payload {
+            Some(Payload::Gap(sample)) => {
+                assert_eq!(sample.reason, "slow_consumer");
+                assert_eq!(sample.skipped, 4);
+            }
+            other => panic!("合并结果应为 slow_consumer 缺口，实际 {other:?}"),
+        }
+        assert_eq!((q.notice_bytes, q.notices.len()), (0, 0));
+    }
+
+    #[test]
+    fn slow_consumer_merge_respects_reason_and_generation_on_both_sides() {
+        let mut cases = Vec::new();
+        cases.push((event(4), "upstream_lag_before_filter"));
+        let mut epoch = event(4);
+        epoch.connection_epoch = 9;
+        cases.push((epoch, "slow_consumer"));
+        let mut revision = event(4);
+        revision.config_revision = 2;
+        cases.push((revision, "slow_consumer"));
+        let mut source = event(4);
+        source.source_id = "other".into();
+        cases.push((source, "slow_consumer"));
+
+        for (right, right_reason) in cases {
+            let mut q = Buffer::default();
+            q.store_notice(right, Some(right_reason)).expect("右侧通知");
+            q.store_notice(event(3), Some("slow_consumer"))
+                .expect("左侧通知");
+            assert_eq!(q.notices.len(), 2, "原因或代次不同不得合并");
+            assert_eq!(
+                (q.notices[0].delivery_seq, q.notices[1].delivery_seq),
+                (3, 4)
+            );
+            assert_eq!(
+                q.notice_bytes,
+                q.notices.iter().map(notice_reservation).sum::<usize>()
+            );
+        }
+
+        let mut left_cases = Vec::new();
+        left_cases.push((event(1), "upstream_lag_before_filter"));
+        let mut epoch = event(1);
+        epoch.connection_epoch = 9;
+        left_cases.push((epoch, "slow_consumer"));
+        let mut revision = event(1);
+        revision.config_revision = 2;
+        left_cases.push((revision, "slow_consumer"));
+        let mut source = event(1);
+        source.source_id = "other".into();
+        left_cases.push((source, "slow_consumer"));
+
+        for (left, left_reason) in left_cases {
+            let mut q = Buffer::default();
+            q.store_notice(left, Some(left_reason)).expect("左侧通知");
+            q.store_notice(event(3), Some("slow_consumer"))
+                .expect("右侧通知");
+            q.store_notice(event(2), Some("slow_consumer"))
+                .expect("只并入右邻");
+            assert_eq!(q.notices.len(), 2, "原因或代次不同不得合并");
+            assert_eq!(
+                (q.notices[0].delivery_seq, q.notices[1].delivery_seq),
+                (1, 2)
+            );
+            let Some(Payload::Gap(merged)) = &q.notices[1].payload else {
+                panic!("右邻并入后应保留缺口");
+            };
+            assert_eq!(merged.reason, "slow_consumer");
+            assert_eq!(merged.skipped, 2);
+            assert_eq!(
+                q.notice_bytes,
+                q.notices.iter().map(notice_reservation).sum::<usize>()
+            );
+        }
+
+        let mut q = Buffer::default();
+        q.store_notice(event(1), Some("slow_consumer"))
+            .expect("左邻通知");
+        let mut right = event(3);
+        right.connection_epoch = 9;
+        q.store_notice(right, Some("slow_consumer"))
+            .expect("异代右邻通知");
+        q.store_notice(event(2), Some("slow_consumer"))
+            .expect("只并左邻");
+        assert_eq!(q.notices.len(), 2);
+        assert_eq!(
+            (q.notices[0].delivery_seq, q.notices[1].delivery_seq),
+            (1, 3)
+        );
+        assert_eq!(q.notices[1].connection_epoch, 9);
+        assert_eq!(
+            q.notice_bytes,
+            q.notices.iter().map(notice_reservation).sum::<usize>()
+        );
     }
 }

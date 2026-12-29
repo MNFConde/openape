@@ -129,16 +129,22 @@ impl DaqCapture {
     pub(crate) async fn exclusive(&self) -> Result<PumpLease, crate::tx::Unavailable> {
         let (ack, ready) = oneshot::channel();
         let (control, controls) = mpsc::channel(1024);
-        let wait = async {
-            self.cmd
-                .send(PumpCmd::Exclusive(ack, controls))
-                .await
-                .map_err(|_| crate::tx::Unavailable)?;
-            ready.await.map_err(|_| crate::tx::Unavailable)
-        };
-        tokio::time::timeout(RECV_SLICE * 4, wait)
-            .await
-            .map_err(|_| crate::tx::Unavailable)??;
+        let deadline = tokio::time::Instant::now() + RECV_SLICE * 4;
+        if !matches!(
+            tokio::time::timeout_at(deadline, self.cmd.send(PumpCmd::Exclusive(ack, controls)))
+                .await,
+            Ok(Ok(()))
+        ) {
+            tracing::warn!(stage = "not_enqueued", "独占请求未入队，未下发设备命令");
+            return Err(crate::tx::Unavailable);
+        }
+        if !matches!(tokio::time::timeout_at(deadline, ready).await, Ok(Ok(()))) {
+            tracing::warn!(
+                stage = "queued_unconfirmed",
+                "独占请求已入队但未取得租约，未下发设备命令"
+            );
+            return Err(crate::tx::Unavailable);
+        }
         Ok(PumpLease {
             control: Some(control),
         })
@@ -171,13 +177,16 @@ impl DaqCapture {
     /// 但必须留痕——否则"暂停没生效"会以偶发错帧的形式出现在很久以后。
     pub async fn pause(&self) {
         let (ack_tx, ack_rx) = oneshot::channel();
-        if self.cmd.send(PumpCmd::Pause(ack_tx)).await.is_err() {
-            tracing::warn!("采集泵已退出，暂停命令没有送达");
+        let window = RECV_SLICE * 2;
+        let deadline = tokio::time::Instant::now() + window;
+        if !matches!(
+            tokio::time::timeout_at(deadline, self.cmd.send(PumpCmd::Pause(ack_tx))).await,
+            Ok(Ok(()))
+        ) {
+            tracing::warn!(stage = "not_enqueued", "暂停命令未入队");
             return;
         }
-        // 窗口取两个 recv 周期：泵最多在途一个 recv，留一倍余量给调度。
-        let window = RECV_SLICE * 2;
-        match tokio::time::timeout(window, ack_rx).await {
+        match tokio::time::timeout_at(deadline, ack_rx).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => tracing::warn!("采集泵在确认前退出，暂停只到了半路"),
             Err(_) => tracing::warn!(
@@ -200,11 +209,10 @@ impl DaqCapture {
     /// 不变量，所以 [`Drop`] 里的 abort 可以继续当兜底。但正常路径走命令通道，
     /// 泵在两次 recv 之间自己退出，样本流的关闭与计数收尾都还能走到。
     pub async fn shutdown(mut self) {
-        let _ = self.cmd.send(PumpCmd::Shutdown).await;
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+        let _ = tokio::time::timeout_at(deadline, self.cmd.send(PumpCmd::Shutdown)).await;
         if let Some(mut task) = self.task.take()
-            && tokio::time::timeout(SHUTDOWN_GRACE, &mut task)
-                .await
-                .is_err()
+            && tokio::time::timeout_at(deadline, &mut task).await.is_err()
         {
             task.abort();
             let _ = task.await;
@@ -387,8 +395,9 @@ async fn pump(
                     continue;
                 }
                 Some(PumpCmd::Pause(ack)) => {
-                    let _ = ack.send(());
-                    if matches!(wait_while_paused(&mut cmd_rx).await, PumpAction::Stop) {
+                    if ack.send(()).is_ok()
+                        && matches!(wait_while_paused(&mut cmd_rx).await, PumpAction::Stop)
+                    {
                         break;
                     }
                     continue;
@@ -1100,6 +1109,34 @@ mod tests {
             .expect("恢复后不该超时")
             .expect("应有一条样本");
         assert_eq!(after.payload, vec![0x33], "后续流要照常推进");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_command_queue_cannot_extend_shutdown_or_leave_a_late_pause() {
+        let (bus, _frames) = ChannelBus::pair();
+        let capture = spawn(
+            frame_source(Arc::new(bus)),
+            layout_with(0, 1),
+            &CaptureConfig::default(),
+            None,
+        )
+        .expect("起泵");
+        let lease = capture.exclusive().await.expect("独占阻止命令出队");
+        capture.pause().await;
+        assert!(capture.exclusive().await.is_err());
+        drop(lease);
+        let lease = capture.exclusive().await.expect("过期暂停和独占不得接管");
+        for _ in 0..CMD_QUEUE {
+            assert!(capture.cmd.try_send(PumpCmd::Resume).is_ok());
+        }
+        assert_eq!(capture.cmd.capacity(), 0);
+        assert!(capture.exclusive().await.is_err());
+        let mut reader = capture.stream().subscribe();
+        let started = tokio::time::Instant::now();
+        capture.shutdown().await;
+        assert!(started.elapsed() <= SHUTDOWN_GRACE);
+        assert!(reader.recv().await.is_none());
+        drop(lease);
     }
 
     #[tokio::test(start_paused = true)]

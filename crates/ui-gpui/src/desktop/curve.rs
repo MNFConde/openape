@@ -1997,7 +1997,12 @@ fn visible_slice(points: &[(u64, f64)], window: TimeWindow, pixels: usize) -> Ve
     if start >= end {
         return Vec::new();
     }
-    openape_workbench::downsample::envelope(&points[start..end], pixels.min(MAX_DOWNSAMPLE_BUCKETS))
+    openape_workbench::downsample::envelope_in_window(
+        points[start..end].iter().copied(),
+        window.start_us,
+        window.end_us,
+        pixels.min(MAX_DOWNSAMPLE_BUCKETS),
+    )
 }
 
 fn visible_samples(
@@ -2013,11 +2018,14 @@ fn visible_samples(
     if start >= end {
         return Vec::new();
     }
-    let visible = history
-        .range(start..end)
-        .map(|point| (point.time_us, point.value))
-        .collect::<Vec<_>>();
-    openape_workbench::downsample::envelope(&visible, pixels.min(MAX_DOWNSAMPLE_BUCKETS))
+    openape_workbench::downsample::envelope_in_window(
+        history
+            .range(start..end)
+            .map(|point| (point.time_us, point.value)),
+        window.start_us,
+        window.end_us,
+        pixels.min(MAX_DOWNSAMPLE_BUCKETS),
+    )
 }
 
 fn sample_at(points: &[(u64, f64)], time_us: u64) -> Option<(u64, f64)> {

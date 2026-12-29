@@ -196,6 +196,12 @@ async fn a_new_service_declares_its_capabilities_and_negotiates() {
     assert_eq!(missing.code(), Code::FailedPrecondition);
     assert!(missing.message().contains("write"), "{missing}");
 
+    let command = service
+        .subscribe_versioned(subscribe_request(vec![1], &["xcp_commands"]))
+        .await
+        .expect_err("控制命令不能作为观测流订阅");
+    assert_eq!(command.code(), Code::FailedPrecondition);
+    assert!(command.message().contains("xcp_commands"));
     // 陈旧代次：请求来自重连之前，直接拒绝。
     let stale = service
         .subscribe_versioned(Request::new(p::VersionedSubscribeRequest {

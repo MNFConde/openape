@@ -563,10 +563,10 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "190ad8405647e9d83ae2109a3eac7956c2de76f8d28bbe050f80a8117615cdd0"
+          "sha256": "da504b924a2cb812f257d103f55490f339493046450fff1f3a08afba04124681"
         }
       ],
-      "fixture_sha256": "b37496c51b575c4350043230fcafaf2311a9878ddb975d41035ef60561e01f68",
+      "fixture_sha256": "68cde330b1ddacd2cfd6dcf59ff222d9b22ee332afb83b2f476f5d594c42e300",
       "injection": "SimScenario 在第 1、3 次 DOWNLOAD 注入 PartialWrite(accepted=1, AccessDenied)",
       "expectation": {
         "verdict": "passed",
@@ -596,10 +596,10 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "190ad8405647e9d83ae2109a3eac7956c2de76f8d28bbe050f80a8117615cdd0"
+          "sha256": "da504b924a2cb812f257d103f55490f339493046450fff1f3a08afba04124681"
         }
       ],
-      "fixture_sha256": "b37496c51b575c4350043230fcafaf2311a9878ddb975d41035ef60561e01f68",
+      "fixture_sha256": "68cde330b1ddacd2cfd6dcf59ff222d9b22ee332afb83b2f476f5d594c42e300",
       "injection": "在模拟 ECU 首次 Download 暂停批写后发起人工接管，再释放下发屏障",
       "expectation": {
         "verdict": "passed",
@@ -675,10 +675,10 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "190ad8405647e9d83ae2109a3eac7956c2de76f8d28bbe050f80a8117615cdd0"
+          "sha256": "da504b924a2cb812f257d103f55490f339493046450fff1f3a08afba04124681"
         }
       ],
-      "fixture_sha256": "b37496c51b575c4350043230fcafaf2311a9878ddb975d41035ef60561e01f68",
+      "fixture_sha256": "68cde330b1ddacd2cfd6dcf59ff222d9b22ee332afb83b2f476f5d594c42e300",
       "injection": "回环 UDP SimEcu + gRPC；同 request_id=7 重复提交相同批写后提交同号异参批写",
       "expectation": {
         "verdict": "passed",
@@ -741,10 +741,10 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "190ad8405647e9d83ae2109a3eac7956c2de76f8d28bbe050f80a8117615cdd0"
+          "sha256": "da504b924a2cb812f257d103f55490f339493046450fff1f3a08afba04124681"
         }
       ],
-      "fixture_sha256": "b37496c51b575c4350043230fcafaf2311a9878ddb975d41035ef60561e01f68",
+      "fixture_sha256": "68cde330b1ddacd2cfd6dcf59ff222d9b22ee332afb83b2f476f5d594c42e300",
       "injection": "回环 UDP SimEcu 初始 0x1000=1234；受控写 abcd 后写回 1234，再断开重连",
       "expectation": {
         "verdict": "passed",
@@ -911,10 +911,10 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "190ad8405647e9d83ae2109a3eac7956c2de76f8d28bbe050f80a8117615cdd0"
+          "sha256": "da504b924a2cb812f257d103f55490f339493046450fff1f3a08afba04124681"
         }
       ],
-      "fixture_sha256": "b37496c51b575c4350043230fcafaf2311a9878ddb975d41035ef60561e01f68",
+      "fixture_sha256": "68cde330b1ddacd2cfd6dcf59ff222d9b22ee332afb83b2f476f5d594c42e300",
       "injection": "受保护 SimEcu 双页内存 + 两个租约客户端；无令牌/竞争/人工接管/越界批次/受保护页/切页批量写",
       "expectation": {
         "verdict": "passed",
@@ -944,10 +944,10 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "190ad8405647e9d83ae2109a3eac7956c2de76f8d28bbe050f80a8117615cdd0"
+          "sha256": "da504b924a2cb812f257d103f55490f339493046450fff1f3a08afba04124681"
         }
       ],
-      "fixture_sha256": "b37496c51b575c4350043230fcafaf2311a9878ddb975d41035ef60561e01f68",
+      "fixture_sha256": "68cde330b1ddacd2cfd6dcf59ff222d9b22ee332afb83b2f476f5d594c42e300",
       "injection": "SimScenario 对第 2 次 DOWNLOAD 注入 PartialWrite(accepted=1, AccessDenied)",
       "expectation": {
         "verdict": "passed",
@@ -1144,7 +1144,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "34b31f74305656bc124c0deb9be5a5fe1ad42de7dec6f6f39b2379e0d66a6f7a"
+          "sha256": "c29c00df5615002b72ec9f2175219aa6ca2bdd5b5f42921ae2fbb09ee9918487"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -1157,7 +1157,7 @@
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
         }
       ],
-      "fixture_sha256": "20e0e865d7782307bd85ba40cb3e20ca5188472d98962b75f175c835cef855f1",
+      "fixture_sha256": "73ebaa4d98cce831510770d35399b57f8e07c4cbbbc742641079b9847757764f",
       "injection": "回环 UDP SimEcu + fixtures/elf/test.elf；分别注入无令牌、错代次、越界地址、错误长度意图",
       "expectation": {
         "verdict": "passed",
@@ -1187,7 +1187,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "34b31f74305656bc124c0deb9be5a5fe1ad42de7dec6f6f39b2379e0d66a6f7a"
+          "sha256": "c29c00df5615002b72ec9f2175219aa6ca2bdd5b5f42921ae2fbb09ee9918487"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -1200,7 +1200,7 @@
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
         }
       ],
-      "fixture_sha256": "20e0e865d7782307bd85ba40cb3e20ca5188472d98962b75f175c835cef855f1",
+      "fixture_sha256": "73ebaa4d98cce831510770d35399b57f8e07c4cbbbc742641079b9847757764f",
       "injection": "回环 UDP SimEcu + fixtures/elf/test.elf；持有效写权与代次提交 2 字节意图",
       "expectation": {
         "verdict": "passed",
@@ -1230,7 +1230,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "34b31f74305656bc124c0deb9be5a5fe1ad42de7dec6f6f39b2379e0d66a6f7a"
+          "sha256": "c29c00df5615002b72ec9f2175219aa6ca2bdd5b5f42921ae2fbb09ee9918487"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -1243,7 +1243,7 @@
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
         }
       ],
-      "fixture_sha256": "20e0e865d7782307bd85ba40cb3e20ca5188472d98962b75f175c835cef855f1",
+      "fixture_sha256": "73ebaa4d98cce831510770d35399b57f8e07c4cbbbc742641079b9847757764f",
       "injection": "回环 UDP SimEcu + fixtures/elf/test.elf；提交前中止从站使写入应答不明",
       "expectation": {
         "verdict": "passed",
@@ -2282,7 +2282,7 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "190ad8405647e9d83ae2109a3eac7956c2de76f8d28bbe050f80a8117615cdd0"
+          "sha256": "da504b924a2cb812f257d103f55490f339493046450fff1f3a08afba04124681"
         }
       ],
       "injection": "8192 字节 Map 第 17 次下载仅接受首字节",
@@ -2296,7 +2296,7 @@
       "cleanup": [
         "停止测试进程与本地服务，清理隔离状态目录"
       ],
-      "fixture_sha256": "b37496c51b575c4350043230fcafaf2311a9878ddb975d41035ef60561e01f68"
+      "fixture_sha256": "68cde330b1ddacd2cfd6dcf59ff222d9b22ee332afb83b2f476f5d594c42e300"
     },
     {
       "scope": "M9-software",

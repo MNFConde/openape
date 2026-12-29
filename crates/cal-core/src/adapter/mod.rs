@@ -904,7 +904,7 @@ impl SignalValue {
 pub enum GapReason {
     /// 到了但解不成数据（例如按 DTO 档案剥头失败），这一段没有值。
     RejectedInput,
-    /// 消费者落后，被覆盖的份数只在统计里记，不在流里补造序号。
+    /// 消费者落后。缺口沿用首个被覆盖或拒收项的交付序号，不补造源序号。
     SlowConsumer,
     /// 订阅筛选前的广播缓冲发生覆盖，数量包含未必匹配的事件。
     UpstreamLagBeforeFilter,

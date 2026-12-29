@@ -966,27 +966,32 @@ pub struct Prepared {
 /// 建状态、组路由、绑定端口。三件事有分支，所以它们属于库。
 pub async fn prepare(args: &Args, metrics: Arc<Metrics>) -> Result<Prepared, Fault> {
     let config = args.boot_config()?;
-    prepare_with_config(args, &config, metrics).await
+    prepare_with_config(args, &config, metrics)
+        .await
+        .map(|(prepared, _)| prepared)
 }
 
 async fn prepare_with_config(
     args: &Args,
     config: &BootConfig,
     metrics: Arc<Metrics>,
-) -> Result<Prepared, Fault> {
+) -> Result<(Prepared, Arc<AppState>), Fault> {
     let state = build_state_with_config(args, config, metrics).await?;
-    let app = crate::server::build_router(state, &args.static_dir);
+    let app = crate::server::build_router(state.clone(), &args.static_dir);
     let listener = tokio::net::TcpListener::bind(&args.listen)
         .await
         .map_err(|err| usage(format!("绑定 {} 失败：{err}", args.listen)))?;
     let address = listener
         .local_addr()
         .map_err(|err| usage(format!("读监听地址失败：{err}")))?;
-    Ok(Prepared {
-        app,
-        listener,
-        address,
-    })
+    Ok((
+        Prepared {
+            app,
+            listener,
+            address,
+        },
+        state,
+    ))
 }
 
 /// 起服务直到被关闭。二进制只调它，可测的部分都在这里。
@@ -998,7 +1003,7 @@ pub async fn run(args: Args) -> Result<(), Fault> {
         print!("{}", config.to_toml());
         return Ok(());
     }
-    let prepared = prepare_with_config(&args, &config, metrics).await?;
+    let (prepared, state) = prepare_with_config(&args, &config, metrics).await?;
     if args.demo {
         tracing::info!(
             channel = demo::CHANNEL,
@@ -1023,6 +1028,13 @@ pub async fn run(args: Args) -> Result<(), Fault> {
     }
     println!("openaped 监听 http://{}", prepared.address);
     axum::serve(prepared.listener, prepared.app)
+        .with_graceful_shutdown(async move {
+            if let Err(error) = tokio::signal::ctrl_c().await {
+                tracing::warn!(%error, "无法监听退出信号");
+                std::future::pending::<()>().await;
+            }
+            tokio::join!(state.stop_streams(), crate::script::shutdown(&state));
+        })
         .await
         .map_err(|err| usage(format!("服务异常退出：{err}")))
 }

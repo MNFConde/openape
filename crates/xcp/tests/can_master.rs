@@ -145,14 +145,52 @@ async fn connect_parses_slave_capabilities() {
 }
 
 #[tokio::test]
-async fn missing_slave_times_out_and_reports_retry_count() {
+async fn missing_slave_times_out_without_replaying_stateful_commands() {
     let bus = Arc::new(ScriptedBus::new());
     let mut master = master_with(&bus, 2);
 
     let fault = master.connect(0).await.expect_err("从站不存在");
     assert_eq!(fault.code().domain(), Domain::Xcp);
-    assert_eq!(bus.send_count(), 3, "首发 1 次 + 重发 2 次");
+    assert_eq!(
+        bus.send_count(),
+        1,
+        "CONNECT 会重置从站会话，超时后不得自动重发"
+    );
+    assert!(fault.message().contains("未自动重发"), "{fault}");
     assert!(fault.hint().is_some(), "超时要给可操作建议");
+}
+
+#[tokio::test]
+async fn stateless_queries_keep_retrying_after_timeout() {
+    let bus = Arc::new(ScriptedBus::new());
+    let mut master = master_with(&bus, 2);
+
+    let fault = master.status().await.expect_err("从站不存在");
+    assert_eq!(fault.code().domain(), Domain::Xcp);
+    assert_eq!(bus.send_count(), 3, "无状态查询首发 1 次 + 重发 2 次");
+    assert!(fault.hint().is_some(), "超时要给可操作建议");
+}
+
+#[tokio::test]
+async fn short_upload_timeout_is_not_replayed() {
+    let bus = Arc::new(ScriptedBus::new());
+    bus.queue_response(Response::Ok {
+        payload: connect_ok_payload(),
+    });
+    let mut master = master_with(&bus, 2);
+    master.connect(0).await.expect("建链成功");
+
+    let fault = master
+        .read(Address::new(0x1000), ByteLen::new(1).expect("长度非零"))
+        .await
+        .expect_err("SHORT_UPLOAD 响应丢失后不得自动重发");
+    assert_eq!(fault.code().domain(), Domain::Xcp);
+    assert_eq!(
+        bus.send_count(),
+        2,
+        "CONNECT + 一次 SHORT_UPLOAD，不假定它不改 MTA"
+    );
+    assert!(fault.message().contains("未自动重发"), "{fault}");
 }
 
 #[tokio::test]
