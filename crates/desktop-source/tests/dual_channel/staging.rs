@@ -168,6 +168,7 @@ async fn multi_page_staging_replays_diff_cancel_and_audits_each_item() {
         .lines()
         .find_map(|line| line.strip_prefix("批次: "))
         .expect("返回批次号");
+    assert!(id.contains("-ref-"), "账本应带桌面核查码");
     for (transaction, count) in [(id, 2), ("unknown", 0)] {
         let mut req = Request::new(p::Empty {});
         req.metadata_mut().insert(

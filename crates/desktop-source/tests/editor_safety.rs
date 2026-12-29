@@ -167,6 +167,13 @@ impl Calibration for Mock {
         &self,
         request: Request<p::BatchWriteRequest>,
     ) -> Result<Response<p::BatchWriteResult>, Status> {
+        let reference = request
+            .metadata()
+            .get(p::CORRELATION_HEADER)
+            .expect("核查码")
+            .to_str()
+            .expect("文本")
+            .to_owned();
         let batch = request.into_inner();
         let mut state = self.state.lock().expect("模拟状态锁");
         state.calls.push("write_batch".to_owned());
@@ -175,7 +182,7 @@ impl Calibration for Mock {
         }
         state.batches.push(batch);
         if state.write_fail {
-            return Err(Status::unavailable("response lost"));
+            return Err(Status::unavailable(format!("response lost {reference}")));
         }
         Ok(Response::new(p::BatchWriteResult {
             committed: true,
@@ -478,6 +485,17 @@ async fn unknown_write_result_clears_drafts_and_prevents_direct_retry() {
         .await
         .expect_err("应答丢失必须报错");
     assert!(error.contains("结果未知"), "{error}");
+    let reference = error
+        .split_once("核查码：")
+        .expect("可按码核对")
+        .1
+        .split('。')
+        .next()
+        .expect("核查码");
+    assert!(
+        !reference.is_empty() && error.contains(&format!("response lost {reference}")),
+        "{error}"
+    );
     assert!(error.contains("禁止直接重试"), "{error}");
     assert!(editor.draft("old").is_none(), "未知结果不得复用旧草稿");
 

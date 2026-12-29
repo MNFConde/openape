@@ -978,3 +978,51 @@ async fn replay_can_dual_channels_keep_same_named_values_and_recording_isolated(
     );
     let _ = std::fs::remove_dir_all(&record_root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_pump_keeps_one_history_until_the_last_page_drops_its_reference() {
+    let mock = MockTelemetry::default();
+    let (port, server) = start_telemetry(mock.clone()).await;
+    let mut events = subscribe(port, Vec::new());
+    wait_telemetry_state(&mock, 1, 1).await;
+    let ids = [CAN_ID, FLAGS_ID, RPM_ID].map(|id| format!("A/{id}"));
+    let mut work = Workbench::new(NonZeroUsize::new(64).expect("容量"));
+    work.restore_pages(
+        (0..16)
+            .map(|i| (format!("工况{i}"), ids.to_vec()))
+            .collect(),
+        0,
+    )
+    .expect("多页");
+    for cycle in 0..18 {
+        if (1..16).contains(&cycle) {
+            assert!(work.close_page());
+        } else if cycle == 16 {
+            work.clear();
+        } else if cycle == 17 {
+            for id in &ids {
+                assert!(work.toggle(id));
+            }
+        }
+        push_cycle(&mock, cycle).await;
+        let values = receive_cycle(&mut events, "A", &mut [&mut work]).await;
+        assert_eq!(values.len(), ids.len());
+        for id in &ids {
+            let history = work.history(id).expect("共享历史");
+            assert_eq!(
+                history.len() as u64,
+                if cycle < 16 { cycle + 1 } else { cycle - 15 }
+            );
+            assert_eq!(
+                history.back().expect("表格实时值").time_us,
+                (cycle + 1) * 1000
+            );
+        }
+    }
+    assert_eq!(mock.counts(), (1, 1));
+    assert_eq!(mock.batches(), 36);
+    assert_eq!(work.counts(), (18, 0));
+    drop(events);
+    wait_telemetry_state(&mock, 1, 0).await;
+    server.abort();
+}

@@ -1330,6 +1330,21 @@ impl proto::calibration_server::Calibration for OpenApeService {
             .once("write_batch", request, |request| async move {
                 let token = crate::lease::token(&request)?;
                 let state = self.state.clone();
+                let reference = request
+                    .metadata()
+                    .get(proto::CORRELATION_HEADER)
+                    .map(|v| {
+                        v.to_str()
+                            .ok()
+                            .filter(|s| {
+                                !s.is_empty()
+                                    && s.len() <= 48
+                                    && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+                            })
+                            .map(str::to_owned)
+                            .ok_or_else(|| Status::invalid_argument("批次核查码无效"))
+                    })
+                    .transpose()?;
                 let reqs = request.into_inner().writes;
                 if reqs.is_empty() || reqs.len() > 256 {
                     return Err(Status::invalid_argument("批次须包含 1 至 256 项"));
@@ -1393,7 +1408,7 @@ impl proto::calibration_server::Calibration for OpenApeService {
                             .collect();
                         Some(
                             journal
-                                .begin(context.actor(), context.mode(), items)
+                                .begin(context.actor(), context.mode(), items, reference.as_deref())
                                 .map_err(to_status)?,
                         )
                     } else {
@@ -1417,6 +1432,9 @@ impl proto::calibration_server::Calibration for OpenApeService {
                                 %err,
                                 "标定写事务结果未落盘，重启后将按未闭合核查"
                             );
+                            return Err(Status::data_loss(format!(
+                                "批次 {tx_id} 结果未落盘，请核查设备与审计，禁止重试"
+                            )));
                         }
                     }
                     let response = match result {

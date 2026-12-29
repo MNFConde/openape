@@ -224,6 +224,7 @@ pub enum Action {
 
 /// 标定编辑状态。持有本机端口、写权令牌、首次读取的原始形状与值，以及有序暂存修改。
 pub struct Editor {
+    pending_correlation: Option<String>,
     commits: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     port: u16,
     actor_kind: &'static str,
@@ -246,6 +247,7 @@ impl Editor {
         Self {
             port,
             commits: None,
+            pending_correlation: None,
             actor_kind: "human",
             actor_name: ACTOR_NAME,
             token: None,
@@ -358,14 +360,18 @@ impl Editor {
     /// 执行一个动作；动作、RPC 与连接均受限时，不自动重试。
     pub async fn run(&mut self, action: Action) -> Result<String, String> {
         let commit = matches!(&action, Action::Commit(_));
+        self.pending_correlation = None;
         match tokio::time::timeout(ACTION_TIMEOUT, self.execute(action)).await {
             Ok(result) => result,
             Err(_) if commit => {
                 self.clear_edits();
-                Err(
-                    "写入结果未知：批次可能已下发，旧草稿已作废；禁止直接重试，请重新读取并核对设备状态与审计"
-                        .to_owned(),
-                )
+                let reference = self
+                    .pending_correlation
+                    .take()
+                    .unwrap_or_else(|| "未发出批次".into());
+                Err(format!(
+                    "写入结果未知：旧草稿已作废；禁止直接重试，请重新读取并核对设备状态与审计。核查码：{reference}"
+                ))
             }
             Err(_) => Err("daemon 操作超时，请核对状态后再决定是否重试".to_owned()),
         }
@@ -550,9 +556,21 @@ impl Editor {
         let channel = self.channel().await?;
 
         let (writes, token) = self.preflight_commit(&channel, &values).await?;
-        let batch = signed(p::BatchWriteRequest { writes }, &token)?;
+        let mut batch = signed(p::BatchWriteRequest { writes }, &token)?;
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let reference = format!("{:x}-{stamp:x}-{serial:x}", std::process::id());
+        batch.metadata_mut().insert(
+            p::CORRELATION_HEADER,
+            reference.parse().map_err(|_| "批次核查码无效")?,
+        );
         // 最后一个异步预检结束后再确认授权。在途写入必须等待回执。
         before_send()?;
+        self.pending_correlation = Some(reference.clone());
         match CalibrationClient::new(channel).write_batch(batch).await {
             Ok(result) => {
                 let (metadata, result, _) = result.into_parts();
@@ -603,7 +621,7 @@ impl Editor {
                 // 批次一旦发出，结果可能未知或已部分写入，不能再复用这批旧草稿。
                 self.clear_edits();
                 Err(format!(
-                    "批量写入结果未知，禁止直接重试；请重新读取并核对设备状态与审计：{}",
+                    "批量写入结果未知，禁止直接重试；请重新读取并核对设备状态与审计。核查码：{reference}。{}",
                     status_error(&status)
                 ))
             }

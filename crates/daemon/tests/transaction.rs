@@ -962,6 +962,137 @@ async fn replayed_batch_write_downloads_once_audits_each_item_and_rejects_change
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replayed_failed_batch_keeps_receipt_order_and_device_calls() {
+    let scenario = SimScenario::new().with_fault(FaultPoint::once(
+        CommandCode::Download,
+        1,
+        ScenarioFault::PartialWrite {
+            accepted: 1,
+            error: ErrorCode::AccessDenied,
+        },
+    ));
+    let mut ecu = SimEcu::new(SimEcuConfig::default_ids()).with_scenario(scenario);
+    ecu.poke(0x1000, &[0x10, 0x20]);
+    ecu.poke(0x1002, &[0x30, 0x40]);
+
+    let harness = start(ecu, "failed-batch-replay").await;
+    let mut clients = connect_clients(&harness.url).await;
+    let mut interaction = p::interaction_client::InteractionClient::connect(harness.url.clone())
+        .await
+        .expect("连接交互");
+    let grant = interaction
+        .acquire(actor("cli"))
+        .await
+        .expect("申请交互会话")
+        .into_inner();
+    let lease = clients
+        .lease_a
+        .acquire(interactive(actor("cli"), &grant.token))
+        .await
+        .expect("申请同主写权")
+        .into_inner();
+
+    let writes = vec![raw_write("0x1000", "aa bb"), raw_write("0x1002", "cc dd")];
+    let first = clients
+        .calibration_a
+        .write_batch(batch_request(
+            writes.clone(),
+            &grant.token,
+            &lease.token,
+            11,
+        ))
+        .await
+        .expect("部分写失败返回结构化结果");
+    let batch_id = first
+        .metadata()
+        .get(p::TRANSACTION_HEADER)
+        .expect("失败批次号")
+        .clone();
+    let recovery = first
+        .metadata()
+        .get_bin(p::RECOVERY_HEADER)
+        .expect("恢复明细")
+        .to_bytes()
+        .expect("有效恢复明细")
+        .to_vec();
+    assert_eq!(
+        recovery.as_slice(),
+        &[1, 1, 0, 1],
+        "恢复明细须按逆序记录请求下标与结果"
+    );
+    let first = first.into_inner();
+    assert!(!first.committed, "部分写失败不能误报已提交");
+    assert!(!first.failure.is_empty(), "失败回执须说明失败原因");
+    assert!(first.unrestored.is_empty(), "两项都应恢复成功");
+
+    let operations = downloads(&harness.trace);
+    assert_eq!(operations.len(), 4, "失败路径只应写入和逆序恢复各两项");
+    let first_new = operation_index(&operations, 0x1000, &[0xaa, 0xbb]);
+    let second_new = operation_index(&operations, 0x1002, &[0xcc, 0xdd]);
+    let second_old = operation_index(&operations, 0x1002, &[0x30, 0x40]);
+    let first_old = operation_index(&operations, 0x1000, &[0x10, 0x20]);
+    assert!(
+        first_new < second_new && second_new < second_old && second_old < first_old,
+        "恢复顺序必须与写入相反：{operations:02x?}"
+    );
+    let device_calls = harness.trace.lock().expect("读取 XCP 轨迹").len();
+    let audit = clients
+        .writer
+        .list_audit(Request::new(p::Empty {}))
+        .await
+        .expect("查询审计")
+        .into_inner();
+    assert_eq!(audit.entries.len(), 3, "失败批写应留下原写入与两条回滚审计");
+
+    let replay = clients
+        .calibration_a
+        .write_batch(batch_request(writes, &grant.token, &lease.token, 11))
+        .await
+        .expect("同号同参重放失败回执");
+    assert_eq!(
+        replay.metadata().get(p::TRANSACTION_HEADER),
+        Some(&batch_id),
+        "失败重放须返回原批次号"
+    );
+    assert_eq!(
+        replay
+            .metadata()
+            .get_bin(p::RECOVERY_HEADER)
+            .expect("重放恢复明细")
+            .to_bytes()
+            .expect("有效重放恢复明细")
+            .as_ref(),
+        recovery.as_slice(),
+        "失败重放须保持恢复顺序与结果"
+    );
+    assert_eq!(replay.into_inner(), first, "失败重放须返回一致结果");
+    assert_eq!(
+        downloads(&harness.trace),
+        operations,
+        "失败重放不能再次下发写入或恢复"
+    );
+    assert_eq!(
+        harness.trace.lock().expect("读取 XCP 轨迹").len(),
+        device_calls,
+        "失败重放不能增加设备调用次数"
+    );
+    let replayed_audit = clients
+        .writer
+        .list_audit(Request::new(p::Empty {}))
+        .await
+        .expect("查询重放后的审计")
+        .into_inner();
+    assert_eq!(replayed_audit, audit, "失败重放不能追加审计");
+    assert_eq!(
+        interactive_read_hex(&mut clients.reader, &grant.token, "0x1000", 4).await,
+        "10203040",
+        "失败重放后设备仍保持原值"
+    );
+
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn large_map_whole_then_partial_update_preserves_neighbours() {
     use std::fmt::Write as _;
     let ecu = SimEcu::new(SimEcuConfig::default_ids());

@@ -5,7 +5,7 @@ mod pages;
 pub mod selection;
 pub mod takeover;
 pub mod timeline;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 
 pub use takeover::Safety;
@@ -75,6 +75,8 @@ pub struct Workbench {
     capacity: NonZeroUsize,
     index: HashMap<String, usize>,
     rows: Vec<(String, VecDeque<Point>)>,
+    signal_refs: HashMap<String, usize>,
+    history_released: HashSet<String>,
     frozen: Option<FrozenView>,
     /// 当前工作台视图，不参与采集。
     pub view: WorkspaceView,
@@ -144,6 +146,8 @@ impl Workbench {
             capacity,
             index: HashMap::new(),
             rows: Vec::new(),
+            signal_refs: HashMap::new(),
+            history_released: HashSet::new(),
             frozen: None,
             view: WorkspaceView::default(),
             chart_hidden: false,
@@ -155,6 +159,7 @@ impl Workbench {
         if id.is_empty() || !point.value.is_finite() {
             return false;
         }
+        let released = self.history_released.contains(id);
         let index = match self.index.get(id) {
             Some(&i) => i,
             None => {
@@ -171,11 +176,55 @@ impl Workbench {
         {
             return false;
         }
-        if history.len() == self.capacity.get() {
+        if released {
+            history.clear();
+        } else if history.len() == self.capacity.get() {
             history.pop_front();
         }
         history.push_back(point);
         true
+    }
+
+    fn sync_signal_refs(&mut self) {
+        let mut next: HashMap<String, usize> = HashMap::new();
+        for page in &self.pages {
+            for id in &page.signals {
+                *next.entry(id.clone()).or_default() += 1;
+            }
+        }
+        let released = self
+            .signal_refs
+            .keys()
+            .filter(|id| !next.contains_key(*id))
+            .cloned()
+            .collect::<Vec<_>>();
+        for id in released {
+            self.release_history(&id);
+            self.history_released.insert(id);
+        }
+        self.history_released
+            .retain(|id| !next.contains_key(id.as_str()));
+        self.signal_refs = next;
+    }
+
+    fn release_history(&mut self, id: &str) {
+        if let Some(&index) = self.index.get(id)
+            && let Some((_, history)) = self.rows.get_mut(index)
+        {
+            Self::keep_last_point(history);
+        }
+        if let Some(frozen) = &mut self.frozen
+            && let Some(&index) = frozen.index.get(id)
+            && let Some((_, history)) = frozen.rows.get_mut(index)
+        {
+            Self::keep_last_point(history);
+        }
+    }
+
+    fn keep_last_point(history: &mut VecDeque<Point>) {
+        if let Some(last) = history.back().copied() {
+            *history = VecDeque::from([last]);
+        }
     }
 
     /// 曲线按选择顺序显示，未知信号不进入列表。
@@ -195,6 +244,7 @@ impl Workbench {
             self.pages[self.active]
                 .shared
                 .retain(|current| current != id);
+            self.sync_signal_refs();
             return false;
         }
         if !self.index.contains_key(id) {
@@ -202,10 +252,11 @@ impl Workbench {
         }
         self.record_page_edit();
         self.pages[self.active].signals.push(id.to_owned());
+        self.sync_signal_refs();
         true
     }
 
-    /// 删除一条曲线，不丢弃其历史。
+    /// 删除当前页的一条曲线；最后一份引用移除时释放长历史，只保留表格最后一点。
     pub fn remove(&mut self, id: &str) {
         if !self.pages[self.active]
             .signals
@@ -221,9 +272,10 @@ impl Workbench {
         self.pages[self.active]
             .shared
             .retain(|current| current != id);
+        self.sync_signal_refs();
     }
 
-    /// 恢复空选择，保留全部信号和历史。
+    /// 清空当前页选择；失去最后引用的信号释放长历史，只保留表格最后一点。
     pub fn clear(&mut self) {
         let page = &self.pages[self.active];
         if page.signals.is_empty() && page.shared.is_empty() {
@@ -232,6 +284,7 @@ impl Workbench {
         self.record_page_edit();
         self.pages[self.active].signals.clear();
         self.pages[self.active].shared.clear();
+        self.sync_signal_refs();
     }
 
     /// 表格只访问可见行。
@@ -578,6 +631,104 @@ mod tests {
         assert_eq!(w.table().row(1), Some(("can:rpm", point(1))));
         assert!(w.curve("B/rpm").is_none());
         assert_eq!(w.curve("A/rpm").unwrap(), &[point(1), point(2)]);
+    }
+
+    #[test]
+    fn last_reference_release_keeps_tail_and_reselect_resumes() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        for t in 1..=3 {
+            assert!(w.push("rpm", point(t)));
+        }
+        assert_eq!(w.curve("rpm").unwrap(), &[point(1), point(2), point(3)]);
+        assert!(w.toggle("rpm"));
+        assert!(w.toggle_shared("rpm"));
+        assert!(w.push("rpm", point(4)));
+        assert!(w.add_page("第二页"));
+        assert!(w.toggle("rpm"));
+        assert!(w.push("rpm", point(5)));
+        assert_eq!(w.curve("rpm").unwrap().len(), 5);
+
+        assert!(w.show_page(0));
+        assert!(!w.toggle("rpm"));
+        assert!(w.shared_members().is_empty());
+        assert!(w.push("rpm", point(6)));
+        assert_eq!(w.curve("rpm").unwrap().len(), 6);
+
+        assert!(w.show_page(1));
+        w.remove("rpm");
+        assert!(w.selected().is_empty());
+        assert_eq!(w.curve("rpm").unwrap(), &[point(6)]);
+        assert_eq!(w.table().row(0), Some(("rpm", point(6))));
+        assert!(w.push("rpm", point(7)));
+        assert!(!w.push("rpm", point(5)));
+        assert_eq!(w.curve("rpm").unwrap(), &[point(7)]);
+        assert_eq!(w.table().row(0), Some(("rpm", point(7))));
+
+        assert!(w.toggle("rpm"));
+        assert!(w.push("rpm", point(8)));
+        assert!(w.push("rpm", point(9)));
+        assert_eq!(w.curve("rpm").unwrap(), &[point(7), point(8), point(9)]);
+        assert_eq!(w.table().row(0), Some(("rpm", point(9))));
+
+        w.clear();
+        assert_eq!(w.curve("rpm").unwrap(), &[point(9)]);
+        assert!(w.push("rpm", point(10)));
+        assert_eq!(w.curve("rpm").unwrap(), &[point(10)]);
+    }
+
+    #[test]
+    fn preview_pause_and_reset_preserve_released_history_state() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        for t in 1..=3 {
+            assert!(w.push("A/rpm", point(t)));
+        }
+        assert!(w.toggle("A/rpm"));
+        w.set_preview_paused(true);
+        assert!(w.push("A/rpm", point(4)));
+        assert_eq!(w.curve("A/rpm").unwrap(), &[point(1), point(2), point(3)]);
+
+        w.remove("A/rpm");
+        assert_eq!(w.curve("A/rpm").unwrap(), &[point(3)]);
+        assert!(w.push("A/rpm", point(5)));
+        w.set_preview_paused(false);
+        assert_eq!(w.curve("A/rpm").unwrap(), &[point(5)]);
+        assert_eq!(w.table().row(0), Some(("A/rpm", point(5))));
+
+        w.set_preview_paused(true);
+        assert!(w.push("A/rpm", point(6)));
+        assert_eq!(w.curve("A/rpm").unwrap(), &[point(5)]);
+        w.reset_stream();
+        assert!(!w.preview_paused());
+        assert_eq!(w.table().row_count(), 0);
+        assert!(w.curve("A/rpm").is_none());
+        assert!(w.push("A/rpm", point(7)));
+        assert!(w.push("A/rpm", point(8)));
+        assert_eq!(w.curve("A/rpm").unwrap(), &[point(8)]);
+        assert!(w.selected().is_empty());
+
+        assert!(w.toggle("A/rpm"));
+        assert!(w.push("A/rpm", point(9)));
+        assert_eq!(w.curve("A/rpm").unwrap(), &[point(8), point(9)]);
+        w.reset_stream();
+        assert_eq!(w.selected(), ["A/rpm"]);
+        assert!(w.push("A/rpm", point(10)));
+        assert!(w.push("A/rpm", point(11)));
+        assert_eq!(w.curve("A/rpm").unwrap(), &[point(10), point(11)]);
+
+        w.reset_source("A/");
+        assert_eq!(w.table().row_count(), 0);
+        assert!(w.push("A/rpm", point(12)));
+        assert!(w.push("A/rpm", point(13)));
+        assert_eq!(w.curve("A/rpm").unwrap(), &[point(12), point(13)]);
+
+        w.remove("A/rpm");
+        assert_eq!(w.curve("A/rpm").unwrap(), &[point(13)]);
+        w.reset_source("A/");
+        assert_eq!(w.table().row_count(), 0);
+        assert!(w.push("A/rpm", point(14)));
+        assert!(w.push("A/rpm", point(15)));
+        assert_eq!(w.curve("A/rpm").unwrap(), &[point(15)]);
+        assert!(w.selected().is_empty());
     }
 }
 

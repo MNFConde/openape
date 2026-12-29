@@ -102,6 +102,7 @@ impl Workbench {
     fn restore_page_layout(&mut self, layout: PageLayout) {
         self.pages = layout.pages;
         self.active = layout.active;
+        self.sync_signal_refs();
     }
 
     pub(super) fn record_page_edit(&mut self) {
@@ -114,7 +115,8 @@ impl Workbench {
         self.page_history.bump();
     }
 
-    /// 撤销最近一次工况页布局或成员编辑，只还原页面元数据与活跃页。
+    /// 撤销最近一次工况页布局或成员编辑，只还原页面元数据、活跃页与引用；
+    /// 最后引用移除时已释放的长历史不会恢复。
     pub fn undo_page_edit(&mut self) -> bool {
         let Some(layout) = self.page_history.undo.pop_back() else {
             return false;
@@ -126,7 +128,7 @@ impl Workbench {
         true
     }
 
-    /// 重做最近一次撤销的工况页编辑，不改采样历史。
+    /// 重做最近一次撤销的工况页编辑；已释放的长历史不会恢复，只从保留的最后一点继续。
     pub fn redo_page_edit(&mut self) -> bool {
         let Some(layout) = self.page_history.redo.pop_back() else {
             return false;
@@ -227,6 +229,7 @@ impl Workbench {
         self.record_page_edit();
         self.pages.remove(self.active);
         self.active = self.active.min(self.pages.len() - 1);
+        self.sync_signal_refs();
         true
     }
 
@@ -250,6 +253,7 @@ impl Workbench {
                 target_signals.push(id);
             }
         }
+        self.sync_signal_refs();
         true
     }
 
@@ -269,6 +273,7 @@ impl Workbench {
                 target_signals.push(id);
             }
         }
+        self.sync_signal_refs();
         true
     }
 
@@ -294,6 +299,7 @@ impl Workbench {
             if !target_signals.iter().any(|current| current == id) {
                 target_signals.push(id.to_owned());
             }
+            self.sync_signal_refs();
             return true;
         }
         let selected = self.pages[self.active]
@@ -313,6 +319,7 @@ impl Workbench {
         self.record_page_edit();
         let target_signals = &mut self.pages[target].signals;
         target_signals.push(id.to_owned());
+        self.sync_signal_refs();
         true
     }
 
@@ -534,10 +541,11 @@ impl Workbench {
         self.active = active;
         self.page_history.clear();
         self.page_history.bump();
+        self.sync_signal_refs();
         Ok(())
     }
 
-    /// 连接变化时清空旧代次数据，保留工况与引用。
+    /// 连接变化时清空旧代次数据，保留工况、引用与历史释放状态。
     pub fn reset_stream(&mut self) {
         self.index.clear();
         self.rows.clear();
@@ -775,11 +783,12 @@ mod tests {
         w.apply(Event::DaqReceived);
         assert_eq!(w.status(), &Status::Live);
         assert_eq!(w.counts(), (5, 0));
-        assert_eq!(history_times(&w, "can:rpm"), [10, 20, 30]);
+        assert_eq!(history_times(&w, "can:rpm"), [30]);
+        assert_eq!(history_times(&w, "xcp:rpm"), [30]);
 
         w.set_preview_paused(false);
-        assert_eq!(history_times(&w, "can:rpm"), [10, 20, 30, 40, 50, 60]);
-        assert_eq!(history_times(&w, "xcp:rpm"), [10, 20, 30, 40, 50, 60]);
+        assert_eq!(history_times(&w, "can:rpm"), [60]);
+        assert_eq!(history_times(&w, "xcp:rpm"), [60]);
         assert_eq!(w.table().row_count(), 2);
         assert_eq!(w.table().row(0), Some(("can:rpm", can_point(60, 6000))));
         assert_eq!(w.table().row(1), Some(("xcp:rpm", daq_point(60, 60.0))));
@@ -787,13 +796,13 @@ mod tests {
         assert!(w.toggle("can:rpm"));
         assert!(w.toggle("xcp:rpm"));
         assert_eq!(w.selected(), ["can:rpm", "xcp:rpm"]);
-        assert_eq!(history_times(&w, "can:rpm"), [10, 20, 30, 40, 50, 60]);
+        assert_eq!(history_times(&w, "can:rpm"), [60]);
 
         assert!(w.show_page(1));
         assert!(w.selected().is_empty());
         assert!(w.toggle("can:rpm"));
         assert!(w.toggle("xcp:rpm"));
-        assert_eq!(history_times(&w, "xcp:rpm"), [10, 20, 30, 40, 50, 60]);
+        assert_eq!(history_times(&w, "xcp:rpm"), [60]);
         assert_eq!(w.counts(), (5, 0));
     }
 
@@ -1792,7 +1801,7 @@ mod tests {
     }
 
     #[test]
-    fn undo_redo_preserves_live_history_and_pause_state() {
+    fn undo_redo_preserves_pause_state_and_resumes_released_tail() {
         let mut w = Workbench::new(8.try_into().unwrap());
         seed(&mut w, &["can:a", "can:b", "can:c"]);
         assert!(w.toggle("can:a"));
@@ -1836,7 +1845,7 @@ mod tests {
         assert_eq!(w.curve("can:a").unwrap().len(), 1);
 
         w.set_preview_paused(false);
-        assert_eq!(w.curve("can:a").unwrap().len(), 2);
+        assert_eq!(history_times(&w, "can:a"), [9]);
         assert_eq!(w.counts(), counts);
         assert_eq!(w.table().row_count(), 3);
 
@@ -1847,6 +1856,109 @@ mod tests {
         assert_eq!(w.selected(), ["can:a"]);
         assert!(w.toggle("can:b"));
         assert_eq!(w.curve("can:b").unwrap().len(), 1);
+        w.apply(Event::Value("can:b".into(), can_point(10, 10)));
+        assert_eq!(history_times(&w, "can:b"), [1, 10]);
+    }
+
+    #[test]
+    fn closing_last_reference_releases_history_and_resumes_after_undo_redo() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        seed(&mut w, &["can:a"]);
+        for t in [10, 20, 30] {
+            w.apply(Event::Value("can:a".into(), can_point(t, 1)));
+        }
+        assert_eq!(history_times(&w, "can:a"), [0, 10, 20, 30]);
+        assert!(w.toggle("can:a"));
+        assert!(w.toggle_shared("can:a"));
+        w.apply(Event::Value("can:a".into(), can_point(40, 1)));
+        assert_eq!(history_times(&w, "can:a"), [0, 10, 20, 30, 40]);
+
+        assert!(w.add_page("副本"));
+        assert!(w.show_page(0));
+        assert!(w.copy_selected_to_page(1));
+        w.apply(Event::Value("can:a".into(), can_point(50, 1)));
+        assert_eq!(history_times(&w, "can:a"), [0, 10, 20, 30, 40, 50]);
+
+        assert!(w.show_page(0));
+        w.remove("can:a");
+        assert!(w.selected().is_empty());
+        assert!(w.shared_members().is_empty());
+        w.apply(Event::Value("can:a".into(), can_point(60, 1)));
+        assert_eq!(history_times(&w, "can:a"), [0, 10, 20, 30, 40, 50, 60]);
+
+        assert!(w.show_page(1));
+        assert!(w.close_page());
+        assert_eq!(w.page_names().collect::<Vec<_>>(), ["工况 1"]);
+        assert!(w.selected().is_empty());
+        assert_eq!(history_times(&w, "can:a"), [60]);
+        assert_eq!(w.table().row(0), Some(("can:a", can_point(60, 1))));
+
+        assert!(w.undo_page_edit());
+        assert_eq!(w.page_names().collect::<Vec<_>>(), ["工况 1", "副本"]);
+        assert_eq!(w.selected(), ["can:a"]);
+        assert_eq!(history_times(&w, "can:a"), [60]);
+        w.apply(Event::Value("can:a".into(), can_point(70, 1)));
+        assert_eq!(history_times(&w, "can:a"), [60, 70]);
+
+        assert!(w.redo_page_edit());
+        assert_eq!(w.page_names().collect::<Vec<_>>(), ["工况 1"]);
+        assert_eq!(history_times(&w, "can:a"), [70]);
+        assert!(w.undo_page_edit());
+        w.apply(Event::Value("can:a".into(), can_point(80, 1)));
+        assert_eq!(history_times(&w, "can:a"), [70, 80]);
+    }
+
+    #[test]
+    fn move_and_project_restore_track_last_reference_history() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        seed(&mut w, &["can:a"]);
+        for t in [10, 20] {
+            w.apply(Event::Value("can:a".into(), can_point(t, 1)));
+        }
+        assert!(w.toggle("can:a"));
+        assert!(w.add_page("目标"));
+        assert!(w.show_page(0));
+        assert!(w.transfer_signal("can:a", 1, true));
+        assert!(w.selected().is_empty());
+        assert_eq!(history_times(&w, "can:a"), [0, 10, 20]);
+        w.apply(Event::Value("can:a".into(), can_point(30, 1)));
+        assert_eq!(history_times(&w, "can:a"), [0, 10, 20, 30]);
+
+        assert!(w.show_page(1));
+        assert!(w.move_selected_to_page(0));
+        assert!(w.selected().is_empty());
+        assert_eq!(history_times(&w, "can:a"), [0, 10, 20, 30]);
+        w.apply(Event::Value("can:a".into(), can_point(40, 1)));
+        assert_eq!(history_times(&w, "can:a"), [0, 10, 20, 30, 40]);
+
+        assert!(w.show_page(0));
+        w.restore_pages(vec![("改名".into(), vec!["can:a".into()])], 0)
+            .unwrap();
+        w.apply(Event::Value("can:a".into(), can_point(50, 1)));
+        assert_eq!(history_times(&w, "can:a"), [0, 10, 20, 30, 40, 50]);
+
+        assert!(
+            w.restore_pages(vec![("坏".into(), vec!["can:a".into(), "can:a".into()])], 0)
+                .is_err()
+        );
+        w.apply(Event::Value("can:a".into(), can_point(60, 1)));
+        assert_eq!(history_times(&w, "can:a"), [0, 10, 20, 30, 40, 50, 60]);
+
+        w.restore_pages(vec![("其他".into(), vec!["can:b".into()])], 0)
+            .unwrap();
+        assert_eq!(w.page_names().collect::<Vec<_>>(), ["其他"]);
+        assert_eq!(w.selected(), ["can:b"]);
+        assert_eq!(history_times(&w, "can:a"), [60]);
+        assert_eq!(w.table().row(0), Some(("can:a", can_point(60, 1))));
+        w.apply(Event::Value("can:a".into(), can_point(70, 1)));
+        assert_eq!(history_times(&w, "can:a"), [70]);
+
+        w.restore_pages(vec![("恢复".into(), vec!["can:a".into()])], 0)
+            .unwrap();
+        assert_eq!(w.selected(), ["can:a"]);
+        w.apply(Event::Value("can:a".into(), can_point(80, 1)));
+        assert_eq!(history_times(&w, "can:a"), [70, 80]);
+        assert_eq!(w.table().row(0), Some(("can:a", can_point(80, 1))));
     }
 
     #[test]

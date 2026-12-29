@@ -572,7 +572,7 @@
       "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "首批仅单标量写入；批量/曲线/Map 写入工具登记至 P10.14。"},
       "cli": [],
       "cli_note": "无批量写子命令；单点/原始写见 calibration.raw_write。",
-      "contract": {"input": "1～256 项 CalibrationValues，须与暂存批次一致且通过提交前基线重读。", "result": "BatchWriteResult：committed/failure/unrestored 与逐项审计；写后逐项读回。可选响应元数据 x-openape-transaction 关联审计，x-openape-recovery-bin 提供逆序恢复明细。", "errors": ["写权过期", "外部修改冲突", "定义/元数据冲突", "回滚失败与未恢复项", "结果未知"]},
+      "contract": {"input": "1～256 项 CalibrationValues，须与暂存批次一致且通过提交前基线重读。", "result": "BatchWriteResult：committed/failure/unrestored 与逐项审计；写后逐项读回。断链可按请求核查码 x-openape-correlation 核查账本，禁止自动重试。可选响应元数据 x-openape-transaction 关联审计，x-openape-recovery-bin 提供逆序恢复明细。", "errors": ["写权过期", "外部修改冲突", "定义/元数据冲突", "回滚失败与未恢复项", "结果未知"]},
       "permissions": {"interaction_lease": true, "write_lease": true, "human_confirmation": true, "notes": "桌面人工确认后一次提交；写权过期保留草稿但禁止自动重试；结果未知清草稿并要求核对。"},
       "operation_events": {"status": "partial", "current": "写前快照、写入审计、逆序回滚与未恢复项报告已存在。", "gap": "P10.05b", "owner": "P10.05b", "note": "统一操作事件、进度与接管后旧命令失效按 P10.05b 接入。"},
       "diagnostics": ["设备值已在本地编辑期间被外部修改", "定义或元数据改变", "批量写入结果未知", "未恢复项"],

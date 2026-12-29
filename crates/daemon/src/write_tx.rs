@@ -212,9 +212,17 @@ impl WriteTxJournal {
         actor: &str,
         mode: SourceMode,
         items: Vec<ItemIntent>,
+        reference: Option<&str>,
     ) -> Result<String, Fault> {
         let started_at_ms = Timestamp::now().unix_ms();
-        let tx_id = next_tx_id(started_at_ms);
+        let mut tx_id = next_tx_id(started_at_ms);
+        if let Some(reference) = reference {
+            tx_id.push_str("-ref-");
+            tx_id.push_str(reference);
+        }
+        if tx_id.len() > 96 {
+            return Err(tx_fault("批次核查码过长"));
+        }
         self.append(&JournalEntry::Intent {
             tx_id: tx_id.clone(),
             actor: actor.to_owned(),
