@@ -486,8 +486,23 @@ async fn partial_second_write_rolls_back_both_addresses_in_reverse_order() {
             &grant.token,
         ))
         .await
-        .expect("部分写失败返回结构化结果")
-        .into_inner();
+        .expect("部分写失败返回结构化结果");
+    let batch_id = result
+        .metadata()
+        .get(p::TRANSACTION_HEADER)
+        .expect("批次号")
+        .clone();
+    assert_eq!(
+        result
+            .metadata()
+            .get_bin(p::RECOVERY_HEADER)
+            .expect("回滚明细")
+            .to_bytes()
+            .expect("有效的批次元数据")
+            .as_ref(),
+        &[1, 1, 0, 1]
+    );
+    let result = result.into_inner();
     assert!(!result.committed, "失败不能误报已提交");
     assert!(!result.failure.is_empty(), "失败必须说明原因");
     assert!(result.unrestored.is_empty(), "两项都应恢复成功");
@@ -508,12 +523,13 @@ async fn partial_second_write_rolls_back_both_addresses_in_reverse_order() {
         "部分写失败后读回必须是原值"
     );
 
-    let audit = clients
-        .writer
-        .list_audit(Request::new(p::Empty {}))
-        .await
-        .expect("查询审计")
-        .into_inner();
+    let mut query = Request::new(p::Empty {});
+    query
+        .metadata_mut()
+        .insert(p::TRANSACTION_HEADER, batch_id.clone());
+    let audit = clients.writer.list_audit(query).await.expect("按批次查询");
+    assert_eq!(audit.metadata().get(p::TRANSACTION_HEADER), Some(&batch_id));
+    let audit = audit.into_inner();
     let changes = audit
         .entries
         .iter()
@@ -820,13 +836,22 @@ async fn replayed_batch_write_downloads_once_audits_each_item_and_rejects_change
     assert_eq!(holder.actor, lease.holder.expect("写权持有者").actor);
 
     let writes = vec![raw_write("0x1000", "aa bb"), raw_write("0x1002", "cc dd")];
+    let mut previous = None;
     for _ in 0..2 {
         let result = clients
             .calibration_a
             .write_batch(batch_request(writes.clone(), &grant.token, &lease.token, 7))
             .await
-            .expect("同号同参批写")
-            .into_inner();
+            .expect("同号同参批写");
+        let id = result
+            .metadata()
+            .get(p::TRANSACTION_HEADER)
+            .expect("回执批次号")
+            .clone();
+        if let Some(first) = previous.replace(id.clone()) {
+            assert_eq!(id, first);
+        }
+        let result = result.into_inner();
         assert!(result.committed);
         assert!(result.failure.is_empty());
         assert_eq!(result.written.len(), 2);

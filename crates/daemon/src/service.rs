@@ -450,16 +450,16 @@ impl AppState {
     }
 
     /// 审计日志记录。
-    fn audit_entries(&self) -> Vec<proto::AuditEntry> {
+    fn audit_entries(&self, transaction: Option<&str>) -> Result<Vec<proto::AuditEntry>, Fault> {
         let Some(context) = self.write_context.as_ref() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        context
+        Ok(context
             .audit()
-            .records()
-            .unwrap_or_default()
+            .tagged_records()?
             .into_iter()
-            .map(|record| proto::AuditEntry {
+            .filter(|(id, _)| transaction.is_none() || id.as_deref() == transaction)
+            .map(|(_, record)| proto::AuditEntry {
                 at: record.at.to_string(),
                 actor: record.actor,
                 symbol: record.symbol.to_string(),
@@ -468,7 +468,7 @@ impl AppState {
                 after_hex: spaced_hex(&record.after),
                 mode: mode_label(record.mode).to_owned(),
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -1017,11 +1017,27 @@ impl proto::write_server::Write for OpenApeService {
 
     async fn list_audit(
         &self,
-        _request: Request<proto::Empty>,
+        request: Request<proto::Empty>,
     ) -> Result<Response<proto::AuditList>, Status> {
-        Ok(Response::new(proto::AuditList {
-            entries: self.state.audit_entries(),
-        }))
+        let filter = request.metadata().get(proto::TRANSACTION_HEADER).cloned();
+        let id = filter
+            .as_ref()
+            .map(|v| {
+                v.to_str()
+                    .ok()
+                    .filter(|s| !s.is_empty() && s.len() <= 128)
+                    .ok_or_else(|| Status::invalid_argument("批次编号无效"))
+            })
+            .transpose()?;
+        let mut response = Response::new(proto::AuditList {
+            entries: self.state.audit_entries(id).map_err(to_status)?,
+        });
+        if let Some(value) = filter {
+            response
+                .metadata_mut()
+                .insert(proto::TRANSACTION_HEADER, value);
+        }
+        Ok(response)
     }
 
     async fn unlock(
@@ -1291,13 +1307,25 @@ fn write_response(link: &Link, written: openape_session::Written) -> proto::Writ
     }
 }
 
+// 编号请求缓存完整回执，重放时恢复相同的批次标识与恢复顺序。
+#[derive(Clone, prost::Message)]
+struct BatchReceipt {
+    #[prost(message, required, tag = "1")]
+    result: proto::BatchWriteResult,
+    #[prost(string, tag = "2")]
+    transaction: String,
+    #[prost(bytes, tag = "3")]
+    recovery: Vec<u8>,
+}
+
 #[tonic::async_trait]
 impl proto::calibration_server::Calibration for OpenApeService {
     async fn write_batch(
         &self,
         request: Request<proto::BatchWriteRequest>,
     ) -> Result<Response<proto::BatchWriteResult>, Status> {
-        self.state
+        let receipt = self
+            .state
             .interaction
             .once("write_batch", request, |request| async move {
                 let token = crate::lease::token(&request)?;
@@ -1374,7 +1402,10 @@ impl proto::calibration_server::Calibration for OpenApeService {
                     if let Some(id) = &tx_id {
                         context.tag_transaction(id).map_err(to_status)?;
                     }
-                    let result = guard.write_batch(&inputs, &context).await;
+                    let mut recovered = Vec::new();
+                    let result = guard
+                        .write_batch_with_recovery(&inputs, &context, &mut recovered)
+                        .await;
                     if let (Some(journal), Some(tx_id)) = (&journal, tx_id.as_deref()) {
                         let (committed, failure, unrestored) = match &result {
                             Ok(_) => (true, String::new(), Vec::new()),
@@ -1403,12 +1434,41 @@ impl proto::calibration_server::Calibration for OpenApeService {
                             ..Default::default()
                         },
                     };
-                    Ok(Response::new(response))
+                    let mut recovery = Vec::with_capacity(recovered.len() * 2);
+                    for (index, rewritten) in recovered {
+                        recovery.push(
+                            u8::try_from(index).map_err(|_| Status::internal("恢复下标越界"))?,
+                        );
+                        recovery.push(u8::from(rewritten));
+                    }
+                    Ok(Response::new(BatchReceipt {
+                        result: response,
+                        transaction: tx_id.unwrap_or_default(),
+                        recovery,
+                    }))
                 })
                 .await
                 .map_err(|_| Status::internal("批次任务异常，请核对 ECU 与审计记录"))?
             })
-            .await
+            .await?
+            .into_inner();
+        let mut response = Response::new(receipt.result);
+        if !receipt.transaction.is_empty() {
+            response.metadata_mut().insert(
+                proto::TRANSACTION_HEADER,
+                receipt
+                    .transaction
+                    .parse()
+                    .map_err(|_| Status::internal("批次标识无效，请核对审计"))?,
+            );
+        }
+        if !receipt.recovery.is_empty() {
+            response.metadata_mut().insert_bin(
+                proto::RECOVERY_HEADER,
+                tonic::metadata::MetadataValue::from_bytes(&receipt.recovery),
+            );
+        }
+        Ok(response)
     }
 }
 

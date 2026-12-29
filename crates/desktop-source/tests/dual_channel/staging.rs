@@ -164,6 +164,29 @@ async fn multi_page_staging_replays_diff_cancel_and_audits_each_item() {
         .expect("cal_kp 逐项审计");
     assert_eq!(compact_hex(&kp.before_hex), "0000c03f");
     assert_eq!(compact_hex(&kp.after_hex), "00002040");
+    let id = committed
+        .lines()
+        .find_map(|line| line.strip_prefix("批次: "))
+        .expect("返回批次号");
+    for (transaction, count) in [(id, 2), ("unknown", 0)] {
+        let mut req = Request::new(p::Empty {});
+        req.metadata_mut().insert(
+            p::TRANSACTION_HEADER,
+            transaction.parse().expect("有效的批次元数据"),
+        );
+        let response = WriteClient::new(channel(daemon.port).await)
+            .list_audit(req)
+            .await
+            .expect("按批次查询");
+        assert_eq!(
+            response
+                .metadata()
+                .get(p::TRANSACTION_HEADER)
+                .expect("有效的批次元数据"),
+            transaction
+        );
+        assert_eq!(response.into_inner().entries.len(), count);
+    }
     assert!(kp.actor.contains("desktop"), "{:?}", kp.actor);
     let axis = entries
         .iter()

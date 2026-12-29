@@ -391,3 +391,7 @@ udp_pause 使用真实回环 UDP、模拟 ECU、脚本进程与录制对照两�
 标定页“汇总各页”按通道和首次出现顺序去重。载入不读写设备，显式读取时每个唯一符号一次。MCP 的 calibration_selection 还须人工批准，核对布局和输入框未发生变化。WSL 与 Windows 各 21 项 dual_channel、6 项 editor_safety 通过，含跨页暂存、取消、回读、双路独立审计与填充失败无写入。另有桌面 57 项和录制队列背压测试。见 tmp/verify52.log、tmp/run49.log。
 
 更正早期单次半关闭测试结论。重复运行曾出现发送端半关闭后仍写入模拟 ECU。改用系统非阻塞套接字检查后，双端各 15 轮通过，见 tmp/tcp49.log。断开不能撤回已发送的写请求，仍须等待在途结果或人工核对。
+
+### 2026-12-29 批次与逐项恢复
+
+桌面按原请求顺序映射标定名。失败回执的 x-openape-recovery-bin 最长 512 字节，每两字节依次为从零开始的请求下标和状态（0 原值未变，1 回写后核对成功），下标严格递减。未能确认恢复的项见原响应 unrestored。旧服务缺少明细时不推断成功。重放同号同参请求保持批次号，按该号查询可复核逐项审计。测试见 daemon 的 transaction、transaction_kill 与 desktop-source 的 editor、dual_channel。批量 MCP 入口仍由 P10.14 跟踪。

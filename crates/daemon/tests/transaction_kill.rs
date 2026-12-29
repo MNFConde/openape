@@ -399,14 +399,19 @@ async fn kill_daemon_mid_batch_reports_unrestored_and_never_replays() {
     let audit_file_before_restart = std::fs::read(&audit_path).expect("强杀前应已有逐项审计");
     let audit_records = AuditLog::open(&state_dir)
         .expect("打开审计日志")
-        .records()
+        .tagged_records()
         .expect("读回审计日志");
+    let batch = audit_records
+        .first()
+        .and_then(|(id, _)| id.as_deref())
+        .expect("强杀前的批次标识");
     assert_eq!(
         audit_records.len(),
         CRASH_INDEX,
         "强杀前只有已完成读回的项留下审计"
     );
-    for (record, entry) in audit_records.iter().zip(&entries[..CRASH_INDEX]) {
+    for ((id, record), entry) in audit_records.iter().zip(&entries[..CRASH_INDEX]) {
+        assert_eq!(id.as_deref(), Some(batch));
         assert_eq!(record.address.get(), entry.address);
         assert_eq!(record.before, entry.original);
         assert_eq!(record.after, entry.replacement);
@@ -466,7 +471,21 @@ async fn kill_daemon_mid_batch_reports_unrestored_and_never_replays() {
     );
 
     let mut writer = proto::write_client::WriteClient::new(channel.clone());
+    let mut query = Request::new(proto::Empty {});
+    query.metadata_mut().insert(
+        proto::TRANSACTION_HEADER,
+        batch.parse().expect("合法批次号"),
+    );
+    let filtered = rpc(writer.list_audit(query)).await;
+    assert_eq!(
+        filtered
+            .metadata()
+            .get(proto::TRANSACTION_HEADER)
+            .expect("有效的批次元数据"),
+        batch
+    );
     let audit = rpc(writer.list_audit(proto::Empty {})).await.into_inner();
+    assert_eq!(filtered.into_inner(), audit);
     assert_eq!(
         audit.entries.len(),
         CRASH_INDEX,

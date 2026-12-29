@@ -60,3 +60,8 @@ pub enum AssistedAction {
         channel: String,
     },
 }
+
+/// 批次回执返回的审计事务编号；ListAudit 可指定同一编号筛选。
+pub const TRANSACTION_HEADER: &str = "x-openape-transaction";
+/// 恢复明细，每两字节为请求内零基下标和是否回写（0 原值未变、1 回写核对）。
+pub const RECOVERY_HEADER: &str = "x-openape-recovery-bin";

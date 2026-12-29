@@ -161,6 +161,19 @@ impl Session {
         writes: &[(Variable, Vec<u8>)],
         context: &WriteContext,
     ) -> Result<Vec<Written>, BatchFailure> {
+        self.write_batch_with_recovery(writes, context, &mut Vec::new())
+            .await
+    }
+
+    /// 与 write_batch 共用事务路径，逐项报告已核对的恢复结果。
+    /// 依次记录原请求下标与是否回写。false 表示复查时原值未变。
+    pub async fn write_batch_with_recovery(
+        &mut self,
+        writes: &[(Variable, Vec<u8>)],
+        context: &WriteContext,
+        recovered: &mut Vec<(usize, bool)>,
+    ) -> Result<Vec<Written>, BatchFailure> {
+        recovered.clear();
         if writes.is_empty() || writes.len() > 256 {
             return Err(BatchFailure::new("批次须包含 1 至 256 项"));
         }
@@ -201,12 +214,12 @@ impl Session {
                 Ok(written) => completed.push(written),
                 Err(err) => {
                     let mut failure = BatchFailure::new(format!("{address}: {err}"));
-                    for (item, len, bytes) in originals.into_iter().rev() {
+                    for (index, (item, len, bytes)) in originals.into_iter().enumerate().rev() {
                         let addr = item.address();
                         let restored = async {
                             let current = self.read(addr, len).await?;
                             if current == bytes {
-                                return Ok(());
+                                return Ok(false);
                             }
                             self.write_raw(addr, &bytes).await?;
                             let actual = self.read(addr, len).await?;
@@ -221,13 +234,15 @@ impl Session {
                                 before: current,
                                 after: actual,
                                 mode: context.mode(),
-                            })
+                            })?;
+                            Ok(true)
                         }
                         .await;
-                        if let Err(e) = restored {
-                            failure
+                        match restored {
+                            Ok(changed) => recovered.push((index, changed)),
+                            Err(e) => failure
                                 .unrestored
-                                .push(format!("{} @ {addr}: {e}", item.symbol()));
+                                .push(format!("{} @ {addr}: {e}", item.symbol())),
                         }
                     }
                     return Err(failure);

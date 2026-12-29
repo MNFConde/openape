@@ -555,7 +555,7 @@ impl Editor {
         before_send()?;
         match CalibrationClient::new(channel).write_batch(batch).await {
             Ok(result) => {
-                let result = result.into_inner();
+                let (metadata, result, _) = result.into_parts();
                 if let Some(tx) = &self.commits
                     && result.committed
                     && result.written.len() == values.len()
@@ -593,7 +593,7 @@ impl Editor {
                     let _ = tx.send(detail);
                 }
                 self.clear_edits();
-                render_commit(result)
+                render_commit(result, &metadata, &values)
             }
             Err(status) if is_lease_expired(&status) => Err(format!(
                 "写权已过期，批次未写入；本地草稿已保留，请重新申请写权并核对后重试：{}",
@@ -1135,13 +1135,23 @@ fn render_values(values: &p::CalibrationValues) -> String {
     }
 }
 
-fn render_commit(result: p::BatchWriteResult) -> Result<String, String> {
+fn render_commit(
+    result: p::BatchWriteResult,
+    metadata: &tonic::metadata::MetadataMap,
+    values: &[p::CalibrationValues],
+) -> Result<String, String> {
     let committed = result.committed;
     let mut lines = vec![if committed {
         "批量提交成功".to_owned()
     } else {
         "批量提交失败".to_owned()
     }];
+    if let Some(id) = metadata
+        .get(p::TRANSACTION_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        lines.push(format!("批次: {id}"));
+    }
     let failure = if result.failure.trim().is_empty() {
         if committed { "无" } else { "未说明" }
     } else {
@@ -1154,6 +1164,35 @@ fn render_commit(result: p::BatchWriteResult) -> Result<String, String> {
         result.unrestored.join(", ")
     };
     lines.push(format!("未恢复: {unrestored}"));
+    if let Some(raw) = metadata.get_bin(p::RECOVERY_HEADER) {
+        match raw.to_bytes() {
+            Ok(bytes)
+                if !committed
+                    && !bytes.is_empty()
+                    && bytes.len() <= values.len() * 2
+                    && bytes.len().is_multiple_of(2)
+                    && bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|pair| usize::from(pair[0]) < values.len() && pair[1] <= 1)
+                    && bytes.iter().step_by(2).is_sorted_by(|a, b| a > b) =>
+            {
+                for pair in bytes.as_chunks::<2>().0 {
+                    let state = if pair[1] == 1 {
+                        "已回写并核对"
+                    } else {
+                        "原值未变"
+                    };
+                    lines.push(format!(
+                        "恢复: {} · {state}",
+                        values[usize::from(pair[0])].symbol
+                    ));
+                }
+            }
+            _ => lines.push("恢复明细无效，请核对设备与审计".into()),
+        }
+    }
     lines.push("审计:".to_owned());
     if result.written.is_empty() {
         lines.push("  （无）".to_owned());
@@ -1176,6 +1215,29 @@ fn render_commit(result: p::BatchWriteResult) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_recovery_never_claims_a_restore() {
+        let items = [values("a", vec![1.]), values("b", vec![2.])];
+        for raw in [
+            &[][..],
+            &[0],
+            &[2, 1],
+            &[0, 2],
+            &[0, 0, 0, 1],
+            &[0, 1, 1, 0],
+        ] {
+            let mut metadata = tonic::metadata::MetadataMap::new();
+            metadata.insert_bin(
+                p::RECOVERY_HEADER,
+                tonic::metadata::MetadataValue::from_bytes(raw),
+            );
+            let message =
+                render_commit(Default::default(), &metadata, &items).expect_err("无效恢复明细");
+            assert!(message.contains("恢复明细无效"));
+            assert!(!message.lines().any(|line| line.starts_with("恢复: ")));
+        }
+    }
 
     fn values(symbol: &str, values: Vec<f64>) -> p::CalibrationValues {
         p::CalibrationValues {

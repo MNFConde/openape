@@ -230,7 +230,18 @@ impl Calibration for Mock {
             result.committed = false;
             result.failure = "rejected".to_owned();
         }
-        Ok(Response::new(result))
+        let mut response = Response::new(result);
+        if !response.get_ref().unrestored.is_empty() {
+            response.metadata_mut().insert(
+                p::TRANSACTION_HEADER,
+                "batch-recovery".parse().expect("有效的批次元数据"),
+            );
+            response.metadata_mut().insert_bin(
+                p::RECOVERY_HEADER,
+                tonic::metadata::MetadataValue::from_bytes(&[0, 1]),
+            );
+        }
+        Ok(response)
     }
 }
 
@@ -669,6 +680,8 @@ async fn failed_batch_returns_audit_failure_and_unrestored_without_retry() {
     assert!(error.contains("审计:"));
     assert!(error.contains("2026-12-21T02:03:04Z"));
     assert!(error.contains("第二个标定量下载失败"));
+    assert!(error.contains("批次: batch-recovery"));
+    assert!(error.contains("恢复: cal_kp · 已回写并核对"));
     assert!(error.contains("未恢复: 0x1002"));
 
     assert_eq!(harness.mock.snapshot().batches.len(), 1, "禁止自动重试");
