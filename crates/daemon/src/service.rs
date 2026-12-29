@@ -1450,6 +1450,7 @@ impl proto::calibration_server::Calibration for OpenApeService {
                             Err(err) => (false, err.failure.clone(), err.unrestored.clone()),
                         };
                         if let Err(err) = journal.finish(tx_id, committed, &failure, &unrestored) {
+                            state.interaction.quarantine_batch(tx_id);
                             tracing::error!(
                                 tx_id,
                                 %err,

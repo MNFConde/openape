@@ -166,6 +166,30 @@ impl InteractionState {
         );
         self.dir = Some(dir.to_owned());
     }
+    /// 结果未持久化时，不能依赖仅在请求存活期间可见的在途表。
+    pub(crate) fn quarantine_batch(&self, transaction: &str) {
+        use std::io::Write;
+        self.blocked.store(true, Ordering::Release);
+        let Some(dir) = &self.dir else { return };
+        let record = serde_json::json!({
+            "reason": "batch_journal_failure",
+            "transaction": transaction,
+            "outcome": "unknown",
+            "requires_review": true,
+        });
+        // 并发接管已登记时保留原文。它持有同一批次的快照，排空后也会拒绝授予。
+        let result =
+            std::fs::File::create_new(dir.join("takeover.pending")).and_then(|mut file| {
+                writeln!(file, "{record}")?;
+                file.sync_all()
+            });
+        if let Err(error) = result
+            && error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            tracing::error!(%transaction, %error, "批次隔离登记未落盘，重启前须人工核查");
+        }
+    }
+
     fn cancel_expiry(&self) {
         if let Some(task) = self
             .expiry

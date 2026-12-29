@@ -269,3 +269,7 @@ offset = 3.0
 排空后，daemon 核对登记原文，将最终快照和 `requires_review` 追加到 `takeover.jsonl`。任一结果为 `unknown` 或 `unrestored` 时，该字段为真，拒绝接管。超时、取消、登记变化、审计失败或无法删除登记时也保持隔离。即使 `requires_review` 为假，仍须成功写入交互接管审计并删除登记才会解除隔离。
 
 重启时若仍有 `takeover.pending`，daemon 跳过自动建链并拒绝主动操作。人工恢复须先确认旧执行单元已停止，按来源、操作号和事务号对照快照、配置事务、写审计及独立读回。未核清前禁止重发。确认安全后由操作员停服、留存并移出待核查记录，再重新启动。
+
+#### 批写结果落盘失败
+
+即使故障时无人接管，daemon 也会阻止新的主动操作并尝试创建 `takeover.pending`。独立的批写故障登记含 `reason=batch_journal_failure`、事务号 `transaction`、`outcome=unknown` 和 `requires_review=true`。遇到并发接管保留原登记。若状态目录整体不可写，隔离登记也可能失败。此时必须在重启前按日志中的事务号核查账本、逐项审计、快照与独立读回，禁止自动重放。

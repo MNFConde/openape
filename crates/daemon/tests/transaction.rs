@@ -2247,3 +2247,6 @@ async fn human_takeover_during_inflight_batch_records_committed_transaction() {
     );
     harness.stop().await;
 }
+
+#[path = "transaction/interaction.rs"]
+mod interaction;

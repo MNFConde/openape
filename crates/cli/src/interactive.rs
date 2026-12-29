@@ -7,14 +7,27 @@ use openape_proto::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     io::{BufRead, Write},
     time::Duration,
 };
 use tonic::{
-    Request, Status,
+    Code, Request, Status,
     metadata::{Ascii, MetadataValue},
     transport::{Channel, Endpoint},
 };
+
+const MUTATION_WINDOW: usize = 256;
+const INVALID_ID_ACTION: &str = "使用递增的无符号整数 request_id，结果未知时先读回";
+const STALE_RECEIPT_MESSAGE: &str = "编号已超出会话窗口，旧回执可能已淘汰，请查询审计并读回";
+const STALE_RECEIPT_ACTION: &str =
+    "读回设备当前状态并查询审计，确认结果后再用新编号继续，禁止重放旧请求";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Outcome {
+    Eof,
+    Exit(u64),
+}
 
 struct Session {
     channel: Channel,
@@ -98,7 +111,57 @@ impl Session {
     }
 }
 
-async fn serve(session: &Session) -> Result<(), Fault> {
+fn taken_over(status: &Status) -> bool {
+    status
+        .metadata()
+        .get("x-openape-reason")
+        .is_some_and(|v| v == "lease_taken_over")
+}
+
+fn next_action(status: &Status) -> String {
+    if let Some(action) = daemon_status_fault(status.clone())
+        .hint()
+        .filter(|hint| !hint.is_empty())
+    {
+        return action.to_owned();
+    }
+    match status.code() {
+        Code::OutOfRange => "旧回执已淘汰，请查询审计并读回设备当前状态，禁止重放旧请求".to_owned(),
+        Code::AlreadyExists => {
+            "同一请求编号已用于不同参数，请使用递增的新编号并核对原请求结果".to_owned()
+        }
+        Code::ResourceExhausted => {
+            "等待在途操作结束后查询审计并读回，禁止重放结果未知的请求".to_owned()
+        }
+        _ => "核对会话和有效配置，结果不确定时查询 transactions".to_owned(),
+    }
+}
+
+fn error_reply(id: u64, status: &Status) -> Value {
+    if taken_over(status) {
+        json!({
+            "request_id": id,
+            "status": "error",
+            "code": "lease_taken_over",
+            "message": "桌面已接管，当前会话无法继续操作",
+            "next_action": "请退出当前会话，核对有效配置后重新申请交互权",
+        })
+    } else {
+        json!({
+            "request_id": id,
+            "status": "error",
+            "code": format!("{:?}", status.code()),
+            "message": status.message(),
+            "next_action": next_action(status),
+        })
+    }
+}
+
+fn write_reply(reply: &Value) -> Result<(), Fault> {
+    writeln!(std::io::stdout(), "{reply}").map_err(daemon_fault)
+}
+
+async fn serve(session: &Session) -> Result<Outcome, Fault> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
@@ -108,73 +171,84 @@ async fn serve(session: &Session) -> Result<(), Fault> {
         }
     });
     let mut highest = None;
-    let mut mutations = std::collections::VecDeque::new();
+    let mut mutations = VecDeque::new();
+    let mut evicted_through = None;
     while let Some(line) = rx.recv().await {
         let line = line.map_err(daemon_fault)?;
         let input: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
         let id = input["request_id"].as_u64();
-        let exit = input["op"] == "exit";
+        let op = input["op"].as_str();
         // 编号变更交给 daemon 对照参数与回执，避免重发时误判为新操作。
-        let tracked = matches!(
-            input["op"].as_str(),
-            Some("apply" | "rollback" | "connect" | "disconnect")
-        );
+        let tracked = matches!(op, Some("apply" | "rollback" | "connect" | "disconnect"));
         let retry = tracked && id.is_some_and(|n| mutations.contains(&n));
-        let reply = if id.is_none() || (id <= highest && !retry) {
-            json!({"request_id":id,"status":"error","code":"invalid_request_id","next_action":"使用递增的无符号整数 request_id，结果未知时先读回"})
-        } else {
-            if tracked
-                && !retry
-                && let Some(n) = id
-            {
-                if mutations.len() == 256 {
-                    mutations.pop_front();
-                }
-                mutations.push_back(n);
-            }
-            highest = highest.max(id);
-            if exit {
-                writeln!(
-                    std::io::stdout(),
-                    "{}",
-                    json!({"request_id":id,"status":"ok","result":"exit"})
-                )
-                .map_err(daemon_fault)?;
-                break;
-            }
-            match session.call(&input).await {
-                Ok(value) if value["valid"] == false || value["ok"] == false => {
-                    let code = if value["valid"] == false {
-                        "invalid_config"
-                    } else {
-                        "probe_unavailable"
-                    };
-                    json!({"request_id":id,"status":"error","code":code,"message":value["message"],"next_action":"校验配置并选择可探测的本地通道","result":value})
-                }
-                Ok(value) if value["committed"] == false => {
-                    json!({"request_id":id,"status":"error","code":value["code"],"next_action":value["next_action"],"result":value})
-                }
-                Ok(value) => json!({"request_id":id,"status":"ok","result":value}),
-                Err(err) if taken_over(&err) => {
-                    json!({"request_id":id,"status":"error","code":"lease_taken_over",
-                        "message":"桌面已接管，当前会话无法继续操作",
-                        "next_action":"请退出当前会话，核对有效配置后重新申请交互权"})
-                }
-                Err(err) => {
-                    json!({"request_id":id,"status":"error","code":format!("{:?}",err.code()),"message":err.message(),"next_action":"核对会话和有效配置，结果不确定时查询 transactions"})
-                }
-            }
+        let Some(id) = id else {
+            write_reply(&json!({
+                "request_id": null,
+                "status": "error",
+                "code": "invalid_request_id",
+                "next_action": INVALID_ID_ACTION,
+            }))?;
+            continue;
         };
-        writeln!(std::io::stdout(), "{reply}").map_err(daemon_fault)?;
+        if highest.is_some_and(|last| id <= last) && !retry {
+            let reply = if tracked && evicted_through.is_some_and(|oldest| id <= oldest) {
+                json!({
+                    "request_id": id,
+                    "status": "error",
+                    "code": "OutOfRange",
+                    "message": STALE_RECEIPT_MESSAGE,
+                    "next_action": STALE_RECEIPT_ACTION,
+                })
+            } else {
+                json!({
+                    "request_id": id,
+                    "status": "error",
+                    "code": "invalid_request_id",
+                    "next_action": INVALID_ID_ACTION,
+                })
+            };
+            write_reply(&reply)?;
+            continue;
+        }
+        if op == Some("exit") {
+            return Ok(Outcome::Exit(id));
+        }
+        if tracked && !retry {
+            if mutations.len() == MUTATION_WINDOW {
+                evicted_through = mutations.pop_front();
+            }
+            mutations.push_back(id);
+        }
+        highest = highest.max(Some(id));
+        let reply = match session.call(&input).await {
+            Ok(value) if value["valid"] == false || value["ok"] == false => {
+                let code = if value["valid"] == false {
+                    "invalid_config"
+                } else {
+                    "probe_unavailable"
+                };
+                json!({
+                    "request_id": id,
+                    "status": "error",
+                    "code": code,
+                    "message": value["message"],
+                    "next_action": "校验配置并选择可探测的本地通道",
+                    "result": value,
+                })
+            }
+            Ok(value) if value["committed"] == false => json!({
+                "request_id": id,
+                "status": "error",
+                "code": value["code"],
+                "next_action": value["next_action"],
+                "result": value,
+            }),
+            Ok(value) => json!({"request_id": id, "status": "ok", "result": value}),
+            Err(err) => error_reply(id, &err),
+        };
+        write_reply(&reply)?;
     }
-    Ok(())
-}
-
-fn taken_over(status: &Status) -> bool {
-    status
-        .metadata()
-        .get("x-openape-reason")
-        .is_some_and(|v| v == "lease_taken_over")
+    Ok(Outcome::Eof)
 }
 
 fn session_fault(status: Status) -> Fault {
@@ -224,15 +298,56 @@ pub(super) async fn run(url: &str, actor: &str) -> Result<String, Fault> {
                 .map_err(session_fault)?;
         }
     };
-    let result = tokio::select! {
-        result=serve(&session)=>result,
-        result=renew=>result,
+    let outcome = tokio::select! {
+        result = serve(&session) => result,
+        result = renew => result,
     };
-    let released = client
-        .release(session.signed(p::Empty {}))
-        .await
-        .map_err(session_fault);
-    result?;
-    released?;
-    Ok(String::new())
+    let released = client.release(session.signed(p::Empty {})).await;
+    match outcome {
+        Ok(Outcome::Exit(id)) => match released {
+            Ok(_) => {
+                write_reply(&json!({
+                    "request_id": id,
+                    "status": "ok",
+                    "result": "exit",
+                }))?;
+                Ok(String::new())
+            }
+            Err(status) => {
+                let _ = write_reply(&error_reply(id, &status));
+                Err(session_fault(status))
+            }
+        },
+        Ok(Outcome::Eof) => {
+            released.map_err(session_fault)?;
+            Ok(String::new())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_reply_preserves_server_action_and_audit_fallback() {
+        let mut status = Status::failed_precondition("请先释放写权");
+        status.metadata_mut().insert(
+            "x-openape-action",
+            MetadataValue::from_static("wait_or_take_over"),
+        );
+        let reply = error_reply(7, &status);
+        assert_eq!(reply["code"], "FailedPrecondition");
+        assert_eq!(reply["message"], "请先释放写权");
+        assert_eq!(reply["next_action"], "wait_or_take_over");
+
+        let stale = error_reply(8, &Status::out_of_range("旧回执已淘汰，请查询审计并读回"));
+        assert_eq!(stale["code"], "OutOfRange");
+        assert!(
+            stale["next_action"]
+                .as_str()
+                .is_some_and(|action| action.contains("审计") && action.contains("读回"))
+        );
+    }
 }
