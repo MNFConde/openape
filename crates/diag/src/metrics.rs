@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -27,7 +27,7 @@ pub struct Metrics {
     daq_frames: AtomicU64,
     dropped_frames: AtomicU64,
     queue_depth: AtomicU64,
-    fps: Mutex<FpsWindow>,
+    fps: FpsWindow,
     latency_us: Mutex<VecDeque<u32>>,
 }
 
@@ -44,19 +44,22 @@ impl Metrics {
             daq_frames: AtomicU64::new(0),
             dropped_frames: AtomicU64::new(0),
             queue_depth: AtomicU64::new(0),
-            fps: Mutex::new(FpsWindow::default()),
+            fps: FpsWindow::default(),
             latency_us: Mutex::new(VecDeque::with_capacity(LATENCY_SAMPLES)),
         }
     }
 
     /// 记入 `count` 个刚到的 DAQ 帧。
     pub fn record_daq_frames(&self, count: u64) {
-        if count == 0 {
-            return;
+        self.record_daq_frames_at(count, Instant::now());
+    }
+
+    /// 复用采集侧单调时钟，避免在收帧泵中逐帧读取系统时间。
+    pub fn record_daq_frames_at(&self, count: u64, at: Instant) {
+        if count > 0 {
+            self.daq_frames.fetch_add(count, Ordering::Relaxed);
+            self.fps.add(count, at);
         }
-        self.daq_frames.fetch_add(count, Ordering::Relaxed);
-        let mut window = self.fps.lock().unwrap_or_else(|poison| poison.into_inner());
-        window.add(count, unix_secs());
     }
 
     /// 记入 `count` 个丢掉的 DAQ 帧。丢帧是最先崩的地方，单独计。
@@ -86,11 +89,7 @@ impl Metrics {
 
     /// 取一份快照。
     pub fn snapshot(&self) -> Snapshot {
-        let now = unix_secs();
-        let fps = {
-            let window = self.fps.lock().unwrap_or_else(|poison| poison.into_inner());
-            window.rate(now)
-        };
+        let fps = self.fps.rate(Instant::now());
         let (p50, p99, samples) = {
             let guard = self
                 .latency_us
@@ -140,45 +139,51 @@ pub struct Snapshot {
 
 #[derive(Debug)]
 struct FpsWindow {
-    buckets: VecDeque<(u64, u64)>,
+    origin: Instant,
+    // 高 32 位为秒，低 32 位为该秒帧数。单桶饱和不会影响独立的累计总数。
+    buckets: [AtomicU64; FPS_BUCKETS],
 }
 
 impl Default for FpsWindow {
     fn default() -> Self {
         Self {
-            buckets: VecDeque::with_capacity(FPS_BUCKETS),
+            origin: Instant::now(),
+            buckets: [const { AtomicU64::new(0) }; FPS_BUCKETS],
         }
     }
 }
 
 impl FpsWindow {
-    fn add(&mut self, count: u64, second: u64) {
-        match self.buckets.back_mut() {
-            Some((bucket_second, frames)) if *bucket_second == second => *frames += count,
-            _ => {
-                if self.buckets.len() == FPS_BUCKETS {
-                    self.buckets.pop_front();
-                }
-                self.buckets.push_back((second, count));
+    fn add(&self, count: u64, at: Instant) {
+        let second = at.saturating_duration_since(self.origin).as_secs();
+        let slot = &self.buckets[(second % FPS_BUCKETS as u64) as usize];
+        let _ = slot.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            let previous = old >> 32;
+            if previous > second {
+                return None;
             }
-        }
+            let frames = if previous == second {
+                old & u64::from(u32::MAX)
+            } else {
+                0
+            };
+            Some((second << 32) | frames.saturating_add(count).min(u64::from(u32::MAX)))
+        });
     }
 
-    /// 最近窗口的帧率。窗口跨度取实际桶跨度，避免刚开始采集时把帧率算高。
-    fn rate(&self, now: u64) -> f64 {
-        let fresh: u64 = self
-            .buckets
-            .iter()
-            .filter(|(second, _)| now.saturating_sub(*second) < FPS_BUCKETS as u64)
-            .map(|(_, frames)| *frames)
-            .sum();
-        let oldest = self
-            .buckets
-            .front()
-            .map(|(second, _)| *second)
-            .unwrap_or(now);
-        let span = now.saturating_sub(oldest).max(1);
-        fresh as f64 / span as f64
+    fn rate(&self, at: Instant) -> f64 {
+        let now = at.saturating_duration_since(self.origin).as_secs();
+        let mut oldest = now;
+        let mut fresh = 0;
+        for slot in &self.buckets {
+            let value = slot.load(Ordering::Relaxed);
+            let second = value >> 32;
+            if value != 0 && second <= now && now - second < FPS_BUCKETS as u64 {
+                oldest = oldest.min(second);
+                fresh += value & u64::from(u32::MAX);
+            }
+        }
+        fresh as f64 / (now - oldest).max(1) as f64
     }
 }
 
@@ -189,13 +194,6 @@ fn percentile(sorted: &[u32], percent: usize) -> u32 {
     }
     let rank = (sorted.len() * percent).div_ceil(100).max(1);
     sorted[rank.min(sorted.len()) - 1]
-}
-
-fn unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0)
 }
 
 /// 进程常驻内存。Linux 读 `/proc/self/status` 的 `VmRSS`，其它平台返回 0。
@@ -221,6 +219,19 @@ fn rust_resident_bytes() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_time_buckets_expire_without_polling_and_ignore_delayed_old_frames() {
+        let metrics = Metrics::new();
+        let start = metrics.fps.origin;
+        let next = start + Duration::from_secs(5);
+        metrics.record_daq_frames_at(20, start);
+        assert_eq!(metrics.fps.rate(next), 0.0);
+        metrics.record_daq_frames_at(30, next);
+        metrics.record_daq_frames_at(10, start);
+        assert_eq!(metrics.fps.rate(next), 30.0);
+        assert_eq!(metrics.snapshot().daq_frames_total, 60);
+    }
 
     #[test]
     fn frames_accumulate_and_rate_is_positive() {

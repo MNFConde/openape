@@ -13,9 +13,10 @@
 use std::time::Instant;
 
 use crate::abi::{
-    ArtifactMeta, BatchIn, BatchOut, Code, InitConfig, Limits, LoadOptions, Phase, StateSnapshot,
-    TxIntent,
+    ABI_VERSION, ArtifactMeta, BatchIn, BatchOut, Code, InitConfig, Limits, LoadOptions, Phase,
+    StateSnapshot, TxIntent,
 };
+use crate::cache::{ArtifactCache, CacheKey, sha256_hex};
 use crate::engine::{Compiled, Engine};
 use crate::error::ScriptError;
 use crate::metrics::{Latency, StageCounters};
@@ -242,13 +243,43 @@ impl ScriptHost {
         let mut options = options.clone();
         options.limits = self.config.limits;
         let compiled = self.engine.load(source, &options)?;
+        Ok(self.adopt_load(compiled, source))
+    }
+
+    /// 经本机受控目录的制品缓存装载并编译源码。
+    ///
+    /// 缓存目录由宿主显式给定；键含源码摘要、有效编译选项、前端与引擎版本、
+    /// ABI、目标架构/特性与映射摘要。命中只用清单与字节摘要都校验通过的制品，
+    /// 未命中才编译并原子发布，损坏、错平台或版本变化的条目会重编覆盖。
+    pub fn load_cached(
+        &mut self,
+        source: &str,
+        options: &LoadOptions,
+        cache: &ArtifactCache,
+        mapping_digest: &str,
+    ) -> Result<ArtifactMeta, ScriptError> {
+        let mut options = options.clone();
+        options.limits = self.config.limits;
+        let key = CacheKey {
+            source_digest: sha256_hex(source.as_bytes()),
+            options_digest: sha256_hex(&crate::wire::encode_options(&options)?),
+            engine_version: self.engine.version().to_owned(),
+            abi: ABI_VERSION,
+            target: self.engine.target().to_owned(),
+            mapping_digest: mapping_digest.to_owned(),
+        };
+        let compiled = cache.compile(&key, source, &options, self.engine.as_mut())?;
+        Ok(self.adopt_load(compiled, source))
+    }
+
+    fn adopt_load(&mut self, compiled: Compiled, source: &str) -> ArtifactMeta {
         let meta = compiled.meta.clone();
         self.artifact = Some(compiled);
         self.init_config = None;
         // step 的定义行：宿主门拒收意图时用它做位置，不编行号。
         let step_line = crate::error::entry_lines(source).1;
         self.step_line = (step_line > 0).then_some(step_line);
-        Ok(meta)
+        meta
     }
 
     /// 直接装入已编译制品（缓存命中或热替换时用）。
@@ -568,6 +599,9 @@ impl ScriptHost {
         expected_generation: u64,
         stateful: bool,
     ) -> SwapOutcome {
+        if let Some(error) = self.disabled.clone() {
+            return SwapOutcome::Disabled { error };
+        }
         // 1. 停接旧批并排空：待处理批先跑完（或按截止期丢弃），不留半批状态。
         let _ = self.service();
         // 2. 复核代次：别人已经换过就拒，不覆盖他人的切换。
@@ -584,9 +618,9 @@ impl ScriptHost {
                 .advice("重新读取有效配置与代次后再发起切换"),
             };
         }
-        // 3. 有状态路径带未决事务时不许切：意图还没被确认，切成新状态等于把旧账
+        // 3. 任一路径带未决事务时不许切：意图还没被确认，切成新状态等于把旧账
         //    抹掉。
-        if stateful && !self.intents.is_empty() {
+        if !self.intents.is_empty() {
             return SwapOutcome::Rejected {
                 error: ScriptError::new(
                     Phase::Host,
@@ -596,45 +630,40 @@ impl ScriptHost {
                 .advice("等在途意图收尾后再切换"),
             };
         }
-        let previous = self.artifact.clone();
-        let previous_config = self.init_config.clone();
-        let previous_state = self.state.clone();
+        if self.paused {
+            return SwapOutcome::Rejected {
+                error: ScriptError::new(
+                    Phase::Host,
+                    Code::Busy,
+                    "缺口暂停期间不能通过切换绕过安全恢复",
+                ),
+            };
+        }
         // 4. 试初始化新制品：失败则旧版继续服务。
-        let generation = self.generation + 1;
+        let Some(generation) = self.generation.checked_add(1) else {
+            return SwapOutcome::Rejected {
+                error: ScriptError::new(Phase::Host, Code::StaleGeneration, "脚本代次已耗尽"),
+            };
+        };
         let config = InitConfig {
             config_digest: config_digest.to_owned(),
             generation,
-            fields: previous_config.as_ref().map(|c| c.fields).unwrap_or(0),
+            fields: self.init_config.as_ref().map(|c| c.fields).unwrap_or(0),
             limits: self.config.limits,
         };
         let fresh = match self.engine.init(&next, &config) {
             Ok(state) => state,
-            Err(error) => {
-                // 旧版重新装回：子进程可能已经换过 VM。
-                if let Some(previous) = previous.as_ref()
-                    && let Some(previous_config) = previous_config.as_ref()
-                {
-                    let _ = self.engine.init(previous, previous_config);
-                }
-                return SwapOutcome::Rejected { error };
-            }
+            Err(error) => return self.restore_after_failed_swap(error),
         };
         // 5. 有状态迁移的准入：状态版本一致、快照能原样往返、无未决事务。
         let mut carried = false;
-        let state = if stateful {
-            match migrate(&previous_state, fresh) {
+        let state = if stateful || self.config.stateful {
+            match migrate(&self.state, fresh) {
                 Ok(state) => {
                     carried = true;
                     state
                 }
-                Err(error) => {
-                    if let Some(previous) = previous.as_ref()
-                        && let Some(previous_config) = previous_config.as_ref()
-                    {
-                        let _ = self.engine.init(previous, previous_config);
-                    }
-                    return SwapOutcome::Rejected { error };
-                }
+                Err(error) => return self.restore_after_failed_swap(error),
             }
         } else {
             fresh
@@ -651,8 +680,37 @@ impl ScriptHost {
         }
     }
 
+    // init 失败时工作进程可能已替换 VM。只有确实恢复了旧引擎才报告拒绝。
+    fn restore_after_failed_swap(&mut self, cause: ScriptError) -> SwapOutcome {
+        let error = match (&self.artifact, &self.init_config) {
+            (Some(previous), Some(config)) => match self.engine.init(previous, config) {
+                Ok(_) => return SwapOutcome::Rejected { error: cause },
+                Err(error) => ScriptError::new(
+                    Phase::Host,
+                    error.code(),
+                    format!("切换失败（{cause}），旧版本恢复失败（{error}），已停用"),
+                ),
+            },
+            _ => ScriptError::new(
+                Phase::Host,
+                Code::NotCompiled,
+                format!("切换失败（{cause}），无已初始化旧版本可恢复"),
+            ),
+        };
+        self.disable(error.clone());
+        SwapOutcome::Disabled { error }
+    }
+
     /// 切换后回退。只有"当前状态可兼容恢复且无未知副作用"才回退，否则停用待核查。
     pub fn rollback(&mut self, previous: Compiled, previous_config: InitConfig) -> SwapOutcome {
+        if let Some(error) = self.disabled.clone() {
+            return SwapOutcome::Disabled { error };
+        }
+        if self.paused || self.pending.is_some() {
+            return SwapOutcome::Rejected {
+                error: ScriptError::new(Phase::Host, Code::Busy, "暂停或仍有待处理批，不能回退"),
+            };
+        }
         if !self.intents.is_empty() {
             let error = ScriptError::new(
                 Phase::Host,
@@ -663,10 +721,29 @@ impl ScriptHost {
             self.disabled = Some(error.clone());
             return SwapOutcome::Disabled { error };
         }
-        match self.engine.init(&previous, &previous_config) {
+        let Some(generation) = self.generation.checked_add(1) else {
+            let error = ScriptError::new(Phase::Host, Code::StaleGeneration, "回退代次已耗尽");
+            self.disable(error.clone());
+            return SwapOutcome::Disabled { error };
+        };
+        let previous_config = InitConfig {
+            generation,
+            ..previous_config
+        };
+        let result = self
+            .engine
+            .init(&previous, &previous_config)
+            .and_then(|fresh| {
+                if self.config.stateful {
+                    migrate(&self.state, fresh)
+                } else {
+                    Ok(fresh)
+                }
+            });
+        match result {
             Ok(state) => {
                 self.artifact = Some(previous);
-                self.generation += 1;
+                self.generation = generation;
                 self.state = state;
                 self.init_config = Some(previous_config);
                 self.last_batch = None;

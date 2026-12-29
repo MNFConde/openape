@@ -344,9 +344,9 @@ class ManifestTests(unittest.TestCase):
             "software", "virtual-bus", "udp-sim-ecu",
             "native-fake", "udp-probe", "replay",
         ])
-        self.assertEqual(loaded["case_count"], 81)
-        self.assertEqual(loaded["platform_case_counts"], {"linux": 81, "windows": 81})
-        self.assertEqual(len(loaded["cases"]), 81)
+        self.assertEqual(loaded["case_count"], 95)
+        self.assertEqual(loaded["platform_case_counts"], {"linux": 95, "windows": 95})
+        self.assertEqual(len(loaded["cases"]), 95)
 
     def test_manifest_cases_have_unique_keys_complete_fields_and_recomputable_fixtures(self):
         manifest = self.manifest()
@@ -359,7 +359,7 @@ class ManifestTests(unittest.TestCase):
             for platform in case["platforms"]
         ]
         self.assertEqual(len(platform_keys), len(set(platform_keys)))
-        self.assertEqual(len(platform_keys), 162)
+        self.assertEqual(len(platform_keys), 190)
         self.assertIn("M5-30.03", {case["step"] for case in cases})
 
         for case in cases:
@@ -777,6 +777,20 @@ class CatalogTests(unittest.TestCase):
             ("lifecycle", "corrupted_artifact_is_recompiled_and_never_executed"),
             ("mixed", "one_log_one_clock_and_one_catalog"),
             ("recording", "missing_file_is_not_found"),
+            ("adapter", "a_new_service_declares_its_capabilities_and_negotiates"),
+            ("control", "udp_link_switches_measurements_without_restarting_the_stream"),
+            ("control", "reconnect_restores_runtime_daq_lists_and_refreshes_capabilities"),
+            ("control", "reconnect_exhaustion_stays_offline_after_configured_attempts"),
+            ("control", "disconnect_during_reconnect_backoff_cancels_immediately"),
+            ("transaction", "mixed_calibrations_unknown_result_restores_without_replaying_batch"),
+            ("transaction", "mixed_calibrations_repeated_loss_reports_unconfirmed_restores"),
+            ("script_intent", "script_audits_are_private_to_each_fixture"),
+            ("script_intent", "idle_state_release_does_not_retain_app_state"),
+            ("script_intent", "duplicate_attach_is_rejected"),
+            ("script_intent", "shutdown_is_idempotent"),
+            ("script_intent", "shutdown_flushes_final_report"),
+            ("isolation", "supervisor_roundtrip_through_real_process"),
+            ("isolation", "roles_refuse_the_other_roles_requests"),
         }
         self.assertTrue(expected <= cases, expected - cases)
 
@@ -970,6 +984,10 @@ class RunTests(unittest.TestCase):
             self.assertEqual(env["OPENAPE_TEST_DAEMON"], str(package / "openaped"))
             self.assertEqual(
                 env["OPENAPE_TEST_WORKER"],
+                str(package / "openape-script-worker"),
+            )
+            self.assertEqual(
+                env["OPENAPE_TEST_SCRIPT_WORKER"],
                 str(package / "openape-script-worker"),
             )
 

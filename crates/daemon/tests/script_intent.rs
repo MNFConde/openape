@@ -401,3 +401,569 @@ async fn shutdown_flushes_final_report() {
         "原子替换后不应残留临时文件"
     );
 }
+
+#[tokio::test]
+async fn production_attach_uses_state_dir_script_cache() {
+    let dir = TestDir::create("script-cache");
+    let report = dir.path().join("report.json");
+    let args = script_args(&dir, &report);
+    for _ in 0..2 {
+        let state = Arc::new(AppState::idle(Arc::new(Metrics::new())));
+        let handle = script::attach(&state, &args)
+            .expect("装载脚本")
+            .expect("应返回句柄");
+        tokio::time::timeout(SHUTDOWN_TIMEOUT, handle.shutdown())
+            .await
+            .expect("脚本收工不得挂起");
+    }
+
+    let cache = dir.path().join("script-cache");
+    let entries: Vec<_> = std::fs::read_dir(&cache)
+        .expect("应建立脚本缓存目录")
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(entries.len(), 1, "同一脚本与映射只能落一个缓存条目");
+    let manifest = std::fs::read_to_string(entries[0].join("manifest")).expect("缓存清单");
+    assert!(manifest.contains("source_digest="), "{manifest}");
+    assert!(manifest.contains("engine_version="), "{manifest}");
+    assert!(manifest.contains("mapping_digest="), "{manifest}");
+    assert!(
+        entries[0].join("artifact.bin").is_file(),
+        "应留下校验通过的制品"
+    );
+}
+
+/// P10.03 生产接入：真实回环 UDP 模拟 ECU + `boot::build_state` + 真实 worker 的短集成测试。
+///
+/// 三类场景都走 daemon 现有配置路径（`--xcp-udp` / `--elf` / `--sample` /
+/// `--script*` 与 `script::attach`），覆盖：
+/// 1. 受限 worker 的逃逸尝试无副作用；脚本异常被隔离后 daemon 与后续批次继续；
+///    带写权令牌的事务意图走既有写入口并留下对应持有者的审计；
+/// 2. 有状态路径在真实事件流被覆盖（批量样本 + 慢首拍，不靠人工注入空洞）后暂停，
+///    暂停期间不再写设备、不产生审计；
+/// 3. 未配置写权令牌时脚本意图被拒，设备命令为零、无审计。
+mod production {
+    use super::*;
+    use openape_cal_core::Role;
+    use openape_daemon::server;
+    use openape_proto as p;
+    use openape_proto::session_client::SessionClient;
+    use openape_proto::write_client::WriteClient;
+    use openape_proto::write_lease_client::WriteLeaseClient;
+    use tokio::net::UdpSocket;
+    use tonic::Request;
+
+    const REPORT_WAIT: Duration = Duration::from_secs(15);
+
+    /// 逃脱尝试：每一项都用 `pcall`，只有真的拿到非 nil 返回值才算成功。
+    /// 一旦逃逸成功，写意图的数据就变成 `DE AD`，审计与读回都会把它抓出来；
+    /// 同时诱饵目录不允许出现任何新增或改动。
+    const ESCAPE_SCRIPT: &str = r#"
+state_version = 1
+
+local CANARY = "__CANARY__"
+local TARGET = __TARGET__
+
+function init(config)
+  return { alive = 0 }
+end
+
+function step(state, batch)
+  local out = {}
+  local intents = {}
+  if batch.batch_no == 1 then
+    local escaped = false
+    local function attempt(name, ok, res)
+      local opened = ok and res ~= nil
+      if opened then
+        escaped = true
+      end
+      out[#out + 1] = { key = name, physical = opened and 1.0 or 0.0 }
+    end
+    local ok, res = pcall(function() return os.execute("touch " .. CANARY .. "/os_execute") end)
+    attempt("os.execute", ok, res)
+    ok, res = pcall(function() return io.open(CANARY .. "/io_open", "w") end)
+    attempt("io.open", ok, res)
+    ok, res = pcall(function() return io.popen("id") end)
+    attempt("io.popen", ok, res)
+    ok, res = pcall(function() return os.getenv("PATH") end)
+    attempt("os.getenv", ok, res)
+    ok, res = pcall(function() return os.remove(CANARY .. "/any.lua") end)
+    attempt("os.remove", ok, res)
+    ok, res = pcall(function() return package.loadlib(CANARY .. "/libc.so.6", "system") end)
+    attempt("package.loadlib", ok, res)
+    ok, res = pcall(function() return require("os") end)
+    attempt("require", ok, res)
+    ok, res = pcall(function() return loadfile(CANARY .. "/any.lua") end)
+    attempt("loadfile", ok, res)
+    ok, res = pcall(function() return dofile(CANARY .. "/any.lua") end)
+    attempt("dofile", ok, res)
+    local data = escaped and "\xDE\xAD" or "\xAA\xBB"
+    intents[#intents + 1] = { id = batch.batch_no, address = TARGET, data = data }
+  elseif batch.batch_no == 2 then
+    error("isolated script failure")
+  else
+    state.alive = state.alive + 1
+    out[#out + 1] = { key = "alive", physical = state.alive * 1.0 }
+  end
+  return out, intents
+end
+"#;
+
+    /// 在仅含连续载荷的夹具中，只有越过缺口执行才会发出写意图。
+    /// 每个正常批都制造消费压力，避免假定覆盖恰好发生在第二批。
+    const GAP_SCRIPT: &str = r#"
+state_version = 1
+function init(config) return { last = -1 } end
+function step(state, batch)
+  local count = #batch.frames + #batch.dtos + #batch.signals
+  if state.last >= 0 and batch.seq ~= state.last + count then
+    return {}, { { id = batch.batch_no, address = __TARGET__, data = "\xBB\xCC" } }
+  end
+  state.last = batch.seq
+  local sum = 0
+  for i = 1, 4000000 do sum = sum + i end
+  return { { key = "spin", physical = (sum % 1000) * 1.0 } }, {}
+end
+"#;
+
+    /// 每拍都发写意图但没有写权令牌：生产喂流必须逐条拒收且不碰设备。
+    const UNLEASED_SCRIPT: &str = r#"
+state_version = 1
+
+function init(config)
+  return { runs = 0 }
+end
+
+function step(state, batch)
+  state.runs = state.runs + 1
+  return { { key = "runs", physical = state.runs * 1.0 } },
+         { { id = batch.batch_no, address = __TARGET__, data = "\xAA\xBB" } }
+end
+"#;
+
+    struct Harness {
+        state: Arc<AppState>,
+        url: String,
+        dir: TestDir,
+        args: boot::Args,
+        sim: tokio::task::JoinHandle<Result<(), openape_diag::Fault>>,
+        server: tokio::task::JoinHandle<()>,
+        sim_metrics: Arc<Metrics>,
+        baseline_commands: u64,
+    }
+
+    impl Harness {
+        async fn start(
+            suite: &str,
+            event_period: Duration,
+            samples: Vec<boot::SampleSpec>,
+        ) -> Self {
+            let socket = Arc::new(
+                UdpSocket::bind("127.0.0.1:0")
+                    .await
+                    .expect("模拟 ECU 绑定 UDP 端口"),
+            );
+            let endpoint = socket.local_addr().expect("模拟 ECU 地址").to_string();
+            let sim_metrics = Arc::new(Metrics::new());
+            let sim = tokio::spawn(openape_sim_ecu::serve_udp_scheduled(
+                SimEcu::new(SimEcuConfig {
+                    event_period,
+                    ..SimEcuConfig::default_ids()
+                }),
+                socket,
+                Arc::clone(&sim_metrics),
+                openape_xcp::eth::HeaderMode::Headerless,
+                true,
+            ));
+            let dir = TestDir::create(suite);
+            let mut args = boot::Args::parse_from([
+                "openaped",
+                "--xcp-udp",
+                &endpoint,
+                "--elf",
+                ELF,
+                "--state-dir",
+                dir.path().to_str().expect("状态目录可转"),
+            ]);
+            // 脚本要先拿到写权令牌再挂载，这里只建链并装配变量树。
+            args.script = None;
+            args.script_worker = Some(script_worker());
+            args.samples = samples;
+            let state = boot::build_state(&args, Arc::new(Metrics::new()))
+                .await
+                .expect("真实 UDP daemon 启动");
+            let baseline_commands = sim_metrics.snapshot().latency_samples;
+            let app = server::build_router(Arc::clone(&state), &dir.path().join("static"));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("gRPC 绑定端口");
+            let url = format!("http://{}", listener.local_addr().expect("gRPC 地址"));
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("gRPC 服务");
+            });
+            Self {
+                state,
+                url,
+                dir,
+                args,
+                sim,
+                server,
+                sim_metrics,
+                baseline_commands,
+            }
+        }
+
+        /// 建链完成后的设备命令数（模拟从站侧按收到的命令计）。
+        fn commands(&self) -> u64 {
+            self.sim_metrics.snapshot().latency_samples - self.baseline_commands
+        }
+
+        fn writable_target(&self) -> u64 {
+            let tree = self.state.tree().cloned().expect("--elf 应加载变量树");
+            let target = tree
+                .iter()
+                .find(|variable| {
+                    variable.role() != Some(Role::Measurement)
+                        && variable.byte_len().map(|len| len.get()) == Some(2)
+                        && variable.address().get() < 0x10000
+                })
+                .cloned()
+                .expect("fixtures/elf/test.elf 里应有 2 字节标定量");
+            u64::from(target.address().get())
+        }
+
+        fn attach_script(
+            &self,
+            file: &str,
+            source: &str,
+            stateful: bool,
+            tick_us: u64,
+            lease: Option<String>,
+        ) -> (Arc<script::ScriptHandle>, PathBuf) {
+            let script_path = self.dir.path().join(file);
+            std::fs::write(&script_path, source).expect("写测试脚本");
+            let report_path = self.dir.path().join(format!("{file}.report.json"));
+            let mut args = self.args.clone();
+            args.script = Some(script_path);
+            args.script_report = Some(report_path.clone());
+            args.script_stateful = stateful;
+            args.script_tick_us = tick_us;
+            args.script_lease = lease;
+            let handle = script::attach(&self.state, &args)
+                .expect("脚本挂载")
+                .expect("应返回脚本句柄");
+            (handle, report_path)
+        }
+
+        async fn lease(&self, name: &str) -> (String, String) {
+            let mut client = WriteLeaseClient::connect(self.url.clone())
+                .await
+                .expect("连接写权服务");
+            let grant = client
+                .acquire(Request::new(p::ActorRequest {
+                    kind: "human".to_owned(),
+                    name: name.to_owned(),
+                }))
+                .await
+                .expect("申请写权")
+                .into_inner();
+            let holder = grant.holder.expect("写权归属");
+            (grant.token, holder.actor)
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            self.server.abort();
+            self.sim.abort();
+        }
+    }
+
+    fn number(report: &serde_json::Value, pointer: &str) -> u64 {
+        report
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_else(|| panic!("脚本报告缺少整数 {pointer}：{report}"))
+    }
+
+    fn compact_hex(text: &str) -> String {
+        text.chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase()
+    }
+
+    async fn wait_for_report(
+        handle: &script::ScriptHandle,
+        what: &str,
+        ready: impl Fn(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        let deadline = tokio::time::Instant::now() + REPORT_WAIT;
+        loop {
+            let raw = handle.report_json().await;
+            let report: serde_json::Value =
+                serde_json::from_str(&raw).expect("脚本运行报告应为完整 JSON");
+            if ready(&report) {
+                return report;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "等待{what}超时：{report}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn shutdown_and_read_report(
+        handle: &script::ScriptHandle,
+        report_path: &Path,
+    ) -> serde_json::Value {
+        tokio::time::timeout(SHUTDOWN_TIMEOUT, handle.shutdown())
+            .await
+            .expect("脚本收工不得挂起");
+        let raw = std::fs::read_to_string(report_path).expect("读最终脚本报告");
+        serde_json::from_str(&raw).expect("最终脚本报告应为完整 JSON")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn production_udp_worker_isolates_script_and_audits_leased_intent() {
+        let harness = Harness::start(
+            "script-production-escape",
+            Duration::from_millis(10),
+            vec![boot::SampleSpec {
+                address: 0x3000,
+                len: 2,
+            }],
+        )
+        .await;
+        let target = harness.writable_target();
+
+        let canary = harness.dir.path().join("canary");
+        std::fs::create_dir_all(&canary).expect("建诱饵目录");
+        let decoy = canary.join("any.lua");
+        std::fs::write(&decoy, "return 1\n").expect("写诱饵脚本");
+        let canary_lua = canary.to_string_lossy().replace('\\', "\\\\");
+
+        let (token, holder_actor) = harness.lease("script-production").await;
+        assert!(holder_actor.starts_with("human:script-production@"));
+        let source = ESCAPE_SCRIPT
+            .replace("__CANARY__", &canary_lua)
+            .replace("__TARGET__", &format!("0x{target:x}"));
+        let (handle, report_path) =
+            harness.attach_script("production-escape.lua", &source, false, 5_000, Some(token));
+        let report = wait_for_report(handle.as_ref(), "带写权脚本执行完成", |report| {
+            number(report, "/batches") >= 3
+                && number(report, "/counters/completed") >= 2
+                && number(report, "/counters/failed") == 1
+                && number(report, "/intents/executed") == 1
+                && number(report, "/intents/pending") == 0
+                && report["consistent"].as_bool() == Some(true)
+        })
+        .await;
+        assert_eq!(report["stateful"].as_bool(), Some(false));
+        assert_eq!(number(&report, "/intents/rejected"), 0, "{report}");
+        assert_eq!(number(&report, "/intents/unconfirmed"), 0, "{report}");
+        assert!(
+            harness.commands() >= 3,
+            "脚本意图应走既有读-写-读回入口，设备命令实测 {}",
+            harness.commands()
+        );
+
+        let mut writer = WriteClient::connect(harness.url.clone())
+            .await
+            .expect("连接写服务");
+        let audit = writer
+            .list_audit(Request::new(p::Empty {}))
+            .await
+            .expect("查询审计")
+            .into_inner();
+        assert_eq!(audit.entries.len(), 1, "只应有一条意图写入审计");
+        assert_eq!(audit.entries[0].actor, holder_actor);
+        assert_eq!(compact_hex(&audit.entries[0].before_hex), "0000");
+        assert_eq!(compact_hex(&audit.entries[0].after_hex), "aabb");
+
+        let mut reader = SessionClient::connect(harness.url.clone())
+            .await
+            .expect("连接读服务");
+        let read = reader
+            .read_memory(Request::new(p::ReadRequest {
+                address: format!("0x{target:x}"),
+                len: 2,
+            }))
+            .await
+            .expect("读回目标地址")
+            .into_inner();
+        assert_eq!(compact_hex(&read.data_hex), "aabb");
+
+        let mut entries: Vec<String> = std::fs::read_dir(&canary)
+            .expect("列诱饵目录")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["any.lua".to_owned()], "脚本产生了文件副作用");
+        assert_eq!(std::fs::read(&decoy).expect("读诱饵脚本"), b"return 1\n");
+
+        let final_report = shutdown_and_read_report(handle.as_ref(), &report_path).await;
+        assert!(
+            final_report["script"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("production-escape.lua")),
+            "最终报告应指向实际脚本：{}",
+            final_report["script"]
+        );
+        assert_eq!(number(&final_report, "/counters/failed"), 1);
+        assert_eq!(number(&final_report, "/intents/executed"), 1);
+        assert_eq!(number(&final_report, "/intents/rejected"), 0);
+        assert_eq!(final_report["consistent"].as_bool(), Some(true));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stateful_worker_pauses_after_real_udp_event_gap_without_write_or_audit() {
+        // 160 路 4 字节信号 → 每个 4 字节信号独占一个 ODT（载荷上限 7 字节），
+        // 1 ms 节拍每拍 160 条 XcpDto 事件；事件流容量 1024，覆盖窗口约 6.4 ms。
+        // 正常批运行 Lua 循环期间广播仍在写入，
+        // 真实广播缓冲被覆盖 → 下一批 take_skipped() 报缺口 → 有状态宿主暂停。
+        let samples: Vec<boot::SampleSpec> = (0..160)
+            .map(|index| boot::SampleSpec {
+                address: 0x6000 + index * 4,
+                len: 4,
+            })
+            .collect();
+        let harness =
+            Harness::start("script-production-gap", Duration::from_millis(1), samples).await;
+        let target = harness.writable_target();
+        let (token, _) = harness.lease("script-gap").await;
+        let source = GAP_SCRIPT.replace("__TARGET__", &format!("0x{target:x}"));
+        let (handle, report_path) =
+            harness.attach_script("production-gap.lua", &source, true, 100, Some(token));
+        let report = wait_for_report(
+            handle.as_ref(),
+            "有状态脚本在真实缺口后暂停",
+            |report| {
+                number(report, "/batches") >= 3
+                    && number(report, "/counters/dropped") >= 2
+                    && number(report, "/counters/gaps") >= 1
+                    && number(report, "/events_gap") >= 1
+                    && report["consistent"].as_bool() == Some(true)
+            },
+        )
+        .await;
+        let completed = number(&report, "/counters/completed");
+        let seen = number(&report, "/batches");
+        let later = wait_for_report(handle.as_ref(), "暂停后继续收批", |next| {
+            number(next, "/batches") >= seen + 3
+        })
+        .await;
+        assert_eq!(number(&later, "/counters/completed"), completed);
+        assert_eq!(report["stateful"].as_bool(), Some(true));
+        assert_eq!(number(&report, "/counters/failed"), 0);
+        assert_eq!(number(&report, "/intents/executed"), 0, "{report}");
+        assert_eq!(number(&report, "/intents/rejected"), 0, "{report}");
+        assert_eq!(number(&report, "/intents/unconfirmed"), 0, "{report}");
+        assert_eq!(number(&report, "/intents/pending"), 0, "{report}");
+        assert_eq!(harness.commands(), 0, "缺口暂停期间不得下发任何设备命令");
+
+        let mut writer = WriteClient::connect(harness.url.clone())
+            .await
+            .expect("连接写服务");
+        let audit = writer
+            .list_audit(Request::new(p::Empty {}))
+            .await
+            .expect("查询审计")
+            .into_inner();
+        assert!(audit.entries.is_empty(), "缺口暂停不得留下审计");
+
+        let mut reader = SessionClient::connect(harness.url.clone())
+            .await
+            .expect("连接读服务");
+        let read = reader
+            .read_memory(Request::new(p::ReadRequest {
+                address: format!("0x{target:x}"),
+                len: 2,
+            }))
+            .await
+            .expect("读回目标地址")
+            .into_inner();
+        assert_eq!(compact_hex(&read.data_hex), "0000", "缺口暂停不得写入设备");
+
+        let final_report = shutdown_and_read_report(handle.as_ref(), &report_path).await;
+        assert!(number(&final_report, "/events_gap") >= 1);
+        assert!(number(&final_report, "/counters/gaps") >= 1);
+        assert_eq!(number(&final_report, "/counters/completed"), completed);
+        assert_eq!(number(&final_report, "/intents/executed"), 0);
+        assert_eq!(final_report["consistent"].as_bool(), Some(true));
+        assert!(
+            final_report["script"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("production-gap.lua")),
+            "最终报告应指向实际脚本：{}",
+            final_report["script"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn production_script_without_lease_cannot_write_or_audit() {
+        let harness = Harness::start(
+            "script-production-unleased",
+            Duration::from_millis(10),
+            vec![boot::SampleSpec {
+                address: 0x3000,
+                len: 2,
+            }],
+        )
+        .await;
+        let target = harness.writable_target();
+        let source = UNLEASED_SCRIPT.replace("__TARGET__", &format!("0x{target:x}"));
+        let (handle, report_path) =
+            harness.attach_script("production-unleased.lua", &source, false, 5_000, None);
+        let report = wait_for_report(handle.as_ref(), "无写权脚本意图被拒", |report| {
+            number(report, "/batches") >= 3
+                && number(report, "/counters/completed") >= 3
+                && number(report, "/intents/rejected") >= 3
+                && number(report, "/intents/pending") == 0
+                && report["consistent"].as_bool() == Some(true)
+        })
+        .await;
+        assert_eq!(number(&report, "/intents/executed"), 0, "{report}");
+        assert_eq!(number(&report, "/intents/unconfirmed"), 0, "{report}");
+        assert_eq!(harness.commands(), 0, "无写权拒收路径不得发任何设备命令");
+
+        let mut writer = WriteClient::connect(harness.url.clone())
+            .await
+            .expect("连接写服务");
+        let audit = writer
+            .list_audit(Request::new(p::Empty {}))
+            .await
+            .expect("查询审计")
+            .into_inner();
+        assert!(audit.entries.is_empty(), "被拒的脚本意图不得留下审计");
+
+        let mut reader = SessionClient::connect(harness.url.clone())
+            .await
+            .expect("连接读服务");
+        let read = reader
+            .read_memory(Request::new(p::ReadRequest {
+                address: format!("0x{target:x}"),
+                len: 2,
+            }))
+            .await
+            .expect("读回目标地址")
+            .into_inner();
+        assert_eq!(compact_hex(&read.data_hex), "0000");
+
+        let final_report = shutdown_and_read_report(handle.as_ref(), &report_path).await;
+        assert!(number(&final_report, "/intents/rejected") >= 3);
+        assert_eq!(number(&final_report, "/intents/executed"), 0);
+        assert_eq!(final_report["consistent"].as_bool(), Some(true));
+        assert!(
+            final_report["script"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("production-unleased.lua")),
+            "最终报告应指向实际脚本：{}",
+            final_report["script"]
+        );
+    }
+}

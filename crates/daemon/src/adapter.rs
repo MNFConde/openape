@@ -7,10 +7,10 @@
 use openape_assembly::backend::Backend;
 use openape_cal_core::MeasurementId;
 use openape_cal_core::adapter::{
-    AdapterEvent as DomainEvent, Capability, ConfigRevision, ConnectionEpoch, DaemonInstanceId,
-    EventData, EventIdentity, EventTime, FrameFormat, Gap, GapReason, RawCanFrame as DomainRawCan,
-    Seq, SignalValue, SourceId, TimeAnomaly, TimeOrigin, XcpDto as DomainDto, negotiate_version,
-    require_subset,
+    AdapterEvent as DomainEvent, Capability, CapabilitySet, ConfigRevision, ConnectionEpoch,
+    DaemonInstanceId, EventData, EventIdentity, EventTime, FrameFormat, Gap, GapReason,
+    RawCanFrame as DomainRawCan, Seq, SignalValue, SourceId, StreamMetadata, TimeAnomaly,
+    TimeOrigin, XcpDto as DomainDto, negotiate_version, require_subset,
 };
 use openape_proto as proto;
 use openape_session::EventRecord;
@@ -121,12 +121,13 @@ impl proto::adapter_server::Adapter for OpenApeService {
             )));
         }
         // 陈旧代次：请求来自重连之前，直接拒绝而不是让调用方等一条不会来的流。
+        let current_epoch = metadata.epoch().get();
         if let Some(expected) = request.expected_epoch
-            && expected != metadata.epoch().get()
+            && expected != current_epoch
         {
             return Err(Status::failed_precondition(format!(
                 "请求来自旧建链代次 {expected}，当前代次 {}：请重新查询能力后再订阅",
-                metadata.epoch().get()
+                current_epoch
             )));
         }
         // 旧单源投影与活动来源是同一股流：两者按事件来源过滤，其余按名字过滤。
@@ -139,61 +140,119 @@ impl proto::adapter_server::Adapter for OpenApeService {
         drop(link);
 
         let (tx, rx) = queue::channel()?;
+        // 省略 expected_epoch 也按建立订阅时的实例与代次固定；后续迟到旧包
+        // 只丢弃并计数，附带的原始 skipped 也单独保留，不把旧身份或旧缺口
+        // 带进新订阅。
+        let mut pump = SubscriptionPump::new(version, metadata, filter, requested, tx);
         self.state.spawn_stream(async move {
-            let mut seq = 0u64;
             loop {
                 let record = tokio::select! {
                     biased;
-                    ()=tx.closed()=>break,
+                    ()=pump.closed()=>break,
                     next=reader.recv()=>match next{Some(item)=>item,None=>break},
                 };
                 let skipped = reader.take_skipped();
-                if skipped > 0 {
-                    let Some(next) = seq.checked_add(1) else {
-                        break;
-                    };
-                    seq = next;
-                    // 覆盖发生在过滤之前，无法推断其中有多少条匹配。
-                    let mut gap = to_proto(version, &record);
-                    gap.delivery_seq = seq;
-                    // 过滤前的覆盖数只代表原始广播事件。没有可证明的首个源序号。
-                    gap.seq = 0;
-                    gap.device_time = None;
-                    gap.payload = Some(proto::adapter_event::Payload::Gap(proto::GapSample {
-                        reason: "upstream_lag_before_filter".into(),
-                        skipped,
-                    }));
-                    if !tx.send(gap) {
-                        break;
-                    }
-                }
-                if filter
-                    .as_ref()
-                    .is_some_and(|id| record.event().identity().source() != id)
-                {
-                    continue;
-                }
-                let selected = match record.event().data() {
-                    EventData::RawCan(_) => requested.contains(Capability::RawReceive),
-                    EventData::XcpDto(_) => requested.contains(Capability::DtoStream),
-                    EventData::Signal(_) => requested.contains(Capability::SignalValues),
-                    _ => true,
-                };
-                if !selected {
-                    continue;
-                }
-                let Some(next) = seq.checked_add(1) else {
-                    break;
-                };
-                seq = next;
-                let mut message = to_proto(version, &record);
-                message.delivery_seq = seq;
-                if !tx.send(message) {
+                if !pump.push(&record, skipped) {
                     break;
                 }
             }
         });
         Ok(Response::new(rx))
+    }
+}
+
+/// 一条版本化订阅的固定身份与转发计数器。
+///
+/// 订阅建立后实例与建链代次不再漂移；覆盖、过滤、能力选择和交付序号都在
+/// 这里统一处理，生产循环与回归测试共用同一路径。
+struct SubscriptionPump {
+    version: u32,
+    metadata: StreamMetadata,
+    filter: Option<SourceId>,
+    requested: CapabilitySet,
+    seq: u64,
+    tx: queue::Sender,
+}
+
+impl SubscriptionPump {
+    fn new(
+        version: u32,
+        metadata: StreamMetadata,
+        filter: Option<SourceId>,
+        requested: CapabilitySet,
+        tx: queue::Sender,
+    ) -> Self {
+        Self {
+            version,
+            metadata,
+            filter,
+            requested,
+            seq: 0,
+            tx,
+        }
+    }
+
+    async fn closed(&self) {
+        self.tx.closed().await;
+    }
+
+    fn is_stale(&self, record: &EventRecord) -> bool {
+        let identity = record.event().identity();
+        identity.instance() != self.metadata.instance() || identity.epoch() != self.metadata.epoch()
+    }
+
+    fn selected(&self, record: &EventRecord) -> bool {
+        if self
+            .filter
+            .as_ref()
+            .is_some_and(|id| record.event().identity().source() != id)
+        {
+            return false;
+        }
+        match record.event().data() {
+            EventData::RawCan(_) => self.requested.contains(Capability::RawReceive),
+            EventData::XcpDto(_) => self.requested.contains(Capability::DtoStream),
+            EventData::Signal(_) => self.requested.contains(Capability::SignalValues),
+            _ => true,
+        }
+    }
+
+    fn push(&mut self, record: &EventRecord, skipped: u64) -> bool {
+        if self.is_stale(record) {
+            // 旧包整条拒收，不把 skipped 归入当前代次缺口；原始数另记服务端
+            // 计数，无法送达时仍可对账。
+            self.tx.record_stale(skipped);
+            return true;
+        }
+        if skipped > 0 {
+            let Some(next) = self.seq.checked_add(1) else {
+                return false;
+            };
+            self.seq = next;
+            // 覆盖发生在过滤之前，无法推断其中有多少条匹配。
+            let mut gap = to_proto(self.version, record);
+            gap.delivery_seq = self.seq;
+            // 过滤前的覆盖数只代表原始广播事件。没有可证明的首个源序号。
+            gap.seq = 0;
+            gap.device_time = None;
+            gap.payload = Some(proto::adapter_event::Payload::Gap(proto::GapSample {
+                reason: "upstream_lag_before_filter".into(),
+                skipped,
+            }));
+            if !self.tx.send(gap) {
+                return false;
+            }
+        }
+        if !self.selected(record) {
+            return true;
+        }
+        let Some(next) = self.seq.checked_add(1) else {
+            return false;
+        };
+        self.seq = next;
+        let mut message = to_proto(self.version, record);
+        message.delivery_seq = self.seq;
+        self.tx.send(message)
     }
 }
 
@@ -388,4 +447,142 @@ pub fn from_proto(message: &proto::AdapterEvent) -> Result<EventRecord, String> 
         ),
         None,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_stream::StreamExt as _;
+
+    fn record(
+        instance: &DaemonInstanceId,
+        source: &SourceId,
+        epoch: u64,
+        seq: u64,
+        revision: u64,
+        data: EventData,
+    ) -> EventRecord {
+        EventRecord::new(
+            DomainEvent::new(
+                EventIdentity::new(
+                    instance.clone(),
+                    source.clone(),
+                    ConnectionEpoch::new(epoch),
+                    Seq::new(seq),
+                ),
+                EventTime::new(0, TimeOrigin::CaptureStart),
+                ConfigRevision::new(revision),
+                data,
+            ),
+            None,
+        )
+    }
+
+    fn raw_can() -> EventData {
+        EventData::RawCan(DomainRawCan::new(
+            0x100,
+            false,
+            vec![1, 2],
+            FrameFormat::Unknown,
+        ))
+    }
+
+    #[tokio::test]
+    async fn new_generation_subscription_drops_and_counts_stale_packets() {
+        let instance = DaemonInstanceId::new("instance-new").expect("实例");
+        let other_instance = DaemonInstanceId::new("instance-old").expect("旧实例");
+        let source = SourceId::legacy_default();
+        let other_source = SourceId::new("other-source").expect("来源");
+        let metadata = StreamMetadata::new(
+            instance.clone(),
+            source.clone(),
+            ConnectionEpoch::new(2),
+            ConfigRevision::INITIAL,
+        );
+        let (tx, mut rx) = queue::channel().expect("订阅");
+        let mut pump = SubscriptionPump::new(
+            1,
+            metadata,
+            Some(source.clone()),
+            CapabilitySet::of([Capability::DtoStream]),
+            tx,
+        );
+
+        // 旧代次带覆盖计数：整条拒绝，不生成带旧身份的 upstream_lag 缺口，
+        // 但附带的原始 skipped 单独保留在服务端计数。
+        let stale_epoch = record(&instance, &source, 1, 10, 3, raw_can());
+        assert!(pump.push(&stale_epoch, 5));
+        // 旧实例即使碰巧同代次也不能进入当前订阅。
+        let stale_instance = record(
+            &other_instance,
+            &source,
+            2,
+            11,
+            3,
+            EventData::XcpDto(DomainDto::new(0, vec![0x34, 0x12])),
+        );
+        assert!(pump.push(&stale_instance, 3));
+        // 当前代次但来源不匹配，按过滤规则忽略，不算旧包。
+        let other = record(
+            &instance,
+            &other_source,
+            2,
+            12,
+            3,
+            EventData::XcpDto(DomainDto::new(0, vec![1])),
+        );
+        assert!(pump.push(&other, 0));
+        // 当前代次但能力未选，按能力过滤忽略，不算旧包。
+        let unselected = record(&instance, &source, 2, 13, 3, raw_can());
+        assert!(pump.push(&unselected, 0));
+        // 第一条合法事件从交付序号 1 起，配置代次可以随同代次继续变化。
+        let current = record(
+            &instance,
+            &source,
+            2,
+            14,
+            7,
+            EventData::XcpDto(DomainDto::new(0, vec![0x56, 0x78])),
+        );
+        assert!(pump.push(&current, 0));
+        // 当前代次的覆盖仍按原口径先发上游缺口，再发明细数据。
+        let lagged = record(
+            &instance,
+            &source,
+            2,
+            15,
+            7,
+            EventData::XcpDto(DomainDto::new(0, vec![0x9a])),
+        );
+        assert!(pump.push(&lagged, 2));
+        drop(pump);
+
+        let mut messages = Vec::new();
+        while let Some(item) = rx.next().await {
+            messages.push(item.expect("事件"));
+        }
+        assert_eq!(rx.stale_events(), 2);
+        assert_eq!(rx.stale_upstream_skipped(), 8);
+        assert_eq!(messages.len(), 3, "旧包、异源和未选能力都不得到达客户端");
+        let message = &messages[0];
+        assert_eq!(message.delivery_seq, 1, "旧包不消耗交付序号");
+        assert_eq!((message.seq, message.config_revision), (14, 7));
+        assert_eq!(
+            (message.instance_id.as_str(), message.connection_epoch),
+            ("instance-new", 2)
+        );
+        assert!(matches!(
+            message.payload,
+            Some(proto::adapter_event::Payload::XcpDto(_))
+        ));
+        assert_eq!(messages[1].delivery_seq, 2);
+        assert_eq!(messages[1].connection_epoch, 2);
+        let Some(proto::adapter_event::Payload::Gap(gap)) = &messages[1].payload else {
+            panic!("当前代次覆盖应生成上游缺口");
+        };
+        assert_eq!(gap.reason, "upstream_lag_before_filter");
+        assert_eq!(gap.skipped, 2);
+        assert_eq!(messages[2].delivery_seq, 3);
+        assert_eq!(messages[2].seq, 15);
+    }
 }

@@ -2588,6 +2588,9 @@ impl Safety {
         outcome: Reconcile,
         at_ms: u64,
     ) -> Result<(), SafetyError> {
+        if !actor.source.is_human() {
+            return Err(SafetyError::HumanOnly("核对在途结果"));
+        }
         let index = self
             .index
             .get(&operation)
@@ -2812,7 +2815,8 @@ impl Safety {
         Ok(())
     }
 
-    fn unresolved_current(&self) -> Option<OperationId> {
+    /// 即使断连、接管或急停同时生效，仍返回需要人工核对的当前操作。
+    pub fn unresolved_current(&self) -> Option<OperationId> {
         let id = self.current?;
         let operation = self.operation(id)?;
         match operation.phase {
@@ -3645,6 +3649,16 @@ mod tests {
             safety.operation(OperationId::new(1)).expect("操作").phase(),
             Phase::ResultUnknown
         );
+        assert_eq!(safety.unresolved_current(), Some(OperationId::new(1)));
+        assert!(matches!(
+            safety.reconcile(
+                &Actor::ai("agent"),
+                OperationId::new(1),
+                Reconcile::Recovered,
+                17
+            ),
+            Err(SafetyError::HumanOnly(_))
+        ));
         assert_eq!(
             safety.reconcile(
                 &human(),
@@ -3897,5 +3911,285 @@ mod tests {
         assert!(safety.audit_for_task(TaskId::new(50)).count() > 0);
         let seqs: Vec<_> = safety.audit().iter().map(|entry| entry.seq).collect();
         assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn takeover_during_in_flight_write_blocks_old_ai_until_reconcile_and_authorization() {
+        let mut safety = ready();
+        safety.propose(write_intent(1, 91, "kp"), 10).expect("提交");
+        safety
+            .confirm(&human(), OperationId::new(1), 11)
+            .expect("确认");
+        assert_eq!(safety.begin_step(OperationId::new(1), 12).expect("选择"), 0);
+        safety
+            .finish_step(OperationId::new(1), StepOutcome::Succeeded, 13)
+            .expect("选择完成");
+        assert_eq!(safety.begin_step(OperationId::new(1), 14).expect("写入"), 1);
+        safety.propose(query_intent(2, 91), 15).expect("排队");
+
+        safety.takeover(&human(), 16).expect("接管");
+        {
+            let operation = safety.operation(OperationId::new(1)).expect("操作");
+            assert_eq!(operation.phase(), Phase::Stopping);
+            assert!(operation.stop_requested());
+            assert_eq!(
+                operation.step_states(),
+                &[
+                    StepState::Done,
+                    StepState::InFlight,
+                    StepState::Cancelled,
+                    StepState::Cancelled,
+                ]
+            );
+            assert_eq!(operation.progress().cancelled, 2);
+        }
+        assert_eq!(
+            safety.operation(OperationId::new(2)).expect("排队").phase(),
+            Phase::Cancelled
+        );
+        assert_eq!(safety.block(), Some(Block::TakenOver));
+        assert_eq!(
+            safety.begin_step(OperationId::new(1), 17),
+            Err(SafetyError::Blocked(Block::TakenOver))
+        );
+        assert_eq!(
+            safety.propose(query_intent(3, 91), 18),
+            Err(SafetyError::Blocked(Block::Unresolved(OperationId::new(1))))
+        );
+        let mut amended = write_intent(1, 91, "kp");
+        amended.targets[0].after = Some("3.0".into());
+        assert_eq!(
+            safety.amend(&ai(), OperationId::new(1), amended, 19),
+            Err(SafetyError::Blocked(Block::TakenOver))
+        );
+        assert_eq!(
+            safety.confirm(&ai(), OperationId::new(1), 20),
+            Err(SafetyError::HumanOnly("人工确认"))
+        );
+        assert_eq!(
+            safety.authorize_ai(&ai(), 21),
+            Err(SafetyError::HumanOnly("恢复 AI 授权"))
+        );
+
+        safety
+            .finish_step(OperationId::new(1), StepOutcome::Succeeded, 22)
+            .expect("在途写入只报告结果");
+        {
+            let operation = safety.operation(OperationId::new(1)).expect("操作");
+            assert_eq!(operation.phase(), Phase::Stopped);
+            assert_eq!(
+                operation.step_states(),
+                &[
+                    StepState::Done,
+                    StepState::Done,
+                    StepState::Cancelled,
+                    StepState::Cancelled,
+                ]
+            );
+            assert!(operation.finished_at_ms().is_none());
+        }
+        assert_eq!(
+            safety.current().map(Operation::id),
+            Some(OperationId::new(1))
+        );
+        assert_eq!(
+            safety.begin_step(OperationId::new(1), 23),
+            Err(SafetyError::Blocked(Block::TakenOver))
+        );
+        assert_eq!(
+            safety.propose(query_intent(3, 91), 24),
+            Err(SafetyError::Blocked(Block::Unresolved(OperationId::new(1))))
+        );
+
+        safety
+            .reconcile(&human(), OperationId::new(1), Reconcile::Recovered, 25)
+            .expect("人工核对");
+        assert_eq!(
+            safety.operation(OperationId::new(1)).expect("操作").phase(),
+            Phase::Recovered
+        );
+        assert!(safety.current().is_none());
+        assert_eq!(safety.block(), Some(Block::TakenOver));
+        assert_eq!(
+            safety.propose(query_intent(3, 91), 26),
+            Err(SafetyError::Blocked(Block::TakenOver))
+        );
+
+        safety.authorize_ai(&human(), 27).expect("人工恢复授权");
+        assert!(safety.ai_allowed());
+        assert_eq!(safety.propose(query_intent(2, 91), 28), Ok(()));
+        assert_eq!(safety.propose(write_intent(1, 91, "kp"), 29), Ok(()));
+        assert!(safety.current().is_none());
+        assert_eq!(safety.queued().count(), 0);
+        assert_eq!(
+            safety
+                .operation(OperationId::new(2))
+                .expect("旧排队")
+                .phase(),
+            Phase::Cancelled
+        );
+        assert_eq!(
+            safety
+                .operation(OperationId::new(1))
+                .expect("已核对")
+                .phase(),
+            Phase::Recovered
+        );
+        assert!(safety.propose(query_intent(3, 91), 30).is_ok());
+    }
+
+    #[test]
+    fn emergency_stop_during_in_flight_write_blocks_old_ai_until_human_recovery() {
+        let mut safety = ready();
+        safety.propose(write_intent(1, 92, "kp"), 10).expect("提交");
+        safety
+            .confirm(&human(), OperationId::new(1), 11)
+            .expect("确认");
+        assert_eq!(safety.begin_step(OperationId::new(1), 12).expect("选择"), 0);
+        safety
+            .finish_step(OperationId::new(1), StepOutcome::Succeeded, 13)
+            .expect("选择完成");
+        assert_eq!(safety.begin_step(OperationId::new(1), 14).expect("写入"), 1);
+        safety.propose(query_intent(2, 92), 15).expect("排队");
+
+        safety.emergency_stop(&human(), 16).expect("急停");
+        assert_eq!(
+            safety.operation(OperationId::new(1)).expect("操作").phase(),
+            Phase::Stopping
+        );
+        assert_eq!(
+            safety.operation(OperationId::new(2)).expect("排队").phase(),
+            Phase::Cancelled
+        );
+        assert_eq!(safety.block(), Some(Block::EmergencyStop));
+        assert_eq!(
+            safety.begin_step(OperationId::new(1), 17),
+            Err(SafetyError::Blocked(Block::EmergencyStop))
+        );
+        assert_eq!(
+            safety.propose(query_intent(3, 92), 18),
+            Err(SafetyError::Blocked(Block::EmergencyStop))
+        );
+        assert_eq!(
+            safety.authorize_ai(&ai(), 19),
+            Err(SafetyError::HumanOnly("恢复 AI 授权"))
+        );
+
+        safety
+            .finish_step(OperationId::new(1), StepOutcome::Succeeded, 20)
+            .expect("在途写入只报告结果");
+        assert_eq!(
+            safety.operation(OperationId::new(1)).expect("操作").phase(),
+            Phase::Stopped
+        );
+        assert_eq!(
+            safety.current().map(Operation::id),
+            Some(OperationId::new(1))
+        );
+        assert_eq!(
+            safety.propose(query_intent(3, 92), 21),
+            Err(SafetyError::Blocked(Block::EmergencyStop))
+        );
+        safety
+            .reconcile(&human(), OperationId::new(1), Reconcile::Recovered, 22)
+            .expect("人工核对");
+        assert!(safety.current().is_none());
+        assert_eq!(safety.block(), Some(Block::EmergencyStop));
+        assert_eq!(
+            safety.propose(query_intent(3, 92), 23),
+            Err(SafetyError::Blocked(Block::EmergencyStop))
+        );
+
+        safety.authorize_ai(&human(), 24).expect("人工恢复授权");
+        assert!(safety.ai_allowed());
+        assert!(safety.propose(query_intent(3, 92), 25).is_ok());
+    }
+
+    #[test]
+    fn reconnect_after_disconnect_keeps_cancelled_old_commands_inert_until_authorized() {
+        let mut safety = ready();
+        safety.propose(query_intent(1, 93), 10).expect("当前");
+        safety.propose(query_intent(2, 93), 11).expect("排队");
+        safety.disconnect(12);
+        assert_eq!(
+            safety.operation(OperationId::new(1)).expect("操作").phase(),
+            Phase::Cancelled
+        );
+        assert_eq!(
+            safety.operation(OperationId::new(2)).expect("排队").phase(),
+            Phase::Cancelled
+        );
+        assert!(safety.current().is_none());
+        assert_eq!(safety.block(), Some(Block::Disconnected));
+        assert_eq!(
+            safety.propose(query_intent(3, 93), 13),
+            Err(SafetyError::Blocked(Block::Disconnected))
+        );
+
+        safety.connect(14);
+        assert_eq!(safety.block(), Some(Block::AwaitingSync));
+        safety.resync(0, 15).expect("重同步");
+        assert_eq!(safety.block(), Some(Block::NotAuthorized));
+        assert_eq!(
+            safety.propose(query_intent(3, 93), 16),
+            Err(SafetyError::Blocked(Block::NotAuthorized))
+        );
+        assert_eq!(
+            safety.authorize_ai(&ai(), 17),
+            Err(SafetyError::HumanOnly("恢复 AI 授权"))
+        );
+        safety.authorize_ai(&human(), 18).expect("人工授权");
+        assert_eq!(safety.propose(query_intent(1, 93), 19), Ok(()));
+        assert_eq!(safety.propose(query_intent(2, 93), 20), Ok(()));
+        assert!(safety.current().is_none());
+        assert_eq!(safety.queued().count(), 0);
+        assert_eq!(
+            safety
+                .operation(OperationId::new(1))
+                .expect("旧当前")
+                .phase(),
+            Phase::Cancelled
+        );
+        assert_eq!(
+            safety
+                .operation(OperationId::new(2))
+                .expect("旧排队")
+                .phase(),
+            Phase::Cancelled
+        );
+        assert!(safety.propose(query_intent(3, 93), 21).is_ok());
+    }
+
+    #[test]
+    fn event_gap_blocks_old_ai_after_resync_until_human_authorization() {
+        let mut safety = ready();
+        safety.propose(query_intent(1, 94), 10).expect("当前");
+        assert_eq!(
+            safety.observe(observed(1, 94, 1, ObservedKind::Intent)),
+            Delivery::Accepted
+        );
+        assert_eq!(
+            safety.observe(observed(2, 94, 1, ObservedKind::Gap { skipped: 2 })),
+            Delivery::ReportedGap { skipped: 2 }
+        );
+        assert_eq!(safety.last_seq(), Some(3));
+        assert_eq!(safety.block(), Some(Block::EventGap));
+        assert_eq!(
+            safety.operation(OperationId::new(1)).expect("操作").phase(),
+            Phase::Cancelled
+        );
+        assert!(safety.current().is_none());
+        assert_eq!(
+            safety.propose(query_intent(2, 94), 11),
+            Err(SafetyError::Blocked(Block::EventGap))
+        );
+        safety.resync(3, 12).expect("重同步");
+        assert_eq!(safety.block(), Some(Block::NotAuthorized));
+        assert_eq!(
+            safety.propose(query_intent(2, 94), 13),
+            Err(SafetyError::Blocked(Block::NotAuthorized))
+        );
+        safety.authorize_ai(&human(), 14).expect("人工授权");
+        assert!(safety.propose(query_intent(2, 94), 15).is_ok());
     }
 }

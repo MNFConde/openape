@@ -28,10 +28,10 @@
     "fixtures/dbc/typical.dbc": "demo/typical.dbc",
     "fixtures/elf/test.elf": "demo/test.elf"
   },
-  "case_count": 81,
+  "case_count": 95,
   "platform_case_counts": {
-    "linux": 81,
-    "windows": 81
+    "linux": 95,
+    "windows": 95
   },
   "cases": [
     {
@@ -82,10 +82,10 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "72780703ca795f996853a78ce7f467480f190c277439e4cb7c9dc619cb43fc6d"
+          "sha256": "7af0d222d0c9cb5d35581300473973d50c6dd1102d71cdb47273644f9a8756d7"
         }
       ],
-      "fixture_sha256": "04ed16eed3468f6a8cd1657bd69923171ac930cf8c08f2faa465366415729bfa",
+      "fixture_sha256": "21990c24963aadf52e971311a205cd6e4698323162c0a064caf7a86ebc9b2963",
       "injection": "Barrier 同步两个线程对同一 ArtifactCache 键并发 compile",
       "expectation": {
         "verdict": "passed",
@@ -339,10 +339,10 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "72780703ca795f996853a78ce7f467480f190c277439e4cb7c9dc619cb43fc6d"
+          "sha256": "7af0d222d0c9cb5d35581300473973d50c6dd1102d71cdb47273644f9a8756d7"
         }
       ],
-      "fixture_sha256": "04ed16eed3468f6a8cd1657bd69923171ac930cf8c08f2faa465366415729bfa",
+      "fixture_sha256": "21990c24963aadf52e971311a205cd6e4698323162c0a064caf7a86ebc9b2963",
       "injection": "HostConfig deadline_us=50 下提交 SLOW_SCRIPT 批次",
       "expectation": {
         "verdict": "passed",
@@ -371,10 +371,10 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "72780703ca795f996853a78ce7f467480f190c277439e4cb7c9dc619cb43fc6d"
+          "sha256": "7af0d222d0c9cb5d35581300473973d50c6dd1102d71cdb47273644f9a8756d7"
         }
       ],
-      "fixture_sha256": "04ed16eed3468f6a8cd1657bd69923171ac930cf8c08f2faa465366415729bfa",
+      "fixture_sha256": "21990c24963aadf52e971311a205cd6e4698323162c0a064caf7a86ebc9b2963",
       "injection": "有状态主机在代次 0 热替换为 state_version=2 的不兼容脚本 B",
       "expectation": {
         "verdict": "passed",
@@ -403,10 +403,10 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "72780703ca795f996853a78ce7f467480f190c277439e4cb7c9dc619cb43fc6d"
+          "sha256": "7af0d222d0c9cb5d35581300473973d50c6dd1102d71cdb47273644f9a8756d7"
         }
       ],
-      "fixture_sha256": "04ed16eed3468f6a8cd1657bd69923171ac930cf8c08f2faa465366415729bfa",
+      "fixture_sha256": "21990c24963aadf52e971311a205cd6e4698323162c0a064caf7a86ebc9b2963",
       "injection": "有状态主机在批 1 提交后直接投入批 3 制造缺批，再调用 resume_at_safe_point(0, 4)",
       "expectation": {
         "verdict": "passed",
@@ -1112,10 +1112,10 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "72780703ca795f996853a78ce7f467480f190c277439e4cb7c9dc619cb43fc6d"
+          "sha256": "7af0d222d0c9cb5d35581300473973d50c6dd1102d71cdb47273644f9a8756d7"
         }
       ],
-      "fixture_sha256": "04ed16eed3468f6a8cd1657bd69923171ac930cf8c08f2faa465366415729bfa",
+      "fixture_sha256": "21990c24963aadf52e971311a205cd6e4698323162c0a064caf7a86ebc9b2963",
       "injection": "HostConfig stateful true/false 下先提交批 1，再调用 input_gap() 后提交本地连续批 2",
       "expectation": {
         "verdict": "passed",
@@ -1144,7 +1144,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "c29c00df5615002b72ec9f2175219aa6ca2bdd5b5f42921ae2fbb09ee9918487"
+          "sha256": "c03e6ac937d77df8953f57b6095c2807c080ac17a9631f78f09310f845289c43"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -1157,7 +1157,7 @@
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
         }
       ],
-      "fixture_sha256": "73ebaa4d98cce831510770d35399b57f8e07c4cbbbc742641079b9847757764f",
+      "fixture_sha256": "f53ef43b0e9c0fda154fb115c6e9304a22f617c052db5edc59318218a32dabf8",
       "injection": "回环 UDP SimEcu + fixtures/elf/test.elf；分别注入无令牌、错代次、越界地址、错误长度意图",
       "expectation": {
         "verdict": "passed",
@@ -1187,7 +1187,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "c29c00df5615002b72ec9f2175219aa6ca2bdd5b5f42921ae2fbb09ee9918487"
+          "sha256": "c03e6ac937d77df8953f57b6095c2807c080ac17a9631f78f09310f845289c43"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -1200,7 +1200,7 @@
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
         }
       ],
-      "fixture_sha256": "73ebaa4d98cce831510770d35399b57f8e07c4cbbbc742641079b9847757764f",
+      "fixture_sha256": "f53ef43b0e9c0fda154fb115c6e9304a22f617c052db5edc59318218a32dabf8",
       "injection": "回环 UDP SimEcu + fixtures/elf/test.elf；持有效写权与代次提交 2 字节意图",
       "expectation": {
         "verdict": "passed",
@@ -1230,7 +1230,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "c29c00df5615002b72ec9f2175219aa6ca2bdd5b5f42921ae2fbb09ee9918487"
+          "sha256": "c03e6ac937d77df8953f57b6095c2807c080ac17a9631f78f09310f845289c43"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -1243,7 +1243,7 @@
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
         }
       ],
-      "fixture_sha256": "73ebaa4d98cce831510770d35399b57f8e07c4cbbbc742641079b9847757764f",
+      "fixture_sha256": "f53ef43b0e9c0fda154fb115c6e9304a22f617c052db5edc59318218a32dabf8",
       "injection": "回环 UDP SimEcu + fixtures/elf/test.elf；提交前中止从站使写入应答不明",
       "expectation": {
         "verdict": "passed",
@@ -1761,10 +1761,10 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "72780703ca795f996853a78ce7f467480f190c277439e4cb7c9dc619cb43fc6d"
+          "sha256": "7af0d222d0c9cb5d35581300473973d50c6dd1102d71cdb47273644f9a8756d7"
         }
       ],
-      "fixture_sha256": "04ed16eed3468f6a8cd1657bd69923171ac930cf8c08f2faa465366415729bfa",
+      "fixture_sha256": "21990c24963aadf52e971311a205cd6e4698323162c0a064caf7a86ebc9b2963",
       "injection": "ArtifactCache 以同一 CacheKey 连续 compile 两次（计数引擎记录加载次数）",
       "expectation": {
         "verdict": "passed",
@@ -1794,10 +1794,10 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "72780703ca795f996853a78ce7f467480f190c277439e4cb7c9dc619cb43fc6d"
+          "sha256": "7af0d222d0c9cb5d35581300473973d50c6dd1102d71cdb47273644f9a8756d7"
         }
       ],
-      "fixture_sha256": "04ed16eed3468f6a8cd1657bd69923171ac930cf8c08f2faa465366415729bfa",
+      "fixture_sha256": "21990c24963aadf52e971311a205cd6e4698323162c0a064caf7a86ebc9b2963",
       "injection": "缓存首编后将 artifact.bin 覆盖为非法字节码，再 lookup 并重新 compile",
       "expectation": {
         "verdict": "passed",
@@ -1827,10 +1827,10 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "72780703ca795f996853a78ce7f467480f190c277439e4cb7c9dc619cb43fc6d"
+          "sha256": "7af0d222d0c9cb5d35581300473973d50c6dd1102d71cdb47273644f9a8756d7"
         }
       ],
-      "fixture_sha256": "04ed16eed3468f6a8cd1657bd69923171ac930cf8c08f2faa465366415729bfa",
+      "fixture_sha256": "21990c24963aadf52e971311a205cd6e4698323162c0a064caf7a86ebc9b2963",
       "injection": "同一 CacheKey 依次改变 engine_version、target、mapping_digest、源码摘要后 compile",
       "expectation": {
         "verdict": "passed",
@@ -1860,10 +1860,10 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "72780703ca795f996853a78ce7f467480f190c277439e4cb7c9dc619cb43fc6d"
+          "sha256": "7af0d222d0c9cb5d35581300473973d50c6dd1102d71cdb47273644f9a8756d7"
         }
       ],
-      "fixture_sha256": "04ed16eed3468f6a8cd1657bd69923171ac930cf8c08f2faa465366415729bfa",
+      "fixture_sha256": "21990c24963aadf52e971311a205cd6e4698323162c0a064caf7a86ebc9b2963",
       "injection": "无状态 ScriptHost 在批间 swap 到 SCRIPT_B（generation 1）",
       "expectation": {
         "verdict": "passed",
@@ -1892,10 +1892,10 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "72780703ca795f996853a78ce7f467480f190c277439e4cb7c9dc619cb43fc6d"
+          "sha256": "7af0d222d0c9cb5d35581300473973d50c6dd1102d71cdb47273644f9a8756d7"
         }
       ],
-      "fixture_sha256": "04ed16eed3468f6a8cd1657bd69923171ac930cf8c08f2faa465366415729bfa",
+      "fixture_sha256": "21990c24963aadf52e971311a205cd6e4698323162c0a064caf7a86ebc9b2963",
       "injection": "宿主产出 1 条待确认意图后执行 rollback 到前一制品",
       "expectation": {
         "verdict": "passed",
@@ -1924,10 +1924,10 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "72780703ca795f996853a78ce7f467480f190c277439e4cb7c9dc619cb43fc6d"
+          "sha256": "7af0d222d0c9cb5d35581300473973d50c6dd1102d71cdb47273644f9a8756d7"
         }
       ],
-      "fixture_sha256": "04ed16eed3468f6a8cd1657bd69923171ac930cf8c08f2faa465366415729bfa",
+      "fixture_sha256": "21990c24963aadf52e971311a205cd6e4698323162c0a064caf7a86ebc9b2963",
       "injection": "无状态 ScriptHost 连续投入批 1、批 2 后再 service",
       "expectation": {
         "verdict": "passed",
@@ -2772,6 +2772,529 @@
         "测试进程退出，释放模拟总线与队列"
       ],
       "fixture_sha256": "8c5fd264acad1dbea9fe9a6bb569ed5416f1517b75ab3dd5a71da4694a0a828a"
+    },
+    {
+      "scope": "M9-software",
+      "step": "M9-01.07",
+      "target": "adapter",
+      "test": "a_new_service_declares_its_capabilities_and_negotiates",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "layer": "integration",
+      "simulation": "replay",
+      "fixtures": [
+        {
+          "path": "crates/daemon/tests/adapter.rs",
+          "format": "text",
+          "sha256": "331c90c281a5865e5950216896d853ec2e45ff2e902124923fa0d0837c6d18c6"
+        },
+        {
+          "path": "fixtures/dbc/typical.dbc",
+          "format": "text",
+          "sha256": "2735a056a27fadcfee46be25ba706d219e0657edd239c37cd00f467aa04d9640"
+        }
+      ],
+      "fixture_sha256": "50a1b489feb8e6eda82c3c35f102efeb72a2c49eecb9945f3854f37d1b6f319f",
+      "injection": "回放夹具 + fixtures/dbc/typical.dbc；查询能力后用 VersionedSubscribeRequest 注入空版本、无共同版本、缺失来源、未知/空能力、缺写能力、控制命令 xcp_commands 与陈旧代次",
+      "expectation": {
+        "verdict": "passed",
+        "outcome": "能力表列出实例、版本 1、配置/建链代次与各来源能力；空版本/无共同版本/缺写能力/xcp_commands/陈旧代次以 FailedPrecondition 拒绝，缺失来源 NotFound，未知或空能力 InvalidArgument；控制命令不得作为观测流订阅"
+      },
+      "forbidden_side_effects": [
+        "控制命令不得作为观测流占用订阅名额",
+        "拒绝路径不得建立事件流或访问设备"
+      ],
+      "cleanup": [
+        "drop service/state 后删除临时回放与状态目录",
+        "不得残留订阅任务或端口"
+      ]
+    },
+    {
+      "scope": "M9-software",
+      "step": "M9-05.09",
+      "target": "control",
+      "test": "udp_link_switches_measurements_without_restarting_the_stream",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "layer": "integration",
+      "simulation": "udp-sim-ecu",
+      "fixtures": [
+        {
+          "path": "crates/daemon/tests/control.rs",
+          "format": "text",
+          "sha256": "a4c34f3b3620d28b28316ce94a7ac0f9e814e18ccb0cf68008dd400642dc04bb"
+        },
+        {
+          "path": "fixtures/a2l/elf-export-golden.a2l",
+          "format": "text",
+          "sha256": "dd90c4a3b7a42ce352b75aecd609ae7d16c2fa9f7899f1db4c0b46f92a373573"
+        }
+      ],
+      "fixture_sha256": "f66ceb6a8e9826c88731ed63e2fde977e6c831777f26660533fec62eb186be9a",
+      "injection": "回环 UDP SimEcu + fixtures/a2l/elf-export-golden.a2l；建链后订阅 samples、values 与 x-openape-segments=1 分段流，两次 SetCapture 切换信号和 prescaler，再断开重连",
+      "expectation": {
+        "verdict": "passed",
+        "outcome": "无来源/非法捕获配置分别以 FailedPrecondition/InvalidArgument 拒绝；同一订阅跨 prescaler 与信号重配继续出样，分段流在新布局前给出空样本断点；断开后旧样本流关闭，重连后旧流不再返回样本"
+      },
+      "forbidden_side_effects": [
+        "重配不得重启采集泵或重建既有订阅",
+        "分段边界不得把新布局样本混入旧段",
+        "非法捕获配置不得下发到设备"
+      ],
+      "cleanup": [
+        "中止 SimEcu 任务并删除临时状态目录",
+        "关闭 gRPC 服务，不得残留端口或后台任务"
+      ]
+    },
+    {
+      "scope": "M9-software",
+      "step": "M9-05.09",
+      "target": "control",
+      "test": "reconnect_restores_runtime_daq_lists_and_refreshes_capabilities",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "layer": "integration",
+      "simulation": "udp-sim-ecu",
+      "fixtures": [
+        {
+          "path": "crates/daemon/tests/control.rs",
+          "format": "text",
+          "sha256": "a4c34f3b3620d28b28316ce94a7ac0f9e814e18ccb0cf68008dd400642dc04bb"
+        },
+        {
+          "path": "fixtures/a2l/elf-export-golden.a2l",
+          "format": "text",
+          "sha256": "dd90c4a3b7a42ce352b75aecd609ae7d16c2fa9f7899f1db4c0b46f92a373573"
+        }
+      ],
+      "fixture_sha256": "f66ceb6a8e9826c88731ed63e2fde977e6c831777f26660533fec62eb186be9a",
+      "injection": "回环 UDP SimEcu + fixtures/a2l/elf-export-golden.a2l；SetCapture 配置双列表后断开重连，再离线改配置为 daq_event=1 后重连",
+      "expectation": {
+        "verdict": "passed",
+        "outcome": "重连后恢复运行期两张 DAQ 列表（event/prescaler 不变）并继续采集 flags/rpm；query_capabilities 的 connection_epoch 递增且 active_source=xcp-udp；离线改配置后重连改用新布局单表 event=1"
+      },
+      "forbidden_side_effects": [
+        "重连不得退回启动采样表",
+        "配置变更后重连不得复用旧 DAQ 布局"
+      ],
+      "cleanup": [
+        "中止 SimEcu 任务、释放服务并删除临时状态目录",
+        "不得残留端口或后台任务"
+      ]
+    },
+    {
+      "scope": "M9-software",
+      "step": "M9-05.09",
+      "target": "control",
+      "test": "reconnect_exhaustion_stays_offline_after_configured_attempts",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "layer": "integration",
+      "simulation": "udp-probe",
+      "fixtures": [
+        {
+          "path": "crates/daemon/tests/control.rs",
+          "format": "text",
+          "sha256": "a4c34f3b3620d28b28316ce94a7ac0f9e814e18ccb0cf68008dd400642dc04bb"
+        }
+      ],
+      "fixture_sha256": "1910525f40f3d11afa4d3b6b4e53cd0bdc99026d3ef75e2add01043abef8bb3f",
+      "injection": "回环 UDP 只接收 CONNECT 不应答；reconnect_attempts=1、reconnect_delay_ms=20 后调用 ConnectEcu",
+      "expectation": {
+        "verdict": "passed",
+        "outcome": "实发 2 次 CONNECT（首次失败加 1 次重试）后返回 FailedPrecondition/超时；会话 linked=false、capturing=false，connection_epoch 不推进"
+      },
+      "forbidden_side_effects": [
+        "耗尽后不得继续后台重连",
+        "失败尝试不得推进建链代次或伪装在线"
+      ],
+      "cleanup": [
+        "关闭 UDP 探针并删除临时状态目录",
+        "不得残留端口或后台任务"
+      ]
+    },
+    {
+      "scope": "M9-software",
+      "step": "M9-05.09",
+      "target": "control",
+      "test": "disconnect_during_reconnect_backoff_cancels_immediately",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "layer": "integration",
+      "simulation": "udp-probe",
+      "fixtures": [
+        {
+          "path": "crates/daemon/tests/control.rs",
+          "format": "text",
+          "sha256": "a4c34f3b3620d28b28316ce94a7ac0f9e814e18ccb0cf68008dd400642dc04bb"
+        }
+      ],
+      "fixture_sha256": "1910525f40f3d11afa4d3b6b4e53cd0bdc99026d3ef75e2add01043abef8bb3f",
+      "injection": "回环 UDP 不应答 ConnectEcu，reconnect_attempts=2、reconnect_delay_ms=5000；首次 CONNECT 进入退避后调用 Disconnect",
+      "expectation": {
+        "verdict": "passed",
+        "outcome": "首次到达 ECU 的是 CONNECT；退避期间 Disconnect 在 1 秒内返回 linked=false，连接任务以 Cancelled/已取消重连结束"
+      },
+      "forbidden_side_effects": [
+        "主动断开不得等待 5 秒退避到期",
+        "取消后不得再向 ECU 发送 CONNECT"
+      ],
+      "cleanup": [
+        "关闭 UDP 探针并删除临时状态目录",
+        "不得残留端口或后台任务"
+      ]
+    },
+    {
+      "scope": "M9-software",
+      "step": "M9-06.03",
+      "target": "transaction",
+      "test": "mixed_calibrations_unknown_result_restores_without_replaying_batch",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "layer": "integration",
+      "simulation": "udp-sim-ecu",
+      "fixtures": [
+        {
+          "path": "crates/daemon/tests/transaction.rs",
+          "format": "text",
+          "sha256": "da504b924a2cb812f257d103f55490f339493046450fff1f3a08afba04124681"
+        },
+        {
+          "path": "crates/sim-ecu/src/calibration.rs",
+          "format": "text",
+          "sha256": "0ca369e1f1d19dd8b0fd681da60eb8867412fc281ba48254065d9d27a4cde16e"
+        }
+      ],
+      "fixture_sha256": "fe3d13dc8a9b5e60b38abd36173dcbf9bf18c4b30cb1bca5f786300185f633f8",
+      "injection": "回环 UDP SimEcu + gRPC；24 项混合批写在第 2 个分块 DOWNLOAD 注入 1 次 DropResponse",
+      "expectation": {
+        "verdict": "passed",
+        "outcome": "批写未提交且失败原因含超时，written 为空；失败分块仅发送 1 次并逆序回滚，快照、审计与原值读回一致，断链重连后无写入重放"
+      },
+      "forbidden_side_effects": [
+        "应答丢失不得重发分块或重放整批",
+        "不得把未确认批次记为已提交"
+      ],
+      "cleanup": [
+        "Harness::stop 中止 gRPC/SimEcu 并删除临时目录",
+        "不得残留端口或后台任务"
+      ]
+    },
+    {
+      "scope": "M9-software",
+      "step": "M9-06.03",
+      "target": "transaction",
+      "test": "mixed_calibrations_repeated_loss_reports_unconfirmed_restores",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "layer": "integration",
+      "simulation": "udp-sim-ecu",
+      "fixtures": [
+        {
+          "path": "crates/daemon/tests/transaction.rs",
+          "format": "text",
+          "sha256": "da504b924a2cb812f257d103f55490f339493046450fff1f3a08afba04124681"
+        },
+        {
+          "path": "crates/sim-ecu/src/calibration.rs",
+          "format": "text",
+          "sha256": "0ca369e1f1d19dd8b0fd681da60eb8867412fc281ba48254065d9d27a4cde16e"
+        }
+      ],
+      "fixture_sha256": "fe3d13dc8a9b5e60b38abd36173dcbf9bf18c4b30cb1bca5f786300185f633f8",
+      "injection": "回环 UDP SimEcu + gRPC；24 项混合批写在第 2 个分块 DOWNLOAD 注入 3 次连续 DropResponse（1 次写入响应加 2 次回滚响应丢失）",
+      "expectation": {
+        "verdict": "passed",
+        "outcome": "批写未提交且失败原因含超时，失败分块仅发送 1 次；unrestored 恰列出 target-1 与 target 两项未恢复地址，不重放整批或分块"
+      },
+      "forbidden_side_effects": [
+        "连续丢响应不得重发分块或重放整批",
+        "不得省略未确认回滚的地址或误报已恢复"
+      ],
+      "cleanup": [
+        "Harness::stop 中止 gRPC/SimEcu 并删除临时目录",
+        "不得残留端口或后台任务"
+      ]
+    },
+    {
+      "scope": "M9-software",
+      "step": "M9-03.04",
+      "target": "script_intent",
+      "test": "script_audits_are_private_to_each_fixture",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "layer": "integration",
+      "simulation": "software",
+      "fixtures": [
+        {
+          "path": "crates/daemon/tests/script_intent.rs",
+          "format": "text",
+          "sha256": "c03e6ac937d77df8953f57b6095c2807c080ac17a9631f78f09310f845289c43"
+        },
+        {
+          "path": "crates/daemon/tests/support/mod.rs",
+          "format": "text",
+          "sha256": "092d164b5d4d976002b682bf6592f2d7556994f9f4041e1a5c6eab4cc38ddb36"
+        }
+      ],
+      "fixture_sha256": "b407ad6fe7d4fd6f20aa902b2b19e6eccb252fbf8a0e2de3b35a734b0330d766",
+      "injection": "两个 TestDir 分别创建独立临时目录，在 writer/audit.jsonl 写入标记后清理 reader 目录",
+      "expectation": {
+        "verdict": "passed",
+        "outcome": "reader 目录不含 writer 的 audit.jsonl；清理 reader 后 writer/audit.jsonl 内容保持 writer 不变"
+      },
+      "forbidden_side_effects": [
+        "不得跨用例共享审计目录或误删其他夹具的审计文件"
+      ],
+      "cleanup": [
+        "TestDir 清理临时目录，不得残留文件"
+      ]
+    },
+    {
+      "scope": "M9-software",
+      "step": "M9-03",
+      "target": "script_intent",
+      "test": "idle_state_release_does_not_retain_app_state",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "layer": "integration",
+      "simulation": "software",
+      "fixtures": [
+        {
+          "path": "crates/daemon/tests/script_intent.rs",
+          "format": "text",
+          "sha256": "c03e6ac937d77df8953f57b6095c2807c080ac17a9631f78f09310f845289c43"
+        },
+        {
+          "path": "crates/daemon/tests/support/mod.rs",
+          "format": "text",
+          "sha256": "092d164b5d4d976002b682bf6592f2d7556994f9f4041e1a5c6eab4cc38ddb36"
+        },
+        {
+          "path": "fixtures/script-tasks/link-adapter.lua",
+          "format": "text",
+          "sha256": "acd6a7ca593f53b199bdad36ad9de7781050f5bc6f73581bc14aef8b5a1ffabe"
+        }
+      ],
+      "fixture_sha256": "6b64b761d108aaa9b3ad0fa86e899f13ec66ef807f24f619a5ae7b0248770e5f",
+      "injection": "AppState::idle + 真实 openape-script-worker 装载 fixtures/script-tasks/link-adapter.lua，随后释放 AppState 强引用",
+      "expectation": {
+        "verdict": "passed",
+        "outcome": "script::attach 返回句柄；drop(state) 后弱引用无法升级，证明喂流任务不持有 AppState；handle.shutdown 在 10 秒内完成"
+      },
+      "forbidden_side_effects": [
+        "脚本喂流任务不得强持 AppState 导致空闲状态无法释放",
+        "shutdown 不得挂起或遗留 worker 子进程"
+      ],
+      "cleanup": [
+        "收工后释放脚本句柄并清理临时状态目录",
+        "不得残留 openape-script-worker 子进程"
+      ]
+    },
+    {
+      "scope": "M9-software",
+      "step": "M9-03",
+      "target": "script_intent",
+      "test": "duplicate_attach_is_rejected",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "layer": "integration",
+      "simulation": "software",
+      "fixtures": [
+        {
+          "path": "crates/daemon/tests/script_intent.rs",
+          "format": "text",
+          "sha256": "c03e6ac937d77df8953f57b6095c2807c080ac17a9631f78f09310f845289c43"
+        },
+        {
+          "path": "crates/daemon/tests/support/mod.rs",
+          "format": "text",
+          "sha256": "092d164b5d4d976002b682bf6592f2d7556994f9f4041e1a5c6eab4cc38ddb36"
+        },
+        {
+          "path": "fixtures/script-tasks/link-adapter.lua",
+          "format": "text",
+          "sha256": "acd6a7ca593f53b199bdad36ad9de7781050f5bc6f73581bc14aef8b5a1ffabe"
+        }
+      ],
+      "fixture_sha256": "6b64b761d108aaa9b3ad0fa86e899f13ec66ef807f24f619a5ae7b0248770e5f",
+      "injection": "同一 AppState::idle 上连续两次 script::attach 装载 link-adapter.lua",
+      "expectation": {
+        "verdict": "passed",
+        "outcome": "首次 attach 返回句柄，第二次 attach 返回 Err 拒绝；原句柄与 script::shutdown 均在 10 秒内完成"
+      },
+      "forbidden_side_effects": [
+        "同一状态不得并存两个脚本喂流任务",
+        "拒绝第二次 attach 不得破坏原脚本"
+      ],
+      "cleanup": [
+        "收工后清理临时状态目录，不得残留 worker 子进程"
+      ]
+    },
+    {
+      "scope": "M9-software",
+      "step": "M9-03",
+      "target": "script_intent",
+      "test": "shutdown_is_idempotent",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "layer": "integration",
+      "simulation": "software",
+      "fixtures": [
+        {
+          "path": "crates/daemon/tests/script_intent.rs",
+          "format": "text",
+          "sha256": "c03e6ac937d77df8953f57b6095c2807c080ac17a9631f78f09310f845289c43"
+        },
+        {
+          "path": "crates/daemon/tests/support/mod.rs",
+          "format": "text",
+          "sha256": "092d164b5d4d976002b682bf6592f2d7556994f9f4041e1a5c6eab4cc38ddb36"
+        },
+        {
+          "path": "fixtures/script-tasks/link-adapter.lua",
+          "format": "text",
+          "sha256": "acd6a7ca593f53b199bdad36ad9de7781050f5bc6f73581bc14aef8b5a1ffabe"
+        }
+      ],
+      "fixture_sha256": "6b64b761d108aaa9b3ad0fa86e899f13ec66ef807f24f619a5ae7b0248770e5f",
+      "injection": "AppState::idle 装载 link-adapter.lua 后各重复两次调用 handle.shutdown 与 script::shutdown",
+      "expectation": {
+        "verdict": "passed",
+        "outcome": "重复 shutdown 均在 10 秒内完成且不挂起，并留下最终报告文件"
+      },
+      "forbidden_side_effects": [
+        "重复 shutdown 不得挂起、重复启动任务或删除已落盘报告"
+      ],
+      "cleanup": [
+        "收工后清理临时状态目录，不得残留 worker 子进程"
+      ]
+    },
+    {
+      "scope": "M9-software",
+      "step": "M9-03",
+      "target": "script_intent",
+      "test": "shutdown_flushes_final_report",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "layer": "integration",
+      "simulation": "software",
+      "fixtures": [
+        {
+          "path": "crates/daemon/tests/script_intent.rs",
+          "format": "text",
+          "sha256": "c03e6ac937d77df8953f57b6095c2807c080ac17a9631f78f09310f845289c43"
+        },
+        {
+          "path": "crates/daemon/tests/support/mod.rs",
+          "format": "text",
+          "sha256": "092d164b5d4d976002b682bf6592f2d7556994f9f4041e1a5c6eab4cc38ddb36"
+        },
+        {
+          "path": "fixtures/script-tasks/link-adapter.lua",
+          "format": "text",
+          "sha256": "acd6a7ca593f53b199bdad36ad9de7781050f5bc6f73581bc14aef8b5a1ffabe"
+        }
+      ],
+      "fixture_sha256": "6b64b761d108aaa9b3ad0fa86e899f13ec66ef807f24f619a5ae7b0248770e5f",
+      "injection": "AppState::idle 装载 link-adapter.lua 并调用 handle.shutdown，读取最终 JSON 报告",
+      "expectation": {
+        "verdict": "passed",
+        "outcome": "shutdown 落盘完整 JSON 报告，script 指向 link-adapter.lua，batches=0、counters.received=0、intents.pending=0、consistent=true，且不残留 .tmp 文件"
+      },
+      "forbidden_side_effects": [
+        "收工不得丢失最终报告、写出半截 JSON 或残留临时文件"
+      ],
+      "cleanup": [
+        "收工后清理临时状态目录，不得残留 worker 子进程"
+      ]
+    },
+    {
+      "scope": "M9-software",
+      "step": "M9-03.07",
+      "target": "isolation",
+      "test": "supervisor_roundtrip_through_real_process",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "layer": "integration",
+      "simulation": "software",
+      "fixtures": [
+        {
+          "path": "crates/script/tests/isolation.rs",
+          "format": "text",
+          "sha256": "4bd18faa0f00cfb6d31d3f70bafa72e699e07eb071743147e0268aab682baa65"
+        }
+      ],
+      "fixture_sha256": "d436da2103dce967d4fd17b583e7e602d40c0be304285640a69d68c0de3705fc",
+      "injection": "OPENAPE_TEST_WORKER 指向真实 openape-script-worker，probe_roundtrip 启动独立工作进程执行内置计数脚本",
+      "expectation": {
+        "verdict": "passed",
+        "outcome": "真实工作进程往返成功，返回 1 条输出且 physical 等于 1.0"
+      },
+      "forbidden_side_effects": [
+        "不得使用进程内引擎冒充真实工作进程",
+        "不得残留 worker 子进程"
+      ],
+      "cleanup": [
+        "probe_roundtrip 回收工作进程，测试进程退出释放资源"
+      ]
+    },
+    {
+      "scope": "M9-software",
+      "step": "M9-03.07",
+      "target": "isolation",
+      "test": "roles_refuse_the_other_roles_requests",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "layer": "integration",
+      "simulation": "software",
+      "fixtures": [
+        {
+          "path": "crates/script/tests/isolation.rs",
+          "format": "text",
+          "sha256": "4bd18faa0f00cfb6d31d3f70bafa72e699e07eb071743147e0268aab682baa65"
+        }
+      ],
+      "fixture_sha256": "d436da2103dce967d4fd17b583e7e602d40c0be304285640a69d68c0de3705fc",
+      "injection": "在进程内分别以 Run/Compile 角色构造 WorkerService，交叉提交 Load 与 Init 请求",
+      "expectation": {
+        "verdict": "passed",
+        "outcome": "Run 角色以 Busy 拒绝编译请求并提示编译角色；Compile 角色以 Busy 拒绝初始化请求"
+      },
+      "forbidden_side_effects": [
+        "角色不得越权执行另一角色的请求"
+      ],
+      "cleanup": [
+        "测试进程退出，释放工作进程服务对象"
+      ]
     },
     {
       "scope": "M9-software",

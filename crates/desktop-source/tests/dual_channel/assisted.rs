@@ -449,3 +449,69 @@ async fn tcp_half_close_wrong_reply_and_takeover_at_final_check_never_write() {
     }
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn interrupted_mcp_final_check_closes_old_interaction_and_requires_fresh_approval() {
+    use tokio::io::AsyncReadExt as _;
+    let daemon = DemoHarness::start("assisted-interrupted").await;
+    let (intent, mut client) = request(1.5).await;
+    let (stop, rx) = oneshot::channel();
+    let approve = intent.approve(daemon.port, rx);
+    let interrupt = async {
+        let mut probe = [0; 31];
+        client.read_exact(&mut probe).await.expect("到达写前确认");
+        assert!(probe.starts_with(b"OPENAPE-CHECK "));
+        stop.send(()).expect("确认期间接管");
+    };
+    let (outcome, ()) = tokio::join!(approve, interrupt);
+    let error = outcome.expect_err("接管后旧请求不得继续写入");
+    assert!(error.starts_with("MCP_STOP"), "{error}");
+    let mut wire = String::new();
+    client
+        .read_to_string(&mut wire)
+        .await
+        .expect("旧交互应收到停止回执并关闭");
+    assert_eq!(wire.lines().count(), 1, "{wire}");
+    assert_eq!(
+        serde_json::from_str::<Result<String, String>>(wire.trim()).expect("解析停止回执"),
+        Err(error)
+    );
+    assert!(audits(daemon.port).await.is_empty());
+
+    let mut human = acquired(&daemon).await;
+    assert_eq!(
+        call(&mut human, Action::Read("cal_kp".into()))
+            .await
+            .expect("核对旧请求未写入"),
+        "cal_kp = 1.5"
+    );
+    call(&mut human, Action::Release)
+        .await
+        .expect("释放人工写权");
+
+    let (intent, mut client) = request(1.5).await;
+    let (_stop, rx) = oneshot::channel();
+    let (result, ()) = tokio::join!(intent.approve(daemon.port, rx), acknowledge(&mut client));
+    let result = result.expect("新交互必须单独批准");
+    assert!(result.contains("cal_kp"), "{result}");
+    let mut wire = String::new();
+    client
+        .read_to_string(&mut wire)
+        .await
+        .expect("新交互应收到批准回执");
+    assert_eq!(
+        serde_json::from_str::<Result<String, String>>(&wire).expect("解析批准回执"),
+        Ok(result)
+    );
+    let records = audits(daemon.port).await;
+    assert_eq!(records.len(), 1);
+    assert!(records[0].actor.contains("mcp"), "{:?}", records[0].actor);
+    let mut human = acquired(&daemon).await;
+    assert_eq!(
+        call(&mut human, Action::Read("cal_kp".into()))
+            .await
+            .expect("核对新请求写入"),
+        "cal_kp = 2.5"
+    );
+    daemon.stop().await;
+}

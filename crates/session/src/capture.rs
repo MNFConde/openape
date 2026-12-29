@@ -349,6 +349,7 @@ async fn pump(
     let mut layout = Arc::new(layout);
     let mut warned = false;
     let mut last_epoch = None;
+    let dto_device_source = format!("dto-profile:{}", dto.name);
     // 有事件流时原始帧本身也是观测量：不因为没有 DAQ 配置就停摆。
     let observes_frames = events.is_some();
     let mut exclusive: Option<mpsc::Receiver<PumpControl>> = None;
@@ -588,7 +589,7 @@ async fn pump(
                     // 与单位，不混进相对时间轴，也不假设它是微秒。
                     decoded.timestamp.map(|value| {
                         openape_cal_core::adapter::DeviceTimestamp::new(
-                            format!("dto-profile:{}", dto.name),
+                            dto_device_source.clone(),
                             "raw",
                             u64::from(value),
                         )
@@ -1549,5 +1550,209 @@ mod tests {
                 .expect("关闭后的新订阅应立即结束");
             assert!(ended.is_none(), "关闭后新订阅不得返回样本");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_network_script_and_recording_consumers_do_not_stall_the_pump() {
+        use crate::recorder::{Recorder, RecorderChannel, RecorderConfig};
+        use openape_cal_core::{ByteOrder, ElemType};
+
+        const CAPACITY: usize = 4;
+        const FRAMES: u16 = 12;
+
+        fn sequence_of(payload: &[u8]) -> u16 {
+            let bytes: [u8; 2] = payload[..2].try_into().expect("载荷至少两字节");
+            u16::from_le_bytes(bytes)
+        }
+
+        let registry = crate::SourceRegistry::new(crate::fresh_instance_id());
+        let sequencer = registry.legacy_default();
+        sequencer.connect().expect("建链代次");
+        let (bus, frames) = ChannelBus::pair();
+        let layout = layout_with(0, 2);
+        let capture = spawn(
+            frame_source(Arc::new(bus)),
+            layout.clone(),
+            &CaptureConfig {
+                capacity: CAPACITY,
+                ..CaptureConfig::default()
+            },
+            Some(sequencer),
+        )
+        .expect("真实采集泵可以启动");
+        let stream = Arc::clone(&capture.stream);
+        let events = Arc::clone(capture.events.as_ref().expect("事件流必须存在"));
+        let mut observer = stream.subscribe();
+        let mut network = stream.subscribe();
+        let mut script = events.subscribe();
+        let mut recording = stream.subscribe();
+
+        // 慢网络、脚本事件和录制喂入各自持有真实订阅端，但都停在闸门后；
+        // 独立观察者只用于确认采集泵仍在推进。
+        let (network_ready_tx, network_ready_rx) = tokio::sync::oneshot::channel();
+        let (network_release_tx, network_release_rx) = tokio::sync::oneshot::channel();
+        let network_task = tokio::spawn(async move {
+            network_ready_tx.send(()).expect("网络消费者就绪");
+            let _ = network_release_rx.await;
+            let mut tail = Vec::new();
+            while let Some(sample) = network.recv().await {
+                tail.push(sequence_of(&sample.payload));
+            }
+            (tail, network.take_skipped())
+        });
+        network_ready_rx.await.expect("网络消费者已阻塞");
+
+        let (script_ready_tx, script_ready_rx) = tokio::sync::oneshot::channel();
+        let (script_release_tx, script_release_rx) = tokio::sync::oneshot::channel();
+        let script_task = tokio::spawn(async move {
+            script_ready_tx.send(()).expect("脚本消费者就绪");
+            let _ = script_release_rx.await;
+            let mut seen = 0usize;
+            while script.recv().await.is_some() {
+                seen += 1;
+            }
+            (seen, script.take_skipped())
+        });
+        script_ready_rx.await.expect("脚本消费者已阻塞");
+
+        let dir =
+            std::env::temp_dir().join(format!("openape-capture-consumers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("临时录制目录可建");
+        let mf4 = dir.join("recording.mf4");
+        let csv = dir.join("recording.csv");
+        let _ = std::fs::remove_file(&mf4);
+        let _ = std::fs::remove_file(&csv);
+        let recorder = Recorder::start(
+            RecorderConfig {
+                channels: vec![RecorderChannel::new(
+                    0,
+                    0,
+                    "value",
+                    ElemType::U16,
+                    ByteOrder::Little,
+                )],
+                mf4,
+                csv,
+                queue_capacity: 1,
+                notes: Vec::new(),
+            },
+            &layout,
+        )
+        .expect("真实录制可以启动");
+        let (record_ready_tx, record_ready_rx) = tokio::sync::oneshot::channel();
+        let (record_release_tx, record_release_rx) = tokio::sync::oneshot::channel();
+        let recording_task = tokio::spawn(async move {
+            record_ready_tx.send(()).expect("录制消费者就绪");
+            let _ = record_release_rx.await;
+            let mut fed = 0u64;
+            while let Some(sample) = recording.recv().await {
+                recorder.feed_sample(&layout, &sample);
+                fed += 1;
+            }
+            let skipped = recording.take_skipped();
+            let stats = recorder.finish().expect("录制收尾必须成功");
+            (fed, skipped, stats)
+        });
+        record_ready_rx.await.expect("录制消费者已阻塞");
+
+        for seq in 0..FRAMES {
+            frames
+                .send(dto(0, &seq.to_le_bytes()))
+                .await
+                .expect("喂入 DTO");
+            let sample = tokio::time::timeout(Duration::from_secs(1), observer.recv())
+                .await
+                .expect("泵不得被阻塞消费者拖停")
+                .expect("流在收工前应保持打开");
+            assert_eq!(sequence_of(&sample.payload), seq);
+        }
+
+        let fed = capture.stats();
+        let scripted = events.stats();
+        assert!(capture.is_active(), "泵在消费者阻塞期间保持活动");
+        assert_eq!(fed.produced, u64::from(FRAMES));
+        assert_eq!(fed.delivered, u64::from(FRAMES), "快观察者看到全部样本");
+        assert_eq!(fed.dropped_slow_consumer, 0, "慢读者未取数前不提前结算");
+        assert_eq!(fed.backlog, CAPACITY, "DAQ 环形队列封顶但不回压泵");
+        assert_eq!(scripted.produced, u64::from(FRAMES) * 2);
+        assert_eq!(scripted.delivered, 0, "脚本读者仍阻塞，尚未取走事件");
+        assert_eq!(scripted.backlog, CAPACITY, "事件环形队列同样封顶");
+
+        let lease = capture
+            .exclusive()
+            .await
+            .expect("阻塞消费者旁仍应取得独占回执");
+        drop(lease);
+
+        let started = tokio::time::Instant::now();
+        capture.shutdown().await;
+        assert!(
+            started.elapsed() < SHUTDOWN_GRACE,
+            "收工不能被阻塞消费者拖入强制取消"
+        );
+
+        let _ = network_release_tx.send(());
+        let _ = script_release_tx.send(());
+        let _ = record_release_tx.send(());
+
+        let (network_tail, network_skipped) =
+            tokio::time::timeout(Duration::from_secs(1), network_task)
+                .await
+                .expect("网络消费者任务不得挂起")
+                .expect("网络消费者任务不得崩溃");
+        assert_eq!(
+            network_tail,
+            ((FRAMES - CAPACITY as u16)..FRAMES).collect::<Vec<_>>(),
+            "慢网络读者只拿到最新一段"
+        );
+        assert_eq!(network_skipped, u64::from(FRAMES - CAPACITY as u16));
+
+        let (script_seen, script_skipped) =
+            tokio::time::timeout(Duration::from_secs(1), script_task)
+                .await
+                .expect("脚本消费者任务不得挂起")
+                .expect("脚本消费者任务不得崩溃");
+        let total_events = u64::from(FRAMES) * 2;
+        assert_eq!(script_seen, CAPACITY, "脚本读者只拿到最新一段事件");
+        assert_eq!(script_skipped, total_events - CAPACITY as u64);
+
+        let (record_fed, record_skipped, recorder_stats) =
+            tokio::time::timeout(Duration::from_secs(2), recording_task)
+                .await
+                .expect("录制消费者任务不得挂起")
+                .expect("录制消费者任务不得崩溃");
+        assert_eq!(record_fed, CAPACITY as u64);
+        assert_eq!(record_skipped, u64::from(FRAMES - CAPACITY as u16));
+        assert_eq!(recorder_stats.received, record_fed);
+        assert_eq!(recorder_stats.decode_errors, 0);
+        assert_eq!(
+            recorder_stats.written + recorder_stats.dropped_backpressure,
+            recorder_stats.received,
+            "录制收尾保持写出 + 背压丢弃 = 接收恒等式"
+        );
+
+        let final_fed = stream.stats();
+        assert_eq!(final_fed.produced, u64::from(FRAMES));
+        assert_eq!(final_fed.backlog, 0, "三个读者排空后 DAQ 占位归零");
+        assert_eq!(final_fed.delivered, u64::from(FRAMES) + 2 * CAPACITY as u64);
+        assert_eq!(
+            final_fed.dropped_slow_consumer,
+            2 * u64::from(FRAMES - CAPACITY as u16)
+        );
+        assert_eq!(
+            final_fed.delivered + final_fed.dropped_slow_consumer,
+            3 * u64::from(FRAMES)
+        );
+
+        let final_events = events.stats();
+        assert_eq!(final_events.produced, total_events);
+        assert_eq!(final_events.backlog, 0, "脚本读者排空后事件占位归零");
+        assert_eq!(final_events.delivered, CAPACITY as u64);
+        assert_eq!(
+            final_events.delivered + final_events.dropped_slow_consumer,
+            total_events
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

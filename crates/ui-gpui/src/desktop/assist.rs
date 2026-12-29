@@ -3,8 +3,8 @@ use super::*;
 use openape_desktop_source::assist::Intent;
 use openape_workbench::identity::{DataKey, Generation, Kind};
 use openape_workbench::takeover::{
-    self, Actor, Binding, Block, Link, OperationClass, OperationId, Parameter, Phase, Reconcile,
-    Safety, Step, StepKind, StepOutcome, Target, TaskId,
+    self, Actor, Binding, Link, OperationClass, OperationId, Parameter, Phase, Reconcile, Safety,
+    Step, StepKind, StepOutcome, Target, TaskId,
 };
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -113,6 +113,7 @@ pub(super) struct Panel {
     stop: Option<Option<oneshot::Sender<()>>>,
     label: String,
     restart: Option<tokio::sync::watch::Receiver<()>>,
+    restart_guard: Option<Task<()>>,
     safety: Safety,
     selection: Option<(Entity<editor::Form>, String)>,
     layout: Option<(openape_desktop_source::project::Layout, bool)>,
@@ -186,9 +187,43 @@ impl Workspace {
         }
         let mut restart = self.model.read(cx).restart.clone();
         restart.borrow_and_update();
-        panel.restart = Some(restart);
+        panel.restart = Some(restart.clone());
         panel.generation += 1;
         let id = panel.generation;
+        // 一次邀请只绑定一个 daemon 实例。即便还没有点确认，重启也必须使旧邀请失效。
+        panel.restart_guard = Some(cx.spawn(async move |this, cx| {
+            let _ = restart.changed().await;
+            let _ = this.update(cx, |view, cx| {
+                let panel = &mut view.assist;
+                if panel.generation != id {
+                    return;
+                }
+                panel.safety.disconnect(now_ms());
+                if let Some(task) = panel.waiting.take() {
+                    task.abort();
+                }
+                if let Some(intent) = panel.pending.take() {
+                    tokio::spawn(async move {
+                        let _ = intent.reject().await;
+                    });
+                }
+                panel.restart = None;
+                panel.layout = None;
+                panel.selection = None;
+                panel.export = None;
+                panel.report = None;
+                if let Some(stop) = panel.stop.as_mut() {
+                    if let Some(tx) = stop.take() {
+                        let _ = tx.send(());
+                    }
+                    panel.label = "连接变更，等待在途结果，禁止重发".into();
+                } else {
+                    panel.generation += 1;
+                    panel.label = "连接变更，旧授权失效，请重新核对".into();
+                }
+                cx.notify();
+            });
+        }));
         panel.label = format!("等待一条本机请求 · {port}");
         let task = tokio::spawn(Intent::listen(port));
         panel.waiting = Some(task.abort_handle());
@@ -534,13 +569,12 @@ impl Workspace {
     fn reconcile(&mut self, cx: &mut Context<Self>) {
         let now = now_ms();
         let panel = &mut self.assist;
-        let Some(Block::Unresolved(operation)) = panel.safety.block() else {
+        let Some(operation) = panel.safety.unresolved_current() else {
             return;
         };
         let result = panel
             .safety
-            .reconcile(&human(), operation, Reconcile::Recovered, now)
-            .and_then(|()| panel.safety.authorize_ai(&human(), now));
+            .reconcile(&human(), operation, Reconcile::Recovered, now);
         panel.label = match result {
             Ok(()) => "已核对，可重新开放".into(),
             Err(error) => format!("核对未完成 · {error}"),
@@ -615,10 +649,10 @@ impl Workspace {
                         cx.notify();
                     })),
             );
-        } else if matches!(panel.safety.block(), Some(Block::Unresolved(_))) {
+        } else if panel.safety.unresolved_current().is_some() {
             row = row.child(
                 Button::new("reconcile-ai")
-                    .label("已核对，恢复授权")
+                    .label("已核对结果")
                     .on_click(cx.listener(|view, _, _, cx| view.reconcile(cx))),
             );
         } else {

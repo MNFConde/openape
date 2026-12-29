@@ -21,9 +21,12 @@ use std::time::{Duration, Instant};
 
 use openape_cal_core::adapter::{AdapterEvent, EventData};
 use openape_script::abi::limits;
+use openape_script::cache::sha256_hex;
 use openape_script::host::{HostConfig, IntentGate, StepOutcome};
 use openape_script::supervisor::{WorkerConfig, WorkerEngine};
-use openape_script::{BatchIn, DtoIn, LoadOptions, RawFrameIn, ScriptHost, SignalIn, TxIntent};
+use openape_script::{
+    ArtifactCache, BatchIn, DtoIn, LoadOptions, RawFrameIn, ScriptHost, SignalIn, TxIntent,
+};
 use openape_session::EventReader;
 use tokio::task::JoinHandle;
 
@@ -35,6 +38,8 @@ const MAX_UNITS_PER_BATCH: usize = 1200;
 const REPORT_INTERVAL: Duration = Duration::from_millis(200);
 /// 工作进程看门狗期限（单批）。脚本单拍不该接近这个数。
 const WATCHDOG: Duration = Duration::from_secs(2);
+/// 脚本制品缓存目录名（固定在 daemon 状态目录下）。
+const SCRIPT_CACHE_DIR: &str = "script-cache";
 
 /// 脚本运行参数（来自命令行）。
 #[derive(Debug, Clone)]
@@ -342,7 +347,7 @@ pub fn attach(
     if state.script.get().is_some() {
         return Err(duplicate());
     }
-    let handle = build_handle(state, &options).map_err(load_error)?;
+    let handle = build_handle(state, &options, args.state_dir.as_deref()).map_err(load_error)?;
     let mut tasks = handle
         .tasks
         .try_lock()
@@ -399,6 +404,7 @@ fn resolve_worker(explicit: Option<&PathBuf>) -> Result<PathBuf, openape_diag::F
 fn build_handle(
     state: &Arc<AppState>,
     options: &ScriptOptions,
+    state_dir: Option<&Path>,
 ) -> Result<Arc<ScriptHandle>, String> {
     let source = std::fs::read_to_string(&options.path)
         .map_err(|error| format!("读不了 {}：{error}", options.path.display()))?;
@@ -414,8 +420,23 @@ fn build_handle(
         ..HostConfig::default()
     };
     let mut host = ScriptHost::new(Box::new(engine), host_config, gate);
-    host.load(&source, &LoadOptions::default())
-        .map_err(|error| error.to_string())?;
+    if let Some(dir) = state_dir {
+        let cache_dir = dir.join(SCRIPT_CACHE_DIR);
+        if dir.is_symlink() || cache_dir.is_symlink() {
+            return Err("脚本状态或缓存目录不能是符号链接".into());
+        }
+        let cache = ArtifactCache::open(&cache_dir)
+            .map_err(|error| format!("缓存目录 {} 不可用：{error}", cache_dir.display()))?;
+        host.load_cached(
+            &source,
+            &LoadOptions::default(),
+            &cache,
+            &mapping_digest(state)?,
+        )
+    } else {
+        host.load(&source, &LoadOptions::default())
+    }
+    .map_err(|error| error.to_string())?;
     let generation = current_generation(state);
     host.init("startup", generation, 0)
         .map_err(|error| error.to_string())?;
@@ -442,6 +463,28 @@ fn build_handle(
         cancel,
         tasks: tokio::sync::Mutex::new(ScriptTasks { feed: None, report }),
     }))
+}
+
+/// 当前有效映射摘要：配置（含适配字段映射）、输入档与变量树。
+fn mapping_digest(state: &AppState) -> Result<String, String> {
+    let config = state
+        .config_tx
+        .try_lock()
+        .map_err(|_| "配置事务锁正忙，无法固定脚本映射摘要".to_owned())?
+        .gate
+        .digest()
+        .to_owned();
+    let mode = match state.mode {
+        openape_cal_core::SourceMode::ElfOnly => "elf_only",
+        openape_cal_core::SourceMode::WithA2l => "with_a2l",
+    };
+    let tree = match state.tree() {
+        Some(tree) => serde_json::to_string(tree.as_ref())
+            .map_err(|error| format!("变量映射无法规范化：{error}"))?,
+        None => "null".to_owned(),
+    };
+    let canonical = format!("mapping=v1\nconfig={config}\nmode={mode}\ntree={tree}\n");
+    Ok(sha256_hex(canonical.as_bytes()))
 }
 
 /// 工程里可写的地址范围（非观测量）：意图门的第一道，宿主的复核是第二道。
@@ -869,6 +912,38 @@ mod tests {
         assert!(
             !ranges.iter().any(|(address, _)| *address == 0x2000),
             "观测量不得进白名单：{ranges:?}"
+        );
+    }
+
+    /// 映射摘要必须稳定，并把变量树与输入档纳入缓存键。
+    #[test]
+    fn mapping_digest_tracks_tree_and_mode() {
+        let variable = Variable::new(
+            Symbol::new("cal_kp").expect("符号"),
+            Address::new(0x1000),
+            ElemType::U16,
+        )
+        .with_role(Role::Characteristic);
+        let tree = VariableTree::new(vec![variable]).expect("树");
+        let empty = AppState::idle(Arc::new(openape_diag::Metrics::new()));
+        let base = mapping_digest(&empty).expect("映射摘要");
+        assert_eq!(
+            base,
+            mapping_digest(&empty).expect("映射摘要"),
+            "同一映射必须得到同一摘要"
+        );
+
+        let elf = AppState::idle(Arc::new(openape_diag::Metrics::new()))
+            .with_tree(tree.clone(), SourceMode::ElfOnly);
+        let elf_digest = mapping_digest(&elf).expect("映射摘要");
+        assert_ne!(base, elf_digest, "变量树变化必须换缓存键");
+
+        let a2l = AppState::idle(Arc::new(openape_diag::Metrics::new()))
+            .with_tree(tree, SourceMode::WithA2l);
+        assert_ne!(
+            elf_digest,
+            mapping_digest(&a2l).expect("映射摘要"),
+            "输入档变化必须换缓存键"
         );
     }
 }

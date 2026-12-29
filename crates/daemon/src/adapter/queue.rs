@@ -110,6 +110,10 @@ struct Buffer {
     delivered: u64,
     dropped_slow_consumer: u64,
     rejected: u64,
+    // 新代次订阅拒绝的旧实例/旧代次事件，不进投递队列与样本对账。
+    stale: u64,
+    // 旧包附带的原始上游 skipped；不归入当前代次缺口，无法送达也保留计数。
+    stale_upstream_skipped: u64,
     // 只能按原始广播计数。即使对端先取消，也要能结算未交付的通知。
     upstream_skipped: u64,
     pending_upstream: u64,
@@ -138,6 +142,8 @@ impl Buffer {
             delivered: 0,
             dropped_slow_consumer: 0,
             rejected: 0,
+            stale: 0,
+            stale_upstream_skipped: 0,
             upstream_skipped: 0,
             pending_upstream: 0,
         }
@@ -145,6 +151,11 @@ impl Buffer {
 }
 
 impl Buffer {
+    fn record_stale(&mut self, skipped: u64) {
+        self.stale = self.stale.saturating_add(1);
+        self.stale_upstream_skipped = self.stale_upstream_skipped.saturating_add(skipped);
+    }
+
     fn insert(&mut self, item: AdapterEvent, count: usize, bytes: usize) -> bool {
         let data = if let Some(Payload::Gap(gap)) = &item.payload {
             if gap.reason == "upstream_lag_before_filter" {
@@ -330,6 +341,8 @@ impl Drop for Buffer {
             delivered = self.delivered,
             dropped_slow_consumer = self.dropped_slow_consumer,
             rejected = self.rejected,
+            stale = self.stale,
+            stale_upstream_skipped = self.stale_upstream_skipped,
             upstream_skipped = self.upstream_skipped,
             pending_upstream_notices = self.pending_upstream,
             abandoned = self
@@ -351,6 +364,12 @@ impl Sender {
     pub(super) async fn closed(&self) {
         self.notify.closed().await;
     }
+    pub(super) fn record_stale(&self, skipped: u64) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_stale(skipped);
+    }
     pub(super) fn send(&self, item: AdapterEvent) -> bool {
         let ok = self.queue.lock().unwrap_or_else(|e| e.into_inner()).insert(
             item,
@@ -367,6 +386,26 @@ impl Sender {
 pub struct Subscription {
     queue: Arc<Mutex<Buffer>>,
     wake: mpsc::Receiver<()>,
+}
+
+impl Subscription {
+    /// 订阅建立后按固定实例与建链代次拒收的旧事件数。
+    ///
+    /// 旧事件不进入有界缓冲，不计入 produced/delivered/rejected 对账。
+    pub fn stale_events(&self) -> u64 {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).stale
+    }
+
+    /// 旧事件附带的原始上游 skipped 总数。
+    ///
+    /// 这些计数不并入当前代次的 upstream 缺口，避免把无法归属的损失猜给新订阅；
+    /// 即使缺口没有送达，也保留在服务端供对账。
+    pub fn stale_upstream_skipped(&self) -> u64 {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stale_upstream_skipped
+    }
 }
 
 pub(super) fn channel() -> Result<(Sender, Subscription), Status> {
@@ -495,6 +534,56 @@ mod tests {
         assert_eq!(slow.delivery_seq, 2);
         assert_eq!(q.dropped_slow_consumer, 1);
         assert_eq!(q.produced, 2);
+    }
+
+    #[tokio::test]
+    async fn stale_events_and_attached_skipped_stay_outside_delivery_balance() {
+        use tokio_stream::StreamExt as _;
+        static SLOTS: Semaphore = Semaphore::const_new(1);
+        let (tx, mut rx) = channel_from(&SLOTS).expect("订阅");
+        tx.record_stale(5);
+        tx.record_stale(3);
+        assert_eq!(rx.stale_events(), 2);
+        assert_eq!(rx.stale_upstream_skipped(), 8);
+        let mut upstream = event(1);
+        upstream.seq = 0;
+        upstream.payload = Some(Payload::Gap(GapSample {
+            reason: "upstream_lag_before_filter".into(),
+            skipped: 4,
+        }));
+        assert!(tx.send(upstream));
+        assert!(tx.send(event(2)));
+        let gap = rx.next().await.expect("缺口").expect("有效");
+        assert!(matches!(
+            gap.payload,
+            Some(Payload::Gap(GapSample { skipped: 4, .. }))
+        ));
+        assert_eq!(
+            rx.next().await.expect("事件").expect("有效").delivery_seq,
+            2
+        );
+        {
+            let q = tx.queue.lock().expect("队列");
+            assert_eq!(q.stale, 2);
+            assert_eq!(q.stale_upstream_skipped, 8);
+            assert_eq!(
+                (q.upstream_skipped, q.pending_upstream),
+                (4, 0),
+                "旧包 skipped 与当前代次缺口必须分开计数"
+            );
+            assert_eq!(
+                (q.produced, q.delivered, q.rejected, q.dropped_slow_consumer),
+                (1, 1, 0, 0)
+            );
+            assert_eq!(
+                q.produced,
+                q.delivered + q.dropped_slow_consumer,
+                "旧包不得改写样本对账"
+            );
+        }
+        drop(tx);
+        assert!(rx.next().await.is_none());
+        assert_eq!(SLOTS.available_permits(), 1);
     }
 
     #[test]

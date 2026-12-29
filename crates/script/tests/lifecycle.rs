@@ -20,6 +20,7 @@ use openape_script::{
 struct Counting {
     inner: LuaEngine,
     loads: Arc<AtomicUsize>,
+    init_budget: Option<usize>,
 }
 
 impl Engine for Counting {
@@ -45,6 +46,16 @@ impl Engine for Counting {
         artifact: &Compiled,
         config: &InitConfig,
     ) -> Result<StateSnapshot, openape_script::ScriptError> {
+        if let Some(left) = &mut self.init_budget {
+            if *left == 0 {
+                return Err(openape_script::ScriptError::new(
+                    openape_script::Phase::Init,
+                    Code::RuntimeError,
+                    "模拟工作进程初始化失败",
+                ));
+            }
+            *left -= 1;
+        }
         self.inner.init(artifact, config)
     }
     fn step(
@@ -109,6 +120,7 @@ fn engine(loads: Arc<AtomicUsize>) -> Counting {
     Counting {
         inner: LuaEngine::new(),
         loads,
+        init_budget: None,
     }
 }
 
@@ -137,6 +149,74 @@ fn cache_hits_after_first_compile() {
         .expect("命中缓存");
     assert_eq!(loads.load(Ordering::SeqCst), 1, "命中不得重编");
     assert_eq!(first.meta, second.meta);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn host_cache_load_reuses_validated_artifact_and_recompiles_on_key_changes() {
+    let dir = scratch_dir("host-cache-load");
+    let cache = ArtifactCache::open(&dir).expect("打开缓存");
+    let loads = Arc::new(AtomicUsize::new(0));
+
+    let mut first = ScriptHost::new(
+        Box::new(engine(loads.clone())),
+        HostConfig::default(),
+        IntentGate::default(),
+    );
+    let first_meta = first
+        .load_cached(SCRIPT_A, &LoadOptions::default(), &cache, "map-1")
+        .expect("首次缓存装载");
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+    let mut second = ScriptHost::new(
+        Box::new(engine(loads.clone())),
+        HostConfig::default(),
+        IntentGate::default(),
+    );
+    let second_meta = second
+        .load_cached(SCRIPT_A, &LoadOptions::default(), &cache, "map-1")
+        .expect("命中缓存");
+    assert_eq!(loads.load(Ordering::SeqCst), 1, "同键命中不得重编");
+    assert_eq!(first_meta, second_meta);
+
+    let entry = dir.join(key_of(SCRIPT_A, "map-1").digest());
+    std::fs::write(entry.join("artifact.bin"), b"corrupted").expect("写坏制品");
+    let mut repaired = ScriptHost::new(
+        Box::new(engine(loads.clone())),
+        HostConfig::default(),
+        IntentGate::default(),
+    );
+    let repaired_meta = repaired
+        .load_cached(SCRIPT_A, &LoadOptions::default(), &cache, "map-1")
+        .expect("损坏后重编");
+    assert_eq!(loads.load(Ordering::SeqCst), 2, "损坏制品不得交给宿主");
+    assert_eq!(repaired_meta.artifact_digest, first_meta.artifact_digest);
+
+    let mut changed_mapping = ScriptHost::new(
+        Box::new(engine(loads.clone())),
+        HostConfig::default(),
+        IntentGate::default(),
+    );
+    changed_mapping
+        .load_cached(SCRIPT_A, &LoadOptions::default(), &cache, "map-2")
+        .expect("映射变化重编");
+    assert_eq!(loads.load(Ordering::SeqCst), 3, "映射摘要变化必须重编");
+
+    let mut changed_limits = ScriptHost::new(
+        Box::new(engine(loads.clone())),
+        HostConfig {
+            limits: openape_script::Limits {
+                memory_bytes: 16 * 1024 * 1024,
+                ..openape_script::Limits::default()
+            },
+            ..HostConfig::default()
+        },
+        IntentGate::default(),
+    );
+    changed_limits
+        .load_cached(SCRIPT_A, &LoadOptions::default(), &cache, "map-1")
+        .expect("限额变化重编");
+    assert_eq!(loads.load(Ordering::SeqCst), 4, "有效编译选项变化必须重编");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -405,6 +485,55 @@ fn compiled(script: &str) -> Compiled {
 }
 
 #[test]
+fn failed_vm_restore_disables_after_init_or_migration_failure() {
+    for budget in [1, 2] {
+        let mut worker = engine(Arc::new(AtomicUsize::new(0)));
+        worker.init_budget = Some(budget);
+        let mut host = ScriptHost::new(
+            Box::new(worker),
+            HostConfig {
+                stateful: true,
+                ..HostConfig::default()
+            },
+            IntentGate::default(),
+        );
+        host.install(compiled(SCRIPT_A));
+        host.init("a", 0, 0).expect("启动");
+        let outcome = host.swap(compiled(SCRIPT_B_V2_STATE), "b", 0, false);
+        assert!(matches!(outcome, SwapOutcome::Disabled { .. }));
+        assert!(
+            host.disabled()
+                .expect("停用")
+                .message()
+                .contains("旧版本恢复失败")
+        );
+        assert!(host.submit(BatchIn::empty(1, 0, 1, 1000)).is_err());
+        assert!(matches!(
+            host.swap(compiled(SCRIPT_B), "b", 0, true),
+            SwapOutcome::Disabled { .. }
+        ));
+    }
+}
+
+#[test]
+fn stateless_swap_does_not_clear_pending_intents() {
+    let mut host = ScriptHost::new(
+        Box::new(LuaEngine::new()),
+        HostConfig::default(),
+        openape_script::host::vector_gate(),
+    );
+    host.install(compiled(vectors::VECTOR_SCRIPT));
+    host.init("a", 0, 0).expect("启动");
+    host.submit(vectors::batch_of(&vectors::cases()[0], 1, 0, 1))
+        .expect("提交");
+    assert!(matches!(
+        host.swap(compiled(SCRIPT_B), "b", 0, false),
+        SwapOutcome::Rejected { .. }
+    ));
+    assert_eq!(host.pending_intents(), 1);
+}
+
+#[test]
 fn hot_swap_switches_stateless_between_batches() {
     let mut host = host_with(HostConfig::default());
     host.load(SCRIPT_A, &LoadOptions::default()).expect("编译");
@@ -530,4 +659,39 @@ fn upstream_loss_pauses_stateful_scripts_even_when_local_batch_ids_are_contiguou
         assert_eq!(host.paused(), stateful);
         assert!(host.counters().balanced());
     }
+}
+
+#[test]
+fn rollback_preserves_compatible_state_and_rejects_pending_or_disabled() {
+    let mut host = host_with(HostConfig {
+        stateful: true,
+        ..HostConfig::default()
+    });
+    host.load(SCRIPT_A, &LoadOptions::default()).expect("编译");
+    host.init("cfg", 0, 0).expect("初始化");
+    let config = InitConfig {
+        config_digest: "cfg".into(),
+        generation: 0,
+        fields: 0,
+        limits: openape_script::Limits::default(),
+    };
+    host.submit(BatchIn::empty(1, 0, 1, 1_000)).expect("入队");
+    assert!(matches!(
+        host.rollback(compiled(SCRIPT_B), config.clone()),
+        SwapOutcome::Rejected { .. }
+    ));
+    let _ = host.service();
+    assert!(matches!(
+        host.rollback(compiled(SCRIPT_B), config.clone()),
+        SwapOutcome::RolledBack { .. }
+    ));
+    assert_eq!(state_number(host.state()), 1.0);
+    assert!(matches!(
+        host.rollback(compiled(SCRIPT_B_V2_STATE), config.clone()),
+        SwapOutcome::Disabled { .. }
+    ));
+    assert!(matches!(
+        host.rollback(compiled(SCRIPT_A), config),
+        SwapOutcome::Disabled { .. }
+    ));
 }

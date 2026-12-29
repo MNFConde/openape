@@ -276,21 +276,43 @@ impl TriggerWindow {
 /// 挂在采集流上的触发任务。
 #[derive(Debug)]
 pub struct TriggerHandle {
-    task: tokio::task::JoinHandle<Result<WindowExport, Fault>>,
+    // 只在消费句柄时取出发送端，隔离通道内部可变状态，保持句柄的展开安全性。
+    cancel: std::sync::Mutex<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<Result<Option<WindowExport>, Fault>>,
 }
 
 impl TriggerHandle {
     /// 等窗口落盘。没命中时按超时返回故障——`Ok` 只代表真的写出了两份文件。
     pub async fn wait(self) -> Result<WindowExport, Fault> {
-        match self.task.await {
-            Ok(result) => result,
+        let Self {
+            task,
+            cancel: _keep_alive,
+        } = self;
+        match task.await {
+            Ok(result) => result?.ok_or_else(|| config_fault("已取消触发".into())),
             Err(err) => Err(config_fault(format!("触发任务被中断：{err}"))),
         }
     }
 
-    /// 不等结果，直接停。
+    /// 通知停止等待触发。已开始的导出会正常收尾。
     pub fn abort(self) {
-        self.task.abort();
+        let _ = self
+            .cancel
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(());
+    }
+
+    /// 停止接收样本，等待正在执行的导出结束。
+    pub async fn cancel_and_wait(self) -> Result<Option<WindowExport>, Fault> {
+        let _ = self
+            .cancel
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(());
+        self.task
+            .await
+            .map_err(|err| config_fault(format!("触发任务被中断：{err}")))?
     }
 }
 
@@ -305,6 +327,7 @@ pub fn spawn_trigger(
     let mut reader: DaqStreamReader = stream.subscribe();
     let condition = trigger.config.condition.clone();
     let layout = trigger.layout().clone();
+    let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -316,7 +339,12 @@ pub fn spawn_trigger(
                 ))
                 .with_hint("放宽判据阈值，或确认该信号确实进了采集"));
             }
-            let sample = match tokio::time::timeout(remaining, reader.recv()).await {
+            let result = tokio::select! {
+                biased;
+                _ = &mut cancelled => return Ok(None),
+                result = tokio::time::timeout(remaining, reader.recv()) => result,
+            };
+            let sample = match result {
                 Ok(Some(sample)) => sample,
                 Ok(None) => {
                     return Err(config_fault("采集流已结束，窗口没收齐，未落盘".to_owned())
@@ -325,11 +353,20 @@ pub fn spawn_trigger(
                 Err(_) => continue,
             };
             if let Some(window) = trigger.push(&sample) {
-                return window.export(&dir, &condition, &channels, &layout);
+                return tokio::task::spawn_blocking(move || {
+                    window
+                        .export(&dir, &condition, &channels, &layout)
+                        .map(Some)
+                })
+                .await
+                .map_err(|err| config_fault(format!("触发导出任务被中断：{err}")))?;
             }
         }
     });
-    TriggerHandle { task }
+    TriggerHandle {
+        task,
+        cancel: std::sync::Mutex::new(cancel),
+    }
 }
 
 fn config_fault(message: String) -> Fault {
@@ -533,6 +570,27 @@ mod tests {
         let window = recorder.push(&sample(1, 99)).expect("命中即导出");
         assert_eq!(window.hit_index, 1, "别的 ODT 仍留在窗口里");
         assert_eq!(window.samples[0].pid, 7);
+    }
+
+    #[tokio::test]
+    async fn idle_trigger_cancels_without_waiting_for_timeout_or_creating_files() {
+        let stream = DaqStream::new(8);
+        let dir = tempdir("cancel");
+        let handle = spawn_trigger(
+            &stream,
+            recorder(),
+            vec![],
+            dir.clone(),
+            Duration::from_secs(60),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(1), handle.cancel_and_wait())
+            .await
+            .expect("及时退出")
+            .expect("正常取消");
+        assert!(result.is_none());
+        assert!(!stream.push(0, vec![0, 1]), "不应残留触发读者");
+        assert_eq!(std::fs::read_dir(&dir).expect("目录").count(), 0);
+        std::fs::remove_dir(dir).expect("清理");
     }
 
     #[tokio::test]

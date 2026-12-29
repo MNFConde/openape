@@ -697,6 +697,7 @@ def run(root, platform, commit):
                                env=dict(os.environ, TMPDIR=scratch, TMP=scratch, TEMP=scratch,
                                         OPENAPE_TEST_DAEMON=str(daemon),
                                         OPENAPE_TEST_WORKER=str(worker),
+                                        OPENAPE_TEST_SCRIPT_WORKER=str(worker),
                                         OPENAPE_TEST_CLI=str(package / executable(platform, "openape"))),
                                stdout=output, stderr=subprocess.STDOUT, timeout=180, check=True)
         row.update(recovery_evidence(row, path.read_text(encoding="utf8")))

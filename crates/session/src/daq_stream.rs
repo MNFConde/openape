@@ -150,7 +150,7 @@ impl DaqStream {
         self.counters.produced.fetch_add(1, Ordering::Relaxed);
         let taken = self.tx.send((sample, layout)).is_ok();
         if let Some(metrics) = self.metrics.as_ref() {
-            metrics.record_daq_frames(1);
+            metrics.record_daq_frames_at(1, at);
             metrics.set_queue_depth(self.tx.len() as u64);
         }
         taken
