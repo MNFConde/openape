@@ -126,6 +126,18 @@ def selected_test_targets(scenario, package):
 
 
 class MatrixTests(unittest.TestCase):
+    def test_clean_checkout_builds_worker_before_script_intent(self):
+        for platform in ("linux", "windows"):
+            scenario = next(
+                case for case in regression.required_scenarios(platform)
+                if case.id == "cli-daemon"
+            )
+            commands = [command.argv for command in scenario.commands]
+            worker = next(i for i, args in enumerate(commands)
+                          if "openape-script" in args and "lifecycle" in args)
+            intent = next(i for i, args in enumerate(commands) if "script_intent" in args)
+            self.assertLess(worker, intent, platform)
+
     def test_clean_checkout_builds_web_before_daemon_stream(self):
         ids = [scenario.id for scenario in regression.required_scenarios("linux")]
         self.assertLess(ids.index("frontend"), ids.index("vcan"))

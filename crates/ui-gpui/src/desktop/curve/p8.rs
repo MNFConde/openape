@@ -1,7 +1,7 @@
 use super::{
     CurveInteraction, SHARED_SOURCE, SignalMeta, TimeWindow, Viewport, build_hover_rows,
-    hover_value, padded_domain, partition_shared_entries, prepare_shared_axis, selected_time_range,
-    visible_samples, visible_slice,
+    hover_value, padded_domain, partition_shared_entries, prepare_shared_axis, segment_ranges,
+    selected_time_range, visible_samples, visible_samples_segmented, visible_slice,
 };
 use openape_workbench::{Event, Point as SamplePoint, Raw, Workbench};
 use std::collections::VecDeque;
@@ -658,4 +658,99 @@ fn visible_samples_handles_wrapped_ring_buffer_and_duplicate_timestamps() {
             .iter()
             .any(|point| point.time_us == time_us && point.value == value)
     }));
+}
+
+#[test]
+fn segmented_downsampling_keeps_break_boundaries_and_segment_extrema() {
+    let mut history = VecDeque::new();
+    for (time, value) in [
+        (0, 3.0),
+        (10, 1.0),
+        (20, 5.0),
+        (30, 2.0),
+        (100, 4.0),
+        (110, 9.0),
+        (120, 0.0),
+        (130, 6.0),
+    ] {
+        history.push_back(sample(time, value));
+    }
+    let window = TimeWindow {
+        start_us: 0,
+        end_us: 130,
+    };
+
+    let visible = visible_samples_segmented(&history, &[4], window, 1);
+    assert_eq!(visible.breaks, vec![4]);
+    assert_eq!(
+        visible.points,
+        vec![
+            (0, 3.0),
+            (10, 1.0),
+            (20, 5.0),
+            (30, 2.0),
+            (100, 4.0),
+            (110, 9.0),
+            (120, 0.0),
+            (130, 6.0),
+        ]
+    );
+    assert!(visible.points.iter().all(|point| {
+        history
+            .iter()
+            .any(|sample| sample.time_us == point.0 && sample.value == point.1)
+    }));
+    assert_eq!(
+        segment_ranges(history.len(), &visible.breaks),
+        vec![(0, 4), (4, 8)]
+    );
+}
+
+#[test]
+fn prepare_shared_axis_preserves_breaks_and_shared_history_after_restart() {
+    let mut data = live_model(16);
+    for (time, value) in [(0, 1.0), (10, 2.0)] {
+        ingest(&mut data, "rpm", time, value);
+    }
+    assert!(data.toggle("rpm"));
+    data.begin_stream("");
+    for (time, value) in [(20, 3.0), (30, 4.0)] {
+        ingest(&mut data, "rpm", time, value);
+    }
+    let before = data
+        .history("rpm")
+        .expect("共享历史")
+        .iter()
+        .copied()
+        .collect::<Vec<_>>();
+    assert_eq!(before.len(), 4);
+
+    let entries = vec![(0_usize, "rpm".to_owned())];
+    let window = TimeWindow {
+        start_us: 0,
+        end_us: 30,
+    };
+    let shared =
+        prepare_shared_axis(&entries, &[SignalMeta::default()], &data, window, 32).expect("共轴");
+    assert_eq!(shared.series[0].breaks, vec![2]);
+    assert_eq!(
+        shared.series[0].points,
+        vec![(0, 1.0), (10, 2.0), (20, 3.0), (30, 4.0)]
+    );
+
+    let after = data
+        .history("rpm")
+        .expect("共享历史")
+        .iter()
+        .copied()
+        .collect::<Vec<_>>();
+    assert_eq!(after, before);
+    assert_eq!(data.table().row_count(), 1);
+}
+
+#[test]
+fn segment_ranges_ignore_empty_or_out_of_bounds_breaks() {
+    assert_eq!(segment_ranges(0, &[0, 1]), Vec::<(usize, usize)>::new());
+    assert_eq!(segment_ranges(5, &[]), vec![(0, 5)]);
+    assert_eq!(segment_ranges(5, &[0, 2, 2, 5, 8]), vec![(0, 2), (2, 5)]);
 }

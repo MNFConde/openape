@@ -70,6 +70,14 @@ const OBS_SPEED: u32 = 0x4044;
 
 /// 起一台演示 ECU，并装配成与硬件模式同构的 [`AppState`]。
 pub async fn open(metrics: Arc<Metrics>, registry: Arc<SourceRegistry>) -> Result<AppState, Fault> {
+    open_with_lists(metrics, registry, None).await
+}
+
+pub(crate) async fn open_with_lists(
+    metrics: Arc<Metrics>,
+    registry: Arc<SourceRegistry>,
+    reconnect: Option<&[DaqListSpec]>,
+) -> Result<AppState, Fault> {
     let sequencer = registry.legacy_default();
     let bus: Arc<dyn Bus> = Arc::new(open_bus().await?);
     let mut session = Session::open_with_bus(SessionConfig::new(CHANNEL), bus)?;
@@ -79,8 +87,12 @@ pub async fn open(metrics: Arc<Metrics>, registry: Arc<SourceRegistry>) -> Resul
         max_dto = info.max_dto,
         "演示 sim-ecu 建链成功"
     );
-    let list = demo_daq_list().ok_or_else(|| demo_fault("演示 DAQ 配置为空"))?;
-    let layout = session.configure_daq(&[list]).await?;
+    let layout = if let Some(lists) = reconnect.filter(|lists| !lists.is_empty()) {
+        session.configure_daq(lists).await?
+    } else {
+        let list = demo_daq_list().ok_or_else(|| demo_fault("演示 DAQ 配置为空"))?;
+        session.configure_daq(&[list]).await?
+    };
     sequencer
         .connect()
         .map_err(openape_session::identity_fault)?;
@@ -92,9 +104,11 @@ pub async fn open(metrics: Arc<Metrics>, registry: Arc<SourceRegistry>) -> Resul
     let mut state =
         AppState::with_capture(metrics, CHANNEL.to_owned(), session, capture, Some(info));
     state.sources = registry;
-    state.active_source = openape_cal_core::adapter::SourceId::constant(
+    let source = openape_cal_core::adapter::SourceId::constant(
         openape_assembly::capabilities::sources::XCP_UDP,
     );
+    state.active_source = source.clone();
+    state.link.get_mut().source = source;
     Ok(state)
 }
 

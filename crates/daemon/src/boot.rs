@@ -380,7 +380,8 @@ fn with_registry(
     active: openape_cal_core::adapter::SourceId,
 ) -> AppState {
     state.sources = registry;
-    state.active_source = active;
+    state.active_source = active.clone();
+    state.link.get_mut().source = active;
     state
 }
 
@@ -409,6 +410,7 @@ pub async fn open_session(
         standard_quirks(),
         None,
         registry,
+        None,
     )
     .await
 }
@@ -425,6 +427,7 @@ async fn open_session_with(
     quirks: Arc<dyn Quirks>,
     dbc: Option<Arc<openape_session::DbcBinding>>,
     registry: Arc<SourceRegistry>,
+    reconnect: Option<&[DaqListSpec]>,
 ) -> Result<AppState, Fault> {
     let config = session_config(channel, tx_id, rx_id)?;
     let list = if specs.is_empty() {
@@ -438,7 +441,9 @@ async fn open_session_with(
     let mut session = Session::open_with_bus(config, bus)?.with_quirks(quirks);
     let info = session.connect(0).await?;
     tracing::info!(max_cto = info.max_cto, max_dto = info.max_dto, "建链成功");
-    let layout = if let Some(list) = list {
+    let layout = if let Some(lists) = reconnect.filter(|lists| !lists.is_empty()) {
+        session.configure_daq(lists).await?
+    } else if let Some(list) = list {
         session.configure_daq(&[list]).await?
     } else {
         DaqLayout::default()
@@ -584,6 +589,7 @@ pub async fn open_udp_session(
         standard_quirks(),
         None,
         registry,
+        None,
     )
     .await
 }
@@ -600,6 +606,7 @@ async fn open_udp_session_with(
     quirks: Arc<dyn Quirks>,
     dbc: Option<Arc<openape_session::DbcBinding>>,
     registry: Arc<SourceRegistry>,
+    reconnect: Option<&[DaqListSpec]>,
 ) -> Result<AppState, Fault> {
     let sequencer = registry.legacy_default();
     let address: SocketAddr = link
@@ -628,7 +635,9 @@ async fn open_udp_session_with(
     };
     let info = session.connect(0).await?;
     tracing::info!(max_cto = info.max_cto, max_dto = info.max_dto, "建链成功");
-    let layout = if let Some(list) = list {
+    let layout = if let Some(lists) = reconnect.filter(|lists| !lists.is_empty()) {
+        session.configure_daq(lists).await?
+    } else if let Some(list) = list {
         session.configure_daq(&[list]).await?
     } else {
         DaqLayout::default()
@@ -675,6 +684,7 @@ pub async fn open_socketcand_session(
         standard_quirks(),
         None,
         registry,
+        None,
     )
     .await
 }
@@ -691,6 +701,7 @@ async fn open_socketcand_session_with(
     quirks: Arc<dyn Quirks>,
     dbc: Option<Arc<openape_session::DbcBinding>>,
     registry: Arc<SourceRegistry>,
+    reconnect: Option<&[DaqListSpec]>,
 ) -> Result<AppState, Fault> {
     let sequencer = registry.legacy_default();
     let peer: SocketAddr = address
@@ -708,7 +719,9 @@ async fn open_socketcand_session_with(
     };
     let info = session.connect(0).await?;
     tracing::info!(max_cto = info.max_cto, max_dto = info.max_dto, "建链成功");
-    let layout = if let Some(list) = list {
+    let layout = if let Some(lists) = reconnect.filter(|lists| !lists.is_empty()) {
+        session.configure_daq(lists).await?
+    } else if let Some(list) = list {
         session.configure_daq(&[list]).await?
     } else {
         DaqLayout::default()
@@ -742,9 +755,10 @@ pub(crate) async fn open_link(
     config: &BootConfig,
     metrics: Arc<Metrics>,
     registry: Arc<SourceRegistry>,
+    reconnect: Option<&[DaqListSpec]>,
 ) -> Result<AppState, Fault> {
     if args.demo {
-        return demo::open(metrics, registry).await;
+        return demo::open_with_lists(metrics, registry, reconnect).await;
     }
     if dbc.is_some() && matches!(config.connection(), ConnectionConfig::XcpUdp { .. }) {
         return Err(usage("UDP 不提供 CAN 信号"));
@@ -777,6 +791,7 @@ pub(crate) async fn open_link(
                 quirks,
                 dbc,
                 Arc::clone(&registry),
+                reconnect,
             )
             .await?
         }
@@ -811,6 +826,7 @@ pub(crate) async fn open_link(
                 quirks,
                 dbc,
                 Arc::clone(&registry),
+                reconnect,
             )
             .await?
         }
@@ -826,6 +842,7 @@ pub(crate) async fn open_link(
                 quirks,
                 dbc,
                 Arc::clone(&registry),
+                reconnect,
             )
             .await?
         }
@@ -880,7 +897,15 @@ async fn build_state_with_config(
         tracing::warn!("人工接管未闭合，跳过启动连接");
         AppState::idle(metrics)
     } else {
-        open_link(args, dbc.clone(), config, metrics, Arc::clone(&registry)).await?
+        open_link(
+            args,
+            dbc.clone(),
+            config,
+            metrics,
+            Arc::clone(&registry),
+            None,
+        )
+        .await?
     };
     state.dbc = dbc;
     state.startup = Some(args.clone());

@@ -21,7 +21,7 @@ use gpui::component::{
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use openape_desktop_source::{recording::live::Recorder, subscribe};
+use openape_desktop_source::{recording::live::Recorder, subscribe_segmented};
 use openape_workbench::{Access, AccessScope, Status, Workbench};
 use std::{cell::RefCell, num::NonZeroUsize, time::Duration};
 
@@ -192,11 +192,11 @@ impl WorkspaceModel {
     fn reset_stream(&mut self, channel: &channels::Channel) {
         if let Some((source, index)) = channel.identity() {
             self.recent_time[index] = None;
-            self.data.reset_source(source);
+            self.data.begin_stream(source);
             self.links[index] = "等待数据".into();
         } else {
             self.recent_time = [None; 2];
-            self.data.reset_stream();
+            self.data.begin_stream("");
         }
         self.filter_cache.get_mut().invalidate();
     }

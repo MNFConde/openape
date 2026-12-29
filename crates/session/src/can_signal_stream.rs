@@ -116,6 +116,7 @@ impl CanSignalStream {
     /// 新开一个消费者。只看到订阅之后的样本，不补历史。
     pub fn subscribe(&self) -> CanSignalReader {
         CanSignalReader {
+            skipped: 0,
             rx: self.tx.subscribe(),
             counters: Arc::clone(&self.counters),
         }
@@ -163,11 +164,17 @@ impl CanSignalStream {
 /// 一个 CAN 信号消费者的取数端。丢弃即退订。
 #[derive(Debug)]
 pub struct CanSignalReader {
+    skipped: u64,
     rx: broadcast::Receiver<CanSignalSample>,
     counters: Arc<Counters>,
 }
 
 impl CanSignalReader {
+    /// 取走本读者已观察到的覆盖数，清零且不影响其他读者。
+    pub fn take_skipped(&mut self) -> u64 {
+        std::mem::take(&mut self.skipped)
+    }
+
     /// 取一条样本；落后超过缓冲容量时跳过最旧样本并记入丢帧。
     pub async fn recv(&mut self) -> Option<CanSignalSample> {
         loop {
@@ -177,6 +184,7 @@ impl CanSignalReader {
                     return Some(sample);
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    self.skipped = self.skipped.saturating_add(skipped);
                     self.counters.dropped.fetch_add(skipped, Ordering::Relaxed);
                 }
                 Err(broadcast::error::RecvError::Closed) => return None,
@@ -295,6 +303,84 @@ BO_ 256 EngineData: 8 ECU
         assert_eq!(drained.delivered, 4);
         assert_eq!(drained.dropped_slow_consumer, 6);
         assert_eq!(drained.backlog, 0);
+        assert_eq!(reader.take_skipped(), 6);
+        assert_eq!(reader.take_skipped(), 0);
+    }
+
+    #[tokio::test]
+    async fn fast_and_slow_readers_keep_independent_skipped_counts() {
+        let epoch = Instant::now();
+        let stream = CanSignalStream::new(4, epoch);
+        let mut fast = stream.subscribe();
+        let mut slow = stream.subscribe();
+        let signal = bound_signal();
+
+        for value in 0..10 {
+            assert!(stream.push_at(Arc::clone(&signal), value, value as f64, epoch,));
+            let sample = fast.recv().await.expect("快读者持续取数");
+            assert_eq!(sample.raw(), value);
+        }
+        assert_eq!(fast.take_skipped(), 0);
+
+        let mut slow_seen = Vec::new();
+        for _ in 0..4 {
+            slow_seen.push(slow.recv().await.expect("慢读者取最新一段").raw());
+        }
+        assert_eq!(slow_seen, vec![6, 7, 8, 9]);
+        assert_eq!(slow.take_skipped(), 6);
+        assert_eq!(slow.take_skipped(), 0);
+        assert_eq!(fast.take_skipped(), 0);
+        assert_eq!(stream.stats().dropped_slow_consumer, 6);
+        assert_eq!(stream.stats().backlog, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_lagging_reader_keeps_fast_reader_skipped_independent() {
+        let epoch = Instant::now();
+        let stream = CanSignalStream::new(4, epoch);
+        let mut fast = stream.subscribe();
+        let slow = stream.subscribe();
+        let signal = bound_signal();
+
+        for value in 0..10 {
+            assert!(stream.push_at(Arc::clone(&signal), value, value as f64, epoch,));
+            let sample = fast.recv().await.expect("快读者持续取数");
+            assert_eq!(sample.raw(), value);
+        }
+        assert_eq!(fast.take_skipped(), 0);
+        assert_eq!(stream.stats().dropped_slow_consumer, 0);
+
+        let (lagged_tx, lagged_rx) = tokio::sync::oneshot::channel();
+        let slow_task = tokio::spawn(async move {
+            let mut slow = slow;
+            let first = slow.recv().await.expect("慢读者仍能拿到最新一段");
+            assert_eq!(first.raw(), 6);
+            let _ = lagged_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        lagged_rx.await.expect("慢读者应观察到 lag");
+        assert_eq!(stream.stats().dropped_slow_consumer, 6);
+
+        slow_task.abort();
+        assert!(
+            slow_task
+                .await
+                .expect_err("慢读者任务必须被取消")
+                .is_cancelled(),
+            "abort 后任务应处于取消状态"
+        );
+        assert_eq!(fast.take_skipped(), 0, "取消慢读者不得污染快读者计数");
+
+        for value in 10..12 {
+            assert!(stream.push_at(Arc::clone(&signal), value, value as f64, epoch,));
+            let sample = fast.recv().await.expect("取消后快读者仍可用");
+            assert_eq!(sample.raw(), value);
+        }
+        let stats = stream.stats();
+        assert_eq!(stats.produced, 12);
+        assert_eq!(stats.dropped_slow_consumer, 6);
+        assert_eq!(stats.backlog, 0, "取消后未读占用应释放");
+        assert_eq!(fast.take_skipped(), 0);
     }
 
     #[test]

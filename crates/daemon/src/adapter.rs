@@ -31,8 +31,9 @@ impl proto::adapter_server::Adapter for OpenApeService {
         let tx = self.state.config_tx.lock().await;
         let link = self.state.link().await;
         let metadata = link.events().metadata().clone();
+        let active_source = link.source().clone();
         drop(link);
-        let active = self.active_sources(metadata.source());
+        let active = self.active_sources(&active_source, metadata.source());
         let table = openape_assembly::capabilities::table();
         let sources = table
             .iter()
@@ -55,7 +56,7 @@ impl proto::adapter_server::Adapter for OpenApeService {
             versions: openape_cal_core::adapter::ADAPTER_MODEL_VERSIONS.to_vec(),
             config_revision: u32::try_from(tx.gate.revision().get()).unwrap_or(u32::MAX),
             sources,
-            active_source: self.state.active_source.to_string(),
+            active_source: active_source.to_string(),
             connection_epoch: metadata.epoch().get(),
         }))
     }
@@ -85,6 +86,7 @@ impl proto::adapter_server::Adapter for OpenApeService {
         let link = self.state.link().await;
         let metadata = link.events().metadata().clone();
         let event_source = metadata.source().clone();
+        let active_source = link.source().clone();
         let requested_source = if request.source_id.trim().is_empty() {
             event_source.clone()
         } else {
@@ -94,7 +96,7 @@ impl proto::adapter_server::Adapter for OpenApeService {
         // 能力按本进程实际在用的来源核。旧单源投影（default）不在能力表里，
         // 未接入的来源应当立即拒绝，避免订阅者无期限等待。
         let table = openape_assembly::capabilities::table();
-        let active = self.active_sources(&event_source);
+        let active = self.active_sources(&active_source, &event_source);
         let projected = requested_source == SourceId::legacy_default()
             || requested_source == event_source
             || active.contains(&requested_source);
@@ -128,12 +130,11 @@ impl proto::adapter_server::Adapter for OpenApeService {
             )));
         }
         // 旧单源投影与活动来源是同一股流：两者按事件来源过滤，其余按名字过滤。
-        let filter =
-            if requested_source == event_source || requested_source == self.state.active_source {
-                None
-            } else {
-                Some(requested_source)
-            };
+        let filter = if requested_source == event_source || requested_source == active_source {
+            None
+        } else {
+            Some(requested_source)
+        };
         let mut reader = link.events().subscribe();
         drop(link);
 
@@ -201,8 +202,8 @@ impl OpenApeService {
     ///
     /// 流上的来源标识是旧单源的固定投影（`default`），但它背后的能力来自这
     /// 几条来源：连接用的那条、装载了的 DBC 绑定、以及装载了的描述文件。
-    fn active_sources(&self, event_source: &SourceId) -> Vec<SourceId> {
-        let mut sources = vec![self.state.active_source.clone()];
+    fn active_sources(&self, active_source: &SourceId, event_source: &SourceId) -> Vec<SourceId> {
+        let mut sources = vec![active_source.clone()];
         // 事件来源若本身在能力表里（v2 配置会这么用），它也参与。
         if event_source != &SourceId::legacy_default() {
             sources.push(event_source.clone());

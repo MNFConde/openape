@@ -1374,4 +1374,180 @@ mod tests {
         let mut guard = crate::tx::Exclusive::acquire(&session, None).await.unwrap();
         let _: &mut crate::Session = &mut guard;
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_and_slow_readers_reconcile_through_pause_reconfigure_cancel_and_close() {
+        fn sequence_bytes(n: u16) -> [u8; 2] {
+            n.to_le_bytes()
+        }
+
+        fn sequence_of(payload: &[u8]) -> u16 {
+            let bytes: [u8; 2] = payload[..2].try_into().expect("序号载荷至少两字节");
+            u16::from_le_bytes(bytes)
+        }
+
+        for configured in [1, 2, 0] {
+            let capacity = if configured == 0 {
+                crate::daq_stream::DEFAULT_CAPACITY
+            } else {
+                configured
+            };
+            let (bus, frames) = ChannelBus::pair();
+            let capture = spawn(
+                frame_source(Arc::new(bus)),
+                layout_with(0, 2),
+                &CaptureConfig {
+                    capacity: configured,
+                    ..CaptureConfig::default()
+                },
+                None,
+            )
+            .expect("帧来源可以起泵");
+            let stream = Arc::clone(&capture.stream);
+            let mut fast = capture.stream().subscribe();
+            let mut slow = capture.stream().subscribe();
+
+            for seq in 0..2u16 {
+                frames
+                    .send(dto(0, &sequence_bytes(seq)))
+                    .await
+                    .expect("喂重配前样本");
+                let sample = tokio::time::timeout(Duration::from_secs(1), fast.recv())
+                    .await
+                    .expect("快读者不该超时")
+                    .expect("快读者应收到样本");
+                assert_eq!(sequence_of(&sample.payload), seq);
+                assert!(stream.stats().backlog <= capacity);
+            }
+
+            capture.pause().await;
+            let produced_while_paused = stream.stats().produced;
+            frames
+                .send(dto(0, &sequence_bytes(2)))
+                .await
+                .expect("喂暂停帧");
+            assert_eq!(
+                stream.stats().produced,
+                produced_while_paused,
+                "暂停确认后泵不得再消费总线帧"
+            );
+            capture.resume();
+            let paused = tokio::time::timeout(Duration::from_secs(1), fast.recv())
+                .await
+                .expect("恢复后快读者不该超时")
+                .expect("恢复后应收到暂停期间排队的样本");
+            assert_eq!(sequence_of(&paused.payload), 2);
+            assert!(stream.stats().backlog <= capacity);
+
+            let produced_before_reconfigure = stream.stats().produced;
+            let mut lease = capture.exclusive().await.expect("取得独占");
+            frames.send(dto(0, &[3, 0, 0xEE])).await.expect("喂重配帧");
+            assert_eq!(
+                stream.stats().produced,
+                produced_before_reconfigure,
+                "独占回执后、重配完成前泵不得收帧"
+            );
+            lease.replace(layout_with(0, 3)).await.expect("重配确认");
+            drop(lease);
+            let reconfigured = tokio::time::timeout(Duration::from_secs(1), fast.recv())
+                .await
+                .expect("重配后快读者不该超时")
+                .expect("重配后应收到三字节样本");
+            assert_eq!(reconfigured.payload, vec![3, 0, 0xEE]);
+            assert_eq!(stream.stats().rejected, 0);
+            assert!(stream.stats().backlog <= capacity);
+
+            let cancel_barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let mut cancelled_reader = capture.stream().subscribe();
+            let cancel_task = tokio::spawn({
+                let barrier = Arc::clone(&cancel_barrier);
+                async move {
+                    barrier.wait().await;
+                    cancelled_reader.recv().await
+                }
+            });
+            cancel_barrier.wait().await;
+            cancel_task.abort();
+            let cancelled = cancel_task.await.expect_err("被取消的读者不得正常返回");
+            assert!(cancelled.is_cancelled(), "慢读者任务必须可被取消");
+            assert!(stream.stats().backlog <= capacity, "取消后不得增加占用");
+
+            let fill_start = 100u16;
+            let fill_count = capacity + 4;
+            for offset in 0..fill_count {
+                let seq = fill_start + offset as u16;
+                frames
+                    .send(dto(0, &[seq as u8, (seq >> 8) as u8, 0x5A]))
+                    .await
+                    .expect("喂满样本");
+                let sample = tokio::time::timeout(Duration::from_secs(1), fast.recv())
+                    .await
+                    .expect("快读者压满时不该超时")
+                    .expect("快读者压满时不得丢样");
+                assert_eq!(sample.payload.len(), 3);
+                assert_eq!(sequence_of(&sample.payload), seq);
+                assert_eq!(sample.payload[2], 0x5A);
+                assert!(
+                    stream.stats().backlog <= capacity,
+                    "队列不得越过配置容量: configured={configured}"
+                );
+            }
+            let produced_before_close = stream.stats().produced;
+            let full = stream.stats();
+            assert_eq!(full.backlog, capacity, "慢读者未取数时恰好占满");
+            assert_eq!(full.dropped_slow_consumer, 0, "未消费前不提前结算慢端丢弃");
+            assert_eq!(full.rejected, 0);
+
+            let started = tokio::time::Instant::now();
+            capture.shutdown().await;
+            assert!(
+                started.elapsed() <= SHUTDOWN_GRACE,
+                "停泵必须沿用 SHUTDOWN_GRACE"
+            );
+            let fast_end = tokio::time::timeout(Duration::from_secs(1), fast.recv())
+                .await
+                .expect("关闭应唤醒快读者");
+            assert!(fast_end.is_none(), "关闭后快读者应结束");
+
+            let tail_start = fill_start + (fill_count - capacity) as u16;
+            let tail_end = fill_start + fill_count as u16;
+            let mut slow_seen = Vec::with_capacity(capacity);
+            for _ in 0..capacity {
+                let sample = tokio::time::timeout(Duration::from_secs(1), slow.recv())
+                    .await
+                    .expect("关闭后尾帧仍应送达")
+                    .expect("慢读者应收到尾帧");
+                slow_seen.push(sequence_of(&sample.payload));
+            }
+            assert_eq!(
+                slow_seen,
+                (tail_start..tail_end).collect::<Vec<_>>(),
+                "慢读者只保留最新一段: configured={configured}"
+            );
+            let slow_end = tokio::time::timeout(Duration::from_secs(1), slow.recv())
+                .await
+                .expect("尾帧排空后慢读者应被唤醒");
+            assert!(slow_end.is_none(), "关闭后慢读者不得再返回样本");
+
+            let settled = stream.stats();
+            assert_eq!(settled.produced, produced_before_close);
+            assert_eq!(settled.rejected, 0);
+            assert_eq!(settled.delivered, produced_before_close + capacity as u64);
+            assert_eq!(
+                settled.dropped_slow_consumer,
+                produced_before_close - capacity as u64
+            );
+            assert_eq!(
+                settled.delivered + settled.dropped_slow_consumer,
+                2 * produced_before_close
+            );
+            assert_eq!(settled.backlog, 0, "关闭排空后额度归零");
+
+            let mut future = stream.subscribe();
+            let ended = tokio::time::timeout(Duration::from_secs(1), future.recv())
+                .await
+                .expect("关闭后的新订阅应立即结束");
+            assert!(ended.is_none(), "关闭后新订阅不得返回样本");
+        }
+    }
 }

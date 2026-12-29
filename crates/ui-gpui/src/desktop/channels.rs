@@ -110,7 +110,7 @@ impl WorkspaceModel {
         if !matches!(channel, Channel::Secondary(_)) {
             self.reset_stream(&channel);
         }
-        let mut rx = subscribe(port, Vec::new());
+        let mut rx = subscribe_segmented(port, Vec::new());
         let stream = cx.spawn(async move |_, cx| {
             let mut events = Vec::new();
             if matches!(channel, Channel::Secondary(_))
@@ -151,13 +151,19 @@ impl WorkspaceModel {
                     {
                         break;
                     }
-                    rx = subscribe(port, Vec::new());
+                    rx = subscribe_segmented(port, Vec::new());
                     continue;
                 }
                 if target
                     .update(cx, |model, cx| {
                         for event in events.drain(..) {
-                            model.receive(&channel, event);
+                            if let Some(event) = event {
+                                model.receive(&channel, event);
+                            } else {
+                                model.data.mark_stream_break(
+                                    channel.identity().map_or("", |(prefix, _)| prefix),
+                                );
+                            }
                         }
                         if model.recording.as_ref().is_some_and(Recorder::finished) {
                             model.finish_recording(cx);
@@ -176,6 +182,10 @@ impl WorkspaceModel {
         self._stream = Some(stream);
     }
     fn receive(&mut self, channel: &Channel, mut event: Event) {
+        if matches!(&event, Event::End | Event::Failed(_)) {
+            self.data
+                .mark_stream_break(channel.identity().map_or("", |(prefix, _)| prefix));
+        }
         if let Some((prefix, index)) = channel.identity() {
             match &mut event {
                 Event::Value(id, _) => {

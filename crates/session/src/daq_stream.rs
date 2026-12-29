@@ -159,6 +159,7 @@ impl DaqStream {
     /// 新开一个消费者。只看到订阅之后的样本，不补历史。
     pub fn subscribe(&self) -> DaqStreamReader {
         DaqStreamReader {
+            skipped: 0,
             rx: self.tx.subscribe(),
             counters: Arc::clone(&self.counters),
             closed: Arc::clone(&self.closed),
@@ -198,6 +199,7 @@ impl DaqStream {
 /// 一个消费者的取数端。丢弃即退订。
 #[derive(Debug)]
 pub struct DaqStreamReader {
+    skipped: u64,
     rx: broadcast::Receiver<Packet>,
     counters: Arc<Counters>,
     closed: Arc<AtomicBool>,
@@ -205,6 +207,11 @@ pub struct DaqStreamReader {
 }
 
 impl DaqStreamReader {
+    /// 取走本读者已观察到的覆盖数，清零且不影响其他读者。
+    pub fn take_skipped(&mut self) -> u64 {
+        std::mem::take(&mut self.skipped)
+    }
+
     /// 取一条样本。
     ///
     /// 落后超过缓冲容量时跳过被覆盖的最旧样本、记入丢帧，然后返回最新可取的
@@ -235,6 +242,7 @@ impl DaqStreamReader {
                     return Some(sample);
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    self.skipped = self.skipped.saturating_add(skipped);
                     self.counters.dropped.fetch_add(skipped, Ordering::Relaxed);
                 }
                 Err(broadcast::error::RecvError::Closed) => return None,
@@ -307,6 +315,8 @@ mod tests {
         assert_eq!(stats.dropped_slow_consumer, 6);
         assert_eq!(stats.delivered, 4);
         assert_eq!(stats.produced, 10);
+        assert_eq!(reader.take_skipped(), 6);
+        assert_eq!(reader.take_skipped(), 0);
     }
 
     #[tokio::test]
@@ -602,6 +612,10 @@ mod tests {
                 "三名全程读者把每条样本各自结算为交付或丢弃"
             );
             assert_eq!(drained.backlog, 0, "排空后背压额度归零");
+            assert_eq!(fast_a.take_skipped(), 0);
+            assert_eq!(fast_b.take_skipped(), 0);
+            assert_eq!(slow.take_skipped(), (total - capacity) as u64);
+            assert_eq!(slow.take_skipped(), 0);
         }
     }
 
@@ -678,6 +692,52 @@ mod tests {
         assert_eq!(stats.delivered, 5, "被取消的任务没有交付");
         assert_eq!(stats.dropped_slow_consumer, 0);
         assert_eq!(stats.backlog, 0, "取消后额度归零且无残留");
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_lagging_reader_keeps_fast_reader_skipped_independent() {
+        let stream = DaqStream::new(4);
+        let mut fast = stream.subscribe();
+        let slow = stream.subscribe();
+        for n in 0..10 {
+            assert!(stream.push(0, sample_payload(n)));
+            let sample = fast.recv().await.expect("快读者持续取数");
+            assert_eq!(sample_number(&sample), n);
+        }
+        assert_eq!(fast.take_skipped(), 0);
+        assert_eq!(stream.stats().dropped_slow_consumer, 0);
+
+        let (lagged_tx, lagged_rx) = tokio::sync::oneshot::channel();
+        let slow_task = tokio::spawn(async move {
+            let mut slow = slow;
+            let first = slow.recv().await.expect("慢读者仍能拿到最新一段");
+            assert_eq!(sample_number(&first), 6);
+            let _ = lagged_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        lagged_rx.await.expect("慢读者应观察到 lag");
+        assert_eq!(stream.stats().dropped_slow_consumer, 6);
+
+        slow_task.abort();
+        assert!(
+            slow_task
+                .await
+                .expect_err("慢读者任务必须被取消")
+                .is_cancelled(),
+            "abort 后任务应处于取消状态"
+        );
+        assert_eq!(fast.take_skipped(), 0, "取消慢读者不得污染快读者计数");
+
+        for n in 10..12 {
+            assert!(stream.push(0, sample_payload(n)));
+            let sample = fast.recv().await.expect("取消后快读者仍可用");
+            assert_eq!(sample_number(&sample), n);
+        }
+        let stats = stream.stats();
+        assert_eq!(stats.produced, 12);
+        assert_eq!(stats.dropped_slow_consumer, 6);
+        assert_eq!(stats.backlog, 0, "取消后未读占用应释放");
+        assert_eq!(fast.take_skipped(), 0);
     }
 
     #[tokio::test]

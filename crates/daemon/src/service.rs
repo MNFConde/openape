@@ -15,7 +15,7 @@ use openape_proto as proto;
 use openape_session::{
     CaptureConfig, DaqCapture, DaqStream, EventStream, Session, SourceRegistry, WriteContext,
 };
-use openape_xcp::ConnectInfo;
+use openape_xcp::{ConnectInfo, DaqListSpec};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
@@ -32,6 +32,10 @@ pub struct Link {
     session: Option<tokio::sync::Mutex<Session>>,
     channel: Option<String>,
     info: Option<ConnectInfo>,
+    /// 当前连接对应的来源标识；重连换源后随 Link 一起替换。
+    pub(crate) source: SourceId,
+    /// 断开前正在使用的 DAQ 列表，供下一次只读重连恢复。
+    reconnect_daq: Option<(crate::config::BootConfig, Vec<DaqListSpec>)>,
 }
 impl Link {
     /// 已接管的通道名。
@@ -60,6 +64,24 @@ impl Link {
     /// 采集泵。`None` 表示没有在采集。
     pub fn capture(&self) -> Option<&DaqCapture> {
         self.capture.as_ref()
+    }
+
+    /// 当前连接对应的来源标识。
+    pub(crate) fn source(&self) -> &SourceId {
+        &self.source
+    }
+
+    /// 上一次断开前保存的活动 DAQ 列表。
+    pub(crate) fn reconnect_daq(
+        &self,
+        config: &crate::config::BootConfig,
+    ) -> Option<&[DaqListSpec]> {
+        let (saved, lists) = self.reconnect_daq.as_ref()?;
+        (saved == config).then_some(lists.as_slice())
+    }
+
+    pub(crate) fn invalidate_reconnect(&mut self) {
+        self.reconnect_daq = None;
     }
 
     /// 取会话；没接管硬件时给出可操作的拒绝。
@@ -91,9 +113,20 @@ impl Link {
             capturing: self.capture().is_some_and(DaqCapture::is_active),
         }
     }
-    pub(crate) async fn shutdown(&mut self) -> Result<(), Status> {
+    pub(crate) async fn shutdown(
+        &mut self,
+        config: &crate::config::BootConfig,
+    ) -> Result<(), Status> {
         if let Some(pump) = self.capture.take() {
             pump.shutdown().await;
+        }
+        if let Some(session) = self.session.as_ref() {
+            self.reconnect_daq = session
+                .lock()
+                .await
+                .active_lists()
+                .filter(|lists| !lists.is_empty())
+                .map(|lists| (config.clone(), lists.to_vec()));
         }
         self.channel = None;
         let linked = self.info.take().is_some();
@@ -220,6 +253,7 @@ impl AppState {
             ConnectionEpoch::UNLINKED,
             ConfigRevision::INITIAL,
         );
+        let source = metadata.source().clone();
         Self {
             metrics,
             backend: default_backend(),
@@ -240,6 +274,8 @@ impl AppState {
                 session: None,
                 channel: None,
                 info: None,
+                source,
+                reconnect_daq: None,
             }),
             paths: Default::default(),
             config: Default::default(),
@@ -289,6 +325,7 @@ impl AppState {
         let origin = capture
             .events()
             .map_or(TimeOrigin::CaptureStart, EventStream::origin);
+        let source = metadata.source().clone();
         Self {
             metrics,
             backend: default_backend(),
@@ -309,6 +346,8 @@ impl AppState {
                 session: Some(tokio::sync::Mutex::new(session)),
                 channel: Some(channel),
                 info,
+                source,
+                reconnect_daq: None,
             }),
             paths: Default::default(),
             config: Default::default(),

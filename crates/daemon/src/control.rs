@@ -40,6 +40,8 @@ impl proto::control_server::Control for OpenApeService {
                     let registry = state.sources.clone();
                     // 重连只重建连接与只读订阅（建链、配 DAQ、起泵），**不重放写命令**：
                     // 把上次写过的值再写一遍会覆盖别人后来的改动。
+                    // 运行期 SetCapture 的布局只恢复列表，不恢复写权、在途命令或脚本状态。
+                    let reconnect = link.reconnect_daq(&config);
                     let policy = config.adapter().reconnect();
                     let mut attempt = 0u8;
                     let opened = loop {
@@ -51,6 +53,7 @@ impl proto::control_server::Control for OpenApeService {
                             &config,
                             state.metrics().clone(),
                             registry.clone(),
+                            reconnect,
                         );
                         let result = tokio::select! {
                             biased;
@@ -103,13 +106,13 @@ impl proto::control_server::Control for OpenApeService {
                 finish(tokio::spawn(async move {
                     state.interaction.check()?;
                     state.cancel_connect.send_replace(());
-                    let _config = state.config.read().await;
+                    let config = state.config.read().await;
                     let mut link = state.link.write().await;
                     let mut writes = state.leases.lock().await;
                     state.interaction.check()?;
                     *writes = Default::default();
                     drop(writes);
-                    link.shutdown().await?;
+                    link.shutdown(&config).await?;
                     let report = link.report();
                     drop(link);
                     state.config_tx.lock().await.gate.set_linked(false);

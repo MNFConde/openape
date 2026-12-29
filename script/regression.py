@@ -157,6 +157,15 @@ SCENARIOS: tuple[Scenario, ...] = (
         description="不依赖硬件通道的 CLI、daemon 与脚本宿主集成测试",
         required_on=("linux", "windows"),
         commands=(
+            # lifecycle 先构建同包 worker，供干净检出的 daemon 脚本集成测试启动。
+            _cargo_test(
+                "-p",
+                "openape-script",
+                "--test",
+                "lifecycle",
+                "--",
+                "--nocapture",
+            ),
             _cargo_test(
                 "-p",
                 "openape-daemon",
@@ -185,14 +194,6 @@ SCENARIOS: tuple[Scenario, ...] = (
                 "--test",
                 "probe_source",
                 "-p", "openape-desktop-source", "--test", "desktop_session",
-                "--",
-                "--nocapture",
-            ),
-            _cargo_test(
-                "-p",
-                "openape-script",
-                "--test",
-                "lifecycle",
                 "--",
                 "--nocapture",
             ),

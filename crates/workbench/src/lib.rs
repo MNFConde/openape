@@ -75,6 +75,8 @@ pub struct Workbench {
     capacity: NonZeroUsize,
     index: HashMap<String, usize>,
     rows: Vec<(String, VecDeque<Point>)>,
+    breaks: HashMap<String, Vec<usize>>,
+    pending_breaks: HashSet<String>,
     signal_refs: HashMap<String, usize>,
     history_released: HashSet<String>,
     frozen: Option<FrozenView>,
@@ -87,6 +89,7 @@ pub struct Workbench {
 struct FrozenView {
     index: HashMap<String, usize>,
     rows: Vec<(String, VecDeque<Point>)>,
+    breaks: HashMap<String, Vec<usize>>,
 }
 
 /// 只读流生命周期。
@@ -146,6 +149,8 @@ impl Workbench {
             capacity,
             index: HashMap::new(),
             rows: Vec::new(),
+            breaks: HashMap::new(),
+            pending_breaks: HashSet::new(),
             signal_refs: HashMap::new(),
             history_released: HashSet::new(),
             frozen: None,
@@ -169,17 +174,35 @@ impl Workbench {
                 i
             }
         };
+        let pending = self.pending_breaks.contains(id);
         let history = &mut self.rows[index].1;
-        if history
-            .back()
-            .is_some_and(|last| point.time_us < last.time_us)
-        {
+        let last_time = history.back().map(|last| last.time_us);
+        let starts_segment = pending && last_time.is_some();
+        if !starts_segment && last_time.is_some_and(|last| point.time_us < last) {
             return false;
         }
-        if released {
+        if released || (starts_segment && last_time.is_some_and(|last| point.time_us < last)) {
             history.clear();
-        } else if history.len() == self.capacity.get() {
-            history.pop_front();
+            self.breaks.remove(id);
+            self.pending_breaks.remove(id);
+        } else {
+            if history.len() == self.capacity.get() {
+                history.pop_front();
+                if let Some(breaks) = self.breaks.get_mut(id) {
+                    breaks.retain_mut(|break_at| {
+                        *break_at = break_at.saturating_sub(1);
+                        *break_at > 0
+                    });
+                }
+            }
+            if starts_segment && !history.is_empty() {
+                let break_at = history.len();
+                let breaks = self.breaks.entry(id.to_owned()).or_default();
+                if breaks.last() != Some(&break_at) {
+                    breaks.push(break_at);
+                }
+            }
+            self.pending_breaks.remove(id);
         }
         history.push_back(point);
         true
@@ -213,11 +236,13 @@ impl Workbench {
         {
             Self::keep_last_point(history);
         }
+        self.breaks.remove(id);
         if let Some(frozen) = &mut self.frozen
             && let Some(&index) = frozen.index.get(id)
             && let Some((_, history)) = frozen.rows.get_mut(index)
         {
             Self::keep_last_point(history);
+            frozen.breaks.remove(id);
         }
     }
 
@@ -299,6 +324,19 @@ impl Workbench {
             .map(|&i| &self.visible_rows()[i].1)
     }
 
+    /// 单路历史的显式分段边界；每个值是新段在曲线中的起始下标。
+    pub fn curve_breaks(&self, id: &str) -> Option<&[usize]> {
+        let index = *self.visible_index().get(id)?;
+        if !self
+            .visible_rows()
+            .get(index)
+            .is_some_and(|(row_id, _)| row_id == id)
+        {
+            return None;
+        }
+        Some(self.visible_breaks().get(id).map_or(&[], Vec::as_slice))
+    }
+
     /// F6 窗口录制读取共享历史，不受图表显示或隐藏影响。
     pub fn history(&self, id: &str) -> Option<&VecDeque<Point>> {
         self.curve(id)
@@ -325,6 +363,7 @@ impl Workbench {
                 self.frozen = Some(FrozenView {
                     index: self.index.clone(),
                     rows: self.rows.clone(),
+                    breaks: self.breaks.clone(),
                 });
             }
         } else {
@@ -343,8 +382,40 @@ impl Workbench {
             return;
         }
         Self::retain_source(&mut self.index, &mut self.rows, prefix);
+        self.breaks.retain(|id, _| !id.starts_with(prefix));
+        self.pending_breaks.retain(|id| !id.starts_with(prefix));
         if let Some(frozen) = &mut self.frozen {
             Self::retain_source(&mut frozen.index, &mut frozen.rows, prefix);
+            frozen.breaks.retain(|id, _| !id.starts_with(prefix));
+        }
+    }
+
+    /// 开始新的采集代次：保留既有曲线，并让下一个样本开启新段。
+    ///
+    /// `prefix` 为空作用于全部信号，其余只接受 `A/` 与 `B/`。若新样本时间
+    /// 早于旧段末点，说明时间原点已重置，该路旧历史仍会清空以保持时间轴有序。
+    pub fn begin_stream(&mut self, prefix: &str) {
+        if !prefix.is_empty() && !matches!(prefix, "A/" | "B/") {
+            return;
+        }
+        self.mark_stream_break(prefix);
+        if prefix.is_empty() {
+            self.frozen = None;
+            self.status = Status::Waiting;
+            self.daq = 0;
+            self.rejected = 0;
+        }
+    }
+
+    /// 在下一点到达前插入断链、重配或缺口分段边界，不丢弃既有样本。
+    pub fn mark_stream_break(&mut self, prefix: &str) {
+        if !prefix.is_empty() && !matches!(prefix, "A/" | "B/") {
+            return;
+        }
+        for (id, history) in &self.rows {
+            if !history.is_empty() && (prefix.is_empty() || id.starts_with(prefix)) {
+                self.pending_breaks.insert(id.clone());
+            }
         }
     }
 
@@ -373,6 +444,13 @@ impl Workbench {
         match &self.frozen {
             Some(frozen) => &frozen.index,
             None => &self.index,
+        }
+    }
+
+    fn visible_breaks(&self) -> &HashMap<String, Vec<usize>> {
+        match &self.frozen {
+            Some(frozen) => &frozen.breaks,
+            None => &self.breaks,
         }
     }
 }
@@ -729,6 +807,71 @@ mod tests {
         assert!(w.push("A/rpm", point(15)));
         assert_eq!(w.curve("A/rpm").unwrap(), &[point(15)]);
         assert!(w.selected().is_empty());
+    }
+
+    #[test]
+    fn begin_stream_keeps_history_for_continuous_times_and_resets_on_origin_restart() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        assert!(w.push("A/rpm", point(0)));
+        assert!(w.push("A/rpm", point(10)));
+        assert!(w.toggle("A/rpm"));
+
+        w.begin_stream("A/");
+        assert!(w.push("A/rpm", point(20)));
+        assert_eq!(w.curve("A/rpm").unwrap(), &[point(0), point(10), point(20)]);
+        assert_eq!(w.curve_breaks("A/rpm"), Some(&[2_usize][..]));
+        assert_eq!(w.selected(), ["A/rpm"]);
+
+        w.begin_stream("A/");
+        assert!(w.push("A/rpm", point(5)));
+        assert_eq!(w.curve("A/rpm").unwrap(), &[point(5)]);
+        assert!(
+            w.curve_breaks("A/rpm")
+                .is_some_and(|breaks| breaks.is_empty())
+        );
+    }
+
+    #[test]
+    fn stream_break_indexes_follow_ring_buffer_trimming() {
+        let mut w = Workbench::new(NonZeroUsize::new(4).unwrap());
+        for time in [0, 10] {
+            assert!(w.push("rpm", point(time)));
+        }
+        w.begin_stream("");
+        for time in [20, 30, 40] {
+            assert!(w.push("rpm", point(time)));
+        }
+        assert_eq!(
+            w.curve("rpm")
+                .unwrap()
+                .iter()
+                .map(|point| point.time_us)
+                .collect::<Vec<_>>(),
+            [10, 20, 30, 40]
+        );
+        assert_eq!(w.curve_breaks("rpm"), Some(&[1_usize][..]));
+    }
+
+    #[test]
+    fn begin_stream_resets_session_state_without_dropping_history() {
+        let mut w = Workbench::new(NonZeroUsize::new(4).unwrap());
+        w.apply(Event::Value("rpm".into(), point(1)));
+        w.apply(Event::DaqReceived);
+        w.set_preview_paused(true);
+
+        w.begin_stream("");
+        assert_eq!(w.status(), &Status::Waiting);
+        assert_eq!(w.counts(), (0, 0));
+        assert!(!w.preview_paused());
+        assert_eq!(w.curve("rpm").unwrap(), &[point(1)]);
+        assert!(
+            w.curve_breaks("rpm")
+                .is_some_and(|breaks| breaks.is_empty())
+        );
+
+        w.apply(Event::Value("rpm".into(), point(2)));
+        assert_eq!(w.curve("rpm").unwrap(), &[point(1), point(2)]);
+        assert_eq!(w.curve_breaks("rpm"), Some(&[1_usize][..]));
     }
 }
 

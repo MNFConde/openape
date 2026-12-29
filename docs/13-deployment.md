@@ -2,7 +2,7 @@
 type: architecture
 status: active
 summary: "部署形态与网关边界：本机、独立服务、车载盒子三形态，daemon 对外四条契约、配置驱动接入的权限与落点、交互与写权租约的网关边界、前端三条纪律与 nginx/Caddy 反代示例"
-updated: 2026-12-26
+updated: 2026-12-30
 ---
 
 # 部署形态与网关边界
@@ -273,3 +273,17 @@ offset = 3.0
 #### 批写结果落盘失败
 
 即使故障时无人接管，daemon 也会阻止新的主动操作并尝试创建 `takeover.pending`。独立的批写故障登记含 `reason=batch_journal_failure`、事务号 `transaction`、`outcome=unknown` 和 `requires_review=true`。遇到并发接管保留原登记。若状态目录整体不可写，隔离登记也可能失败。此时必须在重启前按日志中的事务号核查账本、逐项审计、快照与独立读回，禁止自动重放。
+
+### 版本化订阅部署限额与预览分段
+
+进程首次使用 Adapter/SubscribeVersioned 时读取以下环境变量一次，修改后需要重启。只接受不超过默认值的正整数，未配置、零、格式错误或超出范围时使用默认值。部署时应核对第一个超出名额的订阅收到 ResourceExhausted。
+
+| 变量 | 默认值 | 含义 |
+| --- | ---: | --- |
+| OPENAPE_SUBSCRIPTION_SLOTS | 16 | 全进程订阅名额 |
+| OPENAPE_SUBSCRIPTION_SLOT_BYTES | 4194304 | 单份序列化载荷上限，字节 |
+| OPENAPE_SUBSCRIPTION_SLOT_ITEMS | 1024 | 单份排队和在途数据事件上限 |
+
+各槽独立，降低名额不会扩大单槽。每槽通知区为 16384 字节与单槽字节数四分之一向下取整的较小值。单事件无法放入数据区或缺口摘要无法放入通知区时，排空已有内容后报告资源不足。应用队列和进程内存的实测区别见 [性能基线](14-performance.md)。
+
+桌面向 Telemetry/StreamValues 发送元数据 `x-openape-segments: 1`。网关需透传该头。协商后，布局变更或接收端广播覆盖时，服务端在下一个实际数据批前发送一条边界消息，frame 存在、sample 为空、values 为空。桌面从下一点起另画一段，边界不产生观测值或录制行。未协商的旧客户端沿用原消息序列。

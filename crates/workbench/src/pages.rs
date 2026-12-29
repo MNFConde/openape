@@ -549,6 +549,8 @@ impl Workbench {
     pub fn reset_stream(&mut self) {
         self.index.clear();
         self.rows.clear();
+        self.breaks.clear();
+        self.pending_breaks.clear();
         self.frozen = None;
         self.status = crate::Status::Waiting;
         self.daq = 0;

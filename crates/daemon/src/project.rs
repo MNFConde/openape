@@ -21,7 +21,7 @@ impl proto::project_loader_server::ProjectLoader for OpenApeService {
             let message = self.state.project_fault(&loaded);
             return Err(Status::invalid_argument(message));
         }
-        let link = self.state.link().await;
+        let mut link = self.state.link.write().await;
         let mut active = self.state.project.write().await;
         if link.session().is_some()
             && active
@@ -34,6 +34,10 @@ impl proto::project_loader_server::ProjectLoader for OpenApeService {
         }
         let list = loaded.list.clone();
         self.state.interaction.check()?;
+        // 离线重载的同名量可能更换地址，禁止沿用旧 DAQ 布局。
+        if link.session().is_none() {
+            link.invalidate_reconnect();
+        }
         *active = Some(loaded);
         Ok(Response::new(list))
     }

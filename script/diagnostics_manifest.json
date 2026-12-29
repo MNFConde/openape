@@ -708,10 +708,10 @@
         {
           "path": "crates/daemon/tests/control.rs",
           "format": "text",
-          "sha256": "393fdf547d9809e4d0203ce184959481067d68a4f948a891865861f28edf6e6a"
+          "sha256": "a4c34f3b3620d28b28316ce94a7ac0f9e814e18ccb0cf68008dd400642dc04bb"
         }
       ],
-      "fixture_sha256": "6fe4d36229ab2ef613674a248e74d8c56c557ffba33673614c2c73dcc8eb85af",
+      "fixture_sha256": "1910525f40f3d11afa4d3b6b4e53cd0bdc99026d3ef75e2add01043abef8bb3f",
       "injection": "回环 UDP 对端只接收 CONNECT 不应答；等待首次 ECU 应答期间调用 Disconnect",
       "expectation": {
         "verdict": "passed",

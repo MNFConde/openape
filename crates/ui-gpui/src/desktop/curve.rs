@@ -891,6 +891,7 @@ struct PreparedSeries {
     index: usize,
     unit: String,
     visible: Vec<(u64, f64)>,
+    breaks: Vec<usize>,
     full_range: Option<(f64, f64)>,
     latest: Option<SamplePoint>,
     total_points: usize,
@@ -900,6 +901,7 @@ struct PreparedSeries {
 struct ChartSeries {
     color_index: usize,
     points: Vec<(u64, f64)>,
+    breaks: Vec<usize>,
     domain: (f64, f64),
 }
 
@@ -1094,6 +1096,7 @@ impl Render for CurvePanel {
                 .map(|(color_index, points)| ChartSeries {
                     color_index,
                     points,
+                    breaks: Vec::new(),
                     domain,
                 })
                 .collect();
@@ -1624,11 +1627,13 @@ fn curve_lane(
                 .child("该信号暂无曲线历史")
                 .into_any_element();
         };
+        let breaks = model.data.curve_breaks(&id).unwrap_or(&[]);
         prepare_series(
             id.clone(),
             index,
             String::new(),
             Some(history),
+            breaks,
             window,
             options.pixels,
         )
@@ -1653,6 +1658,7 @@ fn curve_lane(
         vec![ChartSeries {
             color_index: index,
             points: prepared.visible,
+            breaks: prepared.breaks,
             domain: auto_domain,
         }],
         markers,
@@ -1903,11 +1909,13 @@ fn prepare_shared_axis(
         .iter()
         .map(|(index, id)| {
             let meta = metas.get(*index).cloned().unwrap_or_default();
+            let breaks = data.curve_breaks(id).unwrap_or(&[]);
             prepare_series(
                 id.clone(),
                 *index,
                 meta.unit,
                 data.curve(id),
+                breaks,
                 window,
                 pixels,
             )
@@ -1932,6 +1940,7 @@ fn prepare_shared_axis(
         .map(|series| ChartSeries {
             color_index: series.index,
             points: series.visible,
+            breaks: series.breaks,
             domain,
         })
         .collect();
@@ -1947,11 +1956,12 @@ fn prepare_series(
     index: usize,
     unit: String,
     history: Option<&VecDeque<SamplePoint>>,
+    breaks: &[usize],
     window: TimeWindow,
     pixels: usize,
 ) -> PreparedSeries {
     let visible = history
-        .map(|history| visible_samples(history, window, pixels))
+        .map(|history| visible_samples_segmented(history, breaks, window, pixels))
         .unwrap_or_default();
     let full_range = history.and_then(history_value_range);
     let latest = history.and_then(|history| history.back().copied());
@@ -1960,7 +1970,8 @@ fn prepare_series(
         id,
         index,
         unit,
-        visible,
+        visible: visible.points,
+        breaks: visible.breaks,
         full_range,
         latest,
         total_points,
@@ -2005,27 +2016,90 @@ fn visible_slice(points: &[(u64, f64)], window: TimeWindow, pixels: usize) -> Ve
     )
 }
 
+#[cfg(test)]
 fn visible_samples(
     history: &VecDeque<SamplePoint>,
     window: TimeWindow,
     pixels: usize,
 ) -> Vec<(u64, f64)> {
+    visible_samples_segmented(history, &[], window, pixels).points
+}
+
+#[derive(Debug, Default)]
+struct VisibleSamples {
+    points: Vec<(u64, f64)>,
+    breaks: Vec<usize>,
+}
+
+fn visible_samples_segmented(
+    history: &VecDeque<SamplePoint>,
+    breaks: &[usize],
+    window: TimeWindow,
+    pixels: usize,
+) -> VisibleSamples {
     if history.is_empty() || pixels == 0 {
-        return Vec::new();
+        return VisibleSamples::default();
     }
     let start = history.partition_point(|point| point.time_us < window.start_us);
     let end = history.partition_point(|point| point.time_us <= window.end_us);
     if start >= end {
-        return Vec::new();
+        return VisibleSamples::default();
     }
-    openape_workbench::downsample::envelope_in_window(
-        history
-            .range(start..end)
-            .map(|point| (point.time_us, point.value)),
-        window.start_us,
-        window.end_us,
-        pixels.min(MAX_DOWNSAMPLE_BUCKETS),
-    )
+    let pixels = pixels.min(MAX_DOWNSAMPLE_BUCKETS);
+    if breaks.is_empty() {
+        return VisibleSamples {
+            points: openape_workbench::downsample::envelope_in_window(
+                history
+                    .range(start..end)
+                    .map(|point| (point.time_us, point.value)),
+                window.start_us,
+                window.end_us,
+                pixels,
+            ),
+            breaks: Vec::new(),
+        };
+    }
+
+    let mut visible = VisibleSamples::default();
+    for (segment_start, segment_end) in segment_ranges(history.len(), breaks) {
+        let lo = segment_start.max(start);
+        let hi = segment_end.min(end);
+        if lo >= hi {
+            continue;
+        }
+        let points = openape_workbench::downsample::envelope_in_window(
+            history
+                .range(lo..hi)
+                .map(|point| (point.time_us, point.value)),
+            window.start_us,
+            window.end_us,
+            pixels,
+        );
+        if points.is_empty() {
+            continue;
+        }
+        if !visible.points.is_empty() {
+            visible.breaks.push(visible.points.len());
+        }
+        visible.points.extend(points);
+    }
+    visible
+}
+
+fn segment_ranges(len: usize, breaks: &[usize]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::with_capacity(breaks.len() + 1);
+    let mut start = 0;
+    for &break_at in breaks {
+        if break_at <= start || break_at >= len {
+            continue;
+        }
+        ranges.push((start, break_at));
+        start = break_at;
+    }
+    if start < len {
+        ranges.push((start, len));
+    }
+    ranges
 }
 
 fn sample_at(points: &[(u64, f64)], time_us: u64) -> Option<(u64, f64)> {
@@ -2532,28 +2606,47 @@ fn paint_curve_chart(
         let color = curve_color(item.color_index, view.colors.dark);
         let domain = view.viewport.value_window(item.domain.0, item.domain.1);
         let mut line = PathBuilder::stroke(px(1.5));
-        let mut count = 0_usize;
-        let mut single = None;
-        for &(time_us, value) in &item.points {
-            let Some(position) = map_chart_point(plot, view.time_window, domain, time_us, value)
-            else {
-                continue;
-            };
-            if count == 0 {
-                line.move_to(position);
-                single = Some(position);
-            } else {
-                line.line_to(position);
+        let mut line_points = 0_usize;
+        let mut singles = Vec::new();
+        for (start, end) in segment_ranges(item.points.len(), &item.breaks) {
+            let mut first = None;
+            let mut count = 0_usize;
+            for &(time_us, value) in &item.points[start..end] {
+                let Some(position) =
+                    map_chart_point(plot, view.time_window, domain, time_us, value)
+                else {
+                    continue;
+                };
+                if count == 0 {
+                    first = Some(position);
+                } else {
+                    if count == 1
+                        && let Some(first) = first.take()
+                    {
+                        line.move_to(first);
+                    }
+                    line.line_to(position);
+                }
+                count += 1;
             }
-            count += 1;
+            match count {
+                0 => {}
+                1 => {
+                    if let Some(center) = first {
+                        singles.push(center);
+                    }
+                }
+                _ => line_points += count,
+            }
         }
-        if count >= 2 {
-            if let Ok(path) = line.build() {
-                window.with_content_mask(Some(ContentMask { bounds: plot }), |window| {
-                    window.paint_path(path, color);
-                });
-            }
-        } else if let Some(center) = single {
+        if line_points >= 2
+            && let Ok(path) = line.build()
+        {
+            window.with_content_mask(Some(ContentMask { bounds: plot }), |window| {
+                window.paint_path(path, color);
+            });
+        }
+        for center in singles {
             window.with_content_mask(Some(ContentMask { bounds: plot }), |window| {
                 paint_dot(window, center, color.into(), 2.5);
             });

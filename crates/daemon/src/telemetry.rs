@@ -79,6 +79,11 @@ impl p::telemetry_server::Telemetry for OpenApeService {
         &self,
         request: Request<p::MixedRequest>,
     ) -> Result<Response<Self::StreamValuesStream>, Status> {
+        // 仅协商后的客户端识别空来源边界。旧客户端继续只收真实帧。
+        let segments = request
+            .metadata()
+            .get("x-openape-segments")
+            .is_some_and(|v| v == "1");
         let ids: HashSet<_> = request.into_inner().can_ids.into_iter().collect();
         if !ids.is_empty() {
             let binding = self
@@ -104,6 +109,8 @@ impl p::telemetry_server::Telemetry for OpenApeService {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         self.state.spawn_stream(async move {
             let mut daq_open = true;
+            let mut previous_layout = None;
+            let mut boundary = false;
             while can.is_some() || daq_open {
                 let (sample, values) = tokio::select! {
                     _ = tx.closed() => break,
@@ -112,6 +119,9 @@ impl p::telemetry_server::Telemetry for OpenApeService {
                             can = None;
                             continue;
                         };
+                        if segments && can.as_mut().is_some_and(|reader| reader.take_skipped() > 0) {
+                            boundary = true;
+                        }
                         if !ids.is_empty() && !ids.contains(v.measurement_id().as_str()) {
                             continue;
                         }
@@ -128,6 +138,13 @@ impl p::telemetry_server::Telemetry for OpenApeService {
                             daq_open = false;
                             continue;
                         };
+                        if segments {
+                            boundary |= daq.take_skipped() > 0;
+                            if let Some(current) = &layout {
+                                boundary |= previous_layout.as_ref().is_some_and(|old| !std::sync::Arc::ptr_eq(old, current));
+                                previous_layout = Some(current.clone());
+                            }
+                        }
                         let values = layout.map_or_else(Vec::new, |l| {
                             projection.decode(&l, v.pid, &v.payload)
                         });
@@ -139,6 +156,12 @@ impl p::telemetry_server::Telemetry for OpenApeService {
                         (Sample::Daq(sample), values)
                     }
                 };
+                if std::mem::take(&mut boundary) && tx.send(Ok(p::TelemetryBatch {
+                    frame: Some(p::ObservationSample { sample: None }),
+                    values: Vec::new(),
+                })).await.is_err() {
+                    break;
+                }
                 let frame = Some(p::ObservationSample {
                     sample: Some(sample),
                 });

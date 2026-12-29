@@ -4,18 +4,72 @@ use prost::Message;
 use std::{
     collections::VecDeque,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     task::{Context, Poll},
 };
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tonic::Status;
 
 const LIMIT: usize = 16;
-static SUBSCRIPTIONS: Semaphore = Semaphore::const_new(LIMIT);
+static SUBSCRIPTIONS: OnceLock<Semaphore> = OnceLock::new();
 const BYTES: usize = 64 * 1024 * 1024 / LIMIT;
 const ITEMS: usize = 1024;
 // 为跨代次的缺口摘要保留独立空间，不能无限积攒或归到新配置。
 const NOTICE_BYTES: usize = 16 * 1024;
+
+// 部署期只能下调编译期默认值，进程首次使用时读取一次；0、非法值或高于
+// 默认值均回退默认。
+const SLOTS_ENV: &str = "OPENAPE_SUBSCRIPTION_SLOTS";
+const SLOT_BYTES_ENV: &str = "OPENAPE_SUBSCRIPTION_SLOT_BYTES";
+const SLOT_ITEMS_ENV: &str = "OPENAPE_SUBSCRIPTION_SLOT_ITEMS";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Limits {
+    slots: usize,
+    bytes: usize,
+    items: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            slots: LIMIT,
+            bytes: BYTES,
+            items: ITEMS,
+        }
+    }
+}
+
+impl Limits {
+    fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> Self {
+        let default = Self::default();
+        Self {
+            slots: lowered_limit(lookup(SLOTS_ENV), default.slots),
+            bytes: lowered_limit(lookup(SLOT_BYTES_ENV), default.bytes),
+            items: lowered_limit(lookup(SLOT_ITEMS_ENV), default.items),
+        }
+    }
+
+    // 缺口摘要也计入每槽字节上限；小额槽位最多使用四分之一作为预留，
+    // 不让通知额度反向突破部署上限。
+    fn notice_bytes(self) -> usize {
+        (self.bytes / 4).min(NOTICE_BYTES)
+    }
+
+    fn data_bytes(self) -> usize {
+        self.bytes.saturating_sub(self.notice_bytes())
+    }
+}
+
+fn lowered_limit(raw: Option<String>, default: usize) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| (1..=default).contains(value))
+        .unwrap_or(default)
+}
 
 fn notice_reservation(item: &AdapterEvent) -> usize {
     item.encoded_len() + 20
@@ -26,7 +80,8 @@ fn matching_notice_skipped(
     item: &AdapterEvent,
     reason: &str,
 ) -> Option<u64> {
-    if notice.connection_epoch != item.connection_epoch
+    if notice.instance_id != item.instance_id
+        || notice.connection_epoch != item.connection_epoch
         || notice.config_revision != item.config_revision
         || notice.source_id != item.source_id
     {
@@ -38,7 +93,7 @@ fn matching_notice_skipped(
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Buffer {
     slot: Option<SemaphorePermit<'static>>,
     items: VecDeque<(AdapterEvent, usize)>,
@@ -48,17 +103,58 @@ struct Buffer {
     notice_in_flight: usize,
     notices: VecDeque<AdapterEvent>,
     notice_bytes: usize,
+    notice_limit: usize,
     failure: Option<Status>,
     // 仅对账数据，缺口是通知，不计作样本或慢端丢弃。
     produced: u64,
     delivered: u64,
     dropped_slow_consumer: u64,
     rejected: u64,
+    // 只能按原始广播计数。即使对端先取消，也要能结算未交付的通知。
+    upstream_skipped: u64,
+    pending_upstream: u64,
+}
+
+#[cfg(test)]
+impl Default for Buffer {
+    fn default() -> Self {
+        Self::new(None, NOTICE_BYTES)
+    }
+}
+
+impl Buffer {
+    fn new(slot: Option<SemaphorePermit<'static>>, notice_limit: usize) -> Self {
+        Self {
+            slot,
+            items: VecDeque::new(),
+            bytes: 0,
+            in_flight: 0,
+            notice_in_flight: 0,
+            notices: VecDeque::new(),
+            notice_bytes: 0,
+            notice_limit,
+            failure: None,
+            produced: 0,
+            delivered: 0,
+            dropped_slow_consumer: 0,
+            rejected: 0,
+            upstream_skipped: 0,
+            pending_upstream: 0,
+        }
+    }
 }
 
 impl Buffer {
     fn insert(&mut self, item: AdapterEvent, count: usize, bytes: usize) -> bool {
-        let data = !matches!(item.payload, Some(Payload::Gap(_)));
+        let data = if let Some(Payload::Gap(gap)) = &item.payload {
+            if gap.reason == "upstream_lag_before_filter" {
+                self.upstream_skipped = self.upstream_skipped.saturating_add(gap.skipped);
+                self.pending_upstream += 1;
+            }
+            false
+        } else {
+            true
+        };
         let size = item.encoded_len();
         if size > bytes || count == 0 {
             self.rejected += 1;
@@ -135,7 +231,7 @@ impl Buffer {
                 .saturating_sub(left_reservation)
                 .saturating_sub(right_reservation)
                 .saturating_add(notice_reservation(&self.notices[left_index]));
-            if updated.saturating_add(self.notice_in_flight) > NOTICE_BYTES {
+            if updated.saturating_add(self.notice_in_flight) > self.notice_limit {
                 if let Some(Payload::Gap(gap)) = &mut self.notices[left_index].payload {
                     gap.skipped = left_skipped;
                 }
@@ -161,7 +257,7 @@ impl Buffer {
                 .notice_bytes
                 .saturating_sub(right_reservation)
                 .saturating_add(reservation);
-            if updated.saturating_add(self.notice_in_flight) > NOTICE_BYTES {
+            if updated.saturating_add(self.notice_in_flight) > self.notice_limit {
                 if let Some(payload) = original {
                     item.payload = payload;
                 }
@@ -184,7 +280,7 @@ impl Buffer {
             .notice_bytes
             .saturating_add(self.notice_in_flight)
             .saturating_add(reservation)
-            > NOTICE_BYTES
+            > self.notice_limit
         {
             if let Some(payload) = original {
                 item.payload = payload;
@@ -204,12 +300,20 @@ impl Buffer {
                 .is_none_or(|(item, _)| notice.delivery_seq <= item.delivery_seq)
         }) && let Some(gap) = self.notices.pop_front()
         {
-            self.notice_bytes = self.notices.iter().map(notice_reservation).sum();
+            self.notice_bytes -= notice_reservation(&gap);
+            if matches!(&gap.payload, Some(Payload::Gap(sample)) if sample.reason == "upstream_lag_before_filter")
+            {
+                self.pending_upstream = self.pending_upstream.saturating_sub(1);
+            }
             return Some(Ok(gap));
         }
         if let Some((item, size)) = self.items.pop_front() {
             self.bytes -= size;
-            if !matches!(item.payload, Some(Payload::Gap(_))) {
+            if let Some(Payload::Gap(sample)) = &item.payload {
+                if sample.reason == "upstream_lag_before_filter" {
+                    self.pending_upstream -= 1;
+                }
+            } else {
                 self.delivered += 1;
             }
             return Some(Ok(item));
@@ -226,6 +330,8 @@ impl Drop for Buffer {
             delivered = self.delivered,
             dropped_slow_consumer = self.dropped_slow_consumer,
             rejected = self.rejected,
+            upstream_skipped = self.upstream_skipped,
+            pending_upstream_notices = self.pending_upstream,
             abandoned = self
                 .produced
                 .saturating_sub(self.delivered)
@@ -238,6 +344,8 @@ impl Drop for Buffer {
 pub(super) struct Sender {
     queue: Arc<Mutex<Buffer>>,
     notify: mpsc::Sender<()>,
+    max_items: usize,
+    max_bytes: usize,
 }
 impl Sender {
     pub(super) async fn closed(&self) {
@@ -246,8 +354,8 @@ impl Sender {
     pub(super) fn send(&self, item: AdapterEvent) -> bool {
         let ok = self.queue.lock().unwrap_or_else(|e| e.into_inner()).insert(
             item,
-            ITEMS,
-            BYTES - NOTICE_BYTES,
+            self.max_items,
+            self.max_bytes,
         );
         let _ = self.notify.try_send(());
         ok
@@ -262,23 +370,41 @@ pub struct Subscription {
 }
 
 pub(super) fn channel() -> Result<(Sender, Subscription), Status> {
-    channel_from(&SUBSCRIPTIONS)
+    channel_with_limits(subscription_slots(), global_limits())
 }
 
-fn channel_from(slots: &'static Semaphore) -> Result<(Sender, Subscription), Status> {
+fn global_limits() -> Limits {
+    static LIMITS: OnceLock<Limits> = OnceLock::new();
+    *LIMITS.get_or_init(Limits::from_env)
+}
+
+fn subscription_slots() -> &'static Semaphore {
+    SUBSCRIPTIONS.get_or_init(|| Semaphore::new(global_limits().slots))
+}
+
+fn channel_with_limits(
+    slots: &'static Semaphore,
+    limits: Limits,
+) -> Result<(Sender, Subscription), Status> {
     let slot = slots
         .try_acquire()
         .map_err(|_| Status::resource_exhausted("订阅已满，请先关闭闲置订阅"))?;
     let (notify, wake) = mpsc::channel(1);
-    let queue = Arc::new(Mutex::new(Buffer::default()));
-    queue.lock().unwrap_or_else(|e| e.into_inner()).slot = Some(slot);
+    let queue = Arc::new(Mutex::new(Buffer::new(Some(slot), limits.notice_bytes())));
     Ok((
         Sender {
             queue: queue.clone(),
             notify,
+            max_items: limits.items,
+            max_bytes: limits.data_bytes(),
         },
         Subscription { queue, wake },
     ))
+}
+
+#[cfg(test)]
+fn channel_from(slots: &'static Semaphore) -> Result<(Sender, Subscription), Status> {
+    channel_with_limits(slots, Limits::default())
 }
 
 impl tokio_stream::Stream for Subscription {
@@ -349,6 +475,28 @@ mod tests {
             assert!(q.pop().is_none());
         }
     }
+    #[test]
+    fn upstream_loss_is_accounted_even_if_reader_cancels_before_notice() {
+        let mut q = Buffer::default();
+        let mut upstream = event(1);
+        upstream.seq = 0;
+        upstream.payload = Some(Payload::Gap(GapSample {
+            reason: "upstream_lag_before_filter".into(),
+            skipped: 177,
+        }));
+        assert!(q.insert(upstream, 1, BYTES));
+        assert!(q.insert(event(2), 1, BYTES));
+        assert!(q.insert(event(3), 1, BYTES));
+        assert_eq!((q.upstream_skipped, q.pending_upstream), (177, 1));
+        let gap = q.pop().expect("上游缺口").expect("有效");
+        assert_eq!((gap.seq, gap.delivery_seq), (0, 1));
+        assert_eq!((q.upstream_skipped, q.pending_upstream), (177, 0));
+        let slow = q.pop().expect("慢端缺口").expect("有效");
+        assert_eq!(slow.delivery_seq, 2);
+        assert_eq!(q.dropped_slow_consumer, 1);
+        assert_eq!(q.produced, 2);
+    }
+
     #[test]
     fn notices_do_not_cross_revision_boundaries() {
         let mut q = Buffer::default();
@@ -768,6 +916,157 @@ mod tests {
             other => panic!("合并结果应为 slow_consumer 缺口，实际 {other:?}"),
         }
         assert_eq!((q.notice_bytes, q.notices.len()), (0, 0));
+    }
+
+    #[test]
+    fn deployment_limits_only_lower_and_ignore_invalid_environment_values() {
+        let mut lookups = Vec::new();
+        let lowered = Limits::from_lookup(|name| {
+            lookups.push(name.to_owned());
+            match name {
+                SLOTS_ENV => Some(" 4 ".to_owned()),
+                SLOT_BYTES_ENV => Some((NOTICE_BYTES + 4096).to_string()),
+                SLOT_ITEMS_ENV => Some("32".to_owned()),
+                _ => None,
+            }
+        });
+        assert_eq!(
+            lowered,
+            Limits {
+                slots: 4,
+                bytes: NOTICE_BYTES + 4096,
+                items: 32,
+            }
+        );
+        assert_eq!(lookups.len(), 3, "每个部署变量只在初始化时读取一次");
+        for name in [SLOTS_ENV, SLOT_BYTES_ENV, SLOT_ITEMS_ENV] {
+            assert_eq!(
+                lookups.iter().filter(|seen| seen.as_str() == name).count(),
+                1,
+                "{name} 应恰好读取一次"
+            );
+        }
+        assert_eq!(lowered.notice_bytes(), 5120);
+        assert_eq!(lowered.data_bytes(), 15360);
+
+        for raw in ["0", "-1", "abc", "1.5", ""] {
+            let fallback = Limits::from_lookup(|name| match name {
+                SLOTS_ENV | SLOT_BYTES_ENV | SLOT_ITEMS_ENV => Some(raw.to_owned()),
+                _ => None,
+            });
+            assert_eq!(fallback, Limits::default(), "{raw:?} 应回退默认值");
+        }
+
+        let raised = Limits::from_lookup(|name| match name {
+            SLOTS_ENV => Some((LIMIT + 1).to_string()),
+            SLOT_BYTES_ENV => Some((BYTES + 1).to_string()),
+            SLOT_ITEMS_ENV => Some((ITEMS + 1).to_string()),
+            _ => None,
+        });
+        assert_eq!(raised, Limits::default(), "部署变量不得放大编译期默认上限");
+    }
+
+    #[test]
+    fn lowered_slot_bytes_shrink_notice_reserve_without_underflow() {
+        let tiny = Limits {
+            slots: 1,
+            bytes: 16,
+            items: 1,
+        };
+        assert_eq!(tiny.notice_bytes(), 4);
+        assert_eq!(tiny.data_bytes(), 12);
+        let mut q = Buffer::new(None, tiny.notice_bytes());
+        assert!(q.store_notice(event(1), Some("slow_consumer")).is_err());
+        assert!(q.failure.is_some());
+
+        let normal = Limits {
+            slots: 1,
+            bytes: NOTICE_BYTES + 1024,
+            items: 1,
+        };
+        assert_eq!(normal.notice_bytes(), 4352);
+        assert_eq!(normal.data_bytes(), 13056);
+    }
+
+    #[tokio::test]
+    async fn lowered_subscription_and_item_limits_are_enforced() {
+        use tokio_stream::StreamExt as _;
+        static SLOTS: Semaphore = Semaphore::const_new(2);
+        let limits = Limits {
+            slots: 2,
+            bytes: BYTES,
+            items: 2,
+        };
+        let (tx, mut rx) = channel_with_limits(&SLOTS, limits).expect("第一路");
+        let (tx2, rx2) = channel_with_limits(&SLOTS, limits).expect("第二路");
+        assert!(matches!(
+            channel_with_limits(&SLOTS, limits),
+            Err(error) if error.code() == tonic::Code::ResourceExhausted
+        ));
+        for n in 1..=4 {
+            assert!(tx.send(event(n)));
+        }
+        let gap = rx.next().await.expect("缺口").expect("缺口有效");
+        assert_eq!(gap.delivery_seq, 1);
+        match gap.payload {
+            Some(Payload::Gap(sample)) => {
+                assert_eq!(sample.reason, "slow_consumer");
+                assert_eq!(sample.skipped, 2);
+            }
+            other => panic!("应为慢端缺口，实际 {other:?}"),
+        }
+        for n in 3..=4 {
+            let item = rx.next().await.expect("保留项").expect("有效");
+            assert_eq!(item.delivery_seq, n);
+        }
+        drop(tx);
+        assert!(rx.next().await.is_none());
+        drop(tx2);
+        drop(rx2);
+        assert_eq!(SLOTS.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn lowered_slot_byte_limit_evicts_at_serialized_budget() {
+        use tokio_stream::StreamExt as _;
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let mut sample = event(1);
+        sample.payload = Some(Payload::XcpDto(openape_proto::XcpDtoSample {
+            payload: vec![0; 32768],
+            ..Default::default()
+        }));
+        let event_bytes = sample.encoded_len();
+        let limits = Limits {
+            slots: 1,
+            bytes: NOTICE_BYTES + event_bytes * 2,
+            items: ITEMS,
+        };
+        assert_eq!(limits.notice_bytes(), NOTICE_BYTES);
+        assert_eq!(limits.data_bytes(), event_bytes * 2);
+        let (tx, mut rx) = channel_with_limits(&SLOT, limits).expect("订阅");
+        for n in 1..=4 {
+            let mut item = sample.clone();
+            item.delivery_seq = n;
+            assert!(tx.send(item));
+        }
+        {
+            let q = tx.queue.lock().expect("队列");
+            assert_eq!(q.bytes, event_bytes * 2);
+            assert!(q.bytes + q.notice_bytes <= limits.bytes);
+            assert!(q.notice_bytes <= limits.notice_bytes());
+        }
+        let gap = rx.next().await.expect("缺口").expect("缺口有效");
+        assert_eq!(gap.delivery_seq, 1);
+        assert!(matches!(
+            gap.payload,
+            Some(Payload::Gap(GapSample { skipped: 2, .. }))
+        ));
+        for n in 3..=4 {
+            let item = rx.next().await.expect("保留项").expect("有效");
+            assert_eq!(item.delivery_seq, n);
+        }
+        drop(tx);
+        assert!(rx.next().await.is_none());
     }
 
     #[test]
