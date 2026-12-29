@@ -27,6 +27,20 @@ fn assert_state_dir_omits_tokens(dir: &std::path::Path, secrets: &[&str]) {
 
 #[test]
 fn batched_receipts_keep_item_audit_request_summary_and_logs_token_free() {
+    // tracing 调用点的兴趣缓存由整个进程共享，隔离并行用例首次注册调用点的影响。
+    const CHILD: &str = "OPENAPE_TEST_AUDIT_LOG_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().expect("测试程序"))
+            .args([
+                "--exact",
+                std::thread::current().name().expect("当前用例全名"),
+            ])
+            .env(CHILD, "1")
+            .status()
+            .expect("独立运行日志审计");
+        assert!(status.success());
+        return;
+    }
     #[derive(Clone)]
     struct SharedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -811,4 +825,223 @@ async fn anonymous_active_rpc_matrix_is_rejected_without_config_or_audit_side_ef
         .await
         .expect("释放交互租约");
     harness.stop().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timed_out_human_takeover_keeps_active_ops_blocked_while_health_and_audit_remain_available()
+{
+    use std::time::Duration;
+
+    let mut ecu = SimEcu::new(SimEcuConfig::default_ids());
+    ecu.poke(0x1000, &[0x10, 0x20]);
+    let (harness, paused, release) = start_paused(ecu, "timed-out-takeover-recovery").await;
+    let mut clients = connect_clients(&harness.url).await;
+    let mut cli_interaction =
+        p::interaction_client::InteractionClient::connect(harness.url.clone())
+            .await
+            .expect("连接 CLI 交互");
+    let mut human_interaction =
+        p::interaction_client::InteractionClient::connect(harness.url.clone())
+            .await
+            .expect("连接人工交互");
+    let cli_grant = cli_interaction
+        .acquire(actor("cli"))
+        .await
+        .expect("申请交互会话")
+        .into_inner();
+    let lease = clients
+        .lease_a
+        .acquire(interactive(actor("cli"), &cli_grant.token))
+        .await
+        .expect("申请同主写权")
+        .into_inner();
+    let before_audit = clients
+        .writer
+        .list_audit(Request::new(p::Empty {}))
+        .await
+        .expect("读取基线写审计")
+        .into_inner();
+    let mut calibration = CalibrationClient::connect(harness.url.clone())
+        .await
+        .expect("连接批写");
+
+    let batch_token = cli_grant.token.clone();
+    let lease_token = lease.token.clone();
+    let batch_task = tokio::spawn(async move {
+        calibration
+            .write_batch(batch_request(
+                vec![raw_write("0x1000", "aa bb")],
+                &batch_token,
+                &lease_token,
+                23,
+            ))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), paused)
+        .await
+        .expect("等待首个 Download 超时")
+        .expect("模拟 ECU 应暂停在首个 Download");
+    let expected_downloads = vec![(0x1000, vec![0xaa, 0xbb])];
+    assert_eq!(
+        downloads(&harness.trace),
+        expected_downloads,
+        "设备停顿时应只出现首个 Download"
+    );
+
+    let mut takeover_request = Request::new(actor("human"));
+    takeover_request.set_timeout(Duration::from_millis(250));
+    let takeover_task =
+        tokio::spawn(async move { human_interaction.take_over(takeover_request).await });
+
+    let pending_path = harness.dir.join("takeover.pending");
+    let (pending, pending_text) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&pending_path)
+                && text.ends_with('\n')
+                && text.ends_with('\n')
+                && let Ok(record) = serde_json::from_str::<serde_json::Value>(&text)
+                && record
+                    .get("operations")
+                    .and_then(serde_json::Value::as_object)
+                    .is_some_and(|operations| {
+                        operations.values().any(|operation| {
+                            operation.get("method").and_then(serde_json::Value::as_str)
+                                == Some("/openape.v1.Calibration/WriteBatch")
+                                && operation
+                                    .get("transaction")
+                                    .and_then(serde_json::Value::as_str)
+                                    .is_some_and(|transaction| !transaction.is_empty())
+                        })
+                    })
+            {
+                break (record, text);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("等待 takeover.pending 含在途批写超时");
+
+    let timed_out = tokio::time::timeout(Duration::from_secs(5), takeover_task)
+        .await
+        .expect("人工接管超时返回")
+        .expect("人工接管任务")
+        .expect_err("设备无响应时接管必须超时");
+    assert!(
+        timed_out.code() == Code::DeadlineExceeded
+            || (timed_out.code() == Code::Cancelled
+                && timed_out.message().to_lowercase().contains("timeout")),
+        "{timed_out:?}"
+    );
+    assert!(pending_path.exists(), "接管超时后必须保留 takeover.pending");
+    assert!(
+        !harness.dir.join("takeover.jsonl").exists(),
+        "未完成接管不得生成 takeover.jsonl"
+    );
+    let operations = pending["operations"]
+        .as_object()
+        .expect("takeover.pending operations");
+    assert_eq!(operations.len(), 1, "接管登记应只含在途批写");
+    let operation = operations.values().next().expect("在途批写登记");
+    assert_eq!(
+        operation["outcome"].as_str(),
+        Some("unknown"),
+        "接管登记应保留未知结果"
+    );
+    let transaction = operation["transaction"]
+        .as_str()
+        .expect("takeover.pending transaction");
+    assert!(!transaction.is_empty(), "接管登记应记录真实事务号");
+
+    let read_denied = clients
+        .reader
+        .read_memory(interactive(
+            p::ReadRequest {
+                address: "0x1000".into(),
+                len: 2,
+            },
+            &cli_grant.token,
+        ))
+        .await
+        .expect_err("接管超时后主动读必须被阻断");
+    assert_eq!(read_denied.code(), Code::FailedPrecondition);
+    let write_denied = clients
+        .calibration_a
+        .write_batch(batch_request(
+            vec![raw_write("0x1000", "cc dd")],
+            &cli_grant.token,
+            &lease.token,
+            24,
+        ))
+        .await
+        .expect_err("接管超时后主动写必须被阻断");
+    assert_eq!(write_denied.code(), Code::FailedPrecondition);
+    let heartbeat_denied = cli_interaction
+        .heartbeat(interactive(p::Empty {}, &cli_grant.token))
+        .await
+        .expect_err("接管超时后旧会话心跳必须被阻断");
+    assert_eq!(heartbeat_denied.code(), Code::FailedPrecondition);
+
+    let health = tokio::time::timeout(
+        Duration::from_secs(2),
+        clients.reader.health(Request::new(p::Empty {})),
+    )
+    .await
+    .expect("健康查询不得等待停滞设备")
+    .expect("设备停顿时健康查询应可用")
+    .into_inner();
+    assert!(health.ok, "健康状态应正常");
+    let audit = tokio::time::timeout(
+        Duration::from_secs(2),
+        clients.writer.list_audit(Request::new(p::Empty {})),
+    )
+    .await
+    .expect("审计查询不得等待停滞设备")
+    .expect("设备停顿时审计查询应可用")
+    .into_inner();
+    assert_eq!(audit, before_audit, "未成功写入不得新增写审计");
+    assert_eq!(
+        downloads(&harness.trace),
+        expected_downloads,
+        "阻断请求不得新增设备下载"
+    );
+
+    let failed_receipt = tokio::time::timeout(Duration::from_secs(5), batch_task)
+        .await
+        .expect("等待设备无响应批写失败超时")
+        .expect("批写任务")
+        .expect("无响应设备的批写应返回结构化失败");
+    let failed_receipt = failed_receipt.into_inner();
+    assert!(!failed_receipt.committed, "设备无响应批写不得提交");
+    assert!(
+        !failed_receipt.failure.is_empty(),
+        "设备无响应批写必须给出失败原因"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&pending_path).expect("读取待核查记录"),
+        pending_text,
+        "在途批写迟到完成后待核查记录必须保持原样"
+    );
+    assert!(
+        !harness.dir.join("takeover.jsonl").exists(),
+        "迟到完成不得归档接管"
+    );
+    let read_still_denied = clients
+        .reader
+        .read_memory(interactive(
+            p::ReadRequest {
+                address: "0x1000".into(),
+                len: 2,
+            },
+            &cli_grant.token,
+        ))
+        .await
+        .expect_err("迟到完成后主动操作仍必须被阻断");
+    assert_eq!(read_still_denied.code(), Code::FailedPrecondition);
+    assert_eq!(
+        downloads(&harness.trace),
+        expected_downloads,
+        "迟到完成与拒绝均不得新增设备下载"
+    );
+    harness.stop().await;
+    drop(release);
 }

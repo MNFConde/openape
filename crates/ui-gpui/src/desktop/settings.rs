@@ -12,6 +12,7 @@ use openape_desktop_source::{
     },
     settings::{Action, EventDirectory, execute},
 };
+use openape_workbench::AccessScope;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,6 +24,17 @@ enum Pending {
     Preview,
     Export,
     Import,
+}
+
+fn action_scope(action: &Action) -> AccessScope {
+    match action {
+        Action::Inspect => AccessScope::Local,
+        Action::Load
+        | Action::Connect
+        | Action::Disconnect
+        | Action::Configure(_)
+        | Action::Capture { .. } => AccessScope::Device,
+    }
 }
 
 #[derive(Clone)]
@@ -757,9 +769,12 @@ impl Settings {
         if self.busy() {
             return;
         }
-        if !matches!(action, Action::Inspect)
-            && let Some(reason) = self.model.read(cx).access.restriction()
-        {
+        let denied = self
+            .model
+            .read(cx)
+            .access
+            .restriction_for(action_scope(&action));
+        if let Some(reason) = denied {
             self.message = reason;
             cx.notify();
             return;
@@ -829,7 +844,12 @@ impl Settings {
         if self.busy() {
             return;
         }
-        if let Some(reason) = self.model.read(cx).access.restriction() {
+        let denied = self
+            .model
+            .read(cx)
+            .access
+            .restriction_for(AccessScope::Device);
+        if let Some(reason) = denied {
             self.message = reason;
             cx.notify();
             return;
@@ -872,10 +892,11 @@ impl Settings {
 
     fn event_controls(&self, cx: &mut Context<Self>) -> AnyElement {
         let busy = self.busy();
+        let device_allowed = self.model.read(cx).access.allows(AccessScope::Device);
         let mut row = h_flex().id("event-list").gap_2().overflow_x_scroll().child(
             Button::new("query-events")
                 .label("查询 ECU 事件")
-                .disabled(busy)
+                .disabled(busy || !device_allowed)
                 .on_click(cx.listener(|this, _, _, cx| this.events(None, cx))),
         );
         let current = self.directory.lists.get(self.list).copied();
@@ -905,7 +926,7 @@ impl Settings {
                 row = row.child(
                     Button::new(("daq-event", id as usize))
                         .label(label)
-                        .disabled(busy)
+                        .disabled(busy || !device_allowed)
                         .on_click(cx.listener(move |this, _, _, cx| this.events(Some(id), cx))),
                 );
             } else {
@@ -964,6 +985,7 @@ impl Settings {
 impl Render for Settings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy();
+        let device_allowed = self.model.read(cx).access.allows(AccessScope::Device);
         let draft = self.draft_text(cx);
         let dirty = self.is_dirty(cx);
         let draft_state = if self.applied_config.is_none() && draft.trim().is_empty() {
@@ -997,11 +1019,15 @@ impl Render for Settings {
             ("连接 ECU", Action::Connect),
             ("断开连接", Action::Disconnect),
         ] {
-            actions = actions.child(Button::new(label).label(label).disabled(busy).on_click(
-                cx.listener(move |this, _, window, cx| {
-                    this.send(action.clone(), window, cx);
-                }),
-            ));
+            let allowed = self.model.read(cx).access.allows(action_scope(&action));
+            actions = actions.child(
+                Button::new(label)
+                    .label(label)
+                    .disabled(busy || !allowed)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.send(action.clone(), window, cx);
+                    })),
+            );
         }
         actions = actions.child(
             Button::new("resubscribe")
@@ -1093,7 +1119,7 @@ impl Render for Settings {
                 .child(
                     Button::new("apply-config")
                         .label("应用配置")
-                        .disabled(busy || !dirty)
+                        .disabled(busy || !dirty || !device_allowed)
                         .loading(self.pending == Pending::Configure)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.apply_config(window, cx);
@@ -1115,7 +1141,7 @@ impl Render for Settings {
                 .child(
                     Button::new("replace-list")
                         .label("替换全部 DAQ 列表")
-                        .disabled(busy)
+                        .disabled(busy || !device_allowed)
                         .on_click(cx.listener(|this, _, window, cx| this.capture(window, cx))),
                 ))
             .child(div().child(format!("工程 ID 示例   {sample}")))
@@ -1254,4 +1280,38 @@ fn top_level_dependency_keys(config: &str) -> Vec<&'static str> {
         }
     }
     keys
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AccessScope, action_scope};
+    use openape_desktop_source::settings::Action;
+    use openape_workbench::Access;
+
+    #[test]
+    fn inspect_stays_local_while_device_actions_follow_central_access() {
+        let locked = [
+            Access::Unknown,
+            Access::Held("cli:alice@instance-1".into(), 17),
+        ];
+        assert_eq!(action_scope(&Action::Inspect), AccessScope::Local);
+        for access in &locked {
+            assert!(access.allows(action_scope(&Action::Inspect)));
+            for action in [
+                Action::Load,
+                Action::Connect,
+                Action::Disconnect,
+                Action::Configure("schema_version = 2".into()),
+                Action::Capture {
+                    event: 1,
+                    divider: 1,
+                    ids: vec!["rpm".into()],
+                },
+            ] {
+                assert_eq!(action_scope(&action), AccessScope::Device);
+                assert!(!access.allows(action_scope(&action)));
+            }
+        }
+        assert!(Access::Free.allows(AccessScope::Device));
+    }
 }

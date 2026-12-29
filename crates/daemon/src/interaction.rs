@@ -39,7 +39,7 @@ pub(crate) struct InteractionState {
     blocked: AtomicBool,
     dir: Option<PathBuf>,
     journal: std::sync::Mutex<()>,
-    expiry: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    expiry: std::sync::Mutex<Option<(String, tokio::task::AbortHandle)>>,
 }
 
 const BATCH_PATH: &str = "/openape.v1.Calibration/WriteBatch";
@@ -191,7 +191,7 @@ impl InteractionState {
     }
 
     fn cancel_expiry(&self) {
-        if let Some(task) = self
+        if let Some((_, task)) = self
             .expiry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -199,6 +199,20 @@ impl InteractionState {
         {
             task.abort();
         }
+    }
+
+    // 调用者持有 book 锁且已确认空闲。新申请可能比到期任务先被调度。
+    fn record_expiry(&self) -> Result<(), Status> {
+        let mut watch = self
+            .expiry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((actor, task)) = watch.as_ref() {
+            self.record("expired", actor, "", None)?;
+            task.abort();
+            *watch = None;
+        }
+        Ok(())
     }
 
     // 授权仍由单调时钟裁决。定时任务只负责在客户端消失后记录过期，不续租。
@@ -218,7 +232,7 @@ impl InteractionState {
                         deadline = current.expires_at();
                     }
                     LeaseState::Free => {
-                        if let Err(error) = gate.record("expired", &actor, "", None) {
+                        if let Err(error) = gate.record_expiry() {
                             tracing::error!(%error, "交互到期审计未写入");
                         }
                         break;
@@ -231,7 +245,8 @@ impl InteractionState {
             .interaction
             .expiry
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task.abort_handle());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((view.audit_label(), task.abort_handle()));
     }
 
     fn record(
@@ -639,12 +654,20 @@ impl OpenApeService {
             if tokio::time::Instant::now() >= deadline {
                 return Err(expired());
             }
-            let grant = book.take_over(actor, Instant::now()).map_err(error)?;
+            let now = Instant::now();
+            if matches!(book.status(now), LeaseState::Free) {
+                gate.record_expiry()?;
+            }
+            let grant = book.take_over(actor, now).map_err(error)?;
+            gate.cancel_expiry();
             *writes = WriteLeaseBook::default();
             (grant, Some(path))
         } else {
             if matches!(writes.status(now), LeaseState::Held(_)) {
                 return Err(Status::failed_precondition("请先释放现有 ECU 写权"));
+            }
+            if matches!(book.status(now), LeaseState::Free) {
+                gate.record_expiry()?;
             }
             (book.acquire(actor, now).map_err(error)?, None)
         };

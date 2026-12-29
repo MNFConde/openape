@@ -753,4 +753,93 @@ impl Access {
             Self::Held(owner, secs) => Some(format!("{owner} 独占中 · 剩余 {secs} 秒 · 仅可查看")),
         }
     }
+
+    /// 当前连接与独占状态是否允许指定范围的动作。
+    pub fn allows(&self, scope: AccessScope) -> bool {
+        match scope {
+            AccessScope::Local => true,
+            AccessScope::Device => matches!(self, Self::Free),
+            AccessScope::Takeover => matches!(self, Self::Held(..)),
+        }
+    }
+
+    /// 指定范围的禁用说明；本地查看和工况页始终可用。
+    pub fn restriction_for(&self, scope: AccessScope) -> Option<String> {
+        match scope {
+            AccessScope::Local => None,
+            AccessScope::Device => self.restriction(),
+            AccessScope::Takeover => match self {
+                Self::Held(..) => None,
+                Self::Unknown => Some("正在核对连接与操作权，暂不可接管".into()),
+                Self::Free => Some("当前没有其他独占会话，无需接管".into()),
+            },
+        }
+    }
+}
+
+/// 工作台动作的权限范围。本地查看、工况页与工程文件不受设备独占限制。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessScope {
+    /// 本地查看、筛选、图表/主题、工况页与本地工程文件操作。
+    Local,
+    /// 连接、读取、写入、配置、采集、录制启动等主动设备操作。
+    Device,
+    /// 人工接管异主独占会话。
+    Takeover,
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::{Access, AccessScope};
+
+    fn held() -> Access {
+        Access::Held("cli:alice@instance-1".into(), 17)
+    }
+
+    #[test]
+    fn local_view_and_pages_stay_allowed_under_every_lock_state() {
+        for access in [Access::Unknown, Access::Free, held()] {
+            assert!(access.allows(AccessScope::Local));
+            assert_eq!(access.restriction_for(AccessScope::Local), None);
+        }
+    }
+
+    #[test]
+    fn device_operations_require_fresh_free_access() {
+        for access in [Access::Unknown, held()] {
+            assert!(!access.allows(AccessScope::Device));
+            assert_eq!(
+                access.restriction_for(AccessScope::Device),
+                access.restriction()
+            );
+        }
+        assert_eq!(
+            Access::Unknown.restriction().as_deref(),
+            Some("正在核对连接与操作权，仅可查看")
+        );
+        assert_eq!(
+            held().restriction().as_deref(),
+            Some("cli:alice@instance-1 独占中 · 剩余 17 秒 · 仅可查看")
+        );
+        assert!(Access::Free.allows(AccessScope::Device));
+        assert_eq!(Access::Free.restriction_for(AccessScope::Device), None);
+    }
+
+    #[test]
+    fn takeover_requires_an_observed_foreign_holder() {
+        assert!(!Access::Unknown.allows(AccessScope::Takeover));
+        assert!(
+            Access::Unknown
+                .restriction_for(AccessScope::Takeover)
+                .is_some()
+        );
+        assert!(!Access::Free.allows(AccessScope::Takeover));
+        assert!(
+            Access::Free
+                .restriction_for(AccessScope::Takeover)
+                .is_some()
+        );
+        assert!(held().allows(AccessScope::Takeover));
+        assert_eq!(held().restriction_for(AccessScope::Takeover), None);
+    }
 }

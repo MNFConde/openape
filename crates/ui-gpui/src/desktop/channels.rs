@@ -1,6 +1,6 @@
 //! 每个端口只有一个订阅。标定租约和写命令跟随端口，只有只读投影汇入同一表格。
 use super::*;
-use openape_workbench::Event;
+use openape_workbench::{AccessScope, Event};
 
 #[derive(Clone)]
 pub(super) enum Channel {
@@ -86,13 +86,13 @@ impl WorkspaceModel {
 
     pub(super) fn recording_blocked(&self, cx: &App) -> bool {
         let Some(second) = &self.secondary else {
-            return self.access.restriction().is_some();
+            return !self.access.allows(AccessScope::Device);
         };
         self.selected().iter().any(|id| {
             if id.starts_with("B/") {
-                second.read(cx).access.restriction().is_some()
+                !second.read(cx).access.allows(AccessScope::Device)
             } else if id.starts_with("A/") {
-                self.access.restriction().is_some()
+                !self.access.allows(AccessScope::Device)
             } else {
                 true
             }

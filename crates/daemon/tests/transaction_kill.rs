@@ -188,7 +188,9 @@ async fn serve_ecu(
     block_address: u32,
     trigger: oneshot::Sender<usize>,
     release: Arc<Notify>,
+    inspect: oneshot::Sender<Vec<Vec<u8>>>,
 ) {
+    let mut inspect = Some(inspect);
     let mode = HeaderMode::Headerless;
     let mut buffer = vec![0u8; 65536];
     let mut counter = 0u16;
@@ -218,6 +220,14 @@ async fn serve_ecu(
                 let _ = trigger.send(chunk_len);
             }
             release.notified().await;
+            // 仅模拟台架可用的独立只读探针。旧进程回收后才读，不经待核查的 daemon。
+            if let Some(inspect) = inspect.take() {
+                let values = fixtures()
+                    .iter()
+                    .map(|f| ecu.peek(f.address, f.initial_raw.len()).to_vec())
+                    .collect();
+                let _ = inspect.send(values);
+            }
             continue;
         }
         let Some(response) = ecu.handle_scenario(message) else {
@@ -278,7 +288,20 @@ fn snapshots_by_address(dir: &Path) -> BTreeMap<u32, Vec<u8>> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kill_daemon_mid_batch_reports_unrestored_and_never_replays() {
-    let test_dir = TestDir::create("transaction-kill");
+    verify_crash(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_takeover_stays_quarantined_until_independent_review() {
+    verify_crash(true).await;
+}
+
+async fn verify_crash(takeover: bool) {
+    let test_dir = TestDir::create(if takeover {
+        "takeover-kill"
+    } else {
+        "transaction-kill"
+    });
     let state_dir = test_dir.path().join("state");
     let socket = Arc::new(
         UdpSocket::bind("127.0.0.1:0")
@@ -297,6 +320,7 @@ async fn kill_daemon_mid_batch_reports_unrestored_and_never_replays() {
     let trace: Trace = Arc::new(Mutex::new(Vec::new()));
     let (trigger_tx, trigger_rx) = oneshot::channel();
     let release = Arc::new(Notify::new());
+    let (inspect, values) = oneshot::channel();
     let slave = tokio::spawn(serve_ecu(
         ecu,
         socket,
@@ -304,6 +328,7 @@ async fn kill_daemon_mid_batch_reports_unrestored_and_never_replays() {
         entries[CRASH_INDEX].address,
         trigger_tx,
         Arc::clone(&release),
+        inspect,
     ));
 
     let args: [&OsStr; 2] = [OsStr::new("--xcp-udp"), OsStr::new(endpoint.as_str())];
@@ -334,6 +359,26 @@ async fn kill_daemon_mid_batch_reports_unrestored_and_never_replays() {
         "强杀点应位于当前项首个分块之后"
     );
 
+    let marker = state_dir.join("takeover.pending");
+    let operator = || proto::ActorRequest {
+        kind: "human".into(),
+        name: "review".into(),
+    };
+    if takeover {
+        let mut clients = proto::interaction_client::InteractionClient::new(channel.clone());
+        let mut attempt = Box::pin(clients.take_over(operator()));
+        tokio::select! {
+            result = &mut attempt => panic!("批写仍阻塞时接管提前结束: {result:?}"),
+            () = async {
+                loop {
+                    if std::fs::read(&marker).is_ok_and(|bytes| bytes.ends_with(b"\n")) { break; }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            } => {}
+            () = tokio::time::sleep(RPC_TIMEOUT) => panic!("接管未登记"),
+        }
+        // 丢弃接管方的请求，由运维停止仍阻塞的旧执行单元。
+    }
     daemon.crash();
     release.notify_one();
     match tokio::time::timeout(Duration::from_secs(5), &mut pending).await {
@@ -418,9 +463,78 @@ async fn kill_daemon_mid_batch_reports_unrestored_and_never_replays() {
         assert_eq!(record.actor, holder);
     }
 
+    if takeover {
+        let registration = std::fs::read_to_string(&marker).expect("中断接管记录");
+        assert!(registration.contains(batch));
+        let prior = trace.lock().expect("轨迹").len();
+        let mut isolated = Daemon::spawn(&state_dir, &args);
+        let connection = isolated.connect().await;
+        let mut interaction = proto::interaction_client::InteractionClient::new(connection.clone());
+        let mut writer = proto::write_client::WriteClient::new(connection);
+        assert_eq!(
+            rpc(writer.list_audit(proto::Empty {}))
+                .await
+                .into_inner()
+                .entries
+                .len(),
+            CRASH_INDEX
+        );
+        assert_eq!(
+            interaction
+                .acquire(operator())
+                .await
+                .expect_err("不得重新授权")
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            interaction
+                .take_over(operator())
+                .await
+                .expect_err("不得绕行")
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        isolated.stop();
+        assert_eq!(
+            trace.lock().expect("轨迹").len(),
+            prior,
+            "隔离启动不得连接或下发"
+        );
+        let measured = tokio::time::timeout(RPC_TIMEOUT, values)
+            .await
+            .expect("探针超时")
+            .expect("独立读回");
+        assert_eq!(measured.len(), entries.len());
+        for (index, (actual, entry)) in measured.iter().zip(&entries).enumerate() {
+            let mut expected = entry.original.clone();
+            if index < CRASH_INDEX {
+                expected.clone_from(&entry.replacement);
+            }
+            if index == CRASH_INDEX {
+                expected[..chunk_len].copy_from_slice(&entry.replacement[..chunk_len]);
+            }
+            assert_eq!(actual, &expected, "核查第 {index} 项");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&marker).expect("保留登记"),
+            registration
+        );
+        std::fs::rename(&marker, test_dir.path().join("reviewed.json"))
+            .expect("模拟操作员核对后停服留档");
+    }
     let mut restarted = Daemon::spawn(&state_dir, &args);
     let channel = restarted.connect().await;
 
+    if takeover {
+        let mut interaction = proto::interaction_client::InteractionClient::new(channel.clone());
+        let grant = rpc(interaction.acquire(operator())).await.into_inner();
+        let mut request = Request::new(proto::Empty {});
+        request
+            .metadata_mut()
+            .insert("x-openape-interaction", grant.token.parse().expect("令牌"));
+        rpc(interaction.release(request)).await;
+    }
     let mut project = proto::project_client::ProjectClient::new(channel.clone());
     let faults = rpc(project.list_faults(proto::Empty {}))
         .await

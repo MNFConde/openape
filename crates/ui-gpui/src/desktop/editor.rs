@@ -1,7 +1,7 @@
 //! 标定对话框只编辑物理值。提交需要再次确认完全相同的文本。
 use gpui::{
     component::{
-        ActiveTheme as _, Sizable as _, WindowExt,
+        ActiveTheme as _, Disableable as _, Sizable as _, WindowExt,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
@@ -10,11 +10,21 @@ use gpui::{
     *,
 };
 use openape_desktop_source::editor::{Action, Editor};
+use openape_workbench::AccessScope;
 
 enum PageSelection {
     Save,
     Load,
     All,
+}
+
+fn action_scope(action: &Action) -> AccessScope {
+    match action {
+        Action::Inspect => AccessScope::Local,
+        Action::Acquire | Action::Release | Action::Read(_) | Action::Commit(_) => {
+            AccessScope::Device
+        }
+    }
 }
 
 pub(super) struct Form {
@@ -131,9 +141,12 @@ impl Form {
     }
 
     fn run(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(action, Action::Inspect)
-            && let Some(reason) = self.model.read(cx).access.restriction()
-        {
+        let denied = self
+            .model
+            .read(cx)
+            .access
+            .restriction_for(action_scope(&action));
+        if let Some(reason) = denied {
             self.confirmation = None;
             self.report = reason;
             cx.notify();
@@ -447,6 +460,7 @@ impl Form {
 
 impl Render for Form {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let device_allowed = self.model.read(cx).access.allows(AccessScope::Device);
         let mut root = v_flex()
             .gap_2()
             .text_sm()
@@ -459,14 +473,20 @@ impl Render for Form {
                         ),
                     )
                     .child(
-                        Button::new("acquire").label("申请写权").on_click(
-                            cx.listener(|this, _, w, cx| this.run(Action::Acquire, w, cx)),
-                        ),
+                        Button::new("acquire")
+                            .label("申请写权")
+                            .disabled(!device_allowed)
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.run(Action::Acquire, w, cx)),
+                            ),
                     )
                     .child(
-                        Button::new("release").label("释放写权").on_click(
-                            cx.listener(|this, _, w, cx| this.run(Action::Release, w, cx)),
-                        ),
+                        Button::new("release")
+                            .label("释放写权")
+                            .disabled(!device_allowed)
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.run(Action::Release, w, cx)),
+                            ),
                     ),
             )
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
@@ -483,6 +503,7 @@ impl Render for Form {
                     .child(
                         Button::new("read")
                             .label("读取并替换草稿")
+                            .disabled(!device_allowed)
                             .on_click(cx.listener(|this, _, w, cx| {
                                 let names = this.names.read(cx).value().to_string();
                                 this.run(Action::Read(names), w, cx);
@@ -554,6 +575,7 @@ impl Render for Form {
                     } else {
                         "核对批次"
                     })
+                    .disabled(self.confirmation.is_some() && !device_allowed)
                     .on_click(cx.listener(|this, _, w, cx| this.submit(false, w, cx))),
             )
             .child(
@@ -727,4 +749,32 @@ fn parse_available(text: &str) -> Vec<AvailableCalibration> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AccessScope, Action, action_scope};
+    use openape_workbench::Access;
+
+    #[test]
+    fn inspect_stays_available_when_device_actions_are_locked() {
+        let locked = [
+            Access::Unknown,
+            Access::Held("cli:alice@instance-1".into(), 17),
+        ];
+        assert_eq!(action_scope(&Action::Inspect), AccessScope::Local);
+        for access in &locked {
+            assert!(access.allows(action_scope(&Action::Inspect)));
+            for action in [
+                Action::Acquire,
+                Action::Release,
+                Action::Read("rpm".into()),
+                Action::Commit("rpm = 1".into()),
+            ] {
+                assert_eq!(action_scope(&action), AccessScope::Device);
+                assert!(!access.allows(action_scope(&action)));
+            }
+        }
+        assert!(Access::Free.allows(AccessScope::Device));
+    }
 }

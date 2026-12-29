@@ -10,7 +10,8 @@ mod settings;
 mod table;
 
 use gpui::component::{
-    ActiveTheme as _, Selectable as _, Sizable as _, Theme, ThemeMode, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Theme, ThemeMode,
+    WindowExt as _,
     button::ButtonVariants as _,
     dock::{
         BasePanel, DockArea, DockLayout, DockPlacement, DockSkin, Panel, PanelControl, PanelEvent,
@@ -21,7 +22,7 @@ use gpui::component::{
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use openape_desktop_source::{recording::live::Recorder, subscribe};
-use openape_workbench::{Access, Status, Workbench};
+use openape_workbench::{Access, AccessScope, Status, Workbench};
 use std::{cell::RefCell, num::NonZeroUsize, time::Duration};
 
 const HISTORY_POINTS: usize = 1024;
@@ -34,6 +35,50 @@ fn recording_root() -> Result<std::path::PathBuf, String> {
                 .map(|v| std::path::PathBuf::from(v).join("OpenAPE/recordings"))
         })
         .ok_or_else(|| "无法定位录制目录".into())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlobalShortcut {
+    CaptureWindow,
+    OpenEditor,
+    PreviousPage,
+    NextPage,
+    OpenPages,
+}
+
+fn global_shortcut(keystroke: &Keystroke) -> Option<GlobalShortcut> {
+    if keystroke.modifiers == Modifiers::default() {
+        return match keystroke.key.as_str() {
+            "f6" => Some(GlobalShortcut::CaptureWindow),
+            "f4" => Some(GlobalShortcut::OpenEditor),
+            _ => None,
+        };
+    }
+    if keystroke.modifiers == Modifiers::control() {
+        return match keystroke.key.as_str() {
+            "pageup" => Some(GlobalShortcut::PreviousPage),
+            "pagedown" => Some(GlobalShortcut::NextPage),
+            _ => None,
+        };
+    }
+    if keystroke.key == "m" && keystroke.modifiers == Modifiers::control_shift() {
+        Some(GlobalShortcut::OpenPages)
+    } else {
+        None
+    }
+}
+
+impl GlobalShortcut {
+    fn scope(self, playback: bool) -> AccessScope {
+        match self {
+            Self::CaptureWindow if !playback => AccessScope::Device,
+            Self::CaptureWindow
+            | Self::OpenEditor
+            | Self::PreviousPage
+            | Self::NextPage
+            | Self::OpenPages => AccessScope::Local,
+        }
+    }
 }
 
 struct WorkspaceModel {
@@ -157,6 +202,9 @@ impl WorkspaceModel {
     }
 
     fn take_over(&mut self, cx: &mut Context<Self>) {
+        if self.taking || !self.access.allows(AccessScope::Takeover) {
+            return;
+        }
         let Access::Held(owner, _) = &self.access else {
             return;
         };
@@ -533,29 +581,42 @@ impl Workspace {
         let pages = cx.new(|cx| pagination::Pages::new(model.clone(), window, cx));
         let recording = model.clone();
         let shortcut = cx.observe_keystrokes(move |workspace, event, window, cx| {
-            if event.keystroke.key == "f6" && event.keystroke.modifiers == Modifiers::default() {
-                recording.update(cx, |model, cx| model.capture_window(cx));
-            }
-            if event.keystroke.key == "f4" && event.keystroke.modifiers == Modifiers::default() {
-                workspace.show_editor_dialog(window, cx);
-            }
-            let keystroke = &event.keystroke;
-            if keystroke.modifiers == Modifiers::control() {
-                let offset = match keystroke.key.as_str() {
-                    "pageup" => -1,
-                    "pagedown" => 1,
-                    _ => 0,
-                };
-                if offset != 0 && !window.has_focused_input(cx) && !window.has_active_dialog(cx) {
-                    workspace
-                        .model
-                        .update(cx, |model, cx| model.cycle_page(offset, cx));
+            let Some(shortcut) = global_shortcut(&event.keystroke) else {
+                return;
+            };
+            let allowed = {
+                let model = recording.read(cx);
+                match shortcut.scope(model.playback.is_some()) {
+                    // F6 与按钮走相同的选量通道检查，不能用 A 的持锁状态拦截仅 B 的录制。
+                    AccessScope::Device => !model.recording_blocked(cx),
+                    scope => model.access.allows(scope),
                 }
-            } else if keystroke.key == "m"
-                && keystroke.modifiers == Modifiers::control_shift()
-                && !window.has_focused_input(cx)
-            {
-                pagination::Pages::show(workspace.pages.clone(), window, cx);
+            };
+            if !allowed {
+                return;
+            }
+            match shortcut {
+                GlobalShortcut::CaptureWindow => {
+                    recording.update(cx, |model, cx| model.capture_window(cx));
+                }
+                GlobalShortcut::OpenEditor => workspace.show_editor_dialog(window, cx),
+                GlobalShortcut::PreviousPage | GlobalShortcut::NextPage => {
+                    if !window.has_focused_input(cx) && !window.has_active_dialog(cx) {
+                        let offset = if matches!(shortcut, GlobalShortcut::PreviousPage) {
+                            -1
+                        } else {
+                            1
+                        };
+                        workspace
+                            .model
+                            .update(cx, |model, cx| model.cycle_page(offset, cx));
+                    }
+                }
+                GlobalShortcut::OpenPages => {
+                    if !window.has_focused_input(cx) {
+                        pagination::Pages::show(workspace.pages.clone(), window, cx);
+                    }
+                }
             }
         });
         let selection_panel = cx.new(|cx| table::SelectionPanel::new(model.clone(), window, cx));
@@ -677,6 +738,18 @@ impl Render for Workspace {
             )
         };
         let chart_hidden = self.model.read(cx).data.chart_hidden();
+        let (access, playback, recording, taking, recording_blocked) = {
+            let model = self.model.read(cx);
+            (
+                model.access.clone(),
+                model.playback.is_some(),
+                model.recording.is_some(),
+                model.taking,
+                model.recording_blocked(cx),
+            )
+        };
+        let takeover_allowed = !taking && access.allows(AccessScope::Takeover);
+        let capture_allowed = playback || !recording_blocked;
         let workspace_title = match self.view {
             WorkspaceView::Observation => "OpenAPE   /   观测工作台",
             WorkspaceView::Calibration => "OpenAPE   /   标定工作台",
@@ -945,14 +1018,15 @@ impl Render for Workspace {
                                 });
                             })),
                     )
-                    .when(self.model.read(cx).playback.is_none(), |row| {
+                    .when(!playback, |row| {
                         row.child(
                             Button::new("live-record")
-                                .label(if self.model.read(cx).recording.is_some() {
+                                .label(if recording {
                                     "停止录制"
                                 } else {
                                     "开始录制"
                                 })
+                                .disabled(!recording && recording_blocked)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.model.update(cx, |m, cx| m.toggle_recording(cx));
                                 })),
@@ -1020,29 +1094,27 @@ impl Render for Workspace {
                                 })),
                         )
                     })
-                    .when(
-                        matches!(&self.model.read(cx).access, Access::Held(..)),
-                        |row| {
-                            row.child(
-                                gpui::component::button::Button::new("take-over")
-                                    .label(if self.model.read(cx).takeover.is_some() {
-                                        "确认终止独占并撤销写权"
-                                    } else {
-                                        "人工接管"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.model.update(cx, |model, cx| model.take_over(cx))
-                                    })),
-                            )
-                        },
-                    )
+                    .when(takeover_allowed, |row| {
+                        row.child(
+                            gpui::component::button::Button::new("take-over")
+                                .label(if self.model.read(cx).takeover.is_some() {
+                                    "确认终止独占并撤销写权"
+                                } else {
+                                    "人工接管"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.model.update(cx, |model, cx| model.take_over(cx))
+                                })),
+                        )
+                    })
                     .child(
                         gpui::component::button::Button::new("capture-window")
-                            .label(if self.model.read(cx).playback.is_some() {
+                            .label(if playback {
                                 "返回实时  F6"
                             } else {
                                 "录制窗口  F6"
                             })
+                            .disabled(!capture_allowed)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.model.update(cx, |model, cx| model.capture_window(cx))
                             })),
@@ -1117,4 +1189,66 @@ pub(super) fn run(host: crate::host::Host) {
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GlobalShortcut, global_shortcut};
+    use gpui::Keystroke;
+    use openape_workbench::{Access, AccessScope};
+
+    fn key(source: &'static str) -> Keystroke {
+        Keystroke::parse(source).expect("测试键位")
+    }
+
+    #[test]
+    fn global_shortcut_scopes_keep_local_view_and_pages_available() {
+        assert_eq!(
+            global_shortcut(&key("f6")),
+            Some(GlobalShortcut::CaptureWindow)
+        );
+        assert_eq!(
+            global_shortcut(&key("f4")),
+            Some(GlobalShortcut::OpenEditor)
+        );
+        assert_eq!(
+            global_shortcut(&key("ctrl-pageup")),
+            Some(GlobalShortcut::PreviousPage)
+        );
+        assert_eq!(
+            global_shortcut(&key("ctrl-pagedown")),
+            Some(GlobalShortcut::NextPage)
+        );
+        assert_eq!(
+            global_shortcut(&key("ctrl-shift-m")),
+            Some(GlobalShortcut::OpenPages)
+        );
+        assert!(global_shortcut(&key("shift-f6")).is_none());
+        assert_eq!(
+            GlobalShortcut::CaptureWindow.scope(false),
+            AccessScope::Device
+        );
+        assert_eq!(
+            GlobalShortcut::CaptureWindow.scope(true),
+            AccessScope::Local
+        );
+
+        for access in [
+            Access::Unknown,
+            Access::Held("cli:alice@instance-1".into(), 17),
+        ] {
+            assert!(!access.allows(GlobalShortcut::CaptureWindow.scope(false)));
+            assert!(access.allows(GlobalShortcut::CaptureWindow.scope(true)));
+            for shortcut in [
+                GlobalShortcut::OpenEditor,
+                GlobalShortcut::PreviousPage,
+                GlobalShortcut::NextPage,
+                GlobalShortcut::OpenPages,
+            ] {
+                assert_eq!(shortcut.scope(false), AccessScope::Local);
+                assert!(access.allows(shortcut.scope(false)));
+            }
+        }
+        assert!(Access::Free.allows(GlobalShortcut::CaptureWindow.scope(false)));
+    }
 }

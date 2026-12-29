@@ -11,6 +11,7 @@ use gpui::{
     *,
 };
 use openape_desktop_source::settings::Snapshot;
+use openape_workbench::AccessScope;
 
 #[derive(Default, PartialEq, Eq)]
 struct SnapshotKey {
@@ -35,7 +36,7 @@ impl FilterCache {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shortcut {
     PagePrev,
     PageNext,
@@ -58,6 +59,20 @@ fn shortcut_for(keystroke: &Keystroke) -> Option<Shortcut> {
         "z" if modifiers == Modifiers::control_shift() => Some(Shortcut::Redo),
         "y" if modifiers == Modifiers::control() => Some(Shortcut::Redo),
         _ => None,
+    }
+}
+
+impl Shortcut {
+    fn scope(self) -> AccessScope {
+        match self {
+            Self::PagePrev
+            | Self::PageNext
+            | Self::MovePrev
+            | Self::MoveNext
+            | Self::Rename
+            | Self::Undo
+            | Self::Redo => AccessScope::Local,
+        }
     }
 }
 
@@ -270,6 +285,19 @@ impl Pages {
         if window.has_focused_input(cx) {
             return false;
         }
+        let scope = shortcut.scope();
+        let allowed = self.model.read(cx).access.allows(scope);
+        if !allowed {
+            let reason = self
+                .model
+                .read(cx)
+                .access
+                .restriction_for(scope)
+                .unwrap_or_else(|| "当前工况操作不可用".into());
+            self.notice = reason;
+            cx.notify();
+            return true;
+        }
         match shortcut {
             Shortcut::PagePrev => self.switch_page(-1, window, cx),
             Shortcut::PageNext => self.switch_page(1, window, cx),
@@ -476,14 +504,22 @@ fn matches_signal(snapshot: &Snapshot, id: &str, query: &str) -> bool {
 impl Render for Pages {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (active, page_names, selected, signals, total_rows) = {
+        let (active, page_names, selected, signals, total_rows, local_allowed) = {
             let model = self.model.read(cx);
             let active = model.data.active_page();
             let page_names: Vec<String> = model.data.page_names().map(str::to_owned).collect();
             let selected = model.selected().to_vec();
             let total_rows = model.data.table().row_count();
             let signals = filtered_signal_ids(model);
-            (active, page_names, selected, signals, total_rows)
+            let local_allowed = model.access.allows(AccessScope::Local);
+            (
+                active,
+                page_names,
+                selected,
+                signals,
+                total_rows,
+                local_allowed,
+            )
         };
         let count = page_names.len();
         let target = self
@@ -497,7 +533,8 @@ impl Render for Pages {
             }
             let mut button = Button::new(format!("page-target-{index}"))
                 .xsmall()
-                .label(name.clone());
+                .label(name.clone())
+                .disabled(!local_allowed);
             button = if Some(index) == target {
                 button.primary()
             } else {
@@ -555,6 +592,7 @@ impl Render for Pages {
                             Button::new(format!("signal-copy-{index}"))
                                 .xsmall()
                                 .label("复制")
+                                .disabled(!local_allowed)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.transfer(&copy_id, false, cx);
                                 })),
@@ -563,6 +601,7 @@ impl Render for Pages {
                             Button::new(format!("signal-move-{index}"))
                                 .xsmall()
                                 .label("移到")
+                                .disabled(!local_allowed)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.transfer(&move_id, true, cx);
                                 })),
@@ -594,6 +633,7 @@ impl Render for Pages {
                             .xsmall()
                             .label("上移")
                             .tooltip("上移当前工况  Alt+↑")
+                            .disabled(!local_allowed)
                             .on_click(cx.listener(|this, _, _, cx| this.move_current(-1, cx))),
                     )
                     .child(
@@ -601,6 +641,7 @@ impl Render for Pages {
                             .xsmall()
                             .label("下移")
                             .tooltip("下移当前工况  Alt+↓")
+                            .disabled(!local_allowed)
                             .on_click(cx.listener(|this, _, _, cx| this.move_current(1, cx))),
                     )
                     .child(
@@ -608,7 +649,9 @@ impl Render for Pages {
                             .xsmall()
                             .label("撤销")
                             .tooltip("撤销工况编辑  Ctrl+Z")
-                            .disabled(!self.model.read(cx).data.can_undo_page_edit())
+                            .disabled(
+                                !local_allowed || !self.model.read(cx).data.can_undo_page_edit(),
+                            )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.restore_layout(false, window, cx)
                             })),
@@ -618,7 +661,9 @@ impl Render for Pages {
                             .xsmall()
                             .label("重做")
                             .tooltip("重做工况编辑  Ctrl+Y / Ctrl+Shift+Z")
-                            .disabled(!self.model.read(cx).data.can_redo_page_edit())
+                            .disabled(
+                                !local_allowed || !self.model.read(cx).data.can_redo_page_edit(),
+                            )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.restore_layout(true, window, cx)
                             })),
@@ -644,6 +689,7 @@ impl Render for Pages {
                             .xsmall()
                             .label("重命名")
                             .tooltip("重命名当前工况  F2")
+                            .disabled(!local_allowed)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.rename_current(window, cx);
                             })),
@@ -675,6 +721,7 @@ impl Render for Pages {
                         Button::new("clear-filter")
                             .xsmall()
                             .label("清除筛选")
+                            .disabled(!local_allowed)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.clear_filter(window, cx);
                             })),
@@ -693,5 +740,37 @@ impl Render for Pages {
                     .text_color(theme.muted_foreground)
                     .child(notice),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shortcut_for;
+    use gpui::Keystroke;
+    use openape_workbench::{Access, AccessScope};
+
+    #[test]
+    fn page_shortcuts_stay_local_when_device_access_is_blocked() {
+        for source in [
+            "f2",
+            "ctrl-pageup",
+            "ctrl-pagedown",
+            "alt-up",
+            "alt-down",
+            "ctrl-z",
+            "ctrl-shift-z",
+            "ctrl-y",
+        ] {
+            let shortcut =
+                shortcut_for(&Keystroke::parse(source).expect("测试键位")).expect("工况快捷键");
+            assert_eq!(shortcut.scope(), AccessScope::Local, "{source}");
+        }
+        assert!(shortcut_for(&Keystroke::parse("shift-f2").expect("测试键位")).is_none());
+        for access in [
+            Access::Unknown,
+            Access::Held("cli:alice@instance-1".into(), 17),
+        ] {
+            assert!(access.allows(AccessScope::Local));
+        }
     }
 }

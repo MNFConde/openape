@@ -1269,3 +1269,45 @@ async fn cancelled_takeover_still_prevents_a_queued_batch_from_dispatching() {
     assert!(pending.exists());
     std::fs::remove_dir_all(dir).expect("清理");
 }
+
+#[tokio::test]
+async fn reacquire_before_expiry_task_runs_still_audits_old_holder_once() {
+    let dir = temp_dir("expiry-reacquire");
+    let mut state = AppState::idle(Arc::new(openape_diag::Metrics::new()));
+    state.interaction.bind(&dir);
+    let state = Arc::new(state);
+    let old = state
+        .interaction
+        .book
+        .lock()
+        .await
+        .acquire(human("previous"), Instant::now() - DEFAULT_LEASE_TTL)
+        .expect("已到期租约");
+    InteractionState::watch_expiry(&state, old.view());
+    let service = OpenApeService::new(state.clone());
+    let new = service
+        .acquire(Request::new(p::ActorRequest {
+            kind: "cli".into(),
+            name: "next".into(),
+        }))
+        .await
+        .expect("重新申请")
+        .into_inner();
+    tokio::task::yield_now().await;
+    service
+        .release(empty_with_token(&new.token))
+        .await
+        .expect("释放");
+    let text = std::fs::read_to_string(dir.join("interaction.jsonl")).expect("审计");
+    let rows = text
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("审计行"))
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["actor"], old.view().audit_label());
+    assert_eq!(rows[0]["action"], "expired");
+    assert_eq!(rows[1]["action"], "acquire");
+    assert_eq!(rows[2]["action"], "release");
+    assert!(!text.contains(&old.token().to_wire()) && !text.contains(&new.token));
+    std::fs::remove_dir_all(dir).expect("清理");
+}
