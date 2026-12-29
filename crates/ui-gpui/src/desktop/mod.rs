@@ -37,7 +37,7 @@ fn recording_root() -> Result<std::path::PathBuf, String> {
 }
 
 struct WorkspaceModel {
-    commits: tokio::sync::mpsc::UnboundedSender<String>,
+    commits: tokio::sync::mpsc::UnboundedSender<(Option<u64>, String)>,
     markers: Vec<Marker>,
     live_markers: Vec<Marker>,
     mark_number: u64,

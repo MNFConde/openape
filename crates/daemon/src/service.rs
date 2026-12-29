@@ -1316,6 +1316,8 @@ struct BatchReceipt {
     transaction: String,
     #[prost(bytes, tag = "3")]
     recovery: Vec<u8>,
+    #[prost(uint64, optional, tag = "4")]
+    readback_us: Option<u64>,
 }
 
 #[tonic::async_trait]
@@ -1419,7 +1421,7 @@ impl proto::calibration_server::Calibration for OpenApeService {
                     }
                     let mut recovered = Vec::new();
                     let result = guard
-                        .write_batch_with_recovery(&inputs, &context, &mut recovered)
+                        .write_batch_timed(&inputs, &context, &mut recovered)
                         .await;
                     if let (Some(journal), Some(tx_id)) = (&journal, tx_id.as_deref()) {
                         let (committed, failure, unrestored) = match &result {
@@ -1437,8 +1439,12 @@ impl proto::calibration_server::Calibration for OpenApeService {
                             )));
                         }
                     }
+                    let readback_us = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|(_, at)| link.capture.as_ref()?.stream().time_us_at(*at));
                     let response = match result {
-                        Ok(items) => proto::BatchWriteResult {
+                        Ok((items, _)) => proto::BatchWriteResult {
                             committed: true,
                             written: items
                                 .into_iter()
@@ -1462,6 +1468,7 @@ impl proto::calibration_server::Calibration for OpenApeService {
                     Ok(Response::new(BatchReceipt {
                         result: response,
                         transaction: tx_id.unwrap_or_default(),
+                        readback_us,
                         recovery,
                     }))
                 })
@@ -1471,6 +1478,11 @@ impl proto::calibration_server::Calibration for OpenApeService {
             .await?
             .into_inner();
         let mut response = Response::new(receipt.result);
+        if let Some(at) = receipt.readback_us {
+            response
+                .metadata_mut()
+                .insert(proto::READBACK_US_HEADER, at.into());
+        }
         if !receipt.transaction.is_empty() {
             response.metadata_mut().insert(
                 proto::TRANSACTION_HEADER,

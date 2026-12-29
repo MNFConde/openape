@@ -525,7 +525,7 @@
         "result": "MCP text：代理返回桌面拒绝/冲突/写入结果（含符号、前后十六进制、审计时刻）；写入后经 daemon 读回核对。",
         "errors": ["MCP_ARGUMENT", "MCP_DENIED", "MCP_OFFLINE", "MCP_EXPIRED", "MCP_STOP", "MCP_CONFLICT", "MCP_NON_SCALAR", "MCP_UNKNOWN", "MCP_DISCONNECTED"]
       },
-      "permissions": {"interaction_lease": true, "write_lease": true, "human_confirmation": true, "notes": "仅本机回环；桌面单次人工批准后才申请临时写权，期望值不符或非标量零写入；已下发结果未知禁止重试，桌面不自动接管。"},
+      "permissions": {"interaction_lease": true, "write_lease": true, "human_confirmation": true, "notes": "仅本机回环；桌面单次人工批准后才申请临时写权，写前须完成连接往返确认，期望值不符或非标量零写入；已下发结果未知禁止重试，桌面不自动接管。"},
       "operation_events": {"status": "partial", "current": "桌面协作栏展示确认摘要；写入以 ai:mcp 署名进入写权审计、快照与读回。", "gap": "P10.05b", "owner": "P10.05b", "note": "统一操作事件序号、进度、接管阻断与历史回查按 P10.05b 补齐。"},
       "diagnostics": ["MCP_ARGUMENT", "MCP_CONFLICT", "MCP_NON_SCALAR", "MCP_DENIED", "MCP_EXPIRED", "MCP_STOP", "MCP_UNKNOWN", "MCP_DISCONNECTED", "写权已过期"],
       "examples": [
@@ -534,6 +534,7 @@
       ],
       "tests": [
         {"path": "crates/desktop-source/tests/dual_channel/assisted.rs", "name": "approval_and_baseline_are_required_before_demo_write"},
+        {"path": "crates/desktop-source/tests/dual_channel/assisted.rs", "name": "tcp_half_close_wrong_reply_and_takeover_at_final_check_never_write"},
         {"path": "crates/desktop-source/tests/dual_channel/assisted.rs", "name": "calibration_write_rejects_non_scalar_targets_without_device_write"},
         {"path": "crates/desktop-source/tests/editor_lease.rs", "name": "for_mcp_acquires_as_ai_actor_and_stays_distinct_from_human"},
         {"path": "crates/cli/tests/assisted.rs", "name": "assisted_tools_validate_before_sending_and_ignore_notifications"},

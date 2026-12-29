@@ -81,6 +81,11 @@ struct Counters {
 }
 
 impl DaqStream {
+    /// 将同一进程的单调时刻换算到采集时间轴，与 CAN、DAQ 样本共用起点。
+    pub fn time_us_at(&self, at: Instant) -> Option<u64> {
+        u64::try_from(at.checked_duration_since(self.epoch)?.as_micros()).ok()
+    }
+
     /// 建一条流。`capacity` 为 0 时用 [`DEFAULT_CAPACITY`]。
     pub fn new(capacity: usize) -> Self {
         Self::build(capacity, None)

@@ -334,6 +334,9 @@ fn marks_use_recording_time_base_and_round_trip_in_mf4() {
     recorder
         .mark("手动".into(), "写回成功".into())
         .expect("登记手动事件");
+    recorder
+        .mark_at(19, "2".into(), "采样间回读".into())
+        .expect("读回时刻不吸附到相邻样本");
     recorder.observe(&value_event(ID, 30, 4.0));
     recorder.observe(&value_event("can:00000100:Speed", 28, 5.0));
     recorder
@@ -358,6 +361,13 @@ fn marks_use_recording_time_base_and_round_trip_in_mf4() {
             cause: EVENT_CAUSE_TOOL,
             name: "手动".into(),
             comment: "写回成功".into(),
+        },
+        RecordingEvent {
+            timestamp_us: 19,
+            event_type: EVENT_TYPE_MARKER,
+            cause: EVENT_CAUSE_TOOL,
+            name: "2".into(),
+            comment: "采样间回读".into(),
         },
         RecordingEvent {
             timestamp_us: 30,

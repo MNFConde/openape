@@ -6,6 +6,14 @@ use tokio::{
     sync::oneshot,
 };
 
+async fn acknowledge(client: &mut TcpStream) {
+    use tokio::io::AsyncReadExt as _;
+    let mut bytes = [0; 31];
+    client.read_exact(&mut bytes).await.expect("收到写前探测");
+    assert!(bytes.starts_with(b"OPENAPE-CHECK ") && bytes.ends_with(b"\n"));
+    client.write_all(&bytes).await.expect("回送写前确认");
+}
+
 async fn request(expected: f64) -> (Intent, TcpStream) {
     file_or_device_request(p::AssistedAction::CalibrationWrite {
         symbol: "cal_kp".into(),
@@ -62,9 +70,10 @@ async fn approval_and_baseline_are_required_before_demo_write() {
             .contains("MCP_CONFLICT")
     );
     assert!(audits(daemon.port).await.is_empty());
-    let (intent, _client) = request(1.5).await;
+    let (intent, mut client) = request(1.5).await;
     let (_stop, rx) = oneshot::channel();
-    let result = intent.approve(daemon.port, rx).await.expect("批准");
+    let (result, ()) = tokio::join!(intent.approve(daemon.port, rx), acknowledge(&mut client));
+    let result = result.expect("批准");
     assert!(result.contains("cal_kp"));
     let records = audits(daemon.port).await;
     assert_eq!(records.len(), 1);
@@ -99,7 +108,8 @@ async fn tcp_half_close_and_extra_bytes_require_fresh_approval_without_write() {
         .await
         .expect("半关闭客户端仍应读取拒绝回执");
     assert_eq!(
-        serde_json::from_str::<Result<String, String>>(&wire).expect("解析半关闭回执"),
+        serde_json::from_str::<Result<String, String>>(wire.lines().last().expect("拒绝回执"))
+            .expect("解析半关闭回执"),
         result
     );
     drop(client);
@@ -147,10 +157,8 @@ async fn tcp_half_close_and_extra_bytes_require_fresh_approval_without_write() {
     assert!(audits(daemon.port).await.is_empty());
 
     let (_stop, rx) = oneshot::channel();
-    let result = intent
-        .approve(daemon.port, rx)
-        .await
-        .expect("新连接显式批准");
+    let (result, ()) = tokio::join!(intent.approve(daemon.port, rx), acknowledge(&mut client));
+    let result = result.expect("新连接显式批准");
     assert!(result.contains("cal_kp"), "{result}");
     let mut wire = String::new();
     client
@@ -244,12 +252,14 @@ async fn marks_one_event_per_confirmed_batch_and_none_on_conflict() {
     assert!(rx.try_recv().is_err());
     call(&mut editor, Action::Release).await.expect("释放");
     for expected in [1.5, 2.5] {
-        let (intent, _client) = write_request("cal_kp", expected, 3.5).await;
+        let (intent, mut client) = write_request("cal_kp", expected, 3.5).await;
         let (_stop, stop) = oneshot::channel();
-        let result = intent
-            .with_commits(tx.clone())
-            .approve(daemon.port, stop)
-            .await;
+        let approval = intent.with_commits(tx.clone()).approve(daemon.port, stop);
+        let result = if expected == 1.5 {
+            approval.await
+        } else {
+            tokio::join!(approval, acknowledge(&mut client)).0
+        };
         if expected == 1.5 {
             assert!(result.is_err());
         } else {
@@ -410,4 +420,32 @@ async fn calibration_selection_requires_current_layout() {
         }
         assert_eq!(Layout::capture(&data), current);
     }
+}
+
+#[tokio::test]
+async fn tcp_half_close_wrong_reply_and_takeover_at_final_check_never_write() {
+    use tokio::io::AsyncReadExt as _;
+    let daemon = DemoHarness::start("assisted-final-guard").await;
+    for mode in 0..3 {
+        let (intent, mut client) = request(1.5).await;
+        let (stop, rx) = oneshot::channel();
+        let approve = intent.approve(daemon.port, rx);
+        let interrupt = async {
+            let mut probe = [0; 31];
+            client.read_exact(&mut probe).await.expect("到达写前确认");
+            assert!(probe.starts_with(b"OPENAPE-CHECK "));
+            match mode {
+                0 => client.shutdown().await.expect("探测后半关闭"),
+                1 => {
+                    probe[14] = b'!';
+                    client.write_all(&probe).await.expect("错误应答");
+                }
+                _ => stop.send(()).expect("确认期间接管"),
+            }
+        };
+        let (outcome, ()) = tokio::join!(approve, interrupt);
+        assert!(outcome.expect_err("未确认不能写入").starts_with("MCP_STOP"));
+        assert!(audits(daemon.port).await.is_empty());
+    }
+    daemon.stop().await;
 }

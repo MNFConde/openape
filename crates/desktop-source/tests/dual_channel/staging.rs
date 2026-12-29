@@ -40,7 +40,11 @@ async fn multi_page_staging_replays_diff_cancel_and_audits_each_item() {
     );
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut editor = acquired(&daemon).await.with_commits(tx);
+    let (timed_tx, mut timed_rx) = mpsc::unbounded_channel();
+    let mut editor = acquired(&daemon)
+        .await
+        .with_commits(tx)
+        .with_timed_commits(timed_tx);
 
     assert!(pages.show_page(0));
     assert_eq!(pages.page_calibrations("A"), ["cal_kp", "cal_mode"]);
@@ -139,6 +143,10 @@ async fn multi_page_staging_replays_diff_cancel_and_audits_each_item() {
     assert_eq!(editor.staged_text(), "");
     assert!(editor.draft("cal_kp").is_none(), "写入后旧草稿应清空");
     let detail = rx.try_recv().expect("一次确认只发一条批次通知");
+    let (verified, timed_detail) = timed_rx.try_recv().expect("回读时间与提交详情");
+    assert!(verified.is_some());
+    assert_eq!(timed_detail, detail);
+    assert!(timed_rx.try_recv().is_err());
     assert!(
         detail.contains("cal_kp[0]") && detail.contains("cal_axis_x[0]"),
         "{detail}"

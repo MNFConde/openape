@@ -810,7 +810,15 @@ async fn replayed_batch_write_downloads_once_audits_each_item_and_rejects_change
     ecu.poke(0x1000, &[0x10, 0x20]);
     ecu.poke(0x1002, &[0x30, 0x40]);
 
-    let harness = start(ecu, "batch-replay").await;
+    let harness = start_with_samples(
+        ecu,
+        "batch-replay",
+        vec![boot::SampleSpec {
+            address: 0x2000,
+            len: 2,
+        }],
+    )
+    .await;
     let mut clients = connect_clients(&harness.url).await;
     let mut interaction = p::interaction_client::InteractionClient::connect(harness.url.clone())
         .await
@@ -848,8 +856,13 @@ async fn replayed_batch_write_downloads_once_audits_each_item_and_rejects_change
             .get(p::TRANSACTION_HEADER)
             .expect("回执批次号")
             .clone();
-        if let Some(first) = previous.replace(id.clone()) {
-            assert_eq!(id, first);
+        let at = result
+            .metadata()
+            .get(p::READBACK_US_HEADER)
+            .expect("回读时标")
+            .clone();
+        if let Some(first) = previous.replace((id.clone(), at.clone())) {
+            assert_eq!((id, at), first);
         }
         let result = result.into_inner();
         assert!(result.committed);
@@ -1020,6 +1033,7 @@ async fn replayed_failed_batch_keeps_receipt_order_and_device_calls() {
         &[1, 1, 0, 1],
         "恢复明细须按逆序记录请求下标与结果"
     );
+    assert!(first.metadata().get(p::READBACK_US_HEADER).is_none());
     let first = first.into_inner();
     assert!(!first.committed, "部分写失败不能误报已提交");
     assert!(!first.failure.is_empty(), "失败回执须说明失败原因");

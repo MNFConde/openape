@@ -428,7 +428,7 @@ impl Workspace {
         }
         let (stop, rx) = oneshot::channel();
         panel.stop = Some(Some(stop));
-        let intent = intent.with_commits(self.model.read(cx).commits.clone());
+        let intent = intent.with_timed_commits(self.model.read(cx).commits.clone());
         let port = self.model.read(cx).port;
         let summary = intent.summary();
         panel.label = failure.unwrap_or_else(|| {

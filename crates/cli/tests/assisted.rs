@@ -53,6 +53,13 @@ fn assisted_tools_validate_before_sending_and_ignore_notifications() {
         serde_json::from_str::<Value>(&line).expect("JSON"),
         json!({"name":"calibration_write","arguments":args})
     );
+    let probe = "OPENAPE-CHECK 0123456789abcdef";
+    writeln!(socket, "{probe}").expect("写前探测");
+    line.clear();
+    BufReader::new(&socket)
+        .read_line(&mut line)
+        .expect("写前回执");
+    assert_eq!(line, format!("{probe}\n"));
     writeln!(socket, "{}", json!({"Err":"MCP_DENIED"})).expect("拒绝");
     drop(socket);
     drop(listener);

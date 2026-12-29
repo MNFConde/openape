@@ -493,8 +493,17 @@ async fn editor_prepares_scalars_curves_and_maps_before_one_verified_batch() {
     let result = s
         .write_batch(request(&auth, proto::BatchWriteRequest { writes }))
         .await
-        .expect("写批次")
-        .into_inner();
+        .expect("写批次");
+    let at = result
+        .metadata()
+        .get(proto::READBACK_US_HEADER)
+        .expect("回读时间")
+        .to_str()
+        .expect("微秒文本")
+        .parse::<u64>()
+        .expect("微秒");
+    assert!(at > 0);
+    let result = result.into_inner();
     assert!(result.committed, "{}", result.failure);
     assert_eq!(result.written.len(), 4);
     assert!(result.unrestored.is_empty());

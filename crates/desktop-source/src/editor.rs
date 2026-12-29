@@ -226,6 +226,7 @@ pub enum Action {
 pub struct Editor {
     pending_correlation: Option<String>,
     commits: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    timed_commits: Option<tokio::sync::mpsc::UnboundedSender<(Option<u64>, String)>>,
     port: u16,
     actor_kind: &'static str,
     actor_name: &'static str,
@@ -242,11 +243,21 @@ impl Editor {
         self
     }
 
+    /// 为成功的整次写入发送一条带回读采集时间的变更通知；旧服务时间为 None。
+    pub fn with_timed_commits(
+        mut self,
+        commits: tokio::sync::mpsc::UnboundedSender<(Option<u64>, String)>,
+    ) -> Self {
+        self.timed_commits = Some(commits);
+        self
+    }
+
     /// 创建指向本机 daemon 的编辑器。
     pub fn new(port: u16) -> Self {
         Self {
             port,
             commits: None,
+            timed_commits: None,
             pending_correlation: None,
             actor_kind: "human",
             actor_name: ACTOR_NAME,
@@ -542,13 +553,13 @@ impl Editor {
     }
 
     async fn commit(&mut self, input: String) -> Result<String, String> {
-        self.commit_checked(input, || Ok(())).await
+        self.commit_checked(input, std::future::ready(Ok(()))).await
     }
 
     pub(crate) async fn commit_checked(
         &mut self,
         input: String,
-        before_send: impl FnOnce() -> Result<(), String>,
+        before_send: impl std::future::Future<Output = Result<(), String>>,
     ) -> Result<String, String> {
         self.require_lease()?;
         let values = parse_commit(&input, &self.drafts, &self.metadata)?;
@@ -569,47 +580,12 @@ impl Editor {
             reference.parse().map_err(|_| "批次核查码无效")?,
         );
         // 最后一个异步预检结束后再确认授权。在途写入必须等待回执。
-        before_send()?;
+        before_send.await?;
         self.pending_correlation = Some(reference.clone());
         match CalibrationClient::new(channel).write_batch(batch).await {
             Ok(result) => {
                 let (metadata, result, _) = result.into_parts();
-                if let Some(tx) = &self.commits
-                    && result.committed
-                    && result.written.len() == values.len()
-                    && let Some(last) = result.written.last()
-                {
-                    use std::fmt::Write as _;
-                    let mut detail = format!(
-                        "{} · {} · {} 项",
-                        self.actor_name,
-                        last.audited_at,
-                        values.len()
-                    );
-                    let mut count = 0;
-                    for value in &values {
-                        if let Some(original) = self.drafts.get(&value.symbol) {
-                            for (index, (old, new)) in
-                                original.values.iter().zip(&value.values).enumerate()
-                            {
-                                if old != new {
-                                    count += 1;
-                                    if count <= 32 {
-                                        let _ = write!(
-                                            detail,
-                                            "\n{}[{}]  {} → {}",
-                                            value.symbol, index, old, new
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if count > 32 {
-                        let _ = write!(detail, "\n另有 {} 处变更，详见写入审计", count - 32);
-                    }
-                    let _ = tx.send(detail);
-                }
+                self.notify_commit(&metadata, &result, &values);
                 self.clear_edits();
                 render_commit(result, &metadata, &values)
             }
@@ -731,6 +707,60 @@ impl Editor {
         self.staged.clear();
     }
 
+    fn notify_commit(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+        result: &p::BatchWriteResult,
+        values: &[p::CalibrationValues],
+    ) {
+        if !result.committed
+            || result.written.len() != values.len()
+            || (self.commits.is_none() && self.timed_commits.is_none())
+        {
+            return;
+        }
+        let Some(last) = result.written.last() else {
+            return;
+        };
+        use std::fmt::Write as _;
+        let mut detail = format!(
+            "{} · {} · {} 项",
+            self.actor_name,
+            last.audited_at,
+            values.len()
+        );
+        let mut count = 0;
+        for value in values {
+            if let Some(original) = self.drafts.get(&value.symbol) {
+                for (index, (old, new)) in original.values.iter().zip(&value.values).enumerate() {
+                    if old != new {
+                        count += 1;
+                        if count <= 32 {
+                            let _ =
+                                write!(detail, "\n{}[{}]  {} → {}", value.symbol, index, old, new);
+                        }
+                    }
+                }
+            }
+        }
+        if count > 32 {
+            let _ = write!(detail, "\n另有 {} 处变更，详见写入审计", count - 32);
+        }
+        match (&self.commits, &self.timed_commits) {
+            (Some(plain), Some(timed)) => {
+                let _ = plain.send(detail.clone());
+                let _ = timed.send((readback_us(metadata), detail));
+            }
+            (Some(plain), None) => {
+                let _ = plain.send(detail);
+            }
+            (None, Some(timed)) => {
+                let _ = timed.send((readback_us(metadata), detail));
+            }
+            (None, None) => {}
+        }
+    }
+
     fn validate_staged_commit(&self, values: &[p::CalibrationValues]) -> Result<(), String> {
         if self.staged.is_empty() || self.staged.as_slice() == values {
             Ok(())
@@ -807,6 +837,13 @@ fn is_lease_expired(status: &tonic::Status) -> bool {
         .get(REASON_HEADER)
         .and_then(|value| value.to_str().ok())
         == Some(LEASE_EXPIRED_REASON)
+}
+
+fn readback_us(metadata: &tonic::metadata::MetadataMap) -> Option<u64> {
+    metadata
+        .get(p::READBACK_US_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
 }
 
 fn response_metadata<T>(response: &tonic::Response<T>) -> CalibrationMetadata {

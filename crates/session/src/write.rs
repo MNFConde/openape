@@ -12,6 +12,7 @@
 //! [D-13]: ../../../docs/decisions.md#d-13-信息源两档输入与写入安全
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use openape_cal_core::{Address, ByteLen, Dataset, Entry, SourceMode, Symbol, Timestamp, Variable};
 use openape_diag::{Domain, Fault, FaultCode, Severity};
@@ -173,6 +174,18 @@ impl Session {
         context: &WriteContext,
         recovered: &mut Vec<(usize, bool)>,
     ) -> Result<Vec<Written>, BatchFailure> {
+        self.write_batch_timed(writes, context, recovered)
+            .await
+            .map(|(items, _)| items)
+    }
+
+    /// 返回成功批次最后一项回读核对完成的单调时刻，排除审计与 RPC 延迟。
+    pub async fn write_batch_timed(
+        &mut self,
+        writes: &[(Variable, Vec<u8>)],
+        context: &WriteContext,
+        recovered: &mut Vec<(usize, bool)>,
+    ) -> Result<(Vec<Written>, Instant), BatchFailure> {
         recovered.clear();
         if writes.is_empty() || writes.len() > 256 {
             return Err(BatchFailure::new("批次须包含 1 至 256 项"));
@@ -197,10 +210,11 @@ impl Session {
             spans.push((start, end));
         }
         let mut completed = Vec::new();
+        let mut last_verified = None;
         let mut originals = Vec::new();
         for (target, value) in writes {
             let address = target.address();
-            let result: Result<Written, Fault> = async {
+            let result: Result<(Written, Instant), Fault> = async {
                 let len = target.byte_len().ok_or_else(|| write_fault("长度无效"))?;
                 let before = self.read(address, len).await?;
                 originals.push((target, len, before.clone()));
@@ -211,7 +225,10 @@ impl Session {
             }
             .await;
             match result {
-                Ok(written) => completed.push(written),
+                Ok((written, at)) => {
+                    completed.push(written);
+                    last_verified = Some(at);
+                }
                 Err(err) => {
                     let mut failure = BatchFailure::new(format!("{address}: {err}"));
                     for (index, (item, len, bytes)) in originals.into_iter().enumerate().rev() {
@@ -249,7 +266,9 @@ impl Session {
                 }
             }
         }
-        Ok(completed)
+        last_verified
+            .map(|at| (completed, at))
+            .ok_or_else(|| BatchFailure::new("批次缺少回读结果"))
     }
 
     /// 单点写：长度校验 → 写前读回 → 快照 → 写 → 读回 → 审计。
@@ -262,7 +281,9 @@ impl Session {
         value: &[u8],
         context: &WriteContext,
     ) -> Result<Written, Fault> {
-        self.write_checked(target, value, context, None).await
+        self.write_checked(target, value, context, None)
+            .await
+            .map(|(written, _)| written)
     }
 
     async fn write_checked(
@@ -271,7 +292,7 @@ impl Session {
         value: &[u8],
         context: &WriteContext,
         original: Option<Vec<u8>>,
-    ) -> Result<Written, Fault> {
+    ) -> Result<(Written, Instant), Fault> {
         let expected = target.byte_len().ok_or_else(|| {
             write_fault(format!("{} 的维度不合法，算不出字节长度", target.symbol()))
         })?;
@@ -310,6 +331,7 @@ impl Session {
             return Err(write_fault("最终读回值不符"));
         }
 
+        let verified_at = Instant::now();
         let audit = AuditRecord {
             at: Timestamp::now(),
             actor: context.actor().to_owned(),
@@ -321,15 +343,18 @@ impl Session {
         };
         context.audit().append(&audit)?;
 
-        Ok(Written {
-            symbol: target.symbol().clone(),
-            address,
-            before,
-            after,
-            snapshot: snapshot_path,
-            audit,
-            range,
-        })
+        Ok((
+            Written {
+                symbol: target.symbol().clone(),
+                address,
+                before,
+                after,
+                snapshot: snapshot_path,
+                audit,
+                range,
+            },
+            verified_at,
+        ))
     }
 
     /// 回滚一份快照：把快照里的每条按单点写的路数写回去（含审计）。

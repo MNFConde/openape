@@ -66,7 +66,7 @@ impl Form {
             dedicated: false,
             catalog_offset: 0,
             editor: Some(
-                Editor::new(model.read(cx).port).with_commits(model.read(cx).commits.clone()),
+                Editor::new(model.read(cx).port).with_timed_commits(model.read(cx).commits.clone()),
             ),
             model,
             names,

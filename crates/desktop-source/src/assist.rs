@@ -13,6 +13,7 @@ use tokio::{
 pub struct Intent {
     action: AssistedAction,
     commits: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    timed_commits: Option<tokio::sync::mpsc::UnboundedSender<(Option<u64>, String)>>,
     socket: std::net::TcpStream,
     received: tokio::time::Instant,
 }
@@ -64,6 +65,7 @@ impl Intent {
         Ok(Self {
             action,
             commits: None,
+            timed_commits: None,
             socket: socket.into_std().map_err(|e| e.to_string())?,
             received: tokio::time::Instant::now(),
         })
@@ -95,6 +97,15 @@ impl Intent {
     /// 绑定桌面的提交事件接收端。
     pub fn with_commits(mut self, tx: tokio::sync::mpsc::UnboundedSender<String>) -> Self {
         self.commits = Some(tx);
+        self
+    }
+
+    /// 绑定带回读采集时间的提交事件接收端；旧服务时间为 None。
+    pub fn with_timed_commits(
+        mut self,
+        tx: tokio::sync::mpsc::UnboundedSender<(Option<u64>, String)>,
+    ) -> Self {
+        self.timed_commits = Some(tx);
         self
     }
 
@@ -322,6 +333,31 @@ impl Intent {
         Ok(())
     }
 
+    // peek 只能说明本机目前没有读到 FIN，不能证明对端还能发送。
+    // 所有异步预检完成后再做一次往返，确认仍是同一个已批准请求。
+    async fn confirm_peer(&self, stop: &mut oneshot::Receiver<()>) -> Result<(), String> {
+        use std::hash::BuildHasher as _;
+        self.connected(stop)?;
+        let nonce = std::collections::hash_map::RandomState::new().hash_one(self.received);
+        let probe = format!("OPENAPE-CHECK {nonce:016x}\n");
+        let exchange = async {
+            let mut stream = TcpStream::from_std(self.socket.try_clone()?)?;
+            stream.write_all(probe.as_bytes()).await?;
+            let mut answer = vec![0; probe.len()];
+            stream.read_exact(&mut answer).await?;
+            Ok::<_, std::io::Error>(answer == probe.as_bytes())
+        };
+        tokio::select! {
+            _ = &mut *stop => return Err("MCP_STOP: 已接管，未写入".into()),
+            result = timeout(Duration::from_secs(2), exchange) => {
+                if !matches!(result, Ok(Ok(true))) {
+                    return Err("MCP_STOP: 写前连接确认失败，未写入，请重新申请".into());
+                }
+            }
+        }
+        self.connected(stop)
+    }
+
     async fn execute(&self, port: u16, stop: &mut oneshot::Receiver<()>) -> Result<String, String> {
         if matches!(
             self.capability(),
@@ -335,6 +371,9 @@ impl Intent {
         let mut editor = Editor::for_mcp(port);
         if let Some(tx) = &self.commits {
             editor = editor.with_commits(tx.clone());
+        }
+        if let Some(tx) = &self.timed_commits {
+            editor = editor.with_timed_commits(tx.clone());
         }
         let AssistedAction::CalibrationWrite {
             symbol,
@@ -365,7 +404,7 @@ impl Intent {
             self.connected(stop)?;
             timeout(
                 Duration::from_secs(10),
-                editor.commit_checked(input, || self.connected(stop)),
+                editor.commit_checked(input, self.confirm_peer(stop)),
             )
             .await
             .map_err(|_| "MCP_UNKNOWN: 超时，请核对设备和审计，禁止直接重试")?

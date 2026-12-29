@@ -61,6 +61,8 @@ pub enum AssistedAction {
     },
 }
 
+/// 成功批次末项回读核对完成时的采集时间，单位微秒。
+pub const READBACK_US_HEADER: &str = "x-openape-readback-us";
 /// 发起端的批次核查码，仅用于回执丢失后定位账本，不能代替请求去重或写权。
 pub const CORRELATION_HEADER: &str = "x-openape-correlation";
 /// 批次回执返回的审计事务编号；ListAudit 可指定同一编号筛选。

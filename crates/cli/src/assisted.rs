@@ -49,6 +49,18 @@ fn exchange(
     serde_json::to_writer(&stream, action)?;
     stream.write_all(b"\n")?;
     let mut response = String::new();
-    BufReader::new(stream.take(1024 * 1024)).read_line(&mut response)?;
+    let mut reader = BufReader::new(stream.take(1024 * 1024));
+    reader.read_line(&mut response)?;
+    if matches!(action, AssistedAction::CalibrationWrite { .. })
+        && let Some(nonce) = response
+            .strip_prefix("OPENAPE-CHECK ")
+            .and_then(|v| v.strip_suffix('\n'))
+        && nonce.len() == 16
+        && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        reader.get_mut().get_mut().write_all(response.as_bytes())?;
+        response.clear();
+        reader.read_line(&mut response)?;
+    }
     Ok(serde_json::from_str(&response)?)
 }
