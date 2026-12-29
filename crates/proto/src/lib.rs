@@ -54,4 +54,9 @@ pub enum AssistedAction {
         /// 目标物理值。
         value: f64,
     },
+    /// 按通道汇总当前工程各页的去重标定符号并载入桌面选量。
+    CalibrationSelection {
+        /// 通道，仅接受 A 或 B。
+        channel: String,
+    },
 }

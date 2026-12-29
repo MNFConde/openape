@@ -13,7 +13,7 @@ use tokio::{
 pub struct Intent {
     action: AssistedAction,
     commits: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-    socket: TcpStream,
+    socket: std::net::TcpStream,
     received: tokio::time::Instant,
 }
 
@@ -64,7 +64,7 @@ impl Intent {
         Ok(Self {
             action,
             commits: None,
-            socket,
+            socket: socket.into_std().map_err(|e| e.to_string())?,
             received: tokio::time::Instant::now(),
         })
     }
@@ -72,6 +72,9 @@ impl Intent {
     /// 由已验证的参数生成，不能由调用方指定展示文案。
     pub fn summary(&self) -> String {
         match &self.action {
+            AssistedAction::CalibrationSelection { channel } => {
+                format!("通道 {channel:?} · 汇总各页标定选量（仅替换输入，不读取设备）")
+            }
             AssistedAction::WorkbenchGroup {
                 page,
                 operation,
@@ -79,7 +82,7 @@ impl Intent {
                 members,
             } => format!("工况 {page:?} · {operation} · 组 {group:?} · {members:?}"),
             AssistedAction::ProjectPublish {} => "发布已预览的工程包".into(),
-            AssistedAction::ReplayReport {} => "导出当前回放的原始 MF4 和 SVG 报告到本机".into(),
+            AssistedAction::ReplayReport {} => "导出当前回放的原始 MF4 和多格式报告到本机".into(),
             AssistedAction::SessionStatus {} => "主通道 · 查询写权和标定目录".into(),
             AssistedAction::CalibrationWrite {
                 symbol,
@@ -98,12 +101,53 @@ impl Intent {
     /// 清单中的稳定标识，取自已验证的请求类型。
     pub fn capability(&self) -> &'static str {
         match self.action {
+            AssistedAction::CalibrationSelection { .. } => "calibration.selection",
             AssistedAction::WorkbenchGroup { .. } => "workbench.group",
             AssistedAction::ProjectPublish {} => "project.publish",
             AssistedAction::ReplayReport {} => "replay.report",
             AssistedAction::SessionStatus {} => "session.status",
             AssistedAction::CalibrationWrite { .. } => "calibration.scalar_write",
         }
+    }
+
+    /// 汇总请求的目标通道，仅支持当前工作台的 A 或 B。
+    pub fn selection_channel(&self) -> Option<&str> {
+        match &self.action {
+            AssistedAction::CalibrationSelection { channel } => Some(channel),
+            _ => None,
+        }
+    }
+
+    /// 确认后同步载入本机选量，再异步发送回执。调用方负责核对编辑框快照。
+    pub fn apply_selection(
+        self,
+        data: &openape_workbench::Workbench,
+        snapshot: &crate::project::Layout,
+        mut stop: oneshot::Receiver<()>,
+        load: impl FnOnce(&str, &[String]) -> Result<(), String>,
+    ) -> impl std::future::Future<Output = Result<String, String>> + Send + 'static {
+        let result = (|| {
+            let channel = self
+                .selection_channel()
+                .ok_or("MCP_ARGUMENT: 请求类型错误")?;
+            if &crate::project::Layout::capture(data) != snapshot {
+                return Err("MCP_STOP: 工况或选量已改变，需重新审批".into());
+            }
+            let symbols = data
+                .all_page_calibrations(channel)
+                .map_err(|e| format!("MCP_ARGUMENT: {e}"))?;
+            if symbols.is_empty() {
+                return Err("MCP_ARGUMENT: 各页均无标定选量，保留当前输入".into());
+            }
+            self.connected(&mut stop)?;
+            load(channel, &symbols)?;
+            Ok(format!(
+                "通道 {channel} · 已载入 {} 项，未读取设备 · {}",
+                symbols.len(),
+                symbols.join(" ")
+            ))
+        })();
+        async move { self.reply(result).await }
     }
 
     /// 本机同步应用，回执异步发送。审批快照变化、断连或接管均阻止变更。
@@ -238,7 +282,7 @@ impl Intent {
             .await
     }
 
-    async fn reply(mut self, result: Result<String, String>) -> Result<String, String> {
+    async fn reply(self, result: Result<String, String>) -> Result<String, String> {
         // 文件系统错误可能带有绝对路径，详细信息只留给本机操作者。
         let wire = match &result {
             Err(error)
@@ -254,8 +298,10 @@ impl Intent {
         };
         let mut data = serde_json::to_vec(&wire).map_err(|e| e.to_string())?;
         data.push(b'\n');
+        let mut socket = TcpStream::from_std(self.socket)
+            .map_err(|_| format!("MCP_DISCONNECTED: 回执未送达，请核对 {result:?}"))?;
         if !matches!(
-            timeout(Duration::from_secs(2), self.socket.write_all(&data)).await,
+            timeout(Duration::from_secs(2), socket.write_all(&data)).await,
             Ok(Ok(()))
         ) {
             return Err(format!("MCP_DISCONNECTED: 回执未送达，请核对 {result:?}"));
@@ -267,8 +313,9 @@ impl Intent {
         if self.received.elapsed() >= Duration::from_secs(30) {
             return Err("MCP_EXPIRED: 已超时，需重新确认".into());
         }
+        // 直接检查非阻塞套接字。异步运行时尚未分发 FIN 时，缓存的就绪位可能仍为假。
         if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty))
-            || !matches!(self.socket.try_read(&mut [0]),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
+            || !matches!(self.socket.peek(&mut [0]),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
         {
             return Err("MCP_STOP: 已接管、连接中断或收到额外数据".into());
         }
@@ -276,8 +323,10 @@ impl Intent {
     }
 
     async fn execute(&self, port: u16, stop: &mut oneshot::Receiver<()>) -> Result<String, String> {
-        if self.capability() == "workbench.group"
-            || self.is_report()
+        if matches!(
+            self.capability(),
+            "workbench.group" | "calibration.selection"
+        ) || self.is_report()
             || matches!(self.action, AssistedAction::ProjectPublish {})
         {
             return Err("MCP_ARGUMENT: 需要桌面提供当前回放或工程预览".into());

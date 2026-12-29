@@ -446,6 +446,49 @@
       ]
     },
     {
+      "id": "calibration.selection",
+      "domain": "calibration",
+      "title": "跨页标定选量汇总",
+      "summary": "按通道汇总全部分页的去重标定符号并载入桌面选量；经人工确认，不读写设备。",
+      "human": [
+        {"kind": "desktop-ui", "entry": "crates/ui-gpui/src/desktop/editor.rs", "symbol": "Form::page_symbols", "detail": "标定页“汇总各页”按当前通道去重载入选量"}
+      ],
+      "mcp": {
+        "status": "implemented",
+        "tool": "calibration_selection",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "channel": {
+                "type": "string",
+                "enum": ["A", "B"]
+              }
+            },
+            "required": ["channel"],
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": ["MCP_ARGUMENT", "MCP_DENIED", "MCP_OFFLINE", "MCP_EXPIRED", "MCP_STOP", "MCP_UNKNOWN"]
+        }
+      },
+      "cli": [],
+      "cli_note": "标定选量依赖桌面当前分页布局，无 CLI 子命令。",
+      "contract": {
+        "input": "channel 只接受 A 或 B；桌面人工确认后按当前工程分页汇总去重标定符号。",
+        "result": "当前通道各页按页序首次出现的去重标定符号清单，并载入桌面选量；不读写设备。",
+        "errors": ["MCP_ARGUMENT", "MCP_DENIED", "MCP_OFFLINE", "MCP_EXPIRED", "MCP_STOP", "MCP_UNKNOWN"]
+      },
+      "permissions": {"interaction_lease": false, "write_lease": false, "human_confirmation": true, "notes": "只在本地汇总分页标定符号并载入选量，不申请写权、不访问 ECU。"},
+      "operation_events": {"status": "partial", "current": "桌面协作栏展示确认摘要，批准后载入选量。", "gap": "P10.05b", "owner": "P10.05b", "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"},
+      "diagnostics": ["MCP_ARGUMENT", "MCP_DENIED", "MCP_OFFLINE", "MCP_EXPIRED", "MCP_STOP", "MCP_UNKNOWN"],
+      "examples": ["openape mcp → tools/call calibration_selection {\"channel\":\"A\"}", "人工点击“汇总各页”或在协作栏确认 MCP 汇总请求"],
+      "tests": [
+        {"path": "crates/desktop-source/tests/dual_channel/assisted.rs", "name": "calibration_selection_requires_current_layout"}
+      ]
+    },
+    {
       "id": "calibration.scalar_write",
       "domain": "calibration",
       "title": "单标量写入",

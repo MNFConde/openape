@@ -1,9 +1,11 @@
+mod location;
 use super::*;
 use gpui::component::{
     ActiveTheme as _, Disableable as _, WindowExt,
     button::{Button, ButtonVariants as _},
     input::{Input, InputState, Position, Textarea, TextareaState},
 };
+use location::locate_config_issue;
 use openape_desktop_source::{
     project::{
         ExportPreview, ExportPurpose, Layout, PreparedExport, import_project, prepare_export,
@@ -762,14 +764,11 @@ impl Settings {
             cx.notify();
             return;
         }
-        if !matches!(action, Action::Inspect) {
-            if self.model.read(cx).recording_uses_channel(cx) {
-                self.message = "请先停止包含本通道的录制，再修改连接与采集配置。".into();
-                cx.notify();
-                return;
-            }
-            self.directory = EventDirectory::default();
-            self.list = 0;
+        let changes_connection = !matches!(action, Action::Inspect);
+        if changes_connection && self.model.read(cx).recording_uses_channel(cx) {
+            self.message = "请先停止包含本通道的录制，再修改连接与采集配置。".into();
+            cx.notify();
+            return;
         }
         let submitted = match &action {
             Action::Configure(config) => Some(config.clone()),
@@ -795,6 +794,10 @@ impl Settings {
                 panel.pending = Pending::None;
                 match result {
                     Ok(snapshot) => {
+                        if changes_connection {
+                            panel.directory = EventDirectory::default();
+                            panel.list = 0;
+                        }
                         if let Some(config) = submitted.as_deref() {
                             panel.applied_config = Some(config.to_owned());
                             panel.config_issue = None;
@@ -1048,11 +1051,6 @@ impl Render for Settings {
             config_section = config_section.child(
                 h_flex()
                     .gap_2()
-                    .child(div().flex_1().child(format!(
-                        "错误定位 · {} · {}",
-                        issue_location(&issue),
-                        issue.detail
-                    )))
                     .child(
                         Button::new("locate-config-error")
                             .label("定位错误行")
@@ -1062,6 +1060,19 @@ impl Render for Settings {
                                     this.focus_issue(&issue, window, cx);
                                 }
                             })),
+                    )
+                    .child(
+                        div()
+                            .id("config-error-detail")
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(56.))
+                            .overflow_y_scroll()
+                            .child(format!(
+                                "错误定位 · {} · {}",
+                                issue_location(&issue),
+                                issue.detail
+                            )),
                     ),
             );
         }
@@ -1091,10 +1102,10 @@ impl Render for Settings {
         );
 
         v_flex().px_4().py_2().gap_2().text_sm()
-            .when(!matches!(self.model.read(cx).channel, channels::Channel::Secondary(_)), |column| column.child(self.project_controls(cx)))
             .child(actions)
             .child(div().child(self.message.clone()))
             .child(config_section)
+            .when(!matches!(self.model.read(cx).channel, channels::Channel::Secondary(_)), |column| column.child(self.project_controls(cx)))
             .child("首行写 schema_version = 2；连接来源 channel / replay / xcp_udp / socketcand 只能选一个。断开后可应用配置。")
             .child(self.event_controls(cx))
             .child(h_flex().gap_2()
@@ -1243,217 +1254,4 @@ fn top_level_dependency_keys(config: &str) -> Vec<&'static str> {
         }
     }
     keys
-}
-
-const CONFIG_FIELDS: [&str; 34] = [
-    "reconnect_delay_ms",
-    "reconnect_attempts",
-    "socketcand_channel",
-    "address_extension",
-    "xcp_udp_headered",
-    "schema_version",
-    "daq_timestamp",
-    "timeout_ms",
-    "source_id",
-    "socketcand",
-    "daq_event",
-    "frame_len",
-    "extended",
-    "mux_value",
-    "start_bit",
-    "dto_header",
-    "xcp_udp",
-    "channel",
-    "replay",
-    "adapter",
-    "endian",
-    "signed",
-    "offset",
-    "can_id",
-    "scale",
-    "width",
-    "mux_id",
-    "fields",
-    "tx_id",
-    "rx_id",
-    "a2l",
-    "dbc",
-    "elf",
-    "id",
-];
-
-fn locate_config_issue(config: &str, error: &str) -> ConfigIssue {
-    let lines: Vec<&str> = config.lines().collect();
-    let field = error_field(error);
-    let mut line = error_line(error);
-    let mut column = error_column(error);
-    if line.is_none()
-        && let Some(field) = field.as_deref()
-    {
-        line = find_field_line(&lines, field);
-        if let Some(line) = line {
-            column = lines.get(line).and_then(|text| field_column(text, field));
-        }
-    }
-    if line.is_none() && error.contains("schema_version") {
-        line = find_field_line(&lines, "schema_version").or(Some(0));
-    }
-    if let Some(found) = line {
-        let found = found.min(lines.len().saturating_sub(1));
-        line = Some(found);
-        column = column.or_else(|| {
-            lines
-                .get(found)
-                .map(|text| text.len() - text.trim_start().len())
-        });
-    }
-    let field = field.or_else(|| {
-        line.and_then(|line| lines.get(line))
-            .and_then(|text| line_field(text))
-            .map(str::to_owned)
-    });
-    ConfigIssue {
-        field,
-        line,
-        column,
-        detail: error.to_owned(),
-    }
-}
-
-fn error_line(error: &str) -> Option<usize> {
-    let mut rest = error;
-    while let Some(start) = rest.find("第 ") {
-        let after = &rest[start + "第 ".len()..];
-        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-        if !digits.is_empty() && after[digits.len()..].starts_with(" 行") {
-            return digits
-                .parse::<usize>()
-                .ok()
-                .filter(|n| *n > 0)
-                .map(|n| n - 1);
-        }
-        rest = after;
-    }
-    number_after(error, "line ")
-        .or_else(|| number_after(error, "Line "))
-        .and_then(|line| line.checked_sub(1))
-}
-
-fn error_column(error: &str) -> Option<usize> {
-    number_after(error, "column ")
-        .or_else(|| number_after(error, "Column "))
-        .and_then(|column| column.checked_sub(1))
-}
-
-fn number_after(text: &str, marker: &str) -> Option<usize> {
-    let start = text.find(marker)? + marker.len();
-    let digits: String = text[start..]
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse().ok()
-    }
-}
-
-fn after<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
-    text.split_once(marker).map(|(_, rest)| rest)
-}
-
-fn leading_field(text: &str) -> Option<String> {
-    let field: String = text
-        .chars()
-        .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '[' | ']'))
-        .collect();
-    (!field.is_empty()).then_some(field)
-}
-
-fn error_field(error: &str) -> Option<String> {
-    if error.contains("配置缺少 schema_version") || error.contains("配置版本") {
-        return Some("schema_version".into());
-    }
-    if let Some(rest) = after(error, "配置项 ")
-        && let Some(field) = leading_field(rest)
-    {
-        return Some(field);
-    }
-    if let Some(rest) = after(error, "不认识的键 ")
-        && let Some(field) = leading_field(rest)
-    {
-        return Some(field);
-    }
-    if let Some(rest) = after(error, "配置同时指定了多个连接来源（")
-        && let Some(fields) = rest.split('）').next()
-        && let Some(field) = fields
-            .split('/')
-            .map(str::trim)
-            .find(|item| CONFIG_FIELDS.iter().any(|field| field == item))
-    {
-        return Some(field.to_owned());
-    }
-    if let Some(rest) = after(error, "适配配置无效：")
-        && let Some(field) = leading_field(rest)
-        && field.contains('.')
-    {
-        return Some(field);
-    }
-    if let Some(rest) = after(error, "字段 ")
-        && let Some(field) = leading_field(rest)
-    {
-        return Some(field);
-    }
-    if let Some(rest) = after(error, "工程配置 ")
-        && let Some(field) = leading_field(rest)
-        && matches!(field.as_str(), "a2l" | "dbc" | "elf")
-    {
-        return Some(field);
-    }
-    CONFIG_FIELDS
-        .iter()
-        .find(|field| contains_field(error, field))
-        .map(|field| (*field).to_owned())
-}
-
-fn contains_field(text: &str, field: &str) -> bool {
-    text.match_indices(field).any(|(start, _)| {
-        let before = text[..start].chars().next_back();
-        let after = text[start + field.len()..].chars().next();
-        !before.is_some_and(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.'))
-            && !after.is_some_and(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.'))
-    })
-}
-
-fn find_field_line(lines: &[&str], field: &str) -> Option<usize> {
-    if field.starts_with('[') {
-        return lines
-            .iter()
-            .position(|line| line.trim_start().starts_with(field));
-    }
-    let leaf = field
-        .rsplit('.')
-        .next()
-        .unwrap_or(field)
-        .split('[')
-        .next()
-        .unwrap_or(field);
-    lines.iter().position(|line| {
-        line_field(line)
-            .is_some_and(|key| key == leaf || key == field || key.ends_with(&format!(".{leaf}")))
-    })
-}
-
-fn line_field(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start();
-    if trimmed.starts_with('#') || trimmed.starts_with('[') {
-        return None;
-    }
-    let (key, _) = trimmed.split_once('=')?;
-    Some(key.trim())
-}
-
-fn field_column(line: &str, field: &str) -> Option<usize> {
-    let leaf = field.rsplit('.').next().unwrap_or(field);
-    line.find(leaf)
 }

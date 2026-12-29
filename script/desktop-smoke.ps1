@@ -792,6 +792,30 @@ function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$State
     $auditPath = Join-Path $StateDir 'write-audit.jsonl'
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
+    $beforeConfig = Invoke-OpenApeJson $cliPath $restarted.Port 'metrics'
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '连接与配置'
+    [void](FrameColors $Window "$Prefix.config-before.png")
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '完整连接配置草稿'
+    foreach ($character in 'schema_version = ?'.ToCharArray()) { Char-EditorWindow $UiRecord $DaemonRecord $Window ([int]$character) }
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '应用配置'
+    [void](FrameColors $Window "$Prefix.config-invalid.png")
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '定位错误行'
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '取消'
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '连接与配置'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '完整连接配置草稿')
+    if (Find-UiaElement $Window '定位错误行') { throw 'Cancelled settings error still visible' }
+    $apply = Wait-UiaElement $UiRecord $DaemonRecord $Window '应用配置'
+    if ($apply.Element.Current.IsEnabled) { throw 'Cancelled configuration was retained' }
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '取消'
+    $afterConfig = Invoke-OpenApeJson $cliPath $restarted.Port 'metrics'
+    if ([int64](JsonField $afterConfig 'daq_frames_total') -le [int64](JsonField $beforeConfig 'daq_frames_total')) { throw 'Acquisition stalled while rejecting configuration' }
+    Log -Level PASS -Message 'Invalid configuration located and cancelled while receiving DAQ'
+    Key-EditorWindow $UiRecord $DaemonRecord $Window 113
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '工况页名称')
+    foreach ($character in 'Drive'.ToCharArray()) { Char-EditorWindow $UiRecord $DaemonRecord $Window ([int]$character) }
+    Key-EditorWindow $UiRecord $DaemonRecord $Window 13
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window 'Drive   1/1')
+    [void](FrameColors $Window "$Prefix.page-rename.png")
     foreach ($step in @(
         @{ Click = '标定页'; Expect = '申请写权'; Name = 'calibration' },
         @{ Click = '混合页'; Expect = '分组与共轴'; Name = 'mixed' },
@@ -816,10 +840,10 @@ function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$State
     Key-EditorWindow $UiRecord $DaemonRecord $Window 115
     Start-Sleep -Milliseconds 800
     [void](FrameColors $Window $editorPath)
-    Click-EditorWindow $UiRecord $DaemonRecord $Window 593 183
-    Click-EditorWindow $UiRecord $DaemonRecord $Window 500 262
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '申请写权'
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '标定量符号'
     foreach ($character in 'cal_kp'.ToCharArray()) { Char-EditorWindow $UiRecord $DaemonRecord $Window ([int]$character) }
-    Click-EditorWindow $UiRecord $DaemonRecord $Window 1190 262
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '读取并替换草稿'
     [void](FrameColors $Window $readPath)
     Click-UiaLabel $UiRecord $DaemonRecord $Window '标定物理值草稿'
     Key-EditorWindow $UiRecord $DaemonRecord $Window 8
@@ -1192,11 +1216,21 @@ try {
         Click-UiaLabel $uiRecord $restarted.Record $script:win '允许一次请求'
         Click-UiaLabel $uiRecord $restarted.Record $script:win '人工接管'
         [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '允许一次请求')
-        foreach ($case in @("reject","emergency","status","group","write")){
+        foreach ($case in @("reject","emergency","status","group","selection","write")){
+            if ($case -eq 'selection') {
+                Click-UiaLabel $uiRecord $restarted.Record $script:win '标定页'
+                Click-UiaLabel $uiRecord $restarted.Record $script:win 'cal_kp'
+                Click-UiaLabel $uiRecord $restarted.Record $script:win '保存本页选量'
+                Click-UiaLabel $uiRecord $restarted.Record $script:win '清空选量'
+                Click-UiaLabel $uiRecord $restarted.Record $script:win '汇总各页'
+                [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '✓  cal_kp')
+                Click-UiaLabel $uiRecord $restarted.Record $script:win '清空选量'
+            }
             Click-UiaLabel $uiRecord $restarted.Record $script:win '允许一次请求'
             Start-Sleep -Milliseconds 300
             $params=@{name='calibration_write';arguments=@{symbol='cal_kp';expected=1.5;value=2.5}}
             if ($case -eq 'group') { $params=@{name='workbench_group';arguments=@{page='工况 1';operation='create';group='动力';members=@()}} }
+            if ($case -eq 'selection') { $params=@{name='calibration_selection';arguments=@{channel='A'}} }
             if ($case -eq 'status') { $params=@{name='session_status';arguments=@{}} }
             $req=@{jsonrpc='2.0';id=1;method='tools/call';params=$params}|ConvertTo-Json -Depth 6 -Compress
             [IO.File]::WriteAllText("$prefix.$case.in",$req+[Environment]::NewLine,$script:utf8)
@@ -1215,6 +1249,11 @@ try {
             $row=Get-Content -Encoding UTF8 "$prefix.$case.out" |ConvertFrom-Json
             if ($row.id -ne 1 -or $row.result.isError -ne ($case -in @('reject','emergency'))) {throw "unexpected result $case"}
             if ($case -ne 'write'){if (Test-Path $auditPath) { throw "unexpected audit $case" }}
+            if ($case -eq 'selection') {
+                if ($row.result.content[0].text -notmatch 'cal_kp') { throw 'Missing selected symbol in receipt' }
+                [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '✓  cal_kp')
+                Click-UiaLabel $uiRecord $restarted.Record $script:win '观测'
+            }
             if ($case -eq 'group') {
                 if ($row.result.content[0].text -notmatch '动力') { throw 'Missing approved group in receipt' }
                 Click-UiaLabel $uiRecord $restarted.Record $script:win '分组与共轴'

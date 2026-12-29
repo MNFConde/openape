@@ -363,3 +363,51 @@ async fn group_approval_is_bound_to_page_and_members() {
         }
     }
 }
+
+#[tokio::test]
+async fn calibration_selection_requires_current_layout() {
+    use openape_desktop_source::project::Layout;
+    let mut data = Workbench::new(NonZeroUsize::MIN);
+    data.set_page_calibrations("A", vec!["cal_kp".into()])
+        .expect("主页");
+    let old = Layout::capture(&data);
+    assert!(data.add_page("巡航"));
+    data.set_page_calibrations("A", vec!["cal_kp".into(), "cal_mode".into()])
+        .expect("第二页");
+    data.set_page_calibrations("B", vec!["cal_kp".into()])
+        .expect("另一路");
+    let current = Layout::capture(&data);
+    for (channel, snapshot, stop, allowed) in [
+        ("A", &old, false, false),
+        ("A", &current, true, false),
+        ("A", &current, false, true),
+        ("B", &current, false, true),
+        ("C", &current, false, false),
+    ] {
+        let (intent, _client) = file_or_device_request(p::AssistedAction::CalibrationSelection {
+            channel: channel.into(),
+        })
+        .await;
+        let (tx, rx) = oneshot::channel();
+        if stop {
+            tx.send(()).expect("接管");
+        }
+        let mut loaded = Vec::new();
+        let result = intent
+            .apply_selection(&data, snapshot, rx, |actual, symbols| {
+                assert_eq!(actual, channel);
+                loaded.extend_from_slice(symbols);
+                Ok(())
+            })
+            .await;
+        assert_eq!(result.is_ok(), allowed, "{result:?}");
+        if !allowed {
+            assert!(loaded.is_empty());
+        } else if channel == "A" {
+            assert_eq!(loaded, ["cal_kp", "cal_mode"]);
+        } else {
+            assert_eq!(loaded, ["cal_kp"]);
+        }
+        assert_eq!(Layout::capture(&data), current);
+    }
+}

@@ -35,13 +35,43 @@ impl FilterCache {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shortcut {
+    PagePrev,
+    PageNext,
+    MovePrev,
+    MoveNext,
+    Rename,
+    Undo,
+    Redo,
+}
+
+fn shortcut_for(keystroke: &Keystroke) -> Option<Shortcut> {
+    let modifiers = keystroke.modifiers;
+    match keystroke.key.as_str() {
+        "f2" if modifiers == Modifiers::default() => Some(Shortcut::Rename),
+        "pageup" if modifiers == Modifiers::control() => Some(Shortcut::PagePrev),
+        "pagedown" if modifiers == Modifiers::control() => Some(Shortcut::PageNext),
+        "up" if modifiers == Modifiers::alt() => Some(Shortcut::MovePrev),
+        "down" if modifiers == Modifiers::alt() => Some(Shortcut::MoveNext),
+        "z" if modifiers == Modifiers::control() => Some(Shortcut::Undo),
+        "z" if modifiers == Modifiers::control_shift() => Some(Shortcut::Redo),
+        "y" if modifiers == Modifiers::control() => Some(Shortcut::Redo),
+        _ => None,
+    }
+}
+
+const RENAME_NOTICE: &str = "正在编辑当前工况名称 · Enter 确认，Tab 离开输入后恢复切页快捷键";
+
 pub(super) struct Pages {
     model: Entity<WorkspaceModel>,
     rename: Entity<InputState>,
     search: Entity<InputState>,
+    focus: FocusHandle,
     target: Option<usize>,
     notice: String,
     _model_observer: Subscription,
+    _shortcut: Subscription,
     _rename_events: Subscription,
     _search_events: Subscription,
 }
@@ -56,6 +86,20 @@ impl Pages {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder("按 ID、别名或单位筛选信号"));
         let model_observer = cx.observe(&model, |_, _, cx| cx.notify());
+        let shortcut = cx.observe_keystrokes(|this, event, window, cx| {
+            if shortcut_for(&event.keystroke) != Some(Shortcut::Rename)
+                || window.has_focused_input(cx)
+            {
+                return;
+            }
+            if window.has_active_dialog(cx) {
+                if this.focus.is_rendered(window) {
+                    this.focus_rename(window, cx);
+                }
+            } else {
+                this.open(true, window, cx);
+            }
+        });
         let rename_events = cx.subscribe_in(
             &rename,
             window,
@@ -75,9 +119,11 @@ impl Pages {
             model,
             rename,
             search,
+            focus: cx.focus_handle(),
             target: None,
             notice: String::new(),
             _model_observer: model_observer,
+            _shortcut: shortcut,
             _rename_events: rename_events,
             _search_events: search_events,
         }
@@ -87,18 +133,40 @@ impl Pages {
         if window.has_active_dialog(cx) {
             return;
         }
-        panel.update(cx, |panel, cx| {
-            panel.sync_page(window, cx);
-            panel.notice.clear();
-            panel.sync_filter(cx);
-            cx.notify();
-        });
+        panel.update(cx, |panel, cx| panel.open(false, window, cx));
+    }
+
+    fn open(&mut self, edit_name: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_page(window, cx);
+        self.notice = if edit_name {
+            RENAME_NOTICE.to_owned()
+        } else {
+            String::new()
+        };
+        self.sync_filter(cx);
+        cx.notify();
+        let panel = cx.entity();
         window.open_dialog(cx, move |dialog, _, _| {
             dialog
                 .title("工况页与信号分页")
                 .width(px(560.))
                 .overlay_closable(false)
                 .child(panel.clone())
+        });
+        let root_focus = self.focus.clone();
+        let rename = self.rename.clone();
+        window.defer(cx, move |window, cx| {
+            if !window.has_active_dialog(cx) {
+                return;
+            }
+            if edit_name {
+                rename.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.select_all(window, cx);
+                });
+            } else {
+                root_focus.focus(window, cx);
+            }
         });
     }
 
@@ -145,7 +213,73 @@ impl Pages {
             }
             .into();
             cx.notify();
+        } else {
+            self.notice = if redo {
+                "没有可重做的工况编辑"
+            } else {
+                "没有可撤销的工况编辑"
+            }
+            .into();
+            cx.notify();
         }
+    }
+
+    fn switch_page(&mut self, offset: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.model.read(cx).data.page_names().len();
+        if count < 2 {
+            self.notice = "当前只有一个工况页".into();
+            cx.notify();
+            return;
+        }
+        self.model
+            .update(cx, |model, cx| model.cycle_page(offset, cx));
+        self.sync_page(window, cx);
+        let (active, name) = {
+            let model = self.model.read(cx);
+            let active = model.data.active_page();
+            let name = model
+                .data
+                .page_names()
+                .nth(active)
+                .unwrap_or_default()
+                .to_owned();
+            (active, name)
+        };
+        self.notice = format!("已切换到工况：{name}（{}/{}）", active + 1, count);
+        cx.notify();
+    }
+
+    fn focus_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rename.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        self.notice = RENAME_NOTICE.into();
+        cx.notify();
+    }
+
+    fn handle_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(shortcut) = shortcut_for(&event.keystroke) else {
+            return false;
+        };
+        if window.has_focused_input(cx) {
+            return false;
+        }
+        match shortcut {
+            Shortcut::PagePrev => self.switch_page(-1, window, cx),
+            Shortcut::PageNext => self.switch_page(1, window, cx),
+            Shortcut::MovePrev => self.move_current(-1, cx),
+            Shortcut::MoveNext => self.move_current(1, cx),
+            Shortcut::Rename => self.focus_rename(window, cx),
+            Shortcut::Undo => self.restore_layout(false, window, cx),
+            Shortcut::Redo => self.restore_layout(true, window, cx),
+        }
+        true
     }
 
     fn sync_filter(&mut self, cx: &mut Context<Self>) {
@@ -178,6 +312,7 @@ impl Pages {
             };
             self.rename
                 .update(cx, |input, cx| input.set_value(name, window, cx));
+            self.focus.focus(window, cx);
             self.notice = "已重命名当前工况".into();
         } else {
             self.notice = "名称不能为空或与现有工况重复".into();
@@ -439,6 +574,12 @@ impl Render for Pages {
         v_flex()
             .gap_2()
             .text_sm()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.handle_shortcut(event, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 h_flex()
                     .gap_2()
@@ -452,18 +593,21 @@ impl Render for Pages {
                         Button::new("page-up")
                             .xsmall()
                             .label("上移")
+                            .tooltip("上移当前工况  Alt+↑")
                             .on_click(cx.listener(|this, _, _, cx| this.move_current(-1, cx))),
                     )
                     .child(
                         Button::new("page-down")
                             .xsmall()
                             .label("下移")
+                            .tooltip("下移当前工况  Alt+↓")
                             .on_click(cx.listener(|this, _, _, cx| this.move_current(1, cx))),
                     )
                     .child(
                         Button::new("page-undo")
                             .xsmall()
                             .label("撤销")
+                            .tooltip("撤销工况编辑  Ctrl+Z")
                             .disabled(!self.model.read(cx).data.can_undo_page_edit())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.restore_layout(false, window, cx)
@@ -473,11 +617,18 @@ impl Render for Pages {
                         Button::new("page-redo")
                             .xsmall()
                             .label("重做")
+                            .tooltip("重做工况编辑  Ctrl+Y / Ctrl+Shift+Z")
                             .disabled(!self.model.read(cx).data.can_redo_page_edit())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.restore_layout(true, window, cx)
                             })),
                     ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("快捷键：Ctrl+PgUp/PgDn 切页 · F2 重命名 · Alt+↑/↓ 调整顺序 · Ctrl+Z / Ctrl+Y 撤销/重做；输入框聚焦时不响应。"),
             )
             .child(
                 h_flex()
@@ -492,6 +643,7 @@ impl Render for Pages {
                         Button::new("page-rename")
                             .xsmall()
                             .label("重命名")
+                            .tooltip("重命名当前工况  F2")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.rename_current(window, cx);
                             })),

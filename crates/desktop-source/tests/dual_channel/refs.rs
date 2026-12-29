@@ -579,6 +579,14 @@ async fn page_calibration_references_do_not_multiply_read_values_rpcs() {
     .expect("三页同名标定引用");
     assert_eq!(single.page_calibrations("A"), cal_a.as_slice());
     assert_eq!(single.page_calibrations("B"), cal_b.as_slice());
+    assert_eq!(
+        single.all_page_calibrations("A").expect("单页 A 通道引用"),
+        cal_a
+    );
+    assert_eq!(
+        single.all_page_calibrations("B").expect("单页 B 通道引用"),
+        cal_b
+    );
     for page in 0..3 {
         assert!(many.show_page(page));
         assert_eq!(many.page_calibrations("A"), cal_a.as_slice());
@@ -589,6 +597,16 @@ async fn page_calibration_references_do_not_multiply_read_values_rpcs() {
         }
     }
     assert!(many.show_page(0));
+    assert_eq!(
+        many.all_page_calibrations("A").expect("跨页 A 通道去重"),
+        cal_a
+    );
+    assert_eq!(
+        many.all_page_calibrations("B")
+            .expect("跨页 B 通道同名独立"),
+        cal_b
+    );
+    assert!(many.all_page_calibrations("C").is_err());
     assert!(mock.reads().is_empty(), "页面标定引用本身不应发起读取");
 
     let mut editor = Editor::new(port);
@@ -602,12 +620,34 @@ async fn page_calibration_references_do_not_multiply_read_values_rpcs() {
             name: "desktop".to_owned(),
         }]
     );
-    let output = call(&mut editor, Action::Read("cal_kp cal_axis_x".to_owned()))
+    let symbols_a = many.all_page_calibrations("A").expect("读取 A 通道引用");
+    assert_eq!(symbols_a, cal_a);
+    let output = call(&mut editor, Action::Read(symbols_a.join(" ")))
         .await
-        .expect("读取应成功");
+        .expect("读取 A 通道应成功");
     assert_eq!(output, "cal_kp = 1.5\ncal_axis_x = 1 2 3");
     let reads = mock.reads();
-    assert_eq!(reads.len(), 2, "三页两通道共八处引用应只读取两个唯一符号");
+    assert_eq!(reads.len(), 2, "三页 A 通道六处引用应只读取两个唯一符号");
+    assert_eq!(reads[0].0, "cal_kp");
+    assert_eq!(reads[1].0, "cal_axis_x");
+    assert!(
+        reads
+            .iter()
+            .all(|(_, token)| token.as_deref() == Some("mock-lease-1"))
+    );
+
+    let symbols_b = many.all_page_calibrations("B").expect("读取 B 通道引用");
+    assert_eq!(symbols_b, cal_b);
+    let output = call(&mut editor, Action::Read(symbols_b.join(" ")))
+        .await
+        .expect("读取 B 通道应成功");
+    assert_eq!(output, "cal_axis_x = 1 2 3");
+    let reads = mock.reads();
+    assert_eq!(
+        reads.len(),
+        3,
+        "B 通道同名标量应独立读取，不得与 A 通道去重合并"
+    );
     assert_eq!(
         reads
             .iter()
@@ -620,15 +660,15 @@ async fn page_calibration_references_do_not_multiply_read_values_rpcs() {
             .iter()
             .filter(|(symbol, _)| symbol.as_str() == "cal_axis_x")
             .count(),
-        1
+        2
     );
-    assert_eq!(reads[0].0, "cal_kp");
-    assert_eq!(reads[1].0, "cal_axis_x");
+    assert_eq!(reads[2].0, "cal_axis_x");
     assert!(
         reads
             .iter()
             .all(|(_, token)| token.as_deref() == Some("mock-lease-1"))
     );
+
     let (shape, values) = editor.draft("cal_kp").expect("标量草稿");
     assert_eq!(shape, &[1_u32][..]);
     assert_eq!(values, &[1.5][..]);
@@ -646,11 +686,71 @@ async fn page_calibration_references_do_not_multiply_read_values_rpcs() {
         assert!(many.show_page(page));
         assert_eq!(many.page_calibrations("A"), cal_a.as_slice());
     }
-    assert_eq!(mock.reads().len(), 2, "切页、暂存和预览不得重发读取 RPC");
+    assert_eq!(mock.reads().len(), 3, "切页、暂存和预览不得重发读取 RPC");
+
+    assert!(many.show_page(0));
+    many.set_page_calibrations("A", vec!["cal_axis_x".into()])
+        .expect("移除第一页 cal_kp 引用");
+    let partial = many
+        .all_page_calibrations("A")
+        .expect("部分移除后的 A 通道引用");
+    assert_eq!(partial.len(), 2, "其他页仍引用 cal_kp 时不得从汇总消失");
+    assert!(partial.iter().any(|symbol| symbol.as_str() == "cal_kp"));
+    assert!(partial.iter().any(|symbol| symbol.as_str() == "cal_axis_x"));
+    for page in 1..3 {
+        assert!(many.show_page(page));
+        many.set_page_calibrations("A", vec!["cal_axis_x".into()])
+            .expect("移除其余页 cal_kp 引用");
+    }
+    let remaining_a = many.all_page_calibrations("A").expect("移除后 A 通道引用");
+    assert_eq!(remaining_a, vec!["cal_axis_x".to_owned()]);
+    assert_eq!(
+        many.all_page_calibrations("B")
+            .expect("移除 A 引用不影响 B 通道"),
+        cal_b
+    );
+    let output = call(&mut editor, Action::Read(remaining_a.join(" ")))
+        .await
+        .expect("引用移除后读取应成功");
+    assert_eq!(output, "cal_axis_x = 1 2 3");
+    let reads = mock.reads();
+    assert_eq!(reads.len(), 4, "移除引用后不得再为 cal_kp 发起读取");
+    assert_eq!(
+        reads
+            .iter()
+            .filter(|(symbol, _)| symbol.as_str() == "cal_kp")
+            .count(),
+        1
+    );
+    assert_eq!(
+        reads
+            .iter()
+            .filter(|(symbol, _)| symbol.as_str() == "cal_axis_x")
+            .count(),
+        3
+    );
+    assert_eq!(reads[3].0, "cal_axis_x");
+
+    for page in 0..3 {
+        assert!(many.show_page(page));
+        many.set_page_calibrations("B", Vec::new())
+            .expect("移除 B 通道引用");
+    }
+    assert!(
+        many.all_page_calibrations("B")
+            .expect("移除后 B 通道引用")
+            .is_empty()
+    );
+    assert_eq!(
+        many.all_page_calibrations("A")
+            .expect("移除 B 引用不影响 A"),
+        remaining_a
+    );
+    assert_eq!(mock.reads().len(), 4, "引用移除本身不得发起读取 RPC");
     call(&mut editor, Action::Release)
         .await
         .expect("释放写权应成功");
-    assert_eq!(mock.reads().len(), 2);
+    assert_eq!(mock.reads().len(), 4);
     server.abort();
 }
 

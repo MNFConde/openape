@@ -11,6 +11,12 @@ use gpui::{
 };
 use openape_desktop_source::editor::{Action, Editor};
 
+enum PageSelection {
+    Save,
+    Load,
+    All,
+}
+
 pub(super) struct Form {
     model: Entity<super::WorkspaceModel>,
     editor: Option<Editor>,
@@ -243,7 +249,32 @@ impl Form {
         .detach();
     }
 
-    fn page_symbols(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn selection_input(&self, cx: &App) -> String {
+        self.names.read(cx).value().to_string()
+    }
+
+    pub(super) fn load_selection(
+        &mut self,
+        expected: &str,
+        symbols: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.editor.is_none()
+            || self.confirmation.is_some()
+            || self.selection_input(cx) != expected
+        {
+            return Err("MCP_STOP: 编辑器忙、待确认或选量已改变，请核对后重新审批".into());
+        }
+        self.names.update(cx, |input, cx| {
+            input.set_value(symbols.join(" "), window, cx)
+        });
+        self.report = format!("AI 已载入 {} 项，未读取设备。", symbols.len());
+        cx.notify();
+        Ok(())
+    }
+
+    fn page_symbols(&mut self, mode: PageSelection, window: &mut Window, cx: &mut Context<Self>) {
         self.confirmation = None;
         let (owner, channel) = match &self.model.read(cx).channel {
             super::channels::Channel::Secondary(target) => {
@@ -260,7 +291,7 @@ impl Form {
             .nth(data.active_page())
             .unwrap_or_default()
             .to_owned();
-        if save {
+        if matches!(mode, PageSelection::Save) {
             let text = self.names.read(cx).value().to_string();
             let symbols = if text.trim().is_empty() {
                 Ok(Vec::new())
@@ -280,10 +311,32 @@ impl Form {
                 Err(reason) => reason,
             };
         } else {
-            let names = data.page_calibrations(channel).join(" ");
+            let (scope, names) = if matches!(mode, PageSelection::All) {
+                match data.all_page_calibrations(channel) {
+                    Ok(items) if !items.is_empty() => (
+                        format!("全部工况（去重后 {} 项）", items.len()),
+                        items.join(" "),
+                    ),
+                    Ok(_) => {
+                        self.report = format!("通道 {channel} 各页均无标定选量，保留当前输入。");
+                        cx.notify();
+                        return;
+                    }
+                    Err(reason) => {
+                        self.report = reason;
+                        cx.notify();
+                        return;
+                    }
+                }
+            } else {
+                (
+                    format!("「{page}」"),
+                    data.page_calibrations(channel).join(" "),
+                )
+            };
             self.names
                 .update(cx, |input, cx| input.set_value(names, window, cx));
-            self.report = format!("已载入「{page}」通道 {channel} 的标定选量，尚未读取设备。");
+            self.report = format!("已载入{scope}通道 {channel} 的标定选量，尚未读取设备。");
         }
         cx.notify();
     }
@@ -417,7 +470,7 @@ impl Render for Form {
                     ),
             )
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
-                "手工选量：支持空格、逗号、分号或换行；重复符号按首次顺序去重，最多 256 项。读取会替换当前暂存。",
+                "手工选量：支持空格、逗号、分号或换行；重复符号按首次顺序去重，最多 256 项。读取会替换当前编辑内容，已加入批次的修改会保留。",
             ))
             .child(
                 h_flex()
@@ -451,8 +504,9 @@ impl Render for Form {
                             cx.notify();
                         })),
                 )
-                .child(Button::new("save-page-symbols").xsmall().label("保存本页选量").on_click(cx.listener(|this, _, w, cx| this.page_symbols(true, w, cx))))
-                .child(Button::new("load-page-symbols").xsmall().label("载入本页选量").on_click(cx.listener(|this, _, w, cx| this.page_symbols(false, w, cx))))
+                .child(Button::new("save-page-symbols").xsmall().label("保存本页选量").on_click(cx.listener(|this, _, w, cx| this.page_symbols(PageSelection::Save, w, cx))))
+                .child(Button::new("load-page-symbols").xsmall().label("载入本页选量").on_click(cx.listener(|this, _, w, cx| this.page_symbols(PageSelection::Load, w, cx))))
+                .child(Button::new("load-all-page-symbols").xsmall().label("汇总各页").on_click(cx.listener(|this, _, w, cx| this.page_symbols(PageSelection::All, w, cx))))
                 .child(Button::new("stage").xsmall().label("加入批次").on_click(cx.listener(|this, _, w, cx| this.submit(true, w, cx))))
                 .child(Button::new("clear-stage").xsmall().label("清空批次").on_click(cx.listener(|this, _, _, cx| {
                     if let Some(editor) = this.editor.as_mut() {

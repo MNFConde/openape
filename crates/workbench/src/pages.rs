@@ -405,6 +405,30 @@ impl Workbench {
         })
     }
 
+    /// 汇总全部分页在指定通道的首现标定量符号；按页序与页内顺序去重。
+    pub fn all_page_calibrations(&self, channel: &str) -> Result<Vec<String>, String> {
+        if !matches!(channel, "A" | "B") {
+            return Err(format!("标定通道必须是 A 或 B：{channel}"));
+        }
+        let mut seen = HashSet::new();
+        let mut symbols = Vec::new();
+        for page in &self.pages {
+            for symbol in page.calibrations(channel) {
+                if !seen.insert(symbol.as_str()) {
+                    continue;
+                }
+                if seen.len() > MAX_PAGE_CALIBRATIONS {
+                    return Err(format!(
+                        "全部分页单通道最多 {MAX_PAGE_CALIBRATIONS} 个去重标定量符号，当前 {} 个",
+                        seen.len()
+                    ));
+                }
+                symbols.push(symbol.clone());
+            }
+        }
+        Ok(symbols)
+    }
+
     /// 工程可在首次采样前恢复引用，整个布局校验后才生效。
     pub fn restore_pages(
         &mut self,
@@ -1157,6 +1181,164 @@ mod tests {
         w.reset_stream();
         assert_eq!(w.page_calibrations("A"), ["speed"]);
         assert_eq!(w.page_calibrations("B"), ["torque", "speed"]);
+    }
+
+    #[test]
+    fn all_page_calibrations_dedupe_in_page_order_and_isolate_channels() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        assert_eq!(w.all_page_calibrations("A").unwrap(), Vec::<String>::new());
+        assert_eq!(w.all_page_calibrations("B").unwrap(), Vec::<String>::new());
+        assert!(w.all_page_calibrations("C").is_err());
+        assert!(w.all_page_calibrations("").is_err());
+
+        assert!(w.add_page("第二页"));
+        assert!(w.add_page("第三页"));
+        assert!(w.show_page(0));
+        w.set_page_calibrations("A", vec!["zeta".to_owned(), "alpha".to_owned()])
+            .unwrap();
+        w.set_page_calibrations("B", vec!["only_b".to_owned()])
+            .unwrap();
+
+        assert!(w.show_page(1));
+        w.set_page_calibrations("A", vec!["alpha".to_owned(), "beta".to_owned()])
+            .unwrap();
+        w.set_page_calibrations("B", vec!["gain_b".to_owned()])
+            .unwrap();
+
+        assert!(w.show_page(2));
+        w.set_page_calibrations("A", vec!["beta".to_owned(), "gamma".to_owned()])
+            .unwrap();
+        w.set_page_calibrations("B", vec!["gain_b".to_owned(), "other_b".to_owned()])
+            .unwrap();
+
+        assert_eq!(
+            w.all_page_calibrations("A").unwrap(),
+            vec![
+                "zeta".to_owned(),
+                "alpha".to_owned(),
+                "beta".to_owned(),
+                "gamma".to_owned()
+            ]
+        );
+        assert_eq!(
+            w.all_page_calibrations("B").unwrap(),
+            vec![
+                "only_b".to_owned(),
+                "gain_b".to_owned(),
+                "other_b".to_owned()
+            ]
+        );
+
+        assert!(w.show_page(0));
+        w.set_page_calibrations("A", Vec::new()).unwrap();
+        w.set_page_calibrations("B", Vec::new()).unwrap();
+        assert_eq!(
+            w.all_page_calibrations("A").unwrap(),
+            vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()]
+        );
+        assert_eq!(
+            w.all_page_calibrations("B").unwrap(),
+            vec!["gain_b".to_owned(), "other_b".to_owned()]
+        );
+
+        assert!(w.show_page(1));
+        assert!(w.close_page());
+        assert_eq!(
+            w.all_page_calibrations("A").unwrap(),
+            vec!["beta".to_owned(), "gamma".to_owned()]
+        );
+        assert_eq!(
+            w.all_page_calibrations("B").unwrap(),
+            vec!["gain_b".to_owned(), "other_b".to_owned()]
+        );
+    }
+
+    #[test]
+    fn all_page_calibrations_track_removal_undo_and_redo() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        assert!(w.add_page("第二页"));
+        assert!(w.show_page(0));
+        w.set_page_calibrations("A", vec!["shared".to_owned(), "first".to_owned()])
+            .unwrap();
+        assert!(w.show_page(1));
+        w.set_page_calibrations("A", vec!["shared".to_owned(), "second".to_owned()])
+            .unwrap();
+        assert_eq!(
+            w.all_page_calibrations("A").unwrap(),
+            vec!["shared".to_owned(), "first".to_owned(), "second".to_owned()]
+        );
+
+        assert!(w.show_page(0));
+        w.set_page_calibrations("A", vec!["shared".to_owned()])
+            .unwrap();
+        assert_eq!(
+            w.all_page_calibrations("A").unwrap(),
+            vec!["shared".to_owned(), "second".to_owned()]
+        );
+        assert!(w.undo_page_edit());
+        assert_eq!(
+            w.all_page_calibrations("A").unwrap(),
+            vec!["shared".to_owned(), "first".to_owned(), "second".to_owned()]
+        );
+        assert!(w.redo_page_edit());
+        assert_eq!(
+            w.all_page_calibrations("A").unwrap(),
+            vec!["shared".to_owned(), "second".to_owned()]
+        );
+
+        assert!(w.show_page(1));
+        assert!(w.close_page());
+        assert_eq!(
+            w.all_page_calibrations("A").unwrap(),
+            vec!["shared".to_owned()]
+        );
+        assert!(w.undo_page_edit());
+        assert_eq!(
+            w.all_page_calibrations("A").unwrap(),
+            vec!["shared".to_owned(), "second".to_owned()]
+        );
+        assert!(w.redo_page_edit());
+        assert_eq!(
+            w.all_page_calibrations("A").unwrap(),
+            vec!["shared".to_owned()]
+        );
+
+        w.set_page_calibrations("A", Vec::new()).unwrap();
+        assert_eq!(w.all_page_calibrations("A").unwrap(), Vec::<String>::new());
+        assert!(w.undo_page_edit());
+        assert_eq!(
+            w.all_page_calibrations("A").unwrap(),
+            vec!["shared".to_owned()]
+        );
+        assert!(w.redo_page_edit());
+        assert_eq!(w.all_page_calibrations("A").unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn all_page_calibrations_reject_union_over_limit() {
+        let mut w = Workbench::new(8.try_into().unwrap());
+        assert!(w.add_page("第二页"));
+        let first: Vec<String> = (0..200).map(|index| format!("cal_{index}")).collect();
+        let second: Vec<String> = (200..256).map(|index| format!("cal_{index}")).collect();
+        assert!(w.show_page(0));
+        w.set_page_calibrations("A", first).unwrap();
+        assert!(w.show_page(1));
+        w.set_page_calibrations("A", second).unwrap();
+
+        let all = w.all_page_calibrations("A").unwrap();
+        assert_eq!(all.len(), 256);
+        assert_eq!(all.first().map(String::as_str), Some("cal_0"));
+        assert_eq!(all.last().map(String::as_str), Some("cal_255"));
+        assert!(w.all_page_calibrations("B").unwrap().is_empty());
+
+        let over: Vec<String> = (200..257).map(|index| format!("cal_{index}")).collect();
+        w.set_page_calibrations("A", over).unwrap();
+        let error = w.all_page_calibrations("A").unwrap_err();
+        assert!(error.contains("256"), "{error}");
+        assert!(error.contains("257"), "{error}");
+
+        assert!(w.undo_page_edit());
+        assert_eq!(w.all_page_calibrations("A").unwrap().len(), 256);
     }
 
     #[test]

@@ -7,19 +7,25 @@ use std::{
     time::Duration,
 };
 
-pub(crate) fn tools() -> [Value; 5] {
+pub(crate) fn tools() -> [Value; 6] {
     [
         json!({"name":"workbench_group","description":"人工批准后操作当前页分组。assign 覆盖该组成员，其他操作 members 须为空。图表显隐 group 须为空。","inputSchema":{"type": "object", "properties": {"page": {"type": "string", "minLength": 1, "maxLength": 64}, "operation": {"type": "string", "enum": ["create", "remove", "collapse", "expand", "share", "split", "assign", "sort", "hide_chart", "show_chart"]}, "group": {"type": "string", "maxLength": 64}, "members": {"type": "array", "items": {"type": "string"}, "maxItems": 32, "uniqueItems": true}}, "required": ["page", "operation", "group", "members"], "additionalProperties": false}}),
         json!({"name":"project_publish","description":"请求桌面发布已预览的工程包。用途、清单、路径均由人工指定和确认。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"replay_report","description":"请求人工确认，将桌面当前回放的 MF4、趋势图、直方图和箱线图保存在本机。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"session_status","description":"请求桌面确认并查询主通道写权和标定目录","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"calibration_write","description":"请求人工确认主通道单个标量写入并回读。原值须匹配，未知结果禁止重试。","inputSchema":{"type":"object","properties":{"symbol":{"type":"string"},"expected":{"type":"number"},"value":{"type":"number"}},"required":["symbol","expected","value"],"additionalProperties":false}}),
+        json!({"name":"calibration_selection","description":"请求人工确认，按通道汇总当前工程各页去重标定符号并载入桌面选量；不读写设备。","inputSchema":{"type":"object","properties":{"channel":{"type":"string","enum":["A","B"]}},"required":["channel"],"additionalProperties":false}}),
     ]
 }
 
 pub(crate) fn call(name: &str, arguments: Value) -> Result<String, String> {
     let action: AssistedAction = serde_json::from_value(json!({"name":name,"arguments":arguments}))
         .map_err(|e| format!("MCP_ARGUMENT: {e}"))?;
+    if let AssistedAction::CalibrationSelection { channel } = &action
+        && !matches!(channel.as_str(), "A" | "B")
+    {
+        return Err("MCP_ARGUMENT: channel 只接受 A 或 B".into());
+    }
     let port = std::env::var("OPENAPE_ASSIST_PORT")
         .ok()
         .and_then(|s| s.parse::<u16>().ok())

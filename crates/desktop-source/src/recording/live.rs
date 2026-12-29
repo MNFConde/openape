@@ -678,4 +678,108 @@ mod tests {
         assert!(std::fs::metadata(dir.join(PAUSES_FILE)).unwrap().is_dir());
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn backpressure_counts_keep_pause_identity_and_recover_without_sleep() {
+        let root = test_root("backpressure");
+        let dir = root.join("capture");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("incomplete"), b"recording").unwrap();
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RecordMessage>(1);
+        let (command_tx, command_rx) = std::sync::mpsc::channel::<()>();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+        let worker_dir = dir.clone();
+        let task: std::thread::JoinHandle<Result<Completed, String>> =
+            std::thread::spawn(move || {
+                let mut written = 0u64;
+                while command_rx.recv().is_ok() {
+                    while let Ok(message) = rx.try_recv() {
+                        if matches!(message, RecordMessage::Sample { .. }) {
+                            written += 1;
+                        }
+                    }
+                    ack_tx.send(()).unwrap();
+                }
+                for message in rx {
+                    if matches!(message, RecordMessage::Sample { .. }) {
+                        written += 1;
+                    }
+                }
+                Ok(Completed {
+                    dir: worker_dir,
+                    counts: Counts {
+                        written,
+                        ..Counts::default()
+                    },
+                    last: Vec::new(),
+                })
+            });
+        let mut rec = Recorder {
+            index: HashMap::from([("a".to_owned(), 0)]),
+            ids: vec!["a".to_owned()],
+            tx,
+            task,
+            counts: Counts::default(),
+            paused: false,
+            marked_pause: false,
+            pause_log: PauseLog::new(1),
+            latest_time_us: None,
+        };
+
+        rec.observe(&value_event("a", 10, 1.0));
+        rec.observe(&value_event("a", 11, 2.0));
+        assert_eq!(rec.counts.received, 2);
+        assert_eq!(rec.counts.dropped, 1, "队列满时必须确定性拒收");
+
+        command_tx.send(()).unwrap();
+        ack_rx.recv().unwrap();
+
+        rec.toggle_pause();
+        rec.observe(&value_event("a", 12, 3.0));
+        rec.observe(&value_event("a", 13, 4.0));
+        rec.observe(&value_event("a", 14, 5.0));
+        assert_eq!(rec.counts.paused, 3);
+
+        command_tx.send(()).unwrap();
+        ack_rx.recv().unwrap();
+
+        rec.toggle_pause();
+        rec.observe(&value_event("a", 15, 6.0));
+        assert_eq!(
+            rec.counts.dropped, 2,
+            "恢复标记占满容量时恢复样本仍须计入 dropped"
+        );
+
+        command_tx.send(()).unwrap();
+        ack_rx.recv().unwrap();
+
+        rec.observe(&value_event("a", 16, 7.0));
+        assert_eq!(rec.counts.received, 7);
+        assert_eq!(rec.counts.dropped, 2, "队列排空后的样本必须恢复接收");
+        assert!(!rec.paused);
+
+        drop(command_tx);
+        let done = rec.finish().unwrap();
+        assert_eq!(
+            (
+                done.counts.received,
+                done.counts.paused,
+                done.counts.written,
+                done.counts.dropped
+            ),
+            (7, 3, 2, 2)
+        );
+        assert_eq!(
+            done.counts.received,
+            done.counts.paused + done.counts.written + done.counts.dropped
+        );
+        let pauses: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(done.dir.join(PAUSES_FILE)).unwrap()).unwrap();
+        assert_eq!(
+            pauses["channels"][0]["pauses"][0],
+            serde_json::json!({"paused_us": 12, "resumed_us": 15})
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

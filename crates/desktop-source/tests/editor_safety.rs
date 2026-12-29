@@ -1,7 +1,7 @@
-//! 标定编辑器安全边界：失败保留、输入校验、超长预览摘要与未知写入结果。
+//! 标定编辑器安全边界：失败保留、输入校验、超长预览摘要、批量填充防绕过与未知写入结果。
 #![allow(clippy::expect_used)]
 
-use openape_desktop_source::editor::{Action, Editor};
+use openape_desktop_source::editor::{Action, CalibrationMetadata, Editor};
 use openape_proto::{
     self as p,
     calibration_server::{Calibration, CalibrationServer},
@@ -16,15 +16,17 @@ use std::{
 };
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::{Request, Response, Status, transport::Server};
+use tonic::{Request, Response, Status, metadata::MetadataValue, transport::Server};
 
 const TOKEN: &str = "editor-safety-token";
 
 #[derive(Clone, Default)]
 struct State {
     responses: HashMap<String, p::CalibrationValues>,
+    metadata: HashMap<String, CalibrationMetadata>,
     read_fail_on: Option<String>,
     write_fail: bool,
+    lease_expired: bool,
     calls: Vec<String>,
     prepares: Vec<String>,
     prepared: Vec<p::CalibrationValues>,
@@ -50,6 +52,10 @@ impl Mock {
     fn set_read_fail_on(&self, symbol: Option<&str>) {
         self.state.lock().expect("模拟状态锁").read_fail_on = symbol.map(str::to_owned);
     }
+
+    fn expire_lease(&self) {
+        self.state.lock().expect("模拟状态锁").lease_expired = true;
+    }
 }
 
 #[tonic::async_trait]
@@ -58,11 +64,9 @@ impl WriteLease for Mock {
         &self,
         _: Request<p::ActorRequest>,
     ) -> Result<Response<p::LeaseGrant>, Status> {
-        self.state
-            .lock()
-            .expect("模拟状态锁")
-            .calls
-            .push("acquire".to_owned());
+        let mut state = self.state.lock().expect("模拟状态锁");
+        state.lease_expired = false;
+        state.calls.push("acquire".to_owned());
         Ok(Response::new(p::LeaseGrant {
             token: TOKEN.to_owned(),
             holder: Some(p::LeaseHolder {
@@ -119,6 +123,9 @@ impl CalibrationView for Mock {
         let symbol = request.into_inner().symbol;
         let mut state = self.state.lock().expect("模拟状态锁");
         state.calls.push(format!("read:{symbol}"));
+        if state.lease_expired {
+            return Err(lease_expired_status());
+        }
         if state.read_fail_on.as_deref() == Some(symbol.as_str()) {
             return Err(Status::unavailable("injected read failure"));
         }
@@ -127,7 +134,9 @@ impl CalibrationView for Mock {
             .get(&symbol)
             .cloned()
             .ok_or_else(|| Status::invalid_argument("unknown symbol"))?;
-        Ok(Response::new(values))
+        let metadata = state.metadata.get(&symbol).cloned().unwrap_or_default();
+        drop(state);
+        Ok(calibration_response(values, &metadata))
     }
 
     async fn prepare(
@@ -137,6 +146,9 @@ impl CalibrationView for Mock {
         let input = request.into_inner();
         let mut state = self.state.lock().expect("模拟状态锁");
         state.calls.push(format!("prepare:{}", input.symbol));
+        if state.lease_expired {
+            return Err(lease_expired_status());
+        }
         state.prepares.push(input.symbol.clone());
         state.prepared.push(input.clone());
         Ok(Response::new(p::WriteRequest {
@@ -158,6 +170,9 @@ impl Calibration for Mock {
         let batch = request.into_inner();
         let mut state = self.state.lock().expect("模拟状态锁");
         state.calls.push("write_batch".to_owned());
+        if state.lease_expired {
+            return Err(lease_expired_status());
+        }
         state.batches.push(batch);
         if state.write_fail {
             return Err(Status::unavailable("response lost"));
@@ -221,6 +236,41 @@ fn values(symbol: &str, values: Vec<f64>) -> p::CalibrationValues {
         shape: vec![u32::try_from(values.len()).unwrap_or(u32::MAX)],
         values,
     }
+}
+
+fn calibration_response(
+    values: p::CalibrationValues,
+    metadata: &CalibrationMetadata,
+) -> Response<p::CalibrationValues> {
+    let mut response = Response::new(values);
+    if metadata.ascii() {
+        response
+            .metadata_mut()
+            .insert("x-openape-ascii", MetadataValue::from_static("1"));
+    }
+    let (min, max) = metadata.bounds();
+    if let Some(min) = min {
+        response.metadata_mut().insert(
+            "x-openape-min",
+            MetadataValue::try_from(min.to_string()).expect("最小量程元数据"),
+        );
+    }
+    if let Some(max) = max {
+        response.metadata_mut().insert(
+            "x-openape-max",
+            MetadataValue::try_from(max.to_string()).expect("最大量程元数据"),
+        );
+    }
+    response
+}
+
+fn lease_expired_status() -> Status {
+    let mut status = Status::permission_denied("写权已过期");
+    status.metadata_mut().insert(
+        "x-openape-reason",
+        MetadataValue::from_static("lease_expired"),
+    );
+    status
 }
 
 fn base_state() -> State {
@@ -444,4 +494,168 @@ async fn unknown_write_result_clears_drafts_and_prevents_direct_retry() {
     let observed = harness.mock.snapshot();
     assert_eq!(observed.calls.len(), calls);
     assert_eq!(observed.batches.len(), 1);
+}
+
+#[tokio::test]
+async fn advanced_batch_fill_cannot_bypass_lease_range_or_exact_confirmation() {
+    let mut state = base_state();
+    state
+        .responses
+        .insert("gain".to_owned(), values("gain", vec![1.0, 2.0, 3.0]));
+    state.metadata.insert(
+        "gain".to_owned(),
+        CalibrationMetadata::new(false, None, Some(-10.0), Some(10.0)),
+    );
+    state
+        .responses
+        .insert("label".to_owned(), values("label", vec![0.0; 4]));
+    state.metadata.insert(
+        "label".to_owned(),
+        CalibrationMetadata::new(true, None, Some(0.0), Some(255.0)),
+    );
+    state.responses.insert(
+        "untouched".to_owned(),
+        values("untouched", vec![11.0, 12.0]),
+    );
+    let harness = start(state).await;
+
+    // 高级批量填充最终展开为统一编辑文本：多符号、多格重复值，以及 ASCII 填充。
+    let batch_fill = "old = 7 7\nsecond = 7 7\ngain = 9 9 9\nlabel = 79 80 69 78";
+    let invalid_range = "old = 7 7\ngain = 9 11 9\nsecond = 7 7";
+    let invalid_ascii = "old = 7 7\nlabel = 79 80 0 69";
+
+    let mut unleased = Editor::new(harness.port);
+    for action in [
+        Action::Read("old second gain label".to_owned()),
+        Action::Commit(batch_fill.to_owned()),
+    ] {
+        let error = call(&mut unleased, action)
+            .await
+            .expect_err("未持有写权不得读取或提交高级批量填充");
+        assert!(error.contains("尚未持有写权"), "{error}");
+    }
+    let observed = harness.mock.snapshot();
+    assert!(observed.calls.is_empty(), "未持有写权不得触发设备 RPC");
+    assert!(observed.prepares.is_empty());
+    assert!(observed.batches.is_empty());
+
+    let mut editor = acquired(&harness).await;
+    call(
+        &mut editor,
+        Action::Read("old second gain label untouched".to_owned()),
+    )
+    .await
+    .expect("读取高级批量填充目标应成功");
+    let calls_after_read = harness.mock.snapshot().calls.len();
+
+    for (input, expected) in [(invalid_range, "超出量程"), (invalid_ascii, "尾零之后")] {
+        let preview_error = editor.preview(input).expect_err("预览应拒绝非法填充");
+        assert!(preview_error.contains(expected), "{preview_error}");
+        let stage_error = editor.stage(input).expect_err("暂存应拒绝非法填充");
+        assert!(stage_error.contains(expected), "{stage_error}");
+        let commit_error = call(&mut editor, Action::Commit(input.to_owned()))
+            .await
+            .expect_err("提交应拒绝非法填充");
+        assert!(commit_error.contains(expected), "{commit_error}");
+        assert_eq!(editor.staged_text(), "", "非法填充不得部分暂存");
+    }
+    let observed = harness.mock.snapshot();
+    assert_eq!(
+        observed.calls.len(),
+        calls_after_read,
+        "本地量程或编码校验失败不得触发 RPC"
+    );
+    assert!(observed.prepares.is_empty());
+    assert!(observed.batches.is_empty());
+
+    assert_eq!(editor.stage(batch_fill).expect("合法高级批量填充应暂存"), 4);
+    let staged = editor.staged_text();
+    assert_eq!(staged, batch_fill, "暂存应保留完整批量填充内容");
+    assert_eq!(editor.preview(&staged).expect("确认前预览"), staged);
+
+    for tampered in [
+        "old = 7 7\nsecond = 7 7\ngain = 9 9 9",
+        "old = 7 7\nsecond = 7 8\ngain = 9 9 9\nlabel = 79 80 69 78",
+        "second = 7 7\nold = 7 7\ngain = 9 9 9\nlabel = 79 80 69 78",
+    ] {
+        let error = call(&mut editor, Action::Commit(tampered.to_owned()))
+            .await
+            .expect_err("确认内容必须与完整暂存批次一致");
+        assert!(error.contains("暂存批次不一致"), "{error}");
+    }
+    assert_eq!(editor.staged_text(), staged, "错误确认不得改动暂存批次");
+    let observed = harness.mock.snapshot();
+    assert_eq!(
+        observed.calls.len(),
+        calls_after_read,
+        "未确认的篡改内容不得触发 RPC"
+    );
+    assert!(observed.prepares.is_empty());
+    assert!(observed.batches.is_empty());
+
+    harness.mock.expire_lease();
+    let error = call(&mut editor, Action::Commit(staged.clone()))
+        .await
+        .expect_err("写权过期不得提交高级批量填充");
+    assert!(error.contains("写权已过期"), "{error}");
+    assert!(error.contains("本地草稿已保留"), "{error}");
+    let observed = harness.mock.snapshot();
+    assert!(observed.prepares.is_empty(), "过期批次不得进入预检");
+    assert!(observed.batches.is_empty(), "过期批次不得下发写入");
+    assert_eq!(editor.staged_text(), staged, "过期不得丢弃暂存批次");
+    assert_eq!(
+        editor.draft("untouched").expect("未选目标保持原草稿").1,
+        [11.0, 12.0]
+    );
+
+    call(&mut editor, Action::Acquire)
+        .await
+        .expect("重新申请写权应成功");
+    assert_eq!(editor.staged_text(), staged, "重新申请写权应保留批量填充");
+    call(&mut editor, Action::Commit(staged))
+        .await
+        .expect("按完整暂存批次确认后应写入");
+    let observed = harness.mock.snapshot();
+    assert_eq!(
+        observed.prepares,
+        vec![
+            "old".to_owned(),
+            "second".to_owned(),
+            "gain".to_owned(),
+            "label".to_owned(),
+        ],
+        "只预检批量填充目标，未选中的 untouched 不得写入"
+    );
+    assert_eq!(observed.prepared.len(), 4);
+    assert_eq!(observed.prepared[0].values.as_slice(), [7.0, 7.0]);
+    assert_eq!(observed.prepared[1].values.as_slice(), [7.0, 7.0]);
+    assert_eq!(observed.prepared[2].values.as_slice(), [9.0, 9.0, 9.0]);
+    assert_eq!(
+        observed.prepared[3].values.as_slice(),
+        [79.0, 80.0, 69.0, 78.0]
+    );
+    assert_eq!(observed.batches.len(), 1);
+    assert_eq!(observed.batches[0].writes.len(), 4);
+    assert_eq!(
+        observed.batches[0]
+            .writes
+            .iter()
+            .map(|write| write.symbol.as_str())
+            .collect::<Vec<_>>(),
+        vec!["old", "second", "gain", "label"]
+    );
+    assert_eq!(
+        observed
+            .calls
+            .iter()
+            .filter(|call| call.as_str() == "write_batch")
+            .count(),
+        1,
+        "确认后只应发一次批量写入"
+    );
+    assert_eq!(editor.staged_text(), "");
+    assert!(
+        editor.draft("untouched").is_none(),
+        "提交完成应清理全部草稿"
+    );
 }

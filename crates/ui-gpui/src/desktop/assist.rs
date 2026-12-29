@@ -60,6 +60,8 @@ fn assist_intent(
     };
     let steps = if write {
         vec![Step::new("人工确认后执行标定写入", StepKind::Write)]
+    } else if capability == "calibration.selection" {
+        vec![Step::new("审批后载入各页标定选量", StepKind::Local)]
     } else if capability == "workbench.group" {
         vec![Step::new("人工确认后调整当前工况视图", StepKind::Local)]
     } else if report {
@@ -77,7 +79,10 @@ fn assist_intent(
         } else {
             OperationClass::Gated
         },
-        channel: "主通道".into(),
+        channel: parameters
+            .iter()
+            .find(|p| p.name == "channel")
+            .map_or_else(|| "主通道".into(), |p| p.value.clone()),
         summary,
         parameters,
         targets,
@@ -109,6 +114,7 @@ pub(super) struct Panel {
     label: String,
     restart: Option<tokio::sync::watch::Receiver<()>>,
     safety: Safety,
+    selection: Option<(Entity<editor::Form>, String)>,
     layout: Option<(openape_desktop_source::project::Layout, bool)>,
     export: Option<(openape_desktop_source::project::ExportPreview, PathBuf)>,
     report: Option<(Vec<PathBuf>, PathBuf)>,
@@ -171,6 +177,7 @@ impl Workspace {
         }
         panel.report = None;
         panel.export = None;
+        panel.selection = None;
         panel.layout = None;
         if let Err(error) = panel.open(now_ms()) {
             panel.label = format!("未开放 · {error}");
@@ -203,7 +210,32 @@ impl Workspace {
                         let mut approval = None;
                         let mut label = summary.clone();
                         let mut failure = None;
-                        if capability == "workbench.group" {
+                        if let Some(channel) = intent.selection_channel() {
+                            let form = match channel {
+                                "A" => Some(view.form.clone()),
+                                "B" => view.second_form.clone(),
+                                _ => None,
+                            };
+                            if let Some(form) = form {
+                                let input = form.read(cx).selection_input(cx);
+                                let data = &view.model.read(cx).data;
+                                match data.all_page_calibrations(channel) {
+                                    Ok(symbols) if !symbols.is_empty() => {
+                                        let names = symbols.join(" ");
+                                        label =
+                                            format!("{summary} · {} 项 · {names}", symbols.len());
+                                        parameters.push(Parameter::new("channel", channel));
+                                        parameters.push(Parameter::new("symbols", names));
+                                        panel.selection = Some((form, input));
+                                    }
+                                    Ok(_) => failure = Some("各页均无标定选量".into()),
+                                    Err(error) => failure = Some(error),
+                                }
+                            } else {
+                                failure = Some("指定标定通道不可用".into());
+                            }
+                        }
+                        if capability == "workbench.group" || intent.selection_channel().is_some() {
                             let data = &view.model.read(cx).data;
                             panel.layout = Some((
                                 openape_desktop_source::project::Layout::capture(data),
@@ -295,12 +327,18 @@ impl Workspace {
             cx.background_executor()
                 .timer(Duration::from_secs(30))
                 .await;
-            let _ = this.update(cx, |view, cx| view.decide(id, false, cx));
+            let _ = this.update(cx, |view, cx| view.decide(id, false, None, cx));
         })
         .detach();
     }
 
-    fn decide(&mut self, id: u64, accept: bool, cx: &mut Context<Self>) {
+    fn decide(
+        &mut self,
+        id: u64,
+        accept: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let panel = &mut self.assist;
         if id != panel.generation {
             return;
@@ -324,6 +362,7 @@ impl Workspace {
         let mut report_execution = None;
         let mut publish = None;
         let layout = panel.layout.take();
+        let selection = panel.selection.take();
         if accept
             && intent.capability() == "workbench.group"
             && layout
@@ -406,11 +445,28 @@ impl Workspace {
         });
         cx.notify();
         let job = if let Some((snapshot, _)) = layout.filter(|_| accept) {
-            self.model.update(cx, |model, cx| {
-                let reply = intent.apply_group(&mut model.data, &snapshot, rx);
-                cx.notify();
-                tokio::spawn(reply)
-            })
+            if intent.selection_channel().is_some() {
+                self.model.update(cx, |model, cx| {
+                    tokio::spawn(intent.apply_selection(
+                        &model.data,
+                        &snapshot,
+                        rx,
+                        |_, symbols| {
+                            let (form, expected) = selection.ok_or("MCP_STOP: 审批已失效")?;
+                            let window = window.ok_or("MCP_STOP: 窗口已关闭")?;
+                            form.update(cx, |form, cx| {
+                                form.load_selection(&expected, symbols, window, cx)
+                            })
+                        },
+                    ))
+                })
+            } else {
+                self.model.update(cx, |model, cx| {
+                    let reply = intent.apply_group(&mut model.data, &snapshot, rx);
+                    cx.notify();
+                    tokio::spawn(reply)
+                })
+            }
         } else {
             tokio::spawn(async move {
                 if accept {
@@ -504,9 +560,9 @@ impl Workspace {
         if panel.pending.is_some() {
             row = row
                 .child(
-                    Button::new("deny-ai")
-                        .label("拒绝")
-                        .on_click(cx.listener(move |view, _, _, cx| view.decide(id, false, cx))),
+                    Button::new("deny-ai").label("拒绝").on_click(
+                        cx.listener(move |view, _, _, cx| view.decide(id, false, None, cx)),
+                    ),
                 )
                 .child(
                     Button::new("pause-ai")
@@ -532,11 +588,9 @@ impl Workspace {
                         })),
                 );
             if !panel.safety.paused() {
-                row = row.child(
-                    Button::new("allow-ai")
-                        .label("确认本次")
-                        .on_click(cx.listener(move |view, _, _, cx| view.decide(id, true, cx))),
-                );
+                row = row.child(Button::new("allow-ai").label("确认本次").on_click(
+                    cx.listener(move |view, _, window, cx| view.decide(id, true, Some(window), cx)),
+                ));
             }
         } else if panel.waiting.is_some() || panel.stop.is_some() {
             row = row.child(
@@ -595,6 +649,7 @@ impl Workspace {
                                     let _ = intent.reject().await;
                                 });
                             }
+                            panel.selection = None;
                             panel.layout = None;
                             panel.report = None;
                             panel.export = None;

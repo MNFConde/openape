@@ -1338,3 +1338,5 @@ async fn named_event_switch_changes_only_target_cadence_and_keeps_recording() {
 mod assisted;
 #[path = "dual_channel/refs.rs"]
 mod refs;
+#[path = "dual_channel/staging.rs"]
+mod staging;

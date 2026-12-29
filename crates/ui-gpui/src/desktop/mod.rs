@@ -546,7 +546,7 @@ impl Workspace {
                     "pagedown" => 1,
                     _ => 0,
                 };
-                if offset != 0 && !window.has_focused_input(cx) {
+                if offset != 0 && !window.has_focused_input(cx) && !window.has_active_dialog(cx) {
                     workspace
                         .model
                         .update(cx, |model, cx| model.cycle_page(offset, cx));
@@ -853,7 +853,15 @@ impl Render for Workspace {
                                 this.model.update(cx, |m, cx| m.cycle_page(-1, cx));
                             })),
                     )
-                    .child(page_label)
+                    .child(
+                        Button::new("current-page")
+                            .ghost()
+                            .label(page_label)
+                            .tooltip("管理工况 · F2 重命名")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                pagination::Pages::show(this.pages.clone(), window, cx)
+                            })),
+                    )
                     .child(
                         Button::new("next-page")
                             .label("下一页")
