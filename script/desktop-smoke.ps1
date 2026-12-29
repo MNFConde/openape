@@ -877,8 +877,13 @@ function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$State
     }
     [void](FrameColors $Window $resultPath)
     Log -Level PASS -Message "Editor audit verified symbol=$symbol before=$before after=$after"
-    Click-EditorWindow $UiRecord $DaemonRecord $Window 692 183
-    Assert-EditorWindow $UiRecord $DaemonRecord $Window
+    # Close with a live grid so destruction of cell subscriptions is exercised.
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '清空选量'
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '标定量符号'
+    foreach ($character in 'cal_axis_x'.ToCharArray()) { Char-EditorWindow $UiRecord $DaemonRecord $Window ([int]$character) }
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '读取并替换草稿'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '批量填值')
+    [void](FrameColors $Window "$Prefix.grid-before-close.png")
     Log -Level PASS -Message "VerifyEditor screenshots: $editorPath, $readPath, $confirmPath, $resultPath"
 }
 function Verify-Advanced([string]$UiPath, [string]$CliPath, [string]$Prefix) {
@@ -1191,6 +1196,8 @@ try {
         $uiArgs = if ($VerifyEditor -or $VerifyAssist) { '--demo --state-dir "{0}"' -f $editorState } else { '--demo' }
         $script:ui = Start-Process -FilePath $uiPath -ArgumentList $uiArgs -WorkingDirectory $resolvedBin `
             -RedirectStandardOutput "$prefix.ui.stdout.log" -RedirectStandardError "$prefix.ui.stderr.log" -PassThru
+        # Windows PowerShell needs an open process handle to retrieve ExitCode after exit.
+        [void]$script:ui.Handle
     } finally {
         foreach ($name in @('OPENAPE_PORT', 'OPENAPE_DAEMON', 'OPENAPE_UI_DIR')) { [Environment]::SetEnvironmentVariable($name, $script:saved[$name], 'Process') }
     }
@@ -1272,6 +1279,7 @@ try {
     if (-not [SmokeWindow]::Owned($script:win, $script:ui.Id) -or -not [SmokeWindow]::Responsive($script:win)) { throw 'Main window stopped responding after restart' }
     if (-not [SmokeWindow]::Close($script:win)) { throw 'PostMessage(WM_CLOSE) failed' }
     if (-not $script:ui.WaitForExit(10000)) { throw 'UI did not exit within 10 seconds after WM_CLOSE' }
+    if ($script:ui.ExitCode -ne 0) { throw "UI failed during WM_CLOSE with exit code $($script:ui.ExitCode)" }
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
     do {
         $children = @(Children $script:ui.Id $script:daemonPath); $alive = @($script:tracked | Where-Object { Alive $_ })

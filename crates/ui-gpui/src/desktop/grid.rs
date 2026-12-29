@@ -1274,9 +1274,13 @@ impl Grid {
         });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("筛选符号/单位/维度"));
         let search_events = search.clone();
-        let filter_data = data.clone();
+        // 取消搜索订阅时 GPUI 正在修改订阅表。回调不能持有最后一份
+        // GridData，否则其单元格会在此期间再次取消订阅。
+        let filter_data = Rc::downgrade(&data);
         let search_subscription = cx.subscribe(&search, move |_, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
+            if matches!(event, InputEvent::Change)
+                && let Some(filter_data) = filter_data.upgrade()
+            {
                 let query = search_events.read(cx).value().to_string();
                 filter_data.filter.borrow_mut().set_query(&query);
                 cx.refresh_windows();
@@ -1794,12 +1798,16 @@ impl Grid {
                 );
             }
             grid = grid.child(heading.flex_none());
+            let detail = sheet.header_detail(ascii_status.as_ref());
             grid = grid.child(
                 div()
                     .flex_none()
                     .text_xs()
                     .text_color(self.muted_text)
-                    .child(sheet.header_detail(ascii_status.as_ref())),
+                    .id(("calibration-shape", sheet_index))
+                    .role(gpui::accesskit::Role::Label)
+                    .aria_value(detail.clone())
+                    .child(detail),
             );
             if sheet.preview_enabled() {
                 let active = if *self.data.active_sheet.borrow() == Some(sheet_index) {
@@ -1966,11 +1974,20 @@ impl Grid {
             .child(
                 div()
                     .id("calibration-grid-status")
+                    .role(gpui::accesskit::Role::Label)
+                    .aria_value(status.clone())
                     .text_xs()
                     .text_color(self.muted_text)
                     .child(status),
             )
-            .child(div().text_sm().child(notice));
+            .child(
+                div()
+                    .id("calibration-grid-notice")
+                    .role(gpui::accesskit::Role::Label)
+                    .aria_value(notice.clone())
+                    .text_sm()
+                    .child(notice),
+            );
         if let Some(diff) = diff_text {
             root = root.child(
                 div()
@@ -1982,6 +1999,8 @@ impl Grid {
                     .p_2()
                     .max_h(px(108.))
                     .id("grid-diff-scroll")
+                    .role(gpui::accesskit::Role::Label)
+                    .aria_value(diff.clone())
                     .overflow_scroll()
                     .text_xs()
                     .text_color(self.muted_text)

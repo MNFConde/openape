@@ -559,6 +559,8 @@ impl Render for Form {
             .child(
                 div()
                     .id("calibration-report")
+                    .role(gpui::accesskit::Role::Label)
+                    .aria_value(self.report.clone())
                     .h(px(110.))
                     .overflow_y_scroll()
                     .child(self.report.clone()),
