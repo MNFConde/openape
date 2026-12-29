@@ -647,63 +647,111 @@ pub fn import(package: &Path, empty_project: &Path) -> Result<PortableProject, S
 
 /// 将内存工程写入空目录；内容先完整进入临时目录，再整体发布。
 pub fn materialize(project: &PortableProject, empty_project: &Path) -> Result<(), String> {
+    materialize_with(project, empty_project, write_new, || Ok(()))
+}
+
+fn materialize_with(
+    project: &PortableProject,
+    empty_project: &Path,
+    mut write: impl FnMut(&Path, &[u8]) -> Result<(), String>,
+    mut before_publish: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
     project.validate()?;
     let parent = parent_dir(empty_project)?;
-    let existed = match fs::symlink_metadata(empty_project) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(format!(
-                    "目标工程 {} 必须是真实目录",
-                    empty_project.display()
-                ));
-            }
-            let mut entries = fs::read_dir(empty_project).map_err(|error| {
-                format!("无法检查目标工程 {}：{error}", empty_project.display())
-            })?;
-            if entries.next().is_some() {
-                return Err(format!(
-                    "仅允许导入空工程：{} 非空",
-                    empty_project.display()
-                ));
-            }
-            true
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            return Err(format!(
-                "无法检查目标工程 {}：{error}",
-                empty_project.display()
-            ));
-        }
-    };
+    let initial = inspect_empty_target(empty_project)?;
     let (staging, ()) = create_unique(parent, ".openape-import", |path| fs::create_dir(path))?;
     let result = (|| {
-        write_new(&staging.join(CONFIG_FILE), project.config.as_bytes())?;
+        write(&staging.join(CONFIG_FILE), project.config.as_bytes())?;
         for file in &project.files {
             let destination = join_relative(&staging, &file.path);
             if let Some(dir) = destination.parent() {
                 fs::create_dir_all(dir)
                     .map_err(|error| format!("创建目录 {} 失败：{error}", dir.display()))?;
             }
-            write_new(&destination, &file.bytes)?;
+            write(&destination, &file.bytes)?;
         }
-        if let Err(first) = fs::rename(&staging, empty_project) {
-            if !existed {
-                return Err(format!("发布工程目录失败：{first}"));
-            }
-            fs::remove_dir(empty_project)
-                .map_err(|error| format!("替换空工程目录失败：{error}"))?;
-            if let Err(second) = fs::rename(&staging, empty_project) {
-                let _ = fs::create_dir(empty_project);
-                return Err(format!("发布工程目录失败：{second}"));
-            }
-        }
-        Ok(())
+        before_publish()?;
+        publish_staging(&staging, empty_project, initial)
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&staging);
     }
     result
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetState {
+    Missing,
+    EmptyDir,
+}
+
+fn inspect_empty_target(path: &Path) -> Result<TargetState, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(format!("目标工程 {} 必须是真实目录", path.display()));
+            }
+            let mut entries = fs::read_dir(path)
+                .map_err(|error| format!("无法检查目标工程 {}：{error}", path.display()))?;
+            if entries.next().is_some() {
+                return Err(format!("仅允许导入空工程：{} 非空", path.display()));
+            }
+            Ok(TargetState::EmptyDir)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(TargetState::Missing),
+        Err(error) => Err(format!("无法检查目标工程 {}：{error}", path.display())),
+    }
+}
+
+fn publish_staging(staging: &Path, target: &Path, initial: TargetState) -> Result<(), String> {
+    let current =
+        inspect_empty_target(target).map_err(|error| format!("发布前目标工程发生变化：{error}"))?;
+    match (initial, current) {
+        (TargetState::Missing, TargetState::Missing) => {
+            fs::rename(staging, target).map_err(|error| format!("发布工程目录失败：{error}"))
+        }
+        (TargetState::EmptyDir, TargetState::EmptyDir) => {
+            replace_empty_import_target(staging, target)
+        }
+        (TargetState::Missing, TargetState::EmptyDir) => Err(format!(
+            "目标工程 {} 在导入期间被创建，拒绝覆盖",
+            target.display()
+        )),
+        (TargetState::EmptyDir, TargetState::Missing) => Err(format!(
+            "目标工程 {} 在导入期间被移除，拒绝发布",
+            target.display()
+        )),
+    }
+}
+
+fn replace_empty_import_target(staging: &Path, target: &Path) -> Result<(), String> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(staging, target).map_err(|error| format!("发布工程目录失败：{error}"))
+    }
+    #[cfg(windows)]
+    {
+        match inspect_empty_target(target) {
+            Ok(TargetState::EmptyDir) => {}
+            Ok(TargetState::Missing) => {
+                return Err(format!(
+                    "目标工程 {} 在导入期间被移除，拒绝发布",
+                    target.display()
+                ));
+            }
+            Err(error) => return Err(format!("发布前目标工程发生变化：{error}")),
+        }
+        fs::remove_dir(target).map_err(|error| format!("替换空工程目录失败：{error}"))?;
+        match fs::rename(staging, target) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if matches!(inspect_empty_target(target), Ok(TargetState::Missing)) {
+                    let _ = fs::create_dir(target);
+                }
+                Err(format!("发布工程目录失败：{error}"))
+            }
+        }
+    }
 }
 
 pub(crate) fn read_config_file(path: &Path) -> Result<String, String> {
@@ -1061,6 +1109,45 @@ mod tests {
         .unwrap()
     }
 
+    fn tree_snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
+        fn visit(base: &Path, directory: &Path, entries: &mut Vec<(String, Vec<u8>)>) {
+            let mut paths: Vec<PathBuf> = fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            paths.sort();
+            for path in paths {
+                let relative = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let metadata = fs::symlink_metadata(&path).unwrap();
+                if metadata.is_dir() {
+                    entries.push((format!("{relative}/"), Vec::new()));
+                    visit(base, &path, entries);
+                } else if metadata.file_type().is_file() {
+                    entries.push((relative, fs::read(&path).unwrap()));
+                } else {
+                    entries.push((relative, b"<special>".to_vec()));
+                }
+            }
+        }
+
+        let mut entries = Vec::new();
+        visit(root, root, &mut entries);
+        entries
+    }
+
+    fn assert_no_temporary_entries(root: &Path) {
+        let leftovers: Vec<_> = fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".openape-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
     #[test]
     fn encodes_in_memory_and_exports_atomically() {
         let root = temp_dir("roundtrip");
@@ -1155,6 +1242,286 @@ mod tests {
             .filter(|name| name.starts_with(".openape-"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn import_rejects_damaged_packages_before_touching_target() {
+        let root = temp_dir("damaged-import");
+        let project = sample();
+        let valid_package = root.join("valid.openape");
+        export(&project, &valid_package).unwrap();
+        let valid_bytes = fs::read(&valid_package).unwrap();
+
+        let mut truncated_bytes = valid_bytes.clone();
+        truncated_bytes.pop();
+        let truncated = root.join("truncated.openape");
+        fs::write(&truncated, truncated_bytes).unwrap();
+
+        let mut corrupt_bytes = valid_bytes.clone();
+        if let Some(last) = corrupt_bytes.last_mut() {
+            *last ^= 1;
+        }
+        let corrupt = root.join("corrupt.openape");
+        fs::write(&corrupt, corrupt_bytes).unwrap();
+
+        let garbage = root.join("garbage.openape");
+        fs::write(&garbage, b"not-an-openape-package").unwrap();
+
+        let config = b"schema_version = 1\n";
+        let traversal_bytes = b"ASAP2";
+        let traversal_manifest = json!({
+            "schema_version": SCHEMA_VERSION,
+            "purpose": ExportPurpose::FullMigration.as_str(),
+            "purpose_version": FULL_MIGRATION_FORMAT_VERSION,
+            "config": {
+                "size": config.len() as u64,
+                "sha256": sha256_hex(config),
+            },
+            "files": [{
+                "path": "../escape.a2l",
+                "kind": "a2l",
+                "size": traversal_bytes.len() as u64,
+                "sha256": sha256_hex(traversal_bytes),
+            }],
+        });
+        let traversal = root.join("traversal.openape");
+        fs::write(
+            &traversal,
+            raw_package(&traversal_manifest, config, &[traversal_bytes]),
+        )
+        .unwrap();
+
+        let occupied = root.join("occupied");
+        fs::create_dir_all(occupied.join("nested")).unwrap();
+        fs::write(occupied.join("keep.txt"), b"keep").unwrap();
+        fs::write(occupied.join("nested/data.bin"), [1, 2, 3]).unwrap();
+        let before = tree_snapshot(&occupied);
+        let absent = root.join("absent");
+
+        for (package, expected) in [
+            (&truncated, "截断"),
+            (&corrupt, "SHA-256"),
+            (&garbage, "文件头损坏"),
+            (&traversal, "相对路径"),
+        ] {
+            let error = import(package, &occupied).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(tree_snapshot(&occupied), before);
+            assert!(import(package, &absent).is_err());
+            assert!(!absent.exists());
+        }
+        assert_no_temporary_entries(&root);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn materialize_write_failure_cleans_staging_and_preserves_target() {
+        let root = temp_dir("write-failure");
+        let project = sample();
+
+        for fail_on in 1..=4 {
+            let target = root.join(format!("absent-{fail_on}"));
+            let mut writes = 0;
+            let error = materialize_with(
+                &project,
+                &target,
+                |path, bytes| {
+                    writes += 1;
+                    if writes == fail_on {
+                        Err(format!("注入写入失败 {fail_on}：{}", path.display()))
+                    } else {
+                        write_new(path, bytes)
+                    }
+                },
+                || Ok(()),
+            )
+            .unwrap_err();
+            assert!(error.contains("注入写入失败"), "{error}");
+            assert!(!target.exists());
+            assert_no_temporary_entries(&root);
+        }
+
+        let empty = root.join("empty");
+        fs::create_dir(&empty).unwrap();
+        let mut writes = 0;
+        let error = materialize_with(
+            &project,
+            &empty,
+            |path, bytes| {
+                writes += 1;
+                if writes == 2 {
+                    Err(format!("注入写入失败：{}", path.display()))
+                } else {
+                    write_new(path, bytes)
+                }
+            },
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert!(error.contains("注入写入失败"), "{error}");
+        assert!(tree_snapshot(&empty).is_empty());
+        assert_no_temporary_entries(&root);
+
+        materialize(&project, &root.join("absent-1")).unwrap();
+        materialize(&project, &empty).unwrap();
+        assert_eq!(
+            fs::read_to_string(empty.join(CONFIG_FILE)).unwrap(),
+            project.config
+        );
+        assert_no_temporary_entries(&root);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn materialize_rejects_target_competition_without_removing_it() {
+        let root = temp_dir("target-race");
+        let project = sample();
+
+        let created = root.join("created");
+        let error = materialize_with(&project, &created, write_new, || {
+            fs::create_dir(&created).unwrap();
+            fs::write(created.join("keep.txt"), b"competitor").unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.contains("非空"), "{error}");
+        assert_eq!(
+            tree_snapshot(&created),
+            vec![("keep.txt".to_owned(), b"competitor".to_vec())]
+        );
+
+        let filled = root.join("filled");
+        fs::create_dir(&filled).unwrap();
+        let error = materialize_with(&project, &filled, write_new, || {
+            fs::write(filled.join("keep.txt"), b"late").unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.contains("非空"), "{error}");
+        assert_eq!(
+            tree_snapshot(&filled),
+            vec![("keep.txt".to_owned(), b"late".to_vec())]
+        );
+
+        let created_empty = root.join("created-empty");
+        let error = materialize_with(&project, &created_empty, write_new, || {
+            fs::create_dir(&created_empty).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.contains("被创建"), "{error}");
+        assert!(created_empty.is_dir());
+        assert!(fs::read_dir(&created_empty).unwrap().next().is_none());
+
+        let removed = root.join("removed");
+        fs::create_dir(&removed).unwrap();
+        let error = materialize_with(&project, &removed, write_new, || {
+            fs::remove_dir(&removed).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.contains("被移除"), "{error}");
+        assert!(!removed.exists());
+
+        let replaced = root.join("replaced");
+        let error = materialize_with(&project, &replaced, write_new, || {
+            fs::write(&replaced, b"file").unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.contains("真实目录"), "{error}");
+        assert_eq!(fs::read(&replaced).unwrap(), b"file");
+
+        assert_no_temporary_entries(&root);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_materialize_publishes_one_complete_project() {
+        use std::sync::{Arc, Barrier};
+
+        for initial_empty in [false, true] {
+            let root = temp_dir(if initial_empty {
+                "race-empty"
+            } else {
+                "race-missing"
+            });
+            let target = root.join("target");
+            if initial_empty {
+                fs::create_dir(&target).unwrap();
+            }
+            let project_a = PortableProject::new(
+                "schema_version = 1\nmarker = \"a\"\n",
+                vec![PortableFile::new(
+                    "dependencies/a.a2l",
+                    DependencyKind::A2l,
+                    b"ASAP2-A".to_vec(),
+                )],
+            )
+            .unwrap();
+            let project_b = PortableProject::new(
+                "schema_version = 1\nmarker = \"b\"\n",
+                vec![PortableFile::new(
+                    "dependencies/b.a2l",
+                    DependencyKind::A2l,
+                    b"ASAP2-B".to_vec(),
+                )],
+            )
+            .unwrap();
+            let barrier = Arc::new(Barrier::new(2));
+            let handles: Vec<_> = [project_a.clone(), project_b.clone()]
+                .into_iter()
+                .map(|project| {
+                    let target = target.clone();
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        materialize(&project, &target)
+                    })
+                })
+                .collect();
+            let results: Vec<_> = handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect();
+            assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+            assert_eq!(results.iter().filter(|result| result.is_err()).count(), 1);
+
+            let config = fs::read_to_string(target.join(CONFIG_FILE)).unwrap();
+            let winner = [&project_a, &project_b]
+                .into_iter()
+                .find(|project| project.config == config)
+                .unwrap();
+            let loser = if std::ptr::eq(winner, &project_a) {
+                &project_b
+            } else {
+                &project_a
+            };
+            assert_eq!(
+                fs::read(target.join(&winner.files[0].path)).unwrap(),
+                winner.files[0].bytes
+            );
+            assert!(!target.join(&loser.files[0].path).exists());
+            assert_no_temporary_entries(&root);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn export_failure_cleans_temporary_file_and_preserves_destination() {
+        let root = temp_dir("export-failure");
+        let destination = root.join("destination");
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("keep.txt"), b"keep").unwrap();
+
+        let error = export(&sample(), &destination).unwrap_err();
+        assert!(error.contains("发布便携包失败"), "{error}");
+        assert_eq!(
+            tree_snapshot(&destination),
+            vec![("keep.txt".to_owned(), b"keep".to_vec())]
+        );
+        assert_no_temporary_entries(&root);
         fs::remove_dir_all(root).unwrap();
     }
 

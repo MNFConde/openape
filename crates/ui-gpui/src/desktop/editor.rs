@@ -4,7 +4,7 @@ use gpui::{
         ActiveTheme as _, Sizable as _, WindowExt,
         button::{Button, ButtonVariants as _},
         h_flex,
-        input::{Input, InputState, Textarea, TextareaState},
+        input::{Input, InputEvent, InputState, Textarea, TextareaState},
         v_flex,
     },
     *,
@@ -15,6 +15,11 @@ pub(super) struct Form {
     model: Entity<super::WorkspaceModel>,
     editor: Option<Editor>,
     names: Entity<InputState>,
+    filter: Entity<InputState>,
+    _filter_events: Subscription,
+    _names_events: Subscription,
+    dedicated: bool,
+    catalog_offset: usize,
     draft: Entity<TextareaState>,
     grid: Option<super::grid::Grid>,
     available: Vec<AvailableCalibration>,
@@ -33,12 +38,32 @@ impl Form {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("筛选符号、别名、维度或单位"));
+        let names = cx.new(|cx| InputState::new(window, cx).placeholder("标定量符号，以空格分隔"));
+        let filter_events = cx.subscribe(&filter, |this: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.catalog_offset = 0;
+                cx.notify();
+            }
+        });
+        let names_events = cx.subscribe(&names, |this: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.confirmation = None;
+                cx.notify();
+            }
+        });
         Self {
+            filter,
+            _filter_events: filter_events,
+            _names_events: names_events,
+            dedicated: false,
+            catalog_offset: 0,
             editor: Some(
                 Editor::new(model.read(cx).port).with_commits(model.read(cx).commits.clone()),
             ),
             model,
-            names: cx.new(|cx| InputState::new(window, cx).placeholder("标定量符号，以空格分隔")),
+            names,
             draft: cx.new(|cx| TextareaState::new(window, cx)),
             confirmation: None,
             grid: None,
@@ -49,7 +74,26 @@ impl Form {
         }
     }
 
-    pub fn show(form: Entity<Self>, window: &mut Window, cx: &mut App) {
+    pub(super) fn set_dedicated(
+        &mut self,
+        dedicated: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dedicated = dedicated;
+        self.confirmation = None;
+        if dedicated && self.available.is_empty() && self.grid.is_none() {
+            self.run(Action::Inspect, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn show(
+        form: Entity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+        restore: Option<(WeakEntity<super::Workspace>, super::WorkspaceView)>,
+    ) {
         if !window.has_active_dialog(cx) {
             form.update(cx, |form, _| form.confirmation = None);
             let model = form.read(cx).model.read(cx);
@@ -64,7 +108,14 @@ impl Form {
                 },
             );
             window.open_dialog(cx, move |dialog, _, _| {
+                let restore = restore.clone();
                 dialog
+                    .on_close(move |_, window, cx| {
+                        if let Some((workspace, view)) = &restore {
+                            let _ = workspace
+                                .update(cx, |workspace, cx| workspace.set_view(*view, window, cx));
+                        }
+                    })
                     .title(title.clone())
                     .width(px(760.))
                     .overlay_closable(false)
@@ -79,6 +130,11 @@ impl Form {
         {
             self.confirmation = None;
             self.report = reason;
+            cx.notify();
+            return;
+        }
+        if self.editor.is_none() {
+            self.report = "上次操作尚未完成，请等待回执后重试。".into();
             cx.notify();
             return;
         }
@@ -134,6 +190,7 @@ impl Form {
                             && let Ok(text) = &result
                         {
                             this.available = parse_available(text);
+                            this.catalog_offset = 0;
                         }
                         if let (Some(names), Ok(text)) = (&names, &result) {
                             this.grid = super::grid::Grid::from_read(&editor, names, window, cx);
@@ -233,6 +290,8 @@ impl Form {
 
     fn submit(&mut self, stage_only: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.editor.as_mut() else {
+            self.report = "上次操作尚未完成，本次未提交。".into();
+            cx.notify();
             return;
         };
         let text = match &self.grid {
@@ -306,7 +365,15 @@ impl Form {
             }
         };
         if symbols.iter().any(|item| item == symbol) {
-            self.report = format!("{symbol} 已在手工选量中");
+            if self.dedicated {
+                symbols.retain(|item| item != symbol);
+                self.names.update(cx, |input, cx| {
+                    input.set_value(symbols.join(" "), window, cx)
+                });
+                self.report = format!("已从下次读取中移除 {symbol}，已暂存的修改保持不变");
+            } else {
+                self.report = format!("{symbol} 已在手工选量中");
+            }
             cx.notify();
             return;
         }
@@ -396,7 +463,7 @@ impl Render for Form {
                     }
                 }))),
             );
-        if !self.available.is_empty() {
+        if !self.dedicated && !self.available.is_empty() {
             let mut catalog = h_flex()
                 .id("calibration-catalog")
                 .w_full()
@@ -418,29 +485,117 @@ impl Render for Form {
             }
             root = root.child(catalog);
         }
-        root.child(match &self.grid {
-            Some(grid) => grid.view(window, cx),
-            None => Textarea::new(&self.draft)
-                .aria_label("标定物理值草稿")
-                .h(px(136.))
-                .into_any_element(),
-        })
-        .child(
-            Button::new("commit")
-                .label(if self.confirmation.is_some() {
-                    "确认写入"
-                } else {
-                    "核对批次"
-                })
-                .on_click(cx.listener(|this, _, w, cx| this.submit(false, w, cx))),
-        )
-        .child(
-            div()
-                .id("calibration-report")
-                .h(px(110.))
-                .overflow_y_scroll()
-                .child(self.report.clone()),
-        )
+        let editor = root
+            .child(match &self.grid {
+                Some(grid) => grid.view(window, cx),
+                None => Textarea::new(&self.draft)
+                    .aria_label("标定物理值草稿")
+                    .h(px(136.))
+                    .into_any_element(),
+            })
+            .child(
+                Button::new("commit")
+                    .label(if self.confirmation.is_some() {
+                        "确认写入"
+                    } else {
+                        "核对批次"
+                    })
+                    .on_click(cx.listener(|this, _, w, cx| this.submit(false, w, cx))),
+            )
+            .child(
+                div()
+                    .id("calibration-report")
+                    .h(px(110.))
+                    .overflow_y_scroll()
+                    .child(self.report.clone()),
+            );
+        if !self.dedicated {
+            return editor.into_any_element();
+        }
+        const PAGE: usize = 48;
+        let query = self.filter.read(cx).value().trim().to_lowercase();
+        let selected = manual_symbols(&self.names.read(cx).value()).unwrap_or_default();
+        let matches: Vec<_> = self
+            .available
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| query.is_empty() || item.label.to_lowercase().contains(&query))
+            .collect();
+        let count = matches.len();
+        let start = self
+            .catalog_offset
+            .min(count.saturating_sub(1) / PAGE * PAGE);
+        let end = (start + PAGE).min(count);
+        let mut list = v_flex()
+            .id("calibration-symbols")
+            .h(px(440.))
+            .overflow_y_scroll()
+            .gap_1();
+        for &(index, item) in &matches[start..end] {
+            let symbol = item.symbol.clone();
+            let prefix = if selected.contains(&symbol) {
+                "✓  "
+            } else {
+                ""
+            };
+            list = list.child(
+                Button::new(("catalog-row", index))
+                    .small()
+                    .ghost()
+                    .w_full()
+                    .tooltip(item.label.clone())
+                    .label(format!("{prefix}{}", item.label))
+                    .on_click(cx.listener(move |this, _, w, cx| this.add_symbol(&symbol, w, cx))),
+            );
+        }
+        if count == 0 {
+            list = list.child(if self.available.is_empty() {
+                "暂无标定量，请查询写权与标定量"
+            } else {
+                "没有匹配的标定量"
+            });
+        }
+        let sidebar =
+            v_flex()
+                .w(px(300.))
+                .flex_none()
+                .gap_2()
+                .child(format!(
+                    "标定量 · 已选 {} / {}",
+                    selected.len(),
+                    self.available.len()
+                ))
+                .child(Input::new(&self.filter).aria_label("筛选标定量"))
+                .child(list)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .child(Button::new("cal-prev").xsmall().label("上一组").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.catalog_offset = start.saturating_sub(PAGE);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(format!(
+                            "{}–{end} / {count}",
+                            start + usize::from(count > 0)
+                        ))
+                        .child(Button::new("cal-next").xsmall().label("下一组").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if end < count {
+                                    this.catalog_offset = end;
+                                    cx.notify();
+                                }
+                            }),
+                        )),
+                );
+        h_flex()
+            .w_full()
+            .items_start()
+            .gap_3()
+            .child(sidebar)
+            .child(div().flex_1().min_w_0().child(editor))
+            .into_any_element()
     }
 }
 
@@ -478,11 +633,14 @@ fn parse_available(text: &str) -> Vec<AvailableCalibration> {
                 return None;
             }
             let mut name = "";
+            let mut alias = "";
             let mut shape = "";
             let mut unit = "";
             for segment in segments {
                 if let Some(value) = segment.strip_prefix("name=") {
                     name = value.trim();
+                } else if let Some(value) = segment.strip_prefix("alias=") {
+                    alias = value.trim();
                 } else if let Some(value) = segment.strip_prefix("shape=") {
                     shape = value.trim();
                 } else if let Some(value) = segment.strip_prefix("unit=") {
@@ -492,6 +650,9 @@ fn parse_available(text: &str) -> Vec<AvailableCalibration> {
             let mut details = Vec::new();
             if !name.is_empty() && name != "-" && name != symbol {
                 details.push(name);
+            }
+            if !alias.is_empty() && alias != "-" && alias != name && alias != symbol {
+                details.push(alias);
             }
             if !shape.is_empty() && shape != "-" {
                 details.push(shape);

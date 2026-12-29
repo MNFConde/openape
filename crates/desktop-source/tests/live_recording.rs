@@ -329,6 +329,9 @@ fn marks_use_recording_time_base_and_round_trip_in_mf4() {
     recorder.observe(&value_event("can:00000100:Speed", 12, 2.0));
     recorder.observe(&value_event("unselected", 999, 3.0));
     recorder
+        .mark_at(10, "1".into(), "来源通道回读".into())
+        .expect("按来源通道对齐");
+    recorder
         .mark("手动".into(), "写回成功".into())
         .expect("登记手动事件");
     recorder.observe(&value_event(ID, 30, 4.0));
@@ -342,6 +345,13 @@ fn marks_use_recording_time_base_and_round_trip_in_mf4() {
 
     let done = recorder.finish().expect("完成连续录制");
     let expected = vec![
+        RecordingEvent {
+            timestamp_us: 10,
+            event_type: EVENT_TYPE_MARKER,
+            cause: EVENT_CAUSE_TOOL,
+            name: "1".into(),
+            comment: "来源通道回读".into(),
+        },
         RecordingEvent {
             timestamp_us: 12,
             event_type: EVENT_TYPE_MARKER,
@@ -376,7 +386,12 @@ fn marks_use_recording_time_base_and_round_trip_in_mf4() {
 #[test]
 fn marks_during_pause_follow_time_base_and_record_data_gap() {
     let (_cleanup, root) = temp_dir("marks-pause");
-    let mut recorder = Recorder::start(root.clone(), &[ID.to_owned()]).expect("开始连续录制");
+    let mut recorder = Recorder::start_with_units(
+        root.clone(),
+        &[ID.to_owned()],
+        [(ID.to_owned(), "rpm".to_owned())].into(),
+    )
+    .expect("开始连续录制");
     recorder.observe(&value_event(ID, 5, 1.0));
     recorder
         .mark("暂停前".into(), String::new())
@@ -424,12 +439,61 @@ fn marks_during_pause_follow_time_base_and_record_data_gap() {
             timestamp_us: 10,
             event_type: EVENT_TYPE_MARKER,
             cause: EVENT_CAUSE_TOOL,
+            name: "录制暂停".into(),
+            comment: String::new(),
+        },
+        RecordingEvent {
+            timestamp_us: 10,
+            event_type: EVENT_TYPE_MARKER,
+            cause: EVENT_CAUSE_TOOL,
             name: "暂停中".into(),
             comment: "暂停样本推进基准".into(),
+        },
+        RecordingEvent {
+            timestamp_us: 20,
+            event_type: EVENT_TYPE_MARKER,
+            cause: EVENT_CAUSE_TOOL,
+            name: "录制恢复".into(),
+            comment: String::new(),
         },
     ];
     assert_eq!(done.last[0].events().expect("暂停期间事件"), expected);
     assert_eq!(read_events(&done.dir).expect("整次暂停事件"), expected);
+    if env::var_os("OPENAPE_ASAMMDF_INTEROP").is_some() {
+        let script = r#"
+import sys
+from asammdf import MDF
+with MDF(sys.argv[1]) as m:
+    rpm = m.get("xcp:rpm")
+    assert rpm.unit == "rpm"
+    assert list(rpm.samples) == [1.0, 4.0]
+    assert [round(t*1e6) for t in rpm.timestamps] == [5, 20]
+    assert [(e.name,round(e.value*1e6)) for e in m.events] == [
+        ("暂停前",5),("暂停起点",5),("录制暂停",10),("暂停中",10),("录制恢复",20)]
+"#;
+        let output = process::Command::new("uv")
+            .args([
+                "run",
+                "--no-project",
+                "--with",
+                "asammdf==8.8.32",
+                "python",
+                "-c",
+                script,
+            ])
+            .arg(&done.last[0].path)
+            .env(
+                "UV_CACHE_DIR",
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/uv-cache"),
+            )
+            .output()
+            .expect("运行第三方 MF4 回读");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     let pauses: serde_json::Value =
         serde_json::from_slice(&fs::read(done.dir.join("pauses.json")).expect("读取暂停清单"))
             .expect("解析暂停清单");

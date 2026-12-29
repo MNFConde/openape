@@ -365,3 +365,21 @@ P3.02 在 WSL 和 Windows GNU 运行 calibration_matrix 与 transaction，分别
 Windows VerifyAssist 已验拒绝、查询与单次标量写入。导出工程先选择信号共享或完整迁移，再核对预览。协作工具 project_publish 使用桌面预览，replay_report 使用当前回放文件，均须人工批准。导入须使用空目录。报告使用默认车辆和工况时，归档前应另附实际试验信息。分享前应检查原始 MF4、CDFX 和依赖文件内嵌信息。
 
 标定编号采用成功回执附近最近采样点，详情保留读回审计时间。批次合为一条，界面最多列出 32 项变化。标准 EVBLOCK 已与 asammdf 8.8.32 双向互读。精确时钟对齐、事件跳转、故障与回滚展示、协作重同步及跨机迁移仍待联验。
+
+### 2026-12-29 分组与跨端交换
+
+project_export 的 grouped_dual_channel_packages_are_portable 用 OPENAPE_TEST_EXPORT_DIR 输出两种包，可通过 OPENAPE_TEST_IMPORT_DIR 改用对端文件导入。WSL 与 Windows GNU 双向运行，完整迁移与信号共享分别逐字节一致，跨端恢复页成员、同名标定量、共轴、折叠和分组。共享包默认打开第一页。这里使用最小文件夹具，完整车辆资料的演示采集、回放和标定另验。
+
+dual_channel 中 paging_edits_do_not_reconnect_or_reconfigure_capture 在两路模拟 daemon 下核对切页、关图、暂停预览期间后台帧数增长与逐批接收，恢复后四路历史完整，配置与会话未变。双端各 12 项通过。证据见本机 tmp/cross38b.log、tmp/dual38b.log。
+
+### 双端工作台复验
+
+2026-12-29 在 WSL 与 Windows GNU 使用模拟 ECU 验证。project_exchange 将仓库 A2L、DBC、ELF 打入完整工程，在对端逐字节对照、导入空目录并移动重开。UDP 模式单独采集与写回 cal_kp，核对读回和审计。DBC 在 ASC 回放中另验。project_export 核对两种包的活动页、视图、图表显隐、分组与共轴。portable 测试覆盖损坏包、目标竞争、失败清理和非空目录保护。Windows 替换已存在的空目录需要先移除再发布，失败时恢复空目录，未验证断电原子性。证据见本机 tmp/cross40.log、tmp/cross42f.log。
+
+dual_channel 用双 daemon 验证同名 CAN、DAQ、标定与录制分轨。Windows 实窗覆盖标定页、混合页、分组、图表隐藏与恢复、F4 手工核对写入、分页复制移动、共轴拆轴及录制重开。48 项桌面测试覆盖选区、ASCII 填充、撤销、视口降采样、悬停顺序和真实 MF4 双游标。网格操作只修改草稿，沿用同一批次的写权、确认与回读路径。见 tmp/ux41/smoke.log 和桌面 curve、grid 测试。
+
+udp_pause 使用真实回环 UDP、模拟 ECU、脚本进程与录制对照两种暂停，live_recording 覆盖写满、强杀、完成段重开与计数。asammdf 互读验证双轨样本、单位、时间与暂停事件。见 tmp/gate41.log、tmp/w41tests.log 及 tmp/w41b.log。后者补跑 WSL 互操作超时导致未启动的两个测试程序。
+
+本机单次协作实窗通过接管、拒绝、紧急停止、审批暂停与恢复、状态查询、分组及一次标量写入。审计只出现一次并标明 AI 来源。见 tmp/run43.log。持续会话断连与事件缺口仍待联验。
+
+补验见 tmp/ux46/smoke.log（独立标定页 F4 关闭后恢复目录、手工确认和分页回放）、tmp/test44b.log（双端各 18 项双通道及 8 项录制测试，含半关闭连接和来源通道时标）、tmp/arch45.log（归档脱敏，WSL 10 项、Windows 9 项）。报告脱敏拒绝不支持的格式，原始文件的隐私边界见 D-42。

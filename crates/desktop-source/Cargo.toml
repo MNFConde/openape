@@ -18,12 +18,14 @@ sha2.workspace = true
 openape-format-mf4.workspace = true
 openape-workbench.workspace = true
 openape-proto.workspace = true
+openape-diag.workspace = true
 tonic.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 
 [dev-dependencies]
 tokio-stream = { workspace = true, features = ["net"] }
 openape-daemon.workspace = true
-openape-diag.workspace = true
+openape-sim-ecu.workspace = true
+openape-xcp.workspace = true
 axum.workspace = true
 tokio = { workspace = true, features = ["io-util", "process"] }

@@ -3,10 +3,12 @@
 //! 结构来自 `openape_proto`：同一份类型既走 gRPC 也走 `--json`，两边不会
 //! 各写一遍再漂移（M2-11 之前这里是本地 serde 结构，已下线）。
 
-use openape_diag::{Diagnostic, Fault};
+use openape_diag::{DetailLevel, Diagnostic, Fault};
 use openape_proto::{BusCapabilities, ChannelProbe, ConnectInfo, ProtocolVersion, ReadResponse};
 use openape_session::ChannelProbe as SessionProbe;
 use serde::Serialize;
+
+use crate::lease::{DIAGNOSTIC_CONTEXT_KEY, carried_diagnostic, diagnostic_without_carry};
 
 /// 把会话层的探测结果转成契约类型。
 pub fn probe_report(probe: SessionProbe) -> ChannelProbe {
@@ -81,7 +83,7 @@ pub fn render<T: Serialize>(
 /// `hint`、`cause`），再合并 [`Diagnostic`] 的结构化字段，旧消费者不必改解析
 /// 路径；人读模式直接使用 [`Diagnostic`] 的稳定展示，两端来自同一份诊断值。
 pub fn render_fault(fault: &Fault, json: bool) -> String {
-    let diagnostic = Diagnostic::from_fault(fault);
+    let diagnostic = fault_diagnostic(fault);
     if !json {
         return diagnostic.to_string();
     }
@@ -90,11 +92,53 @@ pub fn render_fault(fault: &Fault, json: bool) -> String {
         .unwrap_or_else(|_| fault.to_string())
 }
 
+fn fault_diagnostic(fault: &Fault) -> Diagnostic {
+    if let Some(diagnostic) = carried_diagnostic(fault) {
+        if fault.message() != diagnostic.message() {
+            return diagnostic_with_message(&diagnostic, fault.message());
+        }
+        return diagnostic;
+    }
+    if fault.context(DIAGNOSTIC_CONTEXT_KEY).is_some() {
+        return diagnostic_without_carry(fault);
+    }
+    Diagnostic::from_fault(fault)
+}
+
+fn diagnostic_with_message(diagnostic: &Diagnostic, message: &str) -> Diagnostic {
+    let mut rebuilt = Diagnostic::new(diagnostic.code(), diagnostic.severity(), message.to_owned());
+    if let Some(target) = diagnostic.target() {
+        rebuilt = rebuilt.with_target(target.clone());
+    }
+    if let Some(expected) = diagnostic.expected() {
+        rebuilt = rebuilt.with_expected(expected.clone());
+    }
+    if let Some(actual) = diagnostic.actual() {
+        rebuilt = rebuilt.with_actual(actual.clone());
+    }
+    if !diagnostic.causes().is_empty() {
+        rebuilt = rebuilt.with_causes(diagnostic.causes().iter().cloned());
+    }
+    rebuilt = rebuilt
+        .with_execution(diagnostic.execution())
+        .with_recovery(diagnostic.recovery())
+        .with_retry(diagnostic.retry().clone())
+        .with_detail_level(diagnostic.detail_level());
+    for suggestion in diagnostic.suggestions() {
+        rebuilt = rebuilt.with_suggestion(suggestion.clone());
+    }
+    for (key, value) in diagnostic.details() {
+        rebuilt = rebuilt.with_detail(DetailLevel::Summary, key.clone(), || value.clone());
+    }
+    rebuilt
+}
+
 fn fault_report_value(
     fault: &Fault,
     diagnostic: &Diagnostic,
 ) -> Result<serde_json::Value, serde_json::Error> {
     let mut value = serde_json::to_value(fault)?;
+    strip_diagnostic_context(&mut value);
     let diagnostic_value = serde_json::to_value(diagnostic)?;
     if let (Some(target), Some(extra)) = (value.as_object_mut(), diagnostic_value.as_object()) {
         for (key, field) in extra {
@@ -102,6 +146,35 @@ fn fault_report_value(
         }
     }
     Ok(value)
+}
+
+fn strip_diagnostic_context(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(object) => {
+            let empty_context = match object
+                .get_mut("context")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                Some(context) => {
+                    context.remove(DIAGNOSTIC_CONTEXT_KEY);
+                    context.is_empty()
+                }
+                None => false,
+            };
+            if empty_context {
+                object.remove("context");
+            }
+            for child in object.values_mut() {
+                strip_diagnostic_context(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                strip_diagnostic_context(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// 信息源探测报告。

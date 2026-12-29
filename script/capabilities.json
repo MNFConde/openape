@@ -1729,16 +1729,140 @@
       ]
     },
     {
+      "id": "workbench.group",
+      "domain": "workbench",
+      "title": "工况页内分组与图表显隐",
+      "summary": "仅调整当前工况页视图，人工批准，核对布局快照。",
+      "human": [
+        {
+          "kind": "library",
+          "entry": "crates/workbench/src/pages/groups.rs",
+          "symbol": "Workbench::create_page_group",
+          "detail": "工况分组模型"
+        },
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/table/groups.rs",
+          "symbol": "GroupManager::create_group",
+          "detail": "页内分组对话框新建分组"
+        }
+      ],
+      "mcp": {
+        "status": "implemented",
+        "tool": "workbench_group",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "page": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "operation": {
+                "type": "string",
+                "enum": [
+                  "create",
+                  "remove",
+                  "collapse",
+                  "expand",
+                  "share",
+                  "split",
+                  "assign",
+                  "sort",
+                  "hide_chart",
+                  "show_chart"
+                ]
+              },
+              "group": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "members": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 32,
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "page",
+              "operation",
+              "group",
+              "members"
+            ],
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN"
+          ]
+        }
+      },
+      "cli": [],
+      "cli_note": "仅桌面有实时分页上下文。",
+      "contract": {
+        "input": "当前页名、操作、组名、成员列表。",
+        "result": "操作回执，失败不修改。",
+        "errors": [
+          "MCP_ARGUMENT",
+          "MCP_DENIED",
+          "MCP_OFFLINE",
+          "MCP_EXPIRED",
+          "MCP_STOP",
+          "MCP_UNKNOWN"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "仅当前页，不操作设备。"
+      },
+      "operation_events": {
+        "status": "partial",
+        "current": "协作栏人工确认页名、组名与成员。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+      },
+      "diagnostics": [
+        "MCP_ARGUMENT",
+        "MCP_DENIED",
+        "MCP_OFFLINE",
+        "MCP_EXPIRED",
+        "MCP_STOP",
+        "MCP_UNKNOWN"
+      ],
+      "examples": [
+        "在当前页建组，调用 workbench_group 并批准。"
+      ],
+      "tests": [
+        {
+          "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
+          "name": "group_approval_is_bound_to_page_and_members"
+        }
+      ]
+    },
+    {
       "id": "replay.report",
       "domain": "replay",
       "title": "回放报告",
-      "summary": "把桌面当前回放的 MF4 与趋势、箱线、直方图导出到本机并校验。",
+      "summary": "把桌面当前回放的原始 MF4 归档，并导出 HTML/PNG/PDF 报告、CSV 数据与统计、SVG/PNG 图表后校验。",
       "human": [
         {
           "kind": "desktop-ui",
           "entry": "crates/ui-gpui/src/desktop/mod.rs",
           "symbol": "export_replay_report",
-          "detail": "回放状态栏导出 MF4 和图表"
+          "detail": "回放状态栏归档原始 MF4 并导出多格式报告与图表"
         }
       ],
       "mcp": {
@@ -1765,9 +1889,12 @@
       "cli": [],
       "cli_note": "仅桌面拥有当前回放上下文。",
       "contract": {
-        "input": "无参数，仅当前桌面回放。",
-        "result": "本机生成报告，MCP 仅返回报告目录名。",
+        "input": "无参数，仅当前桌面回放的 MF4 文件；不接受调用方路径。",
+        "result": "本机生成并校验 report-<batch> 归档目录：recordings/ 保留原始 MF4，report/ 含 report.html、report.png、report.pdf、report.csv、summary.csv 及逐图表 SVG/PNG；MCP 仅返回目录名。",
         "errors": [
+          "无已打开回放或非普通 MF4",
+          "超过 20 段、64 MiB、100 万样本或 128 图表上限",
+          "录制文件已改变或归档校验失败",
           "MCP_ARGUMENT",
           "MCP_DENIED",
           "MCP_OFFLINE",
@@ -1798,13 +1925,17 @@
         "MCP_UNKNOWN"
       ],
       "examples": [
-        "打开回放后点击导出 MF4 和图表",
-        "调用 replay_report 并在桌面核对后批准"
+        "打开回放后点击“导出 MF4 和图表”，核对 report-<batch> 内的原始 MF4、HTML/PNG/PDF、CSV 与 SVG/PNG 图表",
+        "调用 replay_report 并在桌面核对后批准，MCP 仅返回归档目录名"
       ],
       "tests": [
         {
           "path": "crates/desktop-source/src/report.rs",
           "name": "replay_report_reopens_and_detects_tampering"
+        },
+        {
+          "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
+          "name": "approved_files_use_local_targets_and_hide_paths"
         }
       ]
     },
@@ -1885,6 +2016,10 @@
         {
           "path": "crates/desktop-source/tests/project_export.rs",
           "name": "migration_preview_export_and_empty_import_round_trip_without_original_paths"
+        },
+        {
+          "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
+          "name": "approved_files_use_local_targets_and_hide_paths"
         },
         {
           "path": "crates/desktop-source/tests/project_export.rs",

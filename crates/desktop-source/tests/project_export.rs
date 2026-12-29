@@ -866,3 +866,50 @@ fn signal_import_rejects_out_of_bounds_fields_without_touching_target() {
     assert!(with_file.contains("仅信号配置"));
     assert_no_temporary_items(root.path());
 }
+
+#[test]
+fn grouped_dual_channel_packages_are_portable() {
+    use openape_desktop_source::project::Layout;
+    let root = TempDir::new("groups");
+    let source = source_tree(root.path());
+    let mut model = sample_workbench();
+    assert!(model.create_page_group("动力"));
+    model
+        .set_page_group_members("动力", &["B/can:0x100:rpm".into()])
+        .expect("分组");
+    assert!(model.set_page_group_collapsed("动力", true));
+    model.view = openape_workbench::WorkspaceView::Mixed;
+    model.set_chart_hidden(true);
+    let layout = Layout::capture(&model);
+    let output = std::env::var_os("OPENAPE_TEST_EXPORT_DIR").map(PathBuf::from);
+    let input = std::env::var_os("OPENAPE_TEST_IMPORT_DIR").map(PathBuf::from);
+    for purpose in [ExportPurpose::FullMigration, ExportPurpose::SignalProfile] {
+        let name = format!("{}.oape", purpose.as_str());
+        let file = output.as_deref().unwrap_or(root.path()).join(&name);
+        assert!(!file.exists());
+        export_project(SOURCE_CONFIG, &layout, &source, purpose, &file).expect("导出");
+        let package = input.as_ref().map_or(file, |dir| dir.join(name));
+        let imported = import_project(&package, &root.path().join(purpose.as_str())).expect("导入");
+        assert_eq!(imported.purpose, purpose);
+        let mut restored = Workbench::new(NonZeroUsize::MIN);
+        imported.layout.restore(&mut restored).expect("恢复");
+        assert_eq!(
+            restored.active_page(),
+            usize::from(purpose == ExportPurpose::FullMigration)
+        );
+        assert_eq!(restored.all_page_groups(), model.all_page_groups());
+        if restored.active_page() == 0 {
+            assert!(restored.show_page(1));
+        }
+        let full = purpose == ExportPurpose::FullMigration;
+        assert_eq!(restored.chart_hidden(), full);
+        assert_eq!(
+            restored.view,
+            if full { model.view } else { Default::default() }
+        );
+        restored.view = model.view;
+        restored.set_chart_hidden(true);
+        assert_eq!(Layout::capture(&restored), layout);
+        assert_layout(&mut restored);
+    }
+}

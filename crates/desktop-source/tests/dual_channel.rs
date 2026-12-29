@@ -959,17 +959,32 @@ async fn paging_edits_do_not_reconnect_or_reconfigure_capture() {
         "其他页仍保留该引用"
     );
 
-    drain_backlog(&mut rx_a);
-    drain_backlog(&mut rx_b);
-    for _ in 0..3 {
+    // 保留操作期间积压的全部事件，避免在批次中间丢弃部分值。
+    let before_counts = data.counts();
+    let frames_b = b.metrics.snapshot().daq_frames_total;
+    assert!(data.set_chart_hidden(true));
+    data.set_preview_paused(true);
+    let mut batches = 0;
+    while batches < 3
+        || a.metrics.snapshot().daq_frames_total <= frames_before
+        || b.metrics.snapshot().daq_frames_total <= frames_b
+    {
+        assert!(batches < 96, "两路后台采集计数必须增长");
+        assert!(data.show_page((batches + 1) % 2));
         next_daq_batch(&mut rx_a, "A", &mut data, None, &mut observed).await;
         next_daq_batch(&mut rx_b, "B", &mut data, None, &mut observed).await;
+        batches += 1;
+        assert_eq!(data.counts(), (before_counts.0 + 2 * batches as u64, 0));
+        assert_eq!(data.curve("A/xcp:obs_rpm").expect("冻结预览").len(), 3);
     }
-    assert_eq!(data.curve("A/xcp:obs_flags").expect("A 标志历史").len(), 6);
-    assert_eq!(data.curve("A/xcp:obs_rpm").expect("A 转速历史").len(), 6);
-    assert_eq!(data.curve("B/xcp:obs_flags").expect("B 标志历史").len(), 6);
-    assert_eq!(data.curve("B/xcp:obs_rpm").expect("B 转速历史").len(), 6);
-    assert!(a.metrics.snapshot().daq_frames_total > frames_before);
+    data.set_preview_paused(false);
+    for id in &ids {
+        assert_eq!(data.history(id).expect("隐藏期间的历史").len(), 3 + batches);
+    }
+    assert!(data.set_chart_hidden(false));
+    for id in &ids {
+        assert_eq!(data.curve(id).expect("恢复显示").len(), 3 + batches);
+    }
 
     let after_session_a = session_a
         .get_session(empty_request())
@@ -1321,3 +1336,5 @@ async fn named_event_switch_changes_only_target_cadence_and_keeps_recording() {
 
 #[path = "dual_channel/assisted.rs"]
 mod assisted;
+#[path = "dual_channel/refs.rs"]
+mod refs;

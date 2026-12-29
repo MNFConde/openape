@@ -11,7 +11,6 @@ use gpui::{
     *,
 };
 use openape_desktop_source::settings::Snapshot;
-use openape_workbench::Point;
 
 #[derive(Default, PartialEq, Eq)]
 struct SnapshotKey {
@@ -270,17 +269,6 @@ impl Pages {
         self.sync_filter(cx);
         cx.notify();
     }
-}
-
-pub(super) fn visible_row_count(model: &WorkspaceModel) -> usize {
-    refresh_filter_cache(model);
-    model.filter_cache.borrow().rows.len()
-}
-
-pub(super) fn visible_row(model: &WorkspaceModel, visible_index: usize) -> Option<(&str, Point)> {
-    refresh_filter_cache(model);
-    let index = *model.filter_cache.borrow().rows.get(visible_index)?;
-    model.data.table().row(index)
 }
 
 pub(super) fn filtered_signal_ids(model: &WorkspaceModel) -> Vec<String> {

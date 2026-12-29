@@ -1,5 +1,6 @@
 //! 桌面标定编辑客户端。界面只提交符号文本，协议类型与写权元数据在此终止。
 
+use openape_diag::Diagnostic;
 use openape_proto::{
     self as p, calibration_client::CalibrationClient,
     calibration_view_client::CalibrationViewClient, catalog_client::CatalogClient,
@@ -21,6 +22,7 @@ const RAW_HEX_HEADER: &str = "x-openape-raw-hex";
 const MIN_HEADER: &str = "x-openape-min";
 const MAX_HEADER: &str = "x-openape-max";
 const REASON_HEADER: &str = "x-openape-reason";
+const DIAGNOSTIC_BIN_HEADER: &str = "x-openape-diagnostic-bin";
 const LEASE_EXPIRED_REASON: &str = "lease_expired";
 const ACTOR_NAME: &str = "desktop";
 const MCP_ACTOR_KIND: &str = "ai";
@@ -30,6 +32,7 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BATCH_ITEMS: usize = 256;
 const MAX_PREVIEW_BYTES: usize = 16 * 1024;
 const MAX_RAW_METADATA_BYTES: usize = 4096;
+const MAX_DIAGNOSTIC_METADATA_BYTES: usize = 64 * 1024;
 
 /// 标定量读取附带的展示与校验元数据。
 ///
@@ -384,13 +387,13 @@ impl Editor {
         let holder = lease
             .get_holder(Request::new(p::Empty {}))
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| status_error(&error))?
             .into_inner();
         let mut catalog = CatalogClient::new(channel);
         let items = catalog
             .list_characteristics(Request::new(p::Empty {}))
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| status_error(&error))?
             .into_inner();
         Ok(render_inspect(&holder, &items))
     }
@@ -412,7 +415,7 @@ impl Editor {
                 name: self.actor_name.to_owned(),
             }))
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| status_error(&error))?
             .into_inner();
         if grant.token.is_empty() {
             return Err("daemon 返回了空写权令牌".to_owned());
@@ -428,7 +431,7 @@ impl Editor {
         client
             .release(signed(p::Empty {}, &token)?)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| status_error(&error))?;
         self.token = None;
         self.clear_edits();
         Ok("已释放写权".to_owned())
@@ -593,13 +596,15 @@ impl Editor {
                 render_commit(result)
             }
             Err(status) if is_lease_expired(&status) => Err(format!(
-                "写权已过期，批次未写入；本地草稿已保留，请重新申请写权并核对后重试：{status}"
+                "写权已过期，批次未写入；本地草稿已保留，请重新申请写权并核对后重试：{}",
+                status_error(&status)
             )),
             Err(status) => {
                 // 批次一旦发出，结果可能未知或已部分写入，不能再复用这批旧草稿。
                 self.clear_edits();
                 Err(format!(
-                    "批量写入结果未知，禁止直接重试；请重新读取并核对设备状态与审计：{status}"
+                    "批量写入结果未知，禁止直接重试；请重新读取并核对设备状态与审计：{}",
+                    status_error(&status)
                 ))
             }
         }
@@ -752,8 +757,30 @@ fn classify_status(status: tonic::Status) -> RpcError {
     if is_lease_expired(&status) {
         RpcError::LeaseExpired
     } else {
-        RpcError::Other(status.to_string())
+        RpcError::Other(status_error(&status))
     }
+}
+
+fn status_error(status: &tonic::Status) -> String {
+    let Some(diagnostic) = status_diagnostic(status) else {
+        return status.to_string();
+    };
+    let rendered = diagnostic.to_string();
+    let original = status.to_string();
+    if !diagnostic.message().is_empty() && original.contains(diagnostic.message()) {
+        rendered
+    } else {
+        format!("{original}；{rendered}")
+    }
+}
+
+fn status_diagnostic(status: &tonic::Status) -> Option<Diagnostic> {
+    let value = status.metadata().get_bin(DIAGNOSTIC_BIN_HEADER)?;
+    let bytes = value.to_bytes().ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_DIAGNOSTIC_METADATA_BYTES {
+        return None;
+    }
+    serde_json::from_slice(bytes.as_ref()).ok()
 }
 
 fn is_lease_expired(status: &tonic::Status) -> bool {

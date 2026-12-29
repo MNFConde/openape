@@ -1,4 +1,5 @@
 //! 工况页只保留对共享历史的有序引用。
+mod groups;
 use crate::Workbench;
 use std::collections::{HashSet, VecDeque};
 
@@ -12,6 +13,7 @@ pub(super) struct Page {
     pub(super) shared: Vec<String>,
     calibrations_a: Vec<String>,
     calibrations_b: Vec<String>,
+    groups: groups::PageGroups,
 }
 
 impl Page {
@@ -22,6 +24,7 @@ impl Page {
             shared: Vec::new(),
             calibrations_a: Vec::new(),
             calibrations_b: Vec::new(),
+            groups: groups::PageGroups::default(),
         }
     }
 
@@ -44,12 +47,17 @@ struct PageLayout {
 pub(super) struct PageHistory {
     undo: VecDeque<PageLayout>,
     redo: VecDeque<PageLayout>,
+    revision: u64,
 }
 
 impl PageHistory {
     fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+    }
+
+    fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 
@@ -97,9 +105,13 @@ impl Workbench {
     }
 
     pub(super) fn record_page_edit(&mut self) {
+        for page in &mut self.pages {
+            page.groups.retain_signals(&page.signals);
+        }
         let layout = self.page_layout();
         push_layout(&mut self.page_history.undo, layout);
         self.page_history.redo.clear();
+        self.page_history.bump();
     }
 
     /// 撤销最近一次工况页布局或成员编辑，只还原页面元数据与活跃页。
@@ -110,6 +122,7 @@ impl Workbench {
         let current = self.page_layout();
         push_layout(&mut self.page_history.redo, current);
         self.restore_page_layout(layout);
+        self.page_history.bump();
         true
     }
 
@@ -121,6 +134,7 @@ impl Workbench {
         let current = self.page_layout();
         push_layout(&mut self.page_history.undo, current);
         self.restore_page_layout(layout);
+        self.page_history.bump();
         true
     }
 
@@ -132,6 +146,11 @@ impl Workbench {
     /// 是否存在可重做的工况页编辑。
     pub fn can_redo_page_edit(&self) -> bool {
         !self.page_history.redo.is_empty()
+    }
+
+    /// 当前页分组、折叠、排序、选量与共轴状态的缓存版本号。
+    pub fn page_group_revision(&self) -> u64 {
+        self.page_history.revision
     }
 
     /// 页名按显示次序排列。
@@ -240,8 +259,10 @@ impl Workbench {
             return false;
         }
         self.record_page_edit();
-        let selected = std::mem::take(&mut self.pages[self.active].signals);
-        self.pages[self.active].shared.clear();
+        let source = &mut self.pages[self.active];
+        let selected = std::mem::take(&mut source.signals);
+        source.shared.clear();
+        source.groups.retain_signals(&source.signals);
         let target_signals = &mut self.pages[target].signals;
         for id in selected {
             if !target_signals.contains(&id) {
@@ -268,6 +289,7 @@ impl Workbench {
             let source = &mut self.pages[self.active];
             source.signals.remove(index);
             source.shared.retain(|current| current != id);
+            source.groups.retain_signals(&source.signals);
             let target_signals = &mut self.pages[target].signals;
             if !target_signals.iter().any(|current| current == id) {
                 target_signals.push(id.to_owned());
@@ -482,10 +504,12 @@ impl Workbench {
                 shared: std::mem::take(&mut shared[index]),
                 calibrations_a: std::mem::take(&mut calibrations_a[index]),
                 calibrations_b: std::mem::take(&mut calibrations_b[index]),
+                groups: groups::PageGroups::default(),
             })
             .collect();
         self.active = active;
         self.page_history.clear();
+        self.page_history.bump();
         Ok(())
     }
 

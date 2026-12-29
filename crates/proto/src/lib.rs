@@ -28,6 +28,17 @@ pub use v1::*;
     deny_unknown_fields
 )]
 pub enum AssistedAction {
+    /// 仅改变当前工况页的本地视图。
+    WorkbenchGroup {
+        /// 当前工况名。
+        page: String,
+        /// 操作名。
+        operation: String,
+        /// 组名，空串指未分组。
+        group: String,
+        /// assign 的完整有序成员列表。
+        members: Vec<String>,
+    },
     /// 仅导出人工已打开的回放。
     ReplayReport {},
     /// 仅允许发布桌面当前已预览的工程包。

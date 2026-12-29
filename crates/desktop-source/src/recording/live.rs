@@ -150,6 +150,7 @@ pub struct Recorder {
     task: thread::JoinHandle<Result<Completed, String>>,
     counts: Counts,
     paused: bool,
+    marked_pause: bool,
     pause_log: PauseLog,
     latest_time_us: Option<u64>,
 }
@@ -237,6 +238,7 @@ impl Recorder {
             task,
             counts: Counts::default(),
             paused: false,
+            marked_pause: false,
             pause_log: PauseLog::new(ids.len()),
             latest_time_us: None,
         })
@@ -264,6 +266,14 @@ impl Recorder {
         let time_us = self
             .latest_time_us
             .ok_or_else(|| "尚未收到录制样本，无法对齐时间轴事件".to_owned())?;
+        self.mark_at(time_us, label, detail)
+    }
+
+    /// 使用来源通道的采样时间，防止其它通道的更新把事件推向未来。
+    pub fn mark_at(&mut self, time_us: u64, label: String, detail: String) -> Result<(), String> {
+        if self.latest_time_us.is_none() {
+            return Err("尚未收到录制样本，无法对齐时间轴事件".into());
+        }
         if label.trim().is_empty() {
             return Err("事件标签不能为空".into());
         }
@@ -299,6 +309,18 @@ impl Recorder {
                 .map_or(p.time_us, |latest| latest.max(p.time_us)),
         );
         self.counts.received += 1;
+        // 同一次状态转换只登记一个录制级事件。无样本的切换不制造缺口。
+        if self.paused != self.marked_pause && self.pause_log.error.is_none() {
+            let label = if self.paused {
+                "录制暂停"
+            } else {
+                "录制恢复"
+            };
+            if let Err(error) = self.mark(label.into(), String::new()) {
+                self.pause_log.error = Some(format!("{label}事件失败：{error}"));
+            }
+            self.marked_pause = self.paused;
+        }
         if self.paused {
             self.counts.paused += 1;
             self.pause_log.observe_paused(i, p.time_us);
@@ -319,6 +341,13 @@ impl Recorder {
     }
     /// 等待末段落盘。必须从后台线程调用。
     pub fn finish(self) -> Result<Completed, String> {
+        self.finish_with_metadata(|path, bytes| std::fs::write(path, bytes))
+    }
+
+    fn finish_with_metadata(
+        self,
+        write: impl Fn(&std::path::Path, &[u8]) -> std::io::Result<()>,
+    ) -> Result<Completed, String> {
         drop(self.tx);
         let mut done = self.task.join().map_err(|_| "录制线程异常")??;
         let counts = Counts {
@@ -334,11 +363,12 @@ impl Recorder {
             .map_err(|error| format!("{} · {error}", done.dir.display()))?;
         let pause_report = serde_json::to_vec_pretty(&pauses)
             .map_err(|error| format!("{} · 序列化暂停标记失败：{error}", done.dir.display()))?;
-        std::fs::write(done.dir.join(PAUSES_FILE), pause_report).map_err(|error| {
+        write(&done.dir.join(PAUSES_FILE), &pause_report).map_err(|error| {
             format!("{} · 写入 {PAUSES_FILE} 失败：{error}", done.dir.display())
         })?;
         let report = serde_json::to_vec_pretty(&counts).map_err(|e| e.to_string())?;
-        std::fs::write(done.dir.join("counts.json"), report).map_err(|e| e.to_string())?;
+        write(&done.dir.join("counts.json"), &report)
+            .map_err(|e| format!("{} · 写入 counts.json 失败：{e}", done.dir.display()))?;
         std::fs::remove_file(done.dir.join("incomplete")).map_err(|e| e.to_string())?;
         done.counts = counts;
         Ok(done)
@@ -414,6 +444,38 @@ mod tests {
             }
             assert!(std::time::Instant::now() < deadline, "等待录制目录超时");
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn storage_full_during_finalization_preserves_segment_and_incomplete_flag() {
+        for target in [PAUSES_FILE, "counts.json"] {
+            let root = test_root(target);
+            let mut recorder = Recorder::start(root.clone(), &["a".into()]).unwrap();
+            recorder.observe(&value_event("a", 2, 4.0));
+            for n in 1..=3 {
+                recorder.toggle_pause();
+                recorder.observe(&value_event("a", 2 * n + 1, 5.0));
+                recorder.toggle_pause();
+                recorder.observe(&value_event("a", 2 * n + 2, 6.0));
+            }
+            let dir = wait_for_recording_dir(&root);
+            let result = recorder.finish_with_metadata(|path, bytes| {
+                if path.ends_with(target) {
+                    Err(std::io::ErrorKind::StorageFull.into())
+                } else {
+                    std::fs::write(path, bytes)
+                }
+            });
+            assert!(
+                matches!(result,Err(e) if e.contains(target) && e.contains(&*dir.to_string_lossy()))
+            );
+            assert!(dir.join("incomplete").is_file());
+            let segments = crate::recording::list_segments(&dir).unwrap();
+            let restored = crate::recording::reopen_tracks(&segments[0]).unwrap();
+            assert_eq!(restored[0].points, [(2, 4.), (4, 6.), (6, 6.), (8, 6.)]);
+            assert_eq!(restored[0].events().unwrap().len(), 6);
+            std::fs::remove_dir_all(root).unwrap();
         }
     }
 

@@ -33,12 +33,13 @@ fn tmp_dir(name: &str) -> PathBuf {
 }
 
 fn write_recording(path: &Path, events: &[Event]) {
-    let mut writer = Writer::create(
+    let mut writer = Writer::create_with_units(
         path,
         &[
             ChannelSpec::new("engine_speed"),
             ChannelSpec::new("throttle"),
         ],
+        &["rpm", "%"],
     )
     .expect("文件必须可建");
     for index in 0..TIMES.len() {
@@ -396,6 +397,10 @@ source, target = sys.argv[1], sys.argv[2]
 mdf = MDF(source)
 assert list(mdf.get("time").timestamps) == [0.0, 0.25, 0.5]
 assert list(mdf.get("engine_speed").samples) == [10.0, 20.5, -3.25]
+assert mdf.get("engine_speed").unit == "rpm"
+assert mdf.get("throttle").unit == "%"
+assert list(mdf.get("throttle").timestamps) == [0.0, 0.25, 0.5]
+assert list(mdf.get("throttle").samples) == [0.0, 12.5, 45.0]
 assert len(mdf.events) == 2, len(mdf.events)
 first, second = mdf.events
 assert first.event_type == v4c.EVENT_TYPE_MARKER

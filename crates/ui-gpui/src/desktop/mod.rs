@@ -10,8 +10,12 @@ mod settings;
 mod table;
 
 use gpui::component::{
-    ActiveTheme as _, Theme, ThemeMode, WindowExt as _,
-    dock::{DockArea, DockLayout, DockPlacement, DockSkin, PanelStyle, panel_handle},
+    ActiveTheme as _, Selectable as _, Sizable as _, Theme, ThemeMode, WindowExt as _,
+    button::ButtonVariants as _,
+    dock::{
+        BasePanel, DockArea, DockLayout, DockPlacement, DockSkin, Panel, PanelControl, PanelEvent,
+        PanelStyle, panel_handle,
+    },
     h_flex, v_flex,
 };
 use gpui::prelude::FluentBuilder as _;
@@ -378,12 +382,102 @@ impl WorkspaceModel {
     }
 }
 
+use openape_workbench::WorkspaceView;
+
+struct CalibrationPage {
+    model: Entity<WorkspaceModel>,
+    form: Entity<editor::Form>,
+    focus: FocusHandle,
+}
+
+impl CalibrationPage {
+    fn new(
+        model: Entity<WorkspaceModel>,
+        form: Entity<editor::Form>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            model,
+            form,
+            focus: cx.focus_handle(),
+        }
+    }
+}
+
+impl BasePanel for CalibrationPage {
+    fn panel_name(&self) -> &'static str {
+        "CalibrationFormPage"
+    }
+}
+
+impl Panel for CalibrationPage {
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        "标定"
+    }
+
+    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
+        Some(PanelControl::Menu)
+    }
+
+    fn inner_padding(&self, _: &App) -> bool {
+        false
+    }
+}
+
+impl EventEmitter<PanelEvent> for CalibrationPage {}
+
+impl Focusable for CalibrationPage {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for CalibrationPage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let port = self.model.read(cx).port;
+        v_flex()
+            .size_full()
+            .p_3()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("标定编辑器"))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("端口 {port} · 共享采集、写权与草稿")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("calibration-page-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(self.form.clone()),
+            )
+    }
+}
+
 struct Workspace {
     assist: assist::Panel,
     model: Entity<WorkspaceModel>,
     area: Entity<DockArea>,
     settings: Entity<settings::Settings>,
     form: Entity<editor::Form>,
+    selection: Entity<table::SelectionPanel>,
+    curve: Entity<curve::CurvePanel>,
+    calibration: Entity<CalibrationPage>,
+    view: WorkspaceView,
     second_settings: Option<Entity<settings::Settings>>,
     second_form: Option<Entity<editor::Form>>,
     pages: Entity<pagination::Pages>,
@@ -437,14 +531,13 @@ impl Workspace {
         });
         let form = cx.new(|cx| editor::Form::new(model.clone(), window, cx));
         let pages = cx.new(|cx| pagination::Pages::new(model.clone(), window, cx));
-        let shortcut_form = form.clone();
         let recording = model.clone();
         let shortcut = cx.observe_keystrokes(move |workspace, event, window, cx| {
             if event.keystroke.key == "f6" && event.keystroke.modifiers == Modifiers::default() {
                 recording.update(cx, |model, cx| model.capture_window(cx));
             }
             if event.keystroke.key == "f4" && event.keystroke.modifiers == Modifiers::default() {
-                editor::Form::show(shortcut_form.clone(), window, cx);
+                workspace.show_editor_dialog(window, cx);
             }
             let keystroke = &event.keystroke;
             if keystroke.modifiers == Modifiers::control() {
@@ -467,12 +560,13 @@ impl Workspace {
         });
         let selection_panel = cx.new(|cx| table::SelectionPanel::new(model.clone(), window, cx));
         let curve_panel = cx.new(|cx| curve::CurvePanel::new(model.clone(), cx));
+        let calibration_page = cx.new(|cx| CalibrationPage::new(model.clone(), form.clone(), cx));
 
         let (area, skin) = DockSkin::dock_area("openape-observation", Some(1), window, cx);
         skin.set_panel_style(PanelStyle::TabBar, cx);
 
-        let center = DockLayout::tabs().panel_view(panel_handle(curve_panel), cx);
-        let left = DockLayout::tabs().panel_view(panel_handle(selection_panel), cx);
+        let center = DockLayout::tabs().panel_view(panel_handle(curve_panel.clone()), cx);
+        let left = DockLayout::tabs().panel_view(panel_handle(selection_panel.clone()), cx);
         area.update(cx, |area, cx| {
             area.set_center(center, window, cx);
             area.set_dock(DockPlacement::Left, left, window, cx);
@@ -480,18 +574,77 @@ impl Workspace {
         });
 
         let model_observer = cx.observe(&model, |_, _, cx| cx.notify());
-        Self {
+        let initial_view = model.read(cx).data.view;
+        let mut workspace = Self {
             assist: assist::Panel::default(),
             model,
             area,
             settings,
             form,
+            selection: selection_panel,
+            curve: curve_panel,
+            calibration: calibration_page,
+            view: WorkspaceView::Observation,
             second_settings,
             second_form,
             pages,
             _shortcut: shortcut,
             _model_observer: model_observer,
+        };
+        workspace.set_view(initial_view, window, cx);
+        workspace
+    }
+
+    fn set_view(&mut self, view: WorkspaceView, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view == view {
+            return;
         }
+        self.form.update(cx, |form, cx| {
+            form.set_dedicated(view == WorkspaceView::Calibration, window, cx)
+        });
+        self.view = view;
+        self.model.update(cx, |model, _| model.data.view = view);
+        window.refresh();
+        let curve = self.curve.clone();
+        let selection = self.selection.clone();
+        let calibration = self.calibration.clone();
+        self.area.update(cx, |area, cx| match view {
+            WorkspaceView::Observation => {
+                let center = DockLayout::tabs().panel_view(panel_handle(curve), cx);
+                let left = DockLayout::tabs().panel_view(panel_handle(selection), cx);
+                area.set_center(center, window, cx);
+                area.set_dock(DockPlacement::Left, left, window, cx);
+                area.set_dock_size(DockPlacement::Left, px(520.), window, cx);
+                area.remove_dock(DockPlacement::Right, window, cx);
+            }
+            WorkspaceView::Calibration => {
+                let center = DockLayout::tabs().panel_view(panel_handle(calibration), cx);
+                area.set_center(center, window, cx);
+                area.remove_dock(DockPlacement::Left, window, cx);
+                area.remove_dock(DockPlacement::Right, window, cx);
+            }
+            WorkspaceView::Mixed => {
+                let center = DockLayout::tabs().panel_view(panel_handle(curve), cx);
+                let left = DockLayout::tabs().panel_view(panel_handle(selection), cx);
+                let right = DockLayout::tabs().panel_view(panel_handle(calibration), cx);
+                area.set_center(center, window, cx);
+                area.set_dock(DockPlacement::Left, left, window, cx);
+                area.set_dock_size(DockPlacement::Left, px(520.), window, cx);
+                area.set_dock(DockPlacement::Right, right, window, cx);
+                area.set_dock_size(DockPlacement::Right, px(400.), window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    fn show_editor_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let previous = self.view;
+        let workspace = cx.weak_entity();
+        self.set_view(WorkspaceView::Observation, window, cx);
+        editor::Form::show(self.form.clone(), window, cx, Some((workspace, previous)));
     }
 }
 
@@ -523,6 +676,51 @@ impl Render for Workspace {
                 model.status_text(),
             )
         };
+        let chart_hidden = self.model.read(cx).data.chart_hidden();
+        let workspace_title = match self.view {
+            WorkspaceView::Observation => "OpenAPE   /   观测工作台",
+            WorkspaceView::Calibration => "OpenAPE   /   标定工作台",
+            WorkspaceView::Mixed => "OpenAPE   /   混合工作台",
+        };
+        let content: AnyElement = if self.view == WorkspaceView::Calibration {
+            self.calibration.clone().into_any_element()
+        } else if chart_hidden {
+            let below = match self.view {
+                WorkspaceView::Mixed => h_flex()
+                    .size_full()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.selection.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.calibration.clone()),
+                    )
+                    .into_any_element(),
+                _ => self.selection.clone().into_any_element(),
+            };
+            v_flex()
+                .size_full()
+                .min_h_0()
+                .child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(self.curve.clone()),
+                )
+                .child(div().flex_1().min_h_0().child(below))
+                .into_any_element()
+        } else {
+            self.area.clone().into_any_element()
+        };
 
         v_flex()
             .size_full()
@@ -545,7 +743,7 @@ impl Render for Workspace {
                         div()
                             .text_xl()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("OpenAPE   /   观测工作台"),
+                            .child(workspace_title),
                     )
                     .child(
                         div()
@@ -557,6 +755,61 @@ impl Render for Workspace {
                             )),
                     )
                     .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("view-observation")
+                                    .xsmall()
+                                    .ghost()
+                                    .selected(self.view == WorkspaceView::Observation)
+                                    .label("观测")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_view(WorkspaceView::Observation, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("view-calibration")
+                                    .xsmall()
+                                    .ghost()
+                                    .selected(self.view == WorkspaceView::Calibration)
+                                    .label("标定页")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_view(WorkspaceView::Calibration, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("view-mixed")
+                                    .xsmall()
+                                    .ghost()
+                                    .selected(self.view == WorkspaceView::Mixed)
+                                    .label("混合页")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_view(WorkspaceView::Mixed, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("view-chart")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(if chart_hidden {
+                                        "显示图表"
+                                    } else {
+                                        "隐藏图表"
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if this.view == WorkspaceView::Calibration {
+                                            this.set_view(WorkspaceView::Mixed, window, cx);
+                                        }
+                                        this.model.update(cx, |model, cx| {
+                                            model.data.set_chart_hidden(!model.data.chart_hidden());
+                                            cx.notify();
+                                        });
+                                    })),
+                            ),
+                    )
+                    .child(
                         gpui::component::button::Button::new("editor")
                             .label(if self.second_form.is_some() {
                                 "A 标定 F4"
@@ -564,7 +817,7 @@ impl Render for Workspace {
                                 "标定  F4"
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
-                                editor::Form::show(this.form.clone(), window, cx)
+                                this.show_editor_dialog(window, cx);
                             })),
                     )
                     .when_some(self.second_settings.clone(), |row, panel| {
@@ -576,7 +829,7 @@ impl Render for Workspace {
                     })
                     .when_some(self.second_form.clone(), |row, form| {
                         row.child(Button::new("editor-b").label("B 标定").on_click(
-                            move |_, window, cx| editor::Form::show(form.clone(), window, cx),
+                            move |_, window, cx| editor::Form::show(form.clone(), window, cx, None),
                         ))
                     })
                     .child(
@@ -725,7 +978,14 @@ impl Render for Workspace {
                         },
                     ),
             )
-            .child(div().flex_1().min_h_0().child(self.area.clone()))
+            .child(
+                div()
+                    .id("workspace-content")
+                    .role(gpui::accesskit::Role::Group)
+                    .flex_1()
+                    .min_h_0()
+                    .child(content),
+            )
             .child(
                 h_flex()
                     .h(px(36.))

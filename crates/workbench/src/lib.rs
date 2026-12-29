@@ -52,6 +52,18 @@ pub enum Event {
     Failed(String),
 }
 
+/// 完整工程记录的启动视图。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceView {
+    /// 观测量与 CAN。
+    #[default]
+    Observation,
+    /// 独立标定。
+    Calibration,
+    /// 同屏观测与标定。
+    Mixed,
+}
+
 /// 一次订阅内按首次出现顺序排列的信号及其有界历史。
 pub struct Workbench {
     pages: Vec<pages::Page>,
@@ -64,6 +76,8 @@ pub struct Workbench {
     index: HashMap<String, usize>,
     rows: Vec<(String, VecDeque<Point>)>,
     frozen: Option<FrozenView>,
+    /// 当前工作台视图，不参与采集。
+    pub view: WorkspaceView,
     chart_hidden: bool,
 }
 
@@ -131,6 +145,7 @@ impl Workbench {
             index: HashMap::new(),
             rows: Vec::new(),
             frozen: None,
+            view: WorkspaceView::default(),
             chart_hidden: false,
         }
     }

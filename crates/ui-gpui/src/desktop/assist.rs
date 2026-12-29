@@ -60,6 +60,8 @@ fn assist_intent(
     };
     let steps = if write {
         vec![Step::new("人工确认后执行标定写入", StepKind::Write)]
+    } else if capability == "workbench.group" {
+        vec![Step::new("人工确认后调整当前工况视图", StepKind::Local)]
     } else if report {
         vec![Step::new("人工确认后导出文件", StepKind::Local)]
     } else {
@@ -107,6 +109,7 @@ pub(super) struct Panel {
     label: String,
     restart: Option<tokio::sync::watch::Receiver<()>>,
     safety: Safety,
+    layout: Option<(openape_desktop_source::project::Layout, bool)>,
     export: Option<(openape_desktop_source::project::ExportPreview, PathBuf)>,
     report: Option<(Vec<PathBuf>, PathBuf)>,
 }
@@ -168,6 +171,7 @@ impl Workspace {
         }
         panel.report = None;
         panel.export = None;
+        panel.layout = None;
         if let Err(error) = panel.open(now_ms()) {
             panel.label = format!("未开放 · {error}");
             cx.notify();
@@ -199,6 +203,13 @@ impl Workspace {
                         let mut approval = None;
                         let mut label = summary.clone();
                         let mut failure = None;
+                        if capability == "workbench.group" {
+                            let data = &view.model.read(cx).data;
+                            panel.layout = Some((
+                                openape_desktop_source::project::Layout::capture(data),
+                                data.chart_hidden(),
+                            ));
+                        }
                         if capability == "project.publish" {
                             if let Some((prepared, path)) =
                                 view.settings.read(cx).prepared_snapshot(cx)
@@ -294,10 +305,14 @@ impl Workspace {
         if id != panel.generation {
             return;
         }
+        if accept && panel.safety.paused() {
+            return;
+        }
         let Some(intent) = panel.pending.take() else {
             return;
         };
         let report = panel.report.take();
+        let _ = panel.safety.resume(&human(), now_ms());
         let now = now_ms();
         let operation = OperationId::new(id);
         let mut accept = accept
@@ -308,6 +323,16 @@ impl Workspace {
         let mut failure = None;
         let mut report_execution = None;
         let mut publish = None;
+        let layout = panel.layout.take();
+        if accept
+            && intent.capability() == "workbench.group"
+            && layout
+                .as_ref()
+                .is_none_or(|(_, hidden)| *hidden != self.model.read(cx).data.chart_hidden())
+        {
+            accept = false;
+            failure = Some("图表状态已变化，请重新确认".into());
+        }
         if accept && intent.capability() == "project.publish" {
             match (
                 panel.export.take(),
@@ -380,8 +405,14 @@ impl Workspace {
             }
         });
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let outcome = tokio::spawn(async move {
+        let job = if let Some((snapshot, _)) = layout.filter(|_| accept) {
+            self.model.update(cx, |model, cx| {
+                let reply = intent.apply_group(&mut model.data, &snapshot, rx);
+                cx.notify();
+                tokio::spawn(reply)
+            })
+        } else {
+            tokio::spawn(async move {
                 if accept {
                     if let Some((prepared, path)) = publish {
                         return intent.publish(prepared, path, rx).await;
@@ -394,7 +425,9 @@ impl Workspace {
                     intent.reject().await
                 }
             })
-            .await;
+        };
+        cx.spawn(async move |this, cx| {
+            let outcome = job.await;
             let _ = this.update(cx, |view, cx| {
                 let panel = &mut view.assist;
                 panel.stop = None;
@@ -476,10 +509,35 @@ impl Workspace {
                         .on_click(cx.listener(move |view, _, _, cx| view.decide(id, false, cx))),
                 )
                 .child(
+                    Button::new("pause-ai")
+                        .label(if panel.safety.paused() {
+                            "恢复审批"
+                        } else {
+                            "暂停审批"
+                        })
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            let panel = &mut view.assist;
+                            if panel.generation != id || panel.pending.is_none() {
+                                return;
+                            }
+                            let result = if panel.safety.paused() {
+                                panel.safety.resume(&human(), now_ms())
+                            } else {
+                                panel.safety.pause(&human(), now_ms())
+                            };
+                            if let Err(e) = result {
+                                panel.label = e.to_string();
+                            }
+                            cx.notify();
+                        })),
+                );
+            if !panel.safety.paused() {
+                row = row.child(
                     Button::new("allow-ai")
                         .label("确认本次")
                         .on_click(cx.listener(move |view, _, _, cx| view.decide(id, true, cx))),
                 );
+            }
         } else if panel.waiting.is_some() || panel.stop.is_some() {
             row = row.child(
                 Button::new("stop-ai")
@@ -514,6 +572,45 @@ impl Workspace {
                 Button::new("invite-ai")
                     .label("允许一次请求")
                     .on_click(cx.listener(move |view, _, _, cx| view.invite(port, cx))),
+            );
+        }
+        if panel.pending.is_some() || panel.waiting.is_some() || panel.stop.is_some() {
+            row = row.child(
+                Button::new("emergency-ai")
+                    .label("紧急停止")
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        let panel = &mut view.assist;
+                        if panel.generation != id {
+                            return;
+                        }
+                        if let Err(e) = panel.safety.emergency_stop(&human(), now_ms()) {
+                            panel.label = e.to_string();
+                        } else {
+                            if let Some(task) = panel.waiting.take() {
+                                task.abort();
+                                panel.generation += 1;
+                            }
+                            if let Some(intent) = panel.pending.take() {
+                                tokio::spawn(async move {
+                                    let _ = intent.reject().await;
+                                });
+                            }
+                            panel.layout = None;
+                            panel.report = None;
+                            panel.export = None;
+                            panel.restart = None;
+                            panel.label = if let Some(stop) = panel.stop.as_mut() {
+                                if let Some(tx) = stop.take() {
+                                    let _ = tx.send(());
+                                }
+                                "紧急停止，等待在途操作结果"
+                            } else {
+                                "已紧急停止，需人工重新授权"
+                            }
+                            .into();
+                        }
+                        cx.notify();
+                    })),
             );
         }
         let mut status = panel.label.lines().next().unwrap_or_default().to_owned();

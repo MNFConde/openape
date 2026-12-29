@@ -2,7 +2,7 @@
 use crate::portable::{
     CONFIG_FILE, DEPENDENCY_FIELDS, PortableProject, SIGNAL_PROFILE_FORMAT_VERSION, sha256_hex,
 };
-use openape_workbench::Workbench;
+use openape_workbench::{Workbench, WorkspaceView};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -73,12 +73,26 @@ const SIGNAL_PROFILE_EXCLUDED: [&str; 9] = [
     "运行时租约",
 ];
 
+type Group = (String, Vec<String>, bool);
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "WorkspaceView", rename_all = "snake_case")]
+enum ViewDef {
+    Observation,
+    Calibration,
+    Mixed,
+}
+
 /// 保存页名、有序选量、显式共轴组及各通道标定量符号，不保存采集历史。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
     #[serde(default)]
     active: usize,
+    #[serde(default, with = "ViewDef")]
+    view: WorkspaceView,
+    #[serde(default)]
+    chart_hidden: bool,
     pages: Vec<(String, Vec<String>)>,
     #[serde(default, alias = "shared_members")]
     shared: Vec<Vec<String>>,
@@ -86,18 +100,23 @@ pub struct Layout {
     calibrations_a: Vec<Vec<String>>,
     #[serde(default)]
     calibrations_b: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<Vec<Group>>,
 }
 impl Layout {
     /// 校验布局可完整恢复到工作台，未知名称、重复成员和越界索引均拒绝。
     pub fn validate(&self) -> Result<(), String> {
         let mut model = Workbench::new(NonZeroUsize::MIN);
-        self.clone().restore(&mut model)
+        self.clone().apply(&mut model)
     }
 
     /// 对当前工作台取轻量快照。
     pub fn capture(data: &Workbench) -> Self {
         Self {
             active: data.active_page(),
+            view: data.view,
+            chart_hidden: data.chart_hidden(),
+            groups: data.all_page_groups(),
             pages: data
                 .page_members()
                 .map(|(n, s)| (n.to_owned(), s.to_vec()))
@@ -124,26 +143,23 @@ impl Layout {
             let layout: Self = value
                 .try_into()
                 .map_err(|e: toml::de::Error| e.to_string())?;
-            let Self {
-                active,
-                pages,
-                shared,
-                calibrations_a,
-                calibrations_b,
-            } = layout;
-            model.restore_pages_with_shared_and_calibrations(
-                pages,
-                shared,
-                calibrations_a,
-                calibrations_b,
-                active,
-            )?;
+            layout.apply(&mut model)?;
         }
         Ok(Self::capture(&model))
     }
     /// 将布局原子应用到现有模型。
     pub fn restore(self, data: &mut Workbench) -> Result<(), String> {
+        if !self.groups.is_empty() {
+            self.validate()?;
+        }
+        self.apply(data)
+    }
+
+    fn apply(self, data: &mut Workbench) -> Result<(), String> {
         let Self {
+            groups,
+            view,
+            chart_hidden,
             active,
             pages,
             shared,
@@ -156,7 +172,11 @@ impl Layout {
             calibrations_a,
             calibrations_b,
             active,
-        )
+        )?;
+        data.restore_page_groups(groups)?;
+        data.view = view;
+        data.set_chart_hidden(chart_hidden);
+        Ok(())
     }
     /// 合并 UI 部分并内嵌依赖。
     pub fn pack(&self, config: &str, base: &Path) -> Result<PortableProject, String> {
@@ -197,6 +217,9 @@ pub struct PageSummary {
     pub calibrations_a: Vec<String>,
     /// 通道 B 有序标定量符号。
     pub calibrations_b: Vec<String>,
+    /// 组名、有序成员和折叠状态。
+    #[serde(default)]
+    pub groups: Vec<Group>,
 }
 
 /// 导出前预览：列出包内文件、页内容、通道与事件，不写磁盘。
@@ -411,6 +434,8 @@ struct SignalLayoutToml {
     calibrations_a: Vec<Vec<String>>,
     #[serde(default)]
     calibrations_b: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<Vec<Group>>,
 }
 
 fn split_reference(reference: &str) -> (String, String) {
@@ -469,6 +494,7 @@ fn page_summaries(layout: &Layout) -> Vec<PageSummary> {
         .map(|(index, (name, signals))| PageSummary {
             name: name.clone(),
             signals: signals.clone(),
+            groups: layout.groups.get(index).cloned().unwrap_or_default(),
             shared: layout.shared.get(index).cloned().unwrap_or_default(),
             calibrations_a: layout
                 .calibrations_a
@@ -639,7 +665,9 @@ fn signal_profile_package(
     let workbench_table = workbench_value
         .as_table_mut()
         .ok_or("工作台布局不是 TOML 表")?;
-    let _ = workbench_table.remove("active");
+    for key in ["active", "chart_hidden", "view"] {
+        workbench_table.remove(key);
+    }
     let mut table = toml::Table::new();
     table.insert(
         "schema_version".into(),
@@ -750,6 +778,10 @@ pub fn export_project(
 
 /// 解析并严格校验仅信号配置，拒绝任何越界字段。
 pub fn parse_signal_profile(config: &str) -> Result<SignalProfile, String> {
+    parse_profile_layout(config).map(|(profile, _)| profile)
+}
+
+fn parse_profile_layout(config: &str) -> Result<(SignalProfile, Layout), String> {
     let mut table = toml::from_str::<toml::Table>(config)
         .map_err(|error| format!("信号配置 TOML 无效：{error}"))?;
     for key in table.keys() {
@@ -803,7 +835,10 @@ pub fn parse_signal_profile(config: &str) -> Result<SignalProfile, String> {
         .map_err(|error: toml::de::Error| format!("workbench 布局无效：{error}"))?;
     let layout = Layout {
         active: 0,
+        view: WorkspaceView::default(),
+        chart_hidden: false,
         pages: workbench.pages,
+        groups: workbench.groups,
         shared: workbench.shared,
         calibrations_a: workbench.calibrations_a,
         calibrations_b: workbench.calibrations_b,
@@ -815,13 +850,16 @@ pub fn parse_signal_profile(config: &str) -> Result<SignalProfile, String> {
     if declared != derived {
         return Err("signal_profile.channels 与工作台引用不一致".into());
     }
-    Ok(SignalProfile {
-        format_version: meta.format_version,
-        channels,
-        events,
-        pages: page_summaries(&layout),
-        items: derive_profile_items(&layout),
-    })
+    Ok((
+        SignalProfile {
+            format_version: meta.format_version,
+            channels,
+            events,
+            pages: page_summaries(&layout),
+            items: derive_profile_items(&layout),
+        },
+        layout,
+    ))
 }
 
 /// 读取便携包并导入到不存在或空的工程目录；失败保持目标不变并清理临时目录。
@@ -834,31 +872,7 @@ pub fn import_project(package: &Path, empty_project: &Path) -> Result<ImportedPr
             (layout, None)
         }
         ExportPurpose::SignalProfile => {
-            let signal = parse_signal_profile(&contents.config)?;
-            let layout = Layout {
-                active: 0,
-                pages: signal
-                    .pages
-                    .iter()
-                    .map(|page| (page.name.clone(), page.signals.clone()))
-                    .collect(),
-                shared: signal
-                    .pages
-                    .iter()
-                    .map(|page| page.shared.clone())
-                    .collect(),
-                calibrations_a: signal
-                    .pages
-                    .iter()
-                    .map(|page| page.calibrations_a.clone())
-                    .collect(),
-                calibrations_b: signal
-                    .pages
-                    .iter()
-                    .map(|page| page.calibrations_b.clone())
-                    .collect(),
-            };
-            layout.validate()?;
+            let (signal, layout) = parse_profile_layout(&contents.config)?;
             (layout, Some(signal))
         }
     };
@@ -1336,24 +1350,33 @@ pages = [["旧页", ["a", "b"]]]
         let invalid = [
             Layout {
                 active: 0,
+                view: WorkspaceView::default(),
+                chart_hidden: false,
                 pages: vec![("新页".into(), vec!["a".into()])],
                 shared: vec![vec![], vec![]],
                 calibrations_a: Vec::new(),
                 calibrations_b: Vec::new(),
+                groups: Vec::new(),
             },
             Layout {
                 active: 0,
+                view: WorkspaceView::default(),
+                chart_hidden: false,
                 pages: vec![("新页".into(), vec!["a".into()])],
                 shared: vec![vec!["b".into()]],
                 calibrations_a: Vec::new(),
                 calibrations_b: Vec::new(),
+                groups: Vec::new(),
             },
             Layout {
                 active: 0,
+                view: WorkspaceView::default(),
+                chart_hidden: false,
                 pages: vec![("新页".into(), vec!["a".into(), "b".into()])],
                 shared: vec![vec!["a".into(), "a".into()]],
                 calibrations_a: Vec::new(),
                 calibrations_b: Vec::new(),
+                groups: Vec::new(),
             },
         ];
         for layout in invalid {
@@ -1461,31 +1484,43 @@ pages = [["旧页", ["a", "b"]], ["第二页", ["b"]]]
         let invalid = [
             Layout {
                 active: 0,
+                view: WorkspaceView::default(),
+                chart_hidden: false,
                 pages: vec![("新页".into(), vec!["a".into()])],
                 shared: Vec::new(),
                 calibrations_a: vec![Vec::new(), Vec::new()],
                 calibrations_b: vec![Vec::new()],
+                groups: Vec::new(),
             },
             Layout {
                 active: 0,
+                view: WorkspaceView::default(),
+                chart_hidden: false,
                 pages: vec![("新页".into(), vec!["a".into()])],
                 shared: Vec::new(),
                 calibrations_a: vec![vec!["a".into(), "a".into()]],
                 calibrations_b: vec![Vec::new()],
+                groups: Vec::new(),
             },
             Layout {
                 active: 0,
+                view: WorkspaceView::default(),
+                chart_hidden: false,
                 pages: vec![("新页".into(), vec!["a".into()])],
                 shared: Vec::new(),
                 calibrations_a: vec![too_many],
                 calibrations_b: vec![Vec::new()],
+                groups: Vec::new(),
             },
             Layout {
                 active: 0,
+                view: WorkspaceView::default(),
+                chart_hidden: false,
                 pages: vec![("新页".into(), vec!["a".into()])],
                 shared: Vec::new(),
                 calibrations_a: vec![vec!["bad=symbol".into()]],
                 calibrations_b: vec![Vec::new()],
+                groups: Vec::new(),
             },
         ];
         for layout in invalid {
@@ -1526,10 +1561,13 @@ calibrations_b = [[]]
         data.apply(Event::DaqReceived);
         Layout {
             active: 0,
+            view: WorkspaceView::default(),
+            chart_hidden: false,
             pages: vec![("新页".into(), vec!["a".into()])],
             shared: Vec::new(),
             calibrations_a: vec![vec!["cal_a".into()]],
             calibrations_b: vec![vec!["cal_b".into()]],
+            groups: Vec::new(),
         }
         .restore(&mut data)
         .unwrap();
@@ -1684,6 +1722,8 @@ calibrations_b = [[], ["cal_c"]]
     fn pack_rejects_invalid_layout() {
         let invalid = Layout {
             active: 0,
+            view: WorkspaceView::default(),
+            chart_hidden: false,
             pages: vec![
                 ("重复".into(), vec!["a".into()]),
                 ("重复".into(), Vec::new()),
@@ -1691,6 +1731,7 @@ calibrations_b = [[], ["cal_c"]]
             shared: Vec::new(),
             calibrations_a: Vec::new(),
             calibrations_b: Vec::new(),
+            groups: Vec::new(),
         };
         let error = invalid
             .pack("schema_version = 1", Path::new("."))

@@ -19,6 +19,11 @@ use std::rc::Rc;
 mod recordings;
 use recordings::{OpenRequest, Recordings, Scope};
 
+#[cfg(test)]
+mod p8;
+#[cfg(test)]
+mod p904;
+
 const LANE_HEIGHT: f32 = 204.0;
 const PLOT_LEFT: f32 = 64.0;
 const PLOT_RIGHT: f32 = 8.0;
@@ -46,12 +51,7 @@ pub(super) struct CurvePanel {
     model: Entity<WorkspaceModel>,
     focus: FocusHandle,
     _model_observer: Subscription,
-    viewport: Viewport,
-    hover_source: Option<usize>,
-    hover_fraction: Option<f32>,
-    drag: Option<DragState>,
-    armed_cursor: Option<usize>,
-    cursors: [Option<u64>; 2],
+    interaction: CurveInteraction,
     recordings: Recordings,
 }
 
@@ -67,15 +67,7 @@ impl CurvePanel {
                 cx.notify();
                 return;
             }
-            this.armed_cursor = None;
-            this.cursors = [None; 2];
-            if this.hover_source == Some(PLAYBACK_SOURCE) {
-                this.hover_source = None;
-                this.hover_fraction = None;
-            }
-            if this.drag.is_some_and(|drag| drag.source == PLAYBACK_SOURCE) {
-                this.drag = None;
-            }
+            this.interaction.leave_playback();
             if this.model.read(cx).selected().is_empty() {
                 this.release_chart_resources();
             }
@@ -85,12 +77,7 @@ impl CurvePanel {
             model,
             focus,
             _model_observer: model_observer,
-            viewport: Viewport::default(),
-            hover_source: None,
-            hover_fraction: None,
-            drag: None,
-            armed_cursor: None,
-            cursors: [None; 2],
+            interaction: CurveInteraction::default(),
             recordings: Recordings::default(),
         };
         panel.refresh_recordings(cx);
@@ -98,12 +85,7 @@ impl CurvePanel {
     }
 
     fn release_chart_resources(&mut self) {
-        self.viewport.reset();
-        self.hover_source = None;
-        self.hover_fraction = None;
-        self.drag = None;
-        self.armed_cursor = None;
-        self.cursors = [None; 2];
+        self.interaction.reset();
     }
 
     fn set_chart_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
@@ -251,12 +233,7 @@ impl CurvePanel {
                                 .iter()
                                 .map(|track| track.points.len())
                                 .sum::<usize>();
-                            panel.armed_cursor = None;
-                            panel.cursors = [None; 2];
-                            panel.viewport.reset();
-                            panel.hover_source = None;
-                            panel.hover_fraction = None;
-                            panel.drag = None;
+                            panel.interaction.reset();
                             panel.recordings.selected =
                                 entry_index.filter(|index| *index < panel.recordings.entries.len());
                             let message = format!("{title} · {tracks} 路 · {points} 点");
@@ -705,6 +682,171 @@ fn clamp_view_center(center: f64, zoom: f64) -> f64 {
     center.clamp(half, 1.0 - half)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct CurveInteraction {
+    viewport: Viewport,
+    hover_source: Option<usize>,
+    hover_fraction: Option<f32>,
+    drag: Option<DragState>,
+    armed_cursor: Option<usize>,
+    cursors: [Option<u64>; 2],
+}
+
+impl CurveInteraction {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn leave_playback(&mut self) {
+        self.armed_cursor = None;
+        self.cursors = [None; 2];
+        if self.hover_source == Some(PLAYBACK_SOURCE) {
+            self.hover_source = None;
+            self.hover_fraction = None;
+        }
+        if self.drag.is_some_and(|drag| drag.source == PLAYBACK_SOURCE) {
+            self.drag = None;
+        }
+    }
+
+    fn hover_for(&self, source: usize) -> Option<f32> {
+        (self.hover_source == Some(source))
+            .then_some(self.hover_fraction)
+            .flatten()
+    }
+
+    fn clear_hover_and_drag(&mut self) {
+        self.hover_source = None;
+        self.hover_fraction = None;
+        self.drag = None;
+    }
+
+    fn clear_cursors(&mut self) {
+        self.armed_cursor = None;
+        self.cursors = [None; 2];
+        self.drag = None;
+    }
+
+    fn pointer_down(
+        &mut self,
+        source: usize,
+        cursor: Option<usize>,
+        x: f64,
+        y: f64,
+        time_window: TimeWindow,
+    ) {
+        let x = x as f32;
+        let y = y as f32;
+        if let Some(index) = cursor {
+            self.armed_cursor = None;
+            self.cursors[index] = Some(time_window.time_at(f64::from(x)));
+        }
+        self.drag = Some(DragState {
+            cursor,
+            source,
+            last_x: x,
+            last_y: y,
+        });
+        self.hover_source = Some(source);
+        self.hover_fraction = Some(x);
+    }
+
+    fn pointer_move(
+        &mut self,
+        source: usize,
+        hover: Option<f32>,
+        raw: (f64, f64),
+        pressed: bool,
+        shift: bool,
+        time_window: TimeWindow,
+    ) -> bool {
+        if self.drag.is_some_and(|drag| drag.source != source) {
+            return false;
+        }
+        let mut changed = false;
+        if let Some(fraction) = hover {
+            if self.hover_source != Some(source) || self.hover_fraction != Some(fraction) {
+                self.hover_source = Some(source);
+                self.hover_fraction = Some(fraction);
+                changed = true;
+            }
+        } else if self.hover_source == Some(source) {
+            self.hover_source = None;
+            self.hover_fraction = None;
+            changed = true;
+        }
+        if pressed {
+            if let Some(drag) = self.drag
+                && drag.source == source
+            {
+                let dx = raw.0 - f64::from(drag.last_x);
+                let dy = raw.1 - f64::from(drag.last_y);
+                if let Some(index) = drag.cursor {
+                    self.cursors[index] = Some(time_window.time_at(raw.0));
+                } else if shift {
+                    self.viewport.pan_value(dy);
+                } else {
+                    self.viewport.pan_time(dx);
+                }
+                let x = raw.0 as f32;
+                let y = raw.1 as f32;
+                self.drag = Some(DragState {
+                    cursor: drag.cursor,
+                    source,
+                    last_x: x,
+                    last_y: y,
+                });
+                self.hover_source = Some(source);
+                self.hover_fraction = Some(x);
+                changed = true;
+            }
+        } else if self.drag.is_some_and(|drag| drag.source == source) {
+            self.drag = None;
+            changed = true;
+        }
+        changed
+    }
+
+    fn pointer_up(&mut self, source: usize) -> bool {
+        if self.drag.is_some_and(|drag| drag.source == source) {
+            self.drag = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pointer_exit(&mut self, source: usize) -> bool {
+        let mut changed = false;
+        if self.hover_source == Some(source) {
+            self.hover_source = None;
+            self.hover_fraction = None;
+            changed = true;
+        }
+        if self.drag.is_some_and(|drag| drag.source == source) {
+            self.drag = None;
+            changed = true;
+        }
+        changed
+    }
+
+    fn zoom(&mut self, factor: f64, anchor: Option<(f64, f64)>, value_axis: bool, source: usize) {
+        let (x, y) = anchor.unwrap_or((0.5, 0.5));
+        if value_axis {
+            self.viewport.zoom_value(factor, y);
+        } else {
+            self.viewport.zoom_time(factor, x);
+        }
+        if let Some((x, _)) = anchor {
+            self.hover_source = Some(source);
+            self.hover_fraction = Some(x as f32);
+        } else if self.hover_source == Some(source) {
+            self.hover_source = None;
+            self.hover_fraction = None;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TimeWindow {
     start_us: u64,
@@ -938,10 +1080,8 @@ impl Render for CurvePanel {
                 .filter_map(|t| t.points.last().map(|v| v.0))
                 .max()
                 .unwrap_or(start);
-            let window = self.viewport.time_window(start, end);
-            let hover = (self.hover_source == Some(PLAYBACK_SOURCE))
-                .then_some(self.hover_fraction)
-                .flatten();
+            let window = self.interaction.viewport.time_window(start, end);
+            let hover = self.interaction.hover_for(PLAYBACK_SOURCE);
             let hover_detail = hover_marker_detail(self.model.read(cx), &markers, window, hover);
             let visible = tracks
                 .iter()
@@ -963,9 +1103,9 @@ impl Render for CurvePanel {
                 series,
                 markers.clone(),
                 ChartView {
-                    cursors: self.cursors,
+                    cursors: self.interaction.cursors,
                     time_window: window,
-                    viewport: self.viewport,
+                    viewport: self.interaction.viewport,
                     hover,
                     colors: ChartColors {
                         border: theme.border,
@@ -983,15 +1123,7 @@ impl Render for CurvePanel {
                 .id("mf4-readouts")
                 .max_h(px(146.))
                 .overflow_y_scroll();
-            let summary: String = match self.cursors {
-                [Some(a), Some(b)] => format!(
-                    "A {a} µs    B {b} µs    Δt {} µs",
-                    i128::from(b) - i128::from(a)
-                ),
-                [Some(a), None] => format!("A {a} µs    B 未设置    Δt —"),
-                [None, Some(b)] => format!("A 未设置    B {b} µs    Δt —"),
-                [None, None] => "A 未设置    B 未设置    Δt —".into(),
-            };
+            let summary = playback_cursor_summary(self.interaction.cursors);
             readouts = readouts.child(
                 div()
                     .text_xs()
@@ -1009,7 +1141,7 @@ impl Render for CurvePanel {
                 ));
             }
             for (index, t) in tracks.iter().enumerate() {
-                let label = playback_track_readout(t, pointer, self.cursors);
+                let label = playback_track_readout(t, pointer, self.interaction.cursors);
                 readouts = readouts.child(
                     div()
                         .text_xs()
@@ -1039,7 +1171,7 @@ impl Render for CurvePanel {
                         .child(div().flex_1().min_w_0().truncate().child(name))
                         .children(["游标 A", "游标 B"].into_iter().enumerate().map(
                             |(index, label)| {
-                                let armed = self.armed_cursor == Some(index);
+                                let armed = self.interaction.armed_cursor == Some(index);
                                 Button::new(("place-cursor", index))
                                     .xsmall()
                                     .ghost()
@@ -1050,7 +1182,7 @@ impl Render for CurvePanel {
                                     })
                                     .tooltip("点击后在图上单击或拖动，再次点击取消")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.armed_cursor = (!armed).then_some(index);
+                                        this.interaction.armed_cursor = (!armed).then_some(index);
                                         cx.notify();
                                     }))
                             },
@@ -1061,15 +1193,13 @@ impl Render for CurvePanel {
                                 .ghost()
                                 .label("清除游标")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.armed_cursor = None;
-                                    this.cursors = [None; 2];
-                                    this.drag = None;
+                                    this.interaction.clear_cursors();
                                     cx.notify();
                                 })),
                         )
                         .child(zoom_controls(
                             view.clone(),
-                            self.viewport,
+                            self.interaction.viewport,
                             theme.muted_foreground,
                         ))
                         .child(chart_toggle_button(view.clone(), false)),
@@ -1105,15 +1235,7 @@ impl Render for CurvePanel {
                 })
                 .collect::<Vec<_>>();
             let shared = model.data.shared_members();
-            let mut shared_entries = Vec::new();
-            let mut independent_entries = Vec::new();
-            for (index, id) in selected.iter().enumerate() {
-                if shared.contains(id) {
-                    shared_entries.push((index, id.clone()));
-                } else {
-                    independent_entries.push((index, id.clone()));
-                }
-            }
+            let (shared_entries, independent_entries) = partition_shared_entries(selected, shared);
             (
                 selected.len(),
                 selected_time_range(&model.data, selected),
@@ -1123,9 +1245,9 @@ impl Render for CurvePanel {
             )
         };
         let visible_window = full_range
-            .map(|(start, end)| self.viewport.time_window(start, end))
+            .map(|(start, end)| self.interaction.viewport.time_window(start, end))
             .unwrap_or_else(|| TimeWindow::empty(0));
-        let hover_source_active = self.hover_source.is_some_and(|source| {
+        let hover_source_active = self.interaction.hover_source.is_some_and(|source| {
             if source == SHARED_SOURCE {
                 !shared_entries.is_empty()
             } else {
@@ -1135,9 +1257,9 @@ impl Render for CurvePanel {
         let hover_info = if selected_count > 0
             && hover_source_active
             && let (Some(fraction), Some((full_start, full_end))) =
-                (self.hover_fraction, full_range)
+                (self.interaction.hover_fraction, full_range)
         {
-            let window = self.viewport.time_window(full_start, full_end);
+            let window = self.interaction.viewport.time_window(full_start, full_end);
             let hover_time = window.time_at(f64::from(fraction));
             let rows = {
                 let model = self.model.read(cx);
@@ -1152,7 +1274,7 @@ impl Render for CurvePanel {
                 self.model.read(cx),
                 &markers,
                 visible_window,
-                self.hover_fraction,
+                self.interaction.hover_fraction,
             )
         } else {
             None
@@ -1174,7 +1296,7 @@ impl Render for CurvePanel {
         if selected_count > 0 {
             header_tail = header_tail.child(zoom_controls(
                 view.clone(),
-                self.viewport,
+                self.interaction.viewport,
                 theme.muted_foreground,
             ));
             header_tail = header_tail.child(chart_toggle_button(view.clone(), false));
@@ -1213,51 +1335,13 @@ impl Render for CurvePanel {
             )
             .child(header_tail);
 
-        let shared_build = if shared_entries.is_empty() {
-            None
-        } else {
+        let shared_build = {
             let model = self.model.read(cx);
-            let prepared = shared_entries
-                .iter()
-                .map(|(index, id)| {
-                    let meta = metas.get(*index).cloned().unwrap_or_default();
-                    prepare_series(
-                        id.clone(),
-                        *index,
-                        meta.unit,
-                        model.data.curve(id),
-                        visible_window,
-                        pixels,
-                    )
-                })
-                .collect::<Vec<_>>();
-            let units = prepared
-                .iter()
-                .map(|series| series.unit.clone())
-                .collect::<Vec<_>>();
-            let ranges = prepared
-                .iter()
-                .map(|series| series.full_range)
-                .collect::<Vec<_>>();
-            let note = shared_axis_warning(&units, &ranges);
-            let legend = prepared
-                .iter()
-                .map(|series| (series.id.clone(), series.index, series.total_points))
-                .collect::<Vec<_>>();
-            let domain = combined_domain(&prepared);
-            let series = prepared
-                .into_iter()
-                .map(|series| ChartSeries {
-                    color_index: series.index,
-                    points: series.visible,
-                    domain,
-                })
-                .collect::<Vec<_>>();
-            Some((series, legend, note))
+            prepare_shared_axis(&shared_entries, &metas, &model.data, visible_window, pixels)
         };
         let axis_note_bar = shared_build
             .as_ref()
-            .and_then(|(_, _, note)| note.clone())
+            .and_then(|shared| shared.note.clone())
             .map(|note| {
                 div()
                     .w_full()
@@ -1266,11 +1350,9 @@ impl Render for CurvePanel {
                     .child(note)
             });
         let independent_count = independent_entries.len();
-        let shared_card = shared_build.map(|(series, legend, _)| {
+        let shared_card = shared_build.map(|PreparedSharedAxis { series, legend, .. }| {
             let shared_count = legend.len();
-            let hover = (self.hover_source == Some(SHARED_SOURCE))
-                .then_some(self.hover_fraction)
-                .flatten();
+            let hover = self.interaction.hover_for(SHARED_SOURCE);
             let chart = chart_canvas(
                 view.clone(),
                 SHARED_SOURCE,
@@ -1279,7 +1361,7 @@ impl Render for CurvePanel {
                 ChartView {
                     cursors: [None; 2],
                     time_window: visible_window,
-                    viewport: self.viewport,
+                    viewport: self.interaction.viewport,
                     hover,
                     colors: ChartColors {
                         border: theme.border,
@@ -1324,9 +1406,7 @@ impl Render for CurvePanel {
                                 .label("移出共轴")
                                 .on_click(move |_, _, cx| {
                                     toggle_view.update(cx, |this, cx| {
-                                        this.hover_source = None;
-                                        this.hover_fraction = None;
-                                        this.drag = None;
+                                        this.interaction.clear_hover_and_drag();
                                         cx.notify();
                                     });
                                     toggle_model.update(cx, |model, cx| {
@@ -1393,11 +1473,11 @@ impl Render for CurvePanel {
             let options = PlotOptions {
                 pixels,
                 full_range,
-                viewport: self.viewport,
-                hover: self.hover_fraction,
+                viewport: self.interaction.viewport,
+                hover: self.interaction.hover_fraction,
             };
             let list_markers = markers.clone();
-            let hover_source = self.hover_source;
+            let hover_source = self.interaction.hover_source;
             Some(
                 div()
                     .size_full()
@@ -1636,9 +1716,7 @@ fn curve_lane(
             .label("加入共轴")
             .on_click(move |_, _, cx| {
                 share_view.update(cx, |this, cx| {
-                    this.hover_source = None;
-                    this.hover_fraction = None;
-                    this.drag = None;
+                    this.interaction.clear_hover_and_drag();
                     cx.notify();
                 });
                 share_model.update(cx, |model, cx| {
@@ -1787,6 +1865,83 @@ fn history_value_range(history: &VecDeque<SamplePoint>) -> Option<(f64, f64)> {
     (minimum <= maximum).then_some((minimum, maximum))
 }
 
+struct PreparedSharedAxis {
+    series: Vec<ChartSeries>,
+    legend: Vec<(String, usize, usize)>,
+    note: Option<String>,
+}
+
+type IndexedSignals = Vec<(usize, String)>;
+
+fn partition_shared_entries(
+    selected: &[String],
+    shared: &[String],
+) -> (IndexedSignals, IndexedSignals) {
+    let mut shared_entries = Vec::new();
+    let mut independent_entries = Vec::new();
+    for (index, id) in selected.iter().enumerate() {
+        if shared.contains(id) {
+            shared_entries.push((index, id.clone()));
+        } else {
+            independent_entries.push((index, id.clone()));
+        }
+    }
+    (shared_entries, independent_entries)
+}
+
+fn prepare_shared_axis(
+    entries: &[(usize, String)],
+    metas: &[SignalMeta],
+    data: &Workbench,
+    window: TimeWindow,
+    pixels: usize,
+) -> Option<PreparedSharedAxis> {
+    if entries.is_empty() {
+        return None;
+    }
+    let prepared = entries
+        .iter()
+        .map(|(index, id)| {
+            let meta = metas.get(*index).cloned().unwrap_or_default();
+            prepare_series(
+                id.clone(),
+                *index,
+                meta.unit,
+                data.curve(id),
+                window,
+                pixels,
+            )
+        })
+        .collect::<Vec<_>>();
+    let units = prepared
+        .iter()
+        .map(|series| series.unit.clone())
+        .collect::<Vec<_>>();
+    let ranges = prepared
+        .iter()
+        .map(|series| series.full_range)
+        .collect::<Vec<_>>();
+    let note = shared_axis_warning(&units, &ranges);
+    let legend = prepared
+        .iter()
+        .map(|series| (series.id.clone(), series.index, series.total_points))
+        .collect::<Vec<_>>();
+    let domain = combined_domain(&prepared);
+    let series = prepared
+        .into_iter()
+        .map(|series| ChartSeries {
+            color_index: series.index,
+            points: series.visible,
+            domain,
+        })
+        .collect();
+    Some(PreparedSharedAxis {
+        series,
+        legend,
+        note,
+    })
+}
+
 fn prepare_series(
     id: String,
     index: usize,
@@ -1834,12 +1989,15 @@ fn combined_points_domain<'a>(series: impl IntoIterator<Item = &'a [(u64, f64)]>
 }
 
 fn visible_slice(points: &[(u64, f64)], window: TimeWindow, pixels: usize) -> Vec<(u64, f64)> {
-    let visible = points
-        .iter()
-        .copied()
-        .filter(|&(time_us, _)| time_us >= window.start_us && time_us <= window.end_us)
-        .collect::<Vec<_>>();
-    openape_workbench::downsample::envelope(&visible, pixels.min(MAX_DOWNSAMPLE_BUCKETS))
+    if points.is_empty() || pixels == 0 {
+        return Vec::new();
+    }
+    let start = points.partition_point(|&(time_us, _)| time_us < window.start_us);
+    let end = points.partition_point(|&(time_us, _)| time_us <= window.end_us);
+    if start >= end {
+        return Vec::new();
+    }
+    openape_workbench::downsample::envelope(&points[start..end], pixels.min(MAX_DOWNSAMPLE_BUCKETS))
 }
 
 fn visible_samples(
@@ -1847,11 +2005,19 @@ fn visible_samples(
     window: TimeWindow,
     pixels: usize,
 ) -> Vec<(u64, f64)> {
-    let points = history
-        .iter()
+    if history.is_empty() || pixels == 0 {
+        return Vec::new();
+    }
+    let start = history.partition_point(|point| point.time_us < window.start_us);
+    let end = history.partition_point(|point| point.time_us <= window.end_us);
+    if start >= end {
+        return Vec::new();
+    }
+    let visible = history
+        .range(start..end)
         .map(|point| (point.time_us, point.value))
         .collect::<Vec<_>>();
-    visible_slice(&points, window, pixels)
+    openape_workbench::downsample::envelope(&visible, pixels.min(MAX_DOWNSAMPLE_BUCKETS))
 }
 
 fn sample_at(points: &[(u64, f64)], time_us: u64) -> Option<(u64, f64)> {
@@ -1960,6 +2126,18 @@ fn playback_track_readout(
         at(cursors[0]),
         at(cursors[1])
     )
+}
+
+fn playback_cursor_summary(cursors: [Option<u64>; 2]) -> String {
+    match cursors {
+        [Some(a), Some(b)] => format!(
+            "A {a} µs    B {b} µs    Δt {} µs",
+            i128::from(b) - i128::from(a)
+        ),
+        [Some(a), None] => format!("A {a} µs    B 未设置    Δt —"),
+        [None, Some(b)] => format!("A 未设置    B {b} µs    Δt —"),
+        [None, None] => "A 未设置    B 未设置    Δt —".into(),
+    }
 }
 
 fn build_hover_rows(
@@ -2153,8 +2331,8 @@ fn zoom_controls(view: Entity<CurvePanel>, viewport: Viewport, muted: Hsla) -> A
                 .label("−")
                 .on_click(move |_, _, cx| {
                     zoom_out_view.update(cx, |this, cx| {
-                        this.viewport.zoom_time(1.0 / ZOOM_STEP, 0.5);
-                        this.drag = None;
+                        this.interaction.viewport.zoom_time(1.0 / ZOOM_STEP, 0.5);
+                        this.interaction.drag = None;
                         cx.notify();
                     });
                 }),
@@ -2172,8 +2350,8 @@ fn zoom_controls(view: Entity<CurvePanel>, viewport: Viewport, muted: Hsla) -> A
                 .label("＋")
                 .on_click(move |_, _, cx| {
                     zoom_in_view.update(cx, |this, cx| {
-                        this.viewport.zoom_time(ZOOM_STEP, 0.5);
-                        this.drag = None;
+                        this.interaction.viewport.zoom_time(ZOOM_STEP, 0.5);
+                        this.interaction.drag = None;
                         cx.notify();
                     });
                 }),
@@ -2185,8 +2363,8 @@ fn zoom_controls(view: Entity<CurvePanel>, viewport: Viewport, muted: Hsla) -> A
                 .label("重置")
                 .on_click(move |_, _, cx| {
                     reset_view.update(cx, |this, cx| {
-                        this.viewport.reset();
-                        this.drag = None;
+                        this.interaction.viewport.reset();
+                        this.interaction.drag = None;
                         cx.notify();
                     });
                 }),
@@ -2553,6 +2731,23 @@ fn chart_canvas(
     .into_any_element()
 }
 
+fn cursor_for_pointer_down(
+    source: usize,
+    control: bool,
+    alt: bool,
+    armed: Option<usize>,
+) -> Option<usize> {
+    if source != PLAYBACK_SOURCE {
+        None
+    } else if control {
+        Some(0)
+    } else if alt {
+        Some(1)
+    } else {
+        armed
+    }
+}
+
 fn register_chart_events(
     view: Entity<CurvePanel>,
     source: usize,
@@ -2576,29 +2771,14 @@ fn register_chart_events(
             return;
         };
         down_view.update(cx, |this, cx| {
-            let x = x as f32;
-            let y = y as f32;
-            let cursor = if source != PLAYBACK_SOURCE {
-                None
-            } else if event.modifiers.control {
-                Some(0)
-            } else if event.modifiers.alt {
-                Some(1)
-            } else {
-                this.armed_cursor
-            };
-            if let Some(i) = cursor {
-                this.armed_cursor = None;
-                this.cursors[i] = Some(time_window.time_at(f64::from(x)));
-            }
-            this.drag = Some(DragState {
-                cursor,
+            let cursor = cursor_for_pointer_down(
                 source,
-                last_x: x,
-                last_y: y,
-            });
-            this.hover_source = Some(source);
-            this.hover_fraction = Some(x);
+                event.modifiers.control,
+                event.modifiers.alt,
+                this.interaction.armed_cursor,
+            );
+            this.interaction
+                .pointer_down(source, cursor, x, y, time_window);
             cx.notify();
         });
     });
@@ -2617,51 +2797,10 @@ fn register_chart_events(
         let pressed = event.pressed_button == Some(MouseButton::Left);
         let shift = event.modifiers.shift;
         move_view.update(cx, |this, cx| {
-            if this.drag.is_some_and(|drag| drag.source != source) {
-                return;
-            }
-            let mut changed = false;
-            if let Some(fraction) = hover {
-                if this.hover_source != Some(source) || this.hover_fraction != Some(fraction) {
-                    this.hover_source = Some(source);
-                    this.hover_fraction = Some(fraction);
-                    changed = true;
-                }
-            } else if this.hover_source == Some(source) {
-                this.hover_source = None;
-                this.hover_fraction = None;
-                changed = true;
-            }
-            if pressed {
-                if let Some(drag) = this.drag
-                    && drag.source == source
-                {
-                    let dx = raw.0 - f64::from(drag.last_x);
-                    let dy = raw.1 - f64::from(drag.last_y);
-                    if let Some(i) = drag.cursor {
-                        this.cursors[i] = Some(time_window.time_at(raw.0));
-                    } else if shift {
-                        this.viewport.pan_value(dy);
-                    } else {
-                        this.viewport.pan_time(dx);
-                    }
-                    let x = raw.0 as f32;
-                    let y = raw.1 as f32;
-                    this.drag = Some(DragState {
-                        cursor: drag.cursor,
-                        source,
-                        last_x: x,
-                        last_y: y,
-                    });
-                    this.hover_source = Some(source);
-                    this.hover_fraction = Some(x);
-                    changed = true;
-                }
-            } else if this.drag.is_some_and(|drag| drag.source == source) {
-                this.drag = None;
-                changed = true;
-            }
-            if changed {
+            if this
+                .interaction
+                .pointer_move(source, hover, raw, pressed, shift, time_window)
+            {
                 cx.notify();
             }
         });
@@ -2673,8 +2812,7 @@ fn register_chart_events(
             return;
         }
         up_view.update(cx, |this, cx| {
-            if this.drag.is_some_and(|drag| drag.source == source) {
-                this.drag = None;
+            if this.interaction.pointer_up(source) {
                 cx.notify();
             }
         });
@@ -2686,17 +2824,7 @@ fn register_chart_events(
             return;
         }
         exit_view.update(cx, |this, cx| {
-            let mut changed = false;
-            if this.hover_source == Some(source) {
-                this.hover_source = None;
-                this.hover_fraction = None;
-                changed = true;
-            }
-            if this.drag.is_some_and(|drag| drag.source == source) {
-                this.drag = None;
-                changed = true;
-            }
-            if changed {
+            if this.interaction.pointer_exit(source) {
                 cx.notify();
             }
         });
@@ -2716,21 +2844,9 @@ fn register_chart_events(
         let factor = 1.12_f64.powf(f64::from(strength));
         let factor = if delta_y > 0.0 { factor } else { 1.0 / factor };
         let anchor = plot_fraction(plot, event.position);
-        let (x, y) = anchor.unwrap_or((0.5, 0.5));
         let value_axis = event.modifiers.control || event.modifiers.platform;
         scroll_view.update(cx, |this, cx| {
-            if value_axis {
-                this.viewport.zoom_value(factor, y);
-            } else {
-                this.viewport.zoom_time(factor, x);
-            }
-            if let Some((x, _)) = anchor {
-                this.hover_source = Some(source);
-                this.hover_fraction = Some(x as f32);
-            } else if this.hover_source == Some(source) {
-                this.hover_source = None;
-                this.hover_fraction = None;
-            }
+            this.interaction.zoom(factor, anchor, value_axis, source);
             cx.notify();
         });
         window.prevent_default();

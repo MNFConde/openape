@@ -637,15 +637,17 @@ function Verify-Workspace([string]$UiPath, [string]$CliPath, [string]$Prefix, [s
         Assert-VerifiedWindow $mixed.Ui $mixed.Daemon $mixed.Window
         Add-Type -AssemblyName UIAutomationClient
         Add-Type -AssemblyName UIAutomationTypes
-        $root = [System.Windows.Automation.AutomationElement]::FromHandle($mixed.Window)
         $rows = @{}
         foreach ($id in @('can:00000100:EngineSpeed', 'xcp:obs_flags')) {
-            $condition = New-Object System.Windows.Automation.PropertyCondition -ArgumentList @(
-                [System.Windows.Automation.AutomationElement]::NameProperty, $id
-            )
-            $row = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
-            if (-not $row -or $row.Current.IsOffscreen) { throw "Mixed replay row missing: $id" }
-            $rect = $row.Current.BoundingRectangle
+            $deadline = [DateTime]::UtcNow.AddSeconds(8)
+            do {
+                Assert-VerifiedWindow $mixed.Ui $mixed.Daemon $mixed.Window
+                $row = Find-UiaElement $mixed.Window $id
+                if ($row) { break }
+                Start-Sleep -Milliseconds 120
+            } while ([DateTime]::UtcNow -lt $deadline)
+            if (-not $row) { throw "Mixed replay row missing: $id" }
+            $rect = $row.Rect
             $y = [int][Math]::Round($rect.Top + $rect.Height / 2 - [SmokeWindow]::ClientTop($mixed.Window))
             if ($rect.Height -le 0 -or $y -lt 0 -or $y -ge $size[1]) { throw "Mixed replay row outside client: $id" }
             $rows[$id] = $y
@@ -788,6 +790,29 @@ function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$State
     $editorPath = "$Prefix.editor.png"; $readPath = "$Prefix.editor-read.png"
     $confirmPath = "$Prefix.editor-confirm.png"; $resultPath = "$Prefix.editor-result.png"
     $auditPath = Join-Path $StateDir 'write-audit.jsonl'
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+    foreach ($step in @(
+        @{ Click = '标定页'; Expect = '申请写权'; Name = 'calibration' },
+        @{ Click = '混合页'; Expect = '分组与共轴'; Name = 'mixed' },
+        @{ Click = '观测'; Expect = '隐藏图表'; Name = 'observation' },
+        @{ Click = '隐藏图表'; Expect = '显示图表'; Name = 'list' },
+        @{ Click = '显示图表'; Expect = '隐藏图表'; Name = 'chart' },
+        @{ Click = '分组与共轴'; Expect = '新建组'; Name = 'groups' }
+    )) {
+        Click-UiaLabel $UiRecord $DaemonRecord $Window $step.Click
+        [void](Wait-UiaElement $UiRecord $DaemonRecord $Window $step.Expect)
+        [void](FrameColors $Window "$Prefix.$($step.Name).png")
+        if ($step.Name -eq 'calibration') {
+            [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '筛选标定量')
+            Key-EditorWindow $UiRecord $DaemonRecord $Window 115
+            [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '标定 · 物理值')
+            Key-EditorWindow $UiRecord $DaemonRecord $Window 27
+            [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '筛选标定量')
+        }
+    }
+    Key-EditorWindow $UiRecord $DaemonRecord $Window 27
+    Start-Sleep -Milliseconds 500
     Key-EditorWindow $UiRecord $DaemonRecord $Window 115
     Start-Sleep -Milliseconds 800
     [void](FrameColors $Window $editorPath)
@@ -796,15 +821,15 @@ function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$State
     foreach ($character in 'cal_kp'.ToCharArray()) { Char-EditorWindow $UiRecord $DaemonRecord $Window ([int]$character) }
     Click-EditorWindow $UiRecord $DaemonRecord $Window 1190 262
     [void](FrameColors $Window $readPath)
-    Click-EditorWindow $UiRecord $DaemonRecord $Window 630 350
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '标定物理值草稿'
     Key-EditorWindow $UiRecord $DaemonRecord $Window 8
     Char-EditorWindow $UiRecord $DaemonRecord $Window 54
-    Click-EditorWindow $UiRecord $DaemonRecord $Window 830 527
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '核对批次'
     [void](FrameColors $Window $confirmPath)
     $beforeConfirm = @(Read-Audit $auditPath)
     if ($beforeConfirm.Count -ne 0) { throw "VerifyEditor wrote an audit entry before final confirmation ($($beforeConfirm.Count) found)" }
     Log -Level PASS -Message 'Editor audit empty before final confirmation'
-    Click-EditorWindow $UiRecord $DaemonRecord $Window 830 527
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '确认写入'
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     $entries = @(); $parseError = $null
     do {
@@ -1164,21 +1189,39 @@ try {
     $restarted = WaitHealthy -ParentId $script:ui.Id -OldPid $initial.Record.Id; Log -Level PASS -Message "Replacement sidecar PID $($restarted.Record.Id), healthy port $($restarted.Port)"
     if ($VerifyAssist) {
         $auditPath = Join-Path $editorState 'write-audit.jsonl'
-        foreach ($case in @("reject","status","write")){
+        Click-UiaLabel $uiRecord $restarted.Record $script:win '允许一次请求'
+        Click-UiaLabel $uiRecord $restarted.Record $script:win '人工接管'
+        [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '允许一次请求')
+        foreach ($case in @("reject","emergency","status","group","write")){
             Click-UiaLabel $uiRecord $restarted.Record $script:win '允许一次请求'
             Start-Sleep -Milliseconds 300
             $params=@{name='calibration_write';arguments=@{symbol='cal_kp';expected=1.5;value=2.5}}
+            if ($case -eq 'group') { $params=@{name='workbench_group';arguments=@{page='工况 1';operation='create';group='动力';members=@()}} }
             if ($case -eq 'status') { $params=@{name='session_status';arguments=@{}} }
             $req=@{jsonrpc='2.0';id=1;method='tools/call';params=$params}|ConvertTo-Json -Depth 6 -Compress
             [IO.File]::WriteAllText("$prefix.$case.in",$req+[Environment]::NewLine,$script:utf8)
             $mcp=Start-Process -FilePath $cliPath -ArgumentList 'mcp' -WorkingDirectory $resolvedBin -RedirectStandardInput "$prefix.$case.in" -RedirectStandardOutput "$prefix.$case.out" -PassThru
             $choice='确认本次'
             if ($case -eq 'reject') { $choice='拒绝' }
+            if ($case -eq 'emergency') { $choice='紧急停止' }
+            if ($case -eq 'status') {
+                Click-UiaLabel $uiRecord $restarted.Record $script:win '暂停审批'
+                [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '恢复审批')
+                if ((Find-UiaElement $script:win '确认本次') -or $mcp.HasExited) { throw 'Approval bypass while paused' }
+                Click-UiaLabel $uiRecord $restarted.Record $script:win '恢复审批'
+            }
             Click-UiaLabel $uiRecord $restarted.Record $script:win $choice
             if (-not $mcp.WaitForExit(12000)) { throw 'mcp timeout' }
             $row=Get-Content -Encoding UTF8 "$prefix.$case.out" |ConvertFrom-Json
-            if ($row.id -ne 1 -or $row.result.isError -ne ($case -eq 'reject')) {throw "unexpected result $case"}
+            if ($row.id -ne 1 -or $row.result.isError -ne ($case -in @('reject','emergency'))) {throw "unexpected result $case"}
             if ($case -ne 'write'){if (Test-Path $auditPath) { throw "unexpected audit $case" }}
+            if ($case -eq 'group') {
+                if ($row.result.content[0].text -notmatch '动力') { throw 'Missing approved group in receipt' }
+                Click-UiaLabel $uiRecord $restarted.Record $script:win '分组与共轴'
+                [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '删除目标组')
+                [void](FrameColors $script:win "$prefix.approved-group.png")
+                Key-EditorWindow $uiRecord $restarted.Record $script:win 27
+            }
             Log -Level PASS -Message "MCP $case"
         }
         $entries = @(Get-Content -Encoding UTF8 $auditPath | ForEach-Object { $_ | ConvertFrom-Json })

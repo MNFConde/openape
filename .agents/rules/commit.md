@@ -58,6 +58,7 @@ cargo build --locked -p openape-cli
 python3 -B script/check-capabilities.py --openape target/debug/openape
 python3 -B script/test_check_capabilities.py
 cargo test --locked -p openape-format-mf4 --features asammdf-interop --test events asammdf_reads
+OPENAPE_ASAMMDF_INTEROP=1 cargo test --locked -p openape-desktop-source --test live_recording marks_during_pause
 cargo semver-checks check-release --baseline-rev origin/main
 ```
 

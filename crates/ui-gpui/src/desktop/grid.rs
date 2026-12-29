@@ -4,7 +4,7 @@ use gpui::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         h_flex,
-        input::{Input, InputState},
+        input::{Input, InputEvent, InputState},
         v_flex,
     },
     *,
@@ -19,13 +19,18 @@ use std::{
     rc::Rc,
 };
 
+mod preview;
+
 const ROWS: usize = 12;
 const COLS: usize = 8;
 const PREVIEW_LIMIT: usize = 160;
+const HISTORY_LIMIT: usize = 32;
 
 pub(super) struct Grid {
     data: Rc<GridData>,
     fill: Entity<InputState>,
+    search: Entity<InputState>,
+    _search_subscription: Subscription,
     selection_background: Hsla,
     selection_border: Hsla,
     modified_background: Hsla,
@@ -35,6 +40,7 @@ pub(super) struct Grid {
     muted_text: Hsla,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Change {
     sheet: usize,
     index: usize,
@@ -42,13 +48,87 @@ struct Change {
     after: String,
 }
 
+#[derive(Default)]
+struct GridHistory {
+    undo: Vec<Vec<Change>>,
+    redo: Vec<Vec<Change>>,
+}
+
+impl GridHistory {
+    fn record(&mut self, changes: Vec<Change>) {
+        if changes.is_empty() {
+            return;
+        }
+        self.redo.clear();
+        push_bounded(&mut self.undo, changes);
+    }
+
+    fn take(&mut self, redo: bool) -> Option<Vec<Change>> {
+        if redo {
+            self.redo.pop()
+        } else {
+            self.undo.pop()
+        }
+    }
+
+    fn restore(&mut self, redo: bool, changes: Vec<Change>) {
+        if redo {
+            push_bounded(&mut self.redo, changes);
+        } else {
+            push_bounded(&mut self.undo, changes);
+        }
+    }
+
+    fn complete(&mut self, redo: bool, changes: Vec<Change>) {
+        if redo {
+            push_bounded(&mut self.undo, changes);
+        } else {
+            push_bounded(&mut self.redo, changes);
+        }
+    }
+
+    fn discard_sheet(&mut self, sheet: usize) {
+        for stack in [&mut self.undo, &mut self.redo] {
+            for batch in stack.iter_mut() {
+                batch.retain(|change| change.sheet != sheet);
+            }
+            stack.retain(|batch| !batch.is_empty());
+        }
+    }
+
+    fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+}
+
+fn push_bounded(stack: &mut Vec<Vec<Change>>, changes: Vec<Change>) {
+    if stack.len() >= HISTORY_LIMIT {
+        stack.remove(0);
+    }
+    stack.push(changes);
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FilterState {
+    query: String,
+    modified_only: bool,
+}
+
+impl FilterState {
+    fn set_query(&mut self, query: &str) {
+        self.query = query.trim().to_lowercase();
+    }
+}
+
 struct GridData {
-    undo: RefCell<Vec<Vec<Change>>>,
-    redo: RefCell<Vec<Vec<Change>>>,
+    history: RefCell<GridHistory>,
     sheets: Vec<Sheet>,
     notice: RefCell<String>,
     active_sheet: RefCell<Option<usize>>,
     active_cell: RefCell<Option<Cell>>,
+    filter: RefCell<FilterState>,
+    show_diff: std::cell::Cell<bool>,
 }
 
 struct Sheet {
@@ -61,8 +141,14 @@ struct Sheet {
     edits: RefCell<HashMap<usize, String>>,
     metadata: RefCell<CalibrationMetadata>,
     origin: std::cell::Cell<Cell>,
-    visible: RefCell<BTreeMap<usize, Entity<InputState>>>,
+    visible: RefCell<BTreeMap<usize, VisibleCell>>,
     selection: Rc<RefCell<SelectionState>>,
+    preview: std::cell::Cell<bool>,
+}
+
+struct VisibleCell {
+    input: Entity<InputState>,
+    _subscription: Subscription,
 }
 
 struct SelectionState {
@@ -71,8 +157,10 @@ struct SelectionState {
     selection: Selection,
     dragging: bool,
     focus: Option<Cell>,
+    anchor: Option<Cell>,
 }
 
+#[derive(Debug)]
 struct TableError {
     message: String,
     offset: Option<(usize, usize)>,
@@ -102,12 +190,16 @@ impl SelectionState {
             selection: Selection::new(rows, cols),
             dragging: false,
             focus: None,
+            anchor: None,
         }
     }
 
     fn begin(&mut self, cell: Cell, ctrl: bool, shift: bool) -> bool {
         if !self.selection.begin(cell, ctrl, shift) {
             return false;
+        }
+        if !shift || self.anchor.is_none() {
+            self.anchor = Some(cell);
         }
         self.dragging = true;
         self.focus = Some(cell);
@@ -142,6 +234,87 @@ impl SelectionState {
         self.selection.finish();
         self.dragging = false;
         self.focus = Some(cell);
+        self.anchor = Some(cell);
+    }
+
+    fn select_row(&mut self, row: usize, ctrl: bool, shift: bool) -> bool {
+        self.select_axis(Axis::Row, row, ctrl, shift)
+    }
+
+    fn select_col(&mut self, col: usize, ctrl: bool, shift: bool) -> bool {
+        self.select_axis(Axis::Col, col, ctrl, shift)
+    }
+
+    fn select_axis(&mut self, axis: Axis, index: usize, ctrl: bool, shift: bool) -> bool {
+        if self.rows == 0 || self.cols == 0 {
+            return false;
+        }
+        let limit = match axis {
+            Axis::Row => self.rows,
+            Axis::Col => self.cols,
+        };
+        if index >= limit {
+            return false;
+        }
+        let anchor = self.anchor.unwrap_or(match axis {
+            Axis::Row => Cell::new(index, 0),
+            Axis::Col => Cell::new(0, index),
+        });
+        let (start, end) = match axis {
+            Axis::Row => {
+                let first = if shift { anchor.row.min(index) } else { index };
+                let last = if shift { anchor.row.max(index) } else { index };
+                (Cell::new(first, 0), Cell::new(last, self.cols - 1))
+            }
+            Axis::Col => {
+                let first = if shift { anchor.col.min(index) } else { index };
+                let last = if shift { anchor.col.max(index) } else { index };
+                (Cell::new(0, first), Cell::new(self.rows - 1, last))
+            }
+        };
+        let mut selection = if ctrl && !shift {
+            self.selection.clone()
+        } else {
+            Selection::new(self.rows, self.cols)
+        };
+        if !selection.begin(start, ctrl, shift) {
+            return false;
+        }
+        let _ = selection.drag_to(end);
+        selection.finish();
+        self.selection = selection;
+        self.anchor = Some(start);
+        self.focus = Some(end);
+        self.dragging = false;
+        true
+    }
+
+    fn select_all(&mut self) -> bool {
+        if self.rows == 0 || self.cols == 0 {
+            return false;
+        }
+        let start = Cell::new(0, 0);
+        let end = Cell::new(self.rows - 1, self.cols - 1);
+        let mut selection = Selection::new(self.rows, self.cols);
+        if !selection.begin(start, false, false) {
+            return false;
+        }
+        let _ = selection.drag_to(end);
+        selection.finish();
+        self.selection = selection;
+        self.anchor = Some(start);
+        self.focus = Some(end);
+        self.dragging = false;
+        true
+    }
+
+    fn clear(&mut self) -> bool {
+        let had_selection = self.has_selection();
+        self.selection = Selection::new(self.rows, self.cols);
+        self.anchor = None;
+        self.focus = None;
+        self.dragging = false;
+        had_selection
     }
 
     fn is_selected(&self, cell: Cell) -> bool {
@@ -153,6 +326,12 @@ impl SelectionState {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Axis {
+    Row,
+    Col,
+}
+
 impl Sheet {
     fn new(
         name: &str,
@@ -161,23 +340,7 @@ impl Sheet {
         staged: Option<&[f64]>,
         metadata: CalibrationMetadata,
     ) -> Option<Self> {
-        let width = match shape {
-            // IR 的末维连续，二维表按行展开，多维沿慢轴堆叠。
-            [.., x]
-                if shape
-                    .iter()
-                    .try_fold(1usize, |total, dim| total.checked_mul(*dim as usize))
-                    == Some(values.len()) =>
-            {
-                *x as usize
-            }
-            [] => values.len(),
-            _ => return None,
-        };
-        if width == 0 || values.is_empty() {
-            return None;
-        }
-        let rows = values.len() / width;
+        let (rows, width) = validate_sheet_shape(shape, values.len()).ok()?;
         let mut edits = HashMap::new();
         if let Some(staged) = staged
             && staged.len() == values.len()
@@ -200,6 +363,7 @@ impl Sheet {
             origin: std::cell::Cell::new(Cell::new(0, 0)),
             visible: RefCell::default(),
             selection: Rc::new(RefCell::new(SelectionState::new(rows, width))),
+            preview: std::cell::Cell::new(false),
         })
     }
 
@@ -211,8 +375,11 @@ impl Sheet {
         let metadata = self.metadata.borrow();
         let raw = metadata.raw_hex().unwrap_or_else(|| "-".to_owned());
         let mut detail = format!(
-            "完整维度 {} ｜ 单位 {} ｜ 量程 {} ｜ 原始 {raw}",
+            "完整维度 {}（{} 行 × {} 列，共 {} 格，维度校验通过） ｜ 单位 {} ｜ 量程 {} ｜ 原始 {raw}",
             self.shape_label(),
+            self.rows,
+            self.width,
+            self.cell_count,
             if metadata.unit().is_empty() {
                 "-"
             } else {
@@ -243,8 +410,8 @@ impl Sheet {
     }
 
     fn value(&self, index: usize, cx: &App) -> String {
-        if let Some(input) = self.visible.borrow().get(&index) {
-            return input.read(cx).value().to_string();
+        if let Some(cell) = self.visible.borrow().get(&index) {
+            return cell.input.read(cx).value().to_string();
         }
         self.current_text(index)
     }
@@ -262,7 +429,12 @@ impl Sheet {
     }
 
     fn set(&self, index: usize, value: String, window: &mut Window, cx: &mut App) {
-        if let Some(input) = self.visible.borrow().get(&index).cloned() {
+        if let Some(input) = self
+            .visible
+            .borrow()
+            .get(&index)
+            .map(|cell| cell.input.clone())
+        {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
         } else {
             self.set_override(index, value);
@@ -271,15 +443,15 @@ impl Sheet {
 
     fn flush_visible(&self, cx: &App) {
         let visible = self.visible.borrow();
-        for (index, input) in visible.iter() {
-            self.set_override(*index, input.read(cx).value().to_string());
+        for (index, cell) in visible.iter() {
+            self.set_override(*index, cell.input.read(cx).value().to_string());
         }
     }
 
     fn detach_visible(&self, cx: &App) {
         let visible = std::mem::take(&mut *self.visible.borrow_mut());
-        for (index, input) in visible {
-            self.set_override(index, input.read(cx).value().to_string());
+        for (index, cell) in visible {
+            self.set_override(index, cell.input.read(cx).value().to_string());
         }
     }
 
@@ -320,8 +492,8 @@ impl Sheet {
 
     fn is_modified(&self, index: usize, cx: &App) -> bool {
         let original = self.original.borrow()[index];
-        if let Some(input) = self.visible.borrow().get(&index) {
-            return !text_matches(&input.read(cx).value(), original);
+        if let Some(cell) = self.visible.borrow().get(&index) {
+            return !text_matches(&cell.input.read(cx).value(), original);
         }
         self.edits
             .borrow()
@@ -338,6 +510,59 @@ impl Sheet {
         })
     }
 
+    fn has_changes(&self, cx: &App) -> bool {
+        let original = self.original.borrow();
+        let visible = self.visible.borrow();
+        if visible.iter().any(|(&index, cell)| {
+            original
+                .get(index)
+                .is_some_and(|&value| !text_matches(&cell.input.read(cx).value(), value))
+        }) {
+            return true;
+        }
+        self.edits.borrow().iter().any(|(&index, text)| {
+            !visible.contains_key(&index)
+                && original
+                    .get(index)
+                    .is_some_and(|&value| !text_matches(text, value))
+        })
+    }
+
+    fn modified_count(&self, cx: &App) -> usize {
+        let mut indices = self.edits.borrow().keys().copied().collect::<Vec<_>>();
+        indices.extend(self.visible.borrow().keys().copied());
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+            .into_iter()
+            .filter(|&index| index < self.cell_count && self.is_modified(index, cx))
+            .count()
+    }
+
+    fn clear_edits(&self) {
+        self.edits.borrow_mut().clear();
+    }
+
+    fn discard_edits(&self, window: &mut Window, cx: &mut App) {
+        let originals = self
+            .original
+            .borrow()
+            .iter()
+            .map(f64::to_string)
+            .collect::<Vec<_>>();
+        let visible = self
+            .visible
+            .borrow()
+            .iter()
+            .map(|(&index, cell)| (index, cell.input.clone()))
+            .collect::<Vec<_>>();
+        self.clear_edits();
+        for (index, input) in visible {
+            let value = originals.get(index).cloned().unwrap_or_default();
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+    }
+
     fn cell_error(&self, text: &str) -> Option<String> {
         let metadata = self.metadata.borrow();
         parse_cell(&metadata, text).err()
@@ -352,17 +577,45 @@ impl Sheet {
     }
 
     fn control(&self, index: usize, window: &mut Window, cx: &mut App) -> Entity<InputState> {
-        if let Some(input) = self.visible.borrow().get(&index).cloned() {
+        if let Some(input) = self
+            .visible
+            .borrow()
+            .get(&index)
+            .map(|cell| cell.input.clone())
+        {
             return input;
         }
         let initial = self.current_text(index);
         let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
-        self.visible.borrow_mut().insert(index, input.clone());
+        let subscription = cx.subscribe(&input, |_, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.refresh_windows();
+            }
+        });
+        self.visible.borrow_mut().insert(
+            index,
+            VisibleCell {
+                input: input.clone(),
+                _subscription: subscription,
+            },
+        );
         input
     }
 
     fn has_selection(&self) -> bool {
         self.selection.borrow().has_selection()
+    }
+
+    fn preview_kind(&self) -> preview::PreviewKind {
+        preview::preview_kind(&self.shape)
+    }
+
+    fn preview_enabled(&self) -> bool {
+        self.preview.get()
+    }
+
+    fn set_preview_enabled(&self, enabled: bool) {
+        self.preview.set(enabled);
     }
 }
 
@@ -396,6 +649,48 @@ fn shape_label(shape: &[u32]) -> String {
             .collect::<Vec<_>>()
             .join("x")
     }
+}
+
+fn validate_sheet_shape(shape: &[u32], value_count: usize) -> Result<(usize, usize), String> {
+    if value_count == 0 {
+        return Err("读取值为空，无法建立标定网格".into());
+    }
+    if shape.is_empty() {
+        return Ok((1, value_count));
+    }
+    if shape.contains(&0) {
+        return Err(format!(
+            "完整维度 {} 含 0，宽度和行数必须大于 0",
+            shape_label(shape)
+        ));
+    }
+    let product = shape
+        .iter()
+        .try_fold(1usize, |total, &dim| total.checked_mul(dim as usize))
+        .ok_or_else(|| format!("完整维度 {} 的乘积溢出", shape_label(shape)))?;
+    if product != value_count {
+        return Err(format!(
+            "完整维度 {} 的乘积 {product} 与读取值数量 {value_count} 不一致",
+            shape_label(shape)
+        ));
+    }
+    let width = shape[shape.len() - 1] as usize;
+    Ok((value_count / width, width))
+}
+
+fn sheet_metadata_matches(sheet: &Sheet, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    if sheet.name.to_lowercase().contains(&query) {
+        return true;
+    }
+    if sheet.shape_label().to_lowercase().contains(&query) {
+        return true;
+    }
+    let metadata = sheet.metadata.borrow();
+    metadata.unit().to_lowercase().contains(&query)
 }
 
 fn parse_cell(metadata: &CalibrationMetadata, text: &str) -> Result<f64, String> {
@@ -458,6 +753,21 @@ impl GridData {
             .sum()
     }
 
+    fn selected_sheet_count(&self) -> usize {
+        self.sheets
+            .iter()
+            .filter(|sheet| sheet.has_selection())
+            .count()
+    }
+
+    fn sheet_matches_filter(&self, sheet: &Sheet, cx: &App) -> bool {
+        let filter = self.filter.borrow();
+        if filter.modified_only && !sheet.has_changes(cx) {
+            return false;
+        }
+        sheet_metadata_matches(sheet, &filter.query)
+    }
+
     fn locate(&self, sheet_index: usize, index: usize, cx: &App) {
         let Some(sheet) = self.sheets.get(sheet_index) else {
             return;
@@ -473,18 +783,20 @@ impl GridData {
 
     fn active_detail(&self, cx: &App) -> String {
         let selected = self.selected_count();
+        let selected_sheets = self.selected_sheet_count();
         let Some((sheet_index, cell)) = self.active() else {
             return if selected == 0 {
-                "未选择单元格；单击或拖动框选，Ctrl 切换，Shift 扩展。".into()
+                "未选择单元格；单击或拖动框选，行号选整行，列号选整列，Ctrl 切换，Shift 扩展。"
+                    .into()
             } else {
-                format!("已框选 {selected} 格；单击或拖动可重新框选。")
+                format!("已框选 {selected_sheets} 表 {selected} 格；单击或拖动可重新框选。")
             };
         };
         let Some(sheet) = self.sheets.get(sheet_index) else {
-            return format!("已框选 {selected} 格");
+            return format!("已框选 {selected_sheets} 表 {selected} 格");
         };
         if cell.row >= sheet.rows || cell.col >= sheet.width {
-            return format!("已框选 {selected} 格");
+            return format!("已框选 {selected_sheets} 表 {selected} 格");
         }
         let index = cell.row * sheet.width + cell.col;
         let original = sheet.original_value(index);
@@ -504,15 +816,51 @@ impl GridData {
             "原始值".to_owned()
         };
         format!(
-            "当前 {} 行 {} 列 {} ｜ 原始 {} ｜ 暂存 {} ｜ {} ｜ 已选 {} 格",
+            "当前 {} 行 {} 列 {} ｜ 原始 {} ｜ 暂存 {} ｜ {} ｜ 已选 {} 表 {} 格",
             sheet.name,
             cell.row + 1,
             cell.col + 1,
             original.trim(),
             staged.trim(),
             status,
+            selected_sheets,
             selected
         )
+    }
+
+    fn discard_all(&self, window: &mut Window, cx: &mut App) -> usize {
+        let count = self
+            .sheets
+            .iter()
+            .map(|sheet| sheet.modified_count(cx))
+            .sum();
+        for sheet in &self.sheets {
+            sheet.discard_edits(window, cx);
+        }
+        self.history.borrow_mut().clear();
+        count
+    }
+
+    fn discard_sheet(&self, sheet_index: usize, window: &mut Window, cx: &mut App) -> usize {
+        let Some(sheet) = self.sheets.get(sheet_index) else {
+            return 0;
+        };
+        let count = sheet.modified_count(cx);
+        sheet.discard_edits(window, cx);
+        self.history.borrow_mut().discard_sheet(sheet_index);
+        count
+    }
+
+    fn clear_selections(&self) -> usize {
+        self.sheets
+            .iter()
+            .map(|sheet| {
+                let mut selection = sheet.selection.borrow_mut();
+                let count = selection.selection.cells().count();
+                selection.clear();
+                count
+            })
+            .sum()
     }
 
     fn paste_sheet(&self) -> Result<usize, String> {
@@ -559,21 +907,11 @@ impl GridData {
         for edit in &changes {
             self.sheets[edit.sheet].set(edit.index, edit.after.clone(), window, cx);
         }
-        self.redo.borrow_mut().clear();
-        let mut undo = self.undo.borrow_mut();
-        if undo.len() >= 32 {
-            undo.remove(0);
-        }
-        undo.push(changes);
+        self.history.borrow_mut().record(changes);
     }
 
     fn replay(&self, redo: bool, window: &mut Window, cx: &mut App) {
-        let (source, target) = if redo {
-            (&self.redo, &self.undo)
-        } else {
-            (&self.undo, &self.redo)
-        };
-        let Some(changes) = source.borrow_mut().pop() else {
+        let Some(changes) = self.history.borrow_mut().take(redo) else {
             self.set_notice("没有可用的批量操作");
             return;
         };
@@ -581,7 +919,7 @@ impl GridData {
             let expected = if redo { &edit.before } else { &edit.after };
             self.sheets[edit.sheet].value(edit.index, cx) != *expected
         }) {
-            source.borrow_mut().push(changes);
+            self.history.borrow_mut().restore(redo, changes);
             self.set_notice("选区中已有手工改动，未覆盖");
             return;
         }
@@ -590,7 +928,7 @@ impl GridData {
             self.sheets[edit.sheet].set(edit.index, value.clone(), window, cx);
         }
         self.set_notice(format!("已更新 {} 格", changes.len()));
-        target.borrow_mut().push(changes);
+        self.history.borrow_mut().complete(redo, changes);
     }
 
     fn copy_table(&self, cx: &mut App) -> Result<String, String> {
@@ -923,18 +1261,32 @@ impl Grid {
             "批量填值"
         };
         let fill = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let data = Rc::new(GridData {
+            sheets,
+            history: RefCell::default(),
+            notice: RefCell::new(
+                "拖动框选单元格；行号选整行，列号选整列；Ctrl 切换，Shift 扩展；越界停在最后有效格。橙色为暂存修改，红色为非法值。".into(),
+            ),
+            active_sheet: RefCell::default(),
+            active_cell: RefCell::default(),
+            filter: RefCell::default(),
+            show_diff: std::cell::Cell::new(false),
+        });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("筛选符号/单位/维度"));
+        let search_events = search.clone();
+        let filter_data = data.clone();
+        let search_subscription = cx.subscribe(&search, move |_, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let query = search_events.read(cx).value().to_string();
+                filter_data.filter.borrow_mut().set_query(&query);
+                cx.refresh_windows();
+            }
+        });
         Some(Self {
-            data: Rc::new(GridData {
-                sheets,
-                undo: RefCell::default(),
-                redo: RefCell::default(),
-                notice: RefCell::new(
-                    "拖动框选单元格；Ctrl 切换，Shift 扩展；橙色为暂存修改，红色为非法值。".into(),
-                ),
-                active_sheet: RefCell::default(),
-                active_cell: RefCell::default(),
-            }),
+            data,
             fill,
+            search,
+            _search_subscription: search_subscription,
             selection_background,
             selection_border,
             modified_background,
@@ -1078,8 +1430,7 @@ impl Grid {
         for sheet in &self.data.sheets {
             sheet.reset_baseline(cx);
         }
-        self.data.undo.borrow_mut().clear();
-        self.data.redo.borrow_mut().clear();
+        self.data.history.borrow_mut().clear();
         self.data
             .set_notice("写入成功；当前值已转为新基线，继续修改前请重新读取。");
         true
@@ -1088,12 +1439,16 @@ impl Grid {
     pub fn view(&self, window: &mut Window, cx: &mut App) -> AnyElement {
         let notice = self.data.notice.borrow().clone();
         let status = self.data.active_detail(cx);
+        let filter = self.data.filter.borrow().clone();
+        let show_diff = self.data.show_diff.get();
+        let has_filter = !filter.query.is_empty() || filter.modified_only;
         let fill_data = self.data.clone();
         let fill_input = self.fill.clone();
         let ascii_data = self.data.clone();
         let ascii_input = self.fill.clone();
         let paste_data = self.data.clone();
         let copy = self.data.clone();
+        let diff_text = show_diff.then(|| self.preview_changes(cx));
         let has_ascii = self
             .data
             .sheets
@@ -1183,12 +1538,105 @@ impl Grid {
                 },
             ));
         }
-        let toolbar = toolbar.child(
+        toolbar = toolbar.child(
             div()
-                .text_xs()
-                .text_color(self.muted_text)
-                .child("拖动框选 · Ctrl 切换 · Shift 扩展"),
+                .w(px(136.))
+                .flex_none()
+                .child(Input::new(&self.search).aria_label("筛选标定量")),
         );
+        let filter_data = self.data.clone();
+        let modified_button = Button::new("grid-filter-modified")
+            .xsmall()
+            .label("仅改动")
+            .toggled(filter.modified_only);
+        let modified_button = if filter.modified_only {
+            modified_button.primary()
+        } else {
+            modified_button.ghost()
+        };
+        toolbar = toolbar.child(modified_button.on_click(move |_, window, _| {
+            let modified_only = {
+                let mut filter = filter_data.filter.borrow_mut();
+                filter.modified_only = !filter.modified_only;
+                filter.modified_only
+            };
+            filter_data.set_notice(if modified_only {
+                "仅显示有暂存修改的标定量"
+            } else {
+                "显示全部标定量"
+            });
+            window.refresh();
+        }));
+        if has_filter {
+            let clear_data = self.data.clone();
+            let clear_search = self.search.clone();
+            toolbar = toolbar.child(
+                Button::new("grid-clear-filter")
+                    .xsmall()
+                    .ghost()
+                    .label("清空筛选")
+                    .on_click(move |_, window, cx| {
+                        clear_search.update(cx, |input, cx| {
+                            input.set_value("", window, cx);
+                        });
+                        {
+                            let mut filter = clear_data.filter.borrow_mut();
+                            filter.query.clear();
+                            filter.modified_only = false;
+                        }
+                        clear_data.set_notice("已清空标定量筛选");
+                        window.refresh();
+                    }),
+            );
+        }
+        let diff_data = self.data.clone();
+        let diff_button = Button::new("grid-toggle-diff")
+            .xsmall()
+            .label("差异预览")
+            .toggled(show_diff);
+        let diff_button = if show_diff {
+            diff_button.primary()
+        } else {
+            diff_button.ghost()
+        };
+        toolbar = toolbar.child(diff_button.on_click(move |_, window, _| {
+            let next = !diff_data.show_diff.get();
+            diff_data.show_diff.set(next);
+            diff_data.set_notice(if next {
+                "差异预览已展开；确认写入前设备不会收到修改"
+            } else {
+                "差异预览已收起"
+            });
+            window.refresh();
+        }));
+        let discard_data = self.data.clone();
+        toolbar = toolbar.child(
+            Button::new("discard-grid")
+                .xsmall()
+                .ghost()
+                .label("丢弃全部")
+                .on_click(move |_, window, cx| {
+                    let count = discard_data.discard_all(window, cx);
+                    discard_data.set_notice(format!("已还原 {count} 格为读取原值，未写入设备"));
+                    window.refresh();
+                }),
+        );
+        let selection_data = self.data.clone();
+        toolbar = toolbar.child(
+            Button::new("clear-grid-selection")
+                .xsmall()
+                .ghost()
+                .label("清空选区")
+                .on_click(move |_, window, _| {
+                    let count = selection_data.clear_selections();
+                    selection_data.set_notice(format!("已清空 {count} 格选区"));
+                    window.refresh();
+                }),
+        );
+        let toolbar =
+            toolbar.child(div().text_xs().text_color(self.muted_text).child(
+                "行号/列号选整行整列 · 反向拖动归一 · 越界停在末格 · Ctrl 切换 · Shift 扩展",
+            ));
         let states = self
             .data
             .sheets
@@ -1212,7 +1660,13 @@ impl Grid {
             .on_mouse_up_out(MouseButton::Left, move |_, window, _| {
                 finish_selection(&out_states, window);
             });
+        let mut rendered_sheets = 0usize;
         for (sheet_index, sheet) in self.data.sheets.iter().enumerate() {
+            if !self.data.sheet_matches_filter(sheet, cx) {
+                sheet.detach_visible(cx);
+                continue;
+            }
+            rendered_sheets += 1;
             let ascii_status = if sheet.metadata.borrow().ascii() {
                 Some(sheet.ascii_preview(cx))
             } else {
@@ -1228,7 +1682,9 @@ impl Grid {
                 .flat_map(|row| (origin.col..end_col).map(move |col| row * sheet.width + col))
                 .filter(|&index| sheet.is_modified(index, cx))
                 .count();
-            let mut heading = h_flex().gap_1().items_center().child(format!(
+            let sheet_changes = sheet.has_changes(cx);
+            let sheet_name = sheet.name.clone();
+            let mut heading = h_flex().gap_1().items_center().flex_wrap().child(format!(
                 "{} ｜ 块 行 {}–{} / {}，列 {}–{} / {} ｜ 本块暂存 {} 格",
                 sheet.name,
                 origin.row + 1,
@@ -1282,6 +1738,61 @@ impl Grid {
                     );
                 }
             }
+            let preview_button = Button::new(("grid-preview-toggle", sheet_index))
+                .xsmall()
+                .label(match sheet.preview_kind() {
+                    preview::PreviewKind::Curve => "曲线预览",
+                    preview::PreviewKind::Heatmap => "热力图预览",
+                })
+                .toggled(sheet.preview_enabled());
+            let preview_button = if sheet.preview_enabled() {
+                preview_button.primary()
+            } else {
+                preview_button.ghost()
+            };
+            let preview_data = self.data.clone();
+            heading = heading.child(preview_button.on_click(move |_, window, _| {
+                let sheet = &preview_data.sheets[sheet_index];
+                sheet.set_preview_enabled(!sheet.preview_enabled());
+                window.refresh();
+            }));
+            let all_data = self.data.clone();
+            let all_selection = sheet.selection.clone();
+            let all_cell = Cell::new(origin.row, origin.col);
+            let all_name = sheet_name.clone();
+            let all_count = sheet.cell_count;
+            heading = heading.child(
+                Button::new(("grid-select-all", sheet_index))
+                    .xsmall()
+                    .ghost()
+                    .label("全选")
+                    .on_click(move |_, window, _| {
+                        all_selection.borrow_mut().select_all();
+                        *all_data.active_sheet.borrow_mut() = Some(sheet_index);
+                        *all_data.active_cell.borrow_mut() = Some(all_cell);
+                        all_data.set_notice(format!(
+                            "已选择 {all_name} 全表 {all_count} 格；可继续多选其他标定量"
+                        ));
+                        window.refresh();
+                    }),
+            );
+            if sheet_changes {
+                let discard_data = self.data.clone();
+                let discard_name = sheet_name.clone();
+                heading = heading.child(
+                    Button::new(("grid-discard-sheet", sheet_index))
+                        .xsmall()
+                        .ghost()
+                        .label("还原")
+                        .on_click(move |_, window, cx| {
+                            let count = discard_data.discard_sheet(sheet_index, window, cx);
+                            discard_data.set_notice(format!(
+                                "已还原 {discard_name} 的 {count} 格暂存修改，未写入设备"
+                            ));
+                            window.refresh();
+                        }),
+                );
+            }
             grid = grid.child(heading.flex_none());
             grid = grid.child(
                 div()
@@ -1290,6 +1801,14 @@ impl Grid {
                     .text_color(self.muted_text)
                     .child(sheet.header_detail(ascii_status.as_ref())),
             );
+            if sheet.preview_enabled() {
+                let active = if *self.data.active_sheet.borrow() == Some(sheet_index) {
+                    *self.data.active_cell.borrow()
+                } else {
+                    None
+                };
+                grid = grid.child(preview::render(sheet_index, sheet, active, cx));
+            }
             let mut columns = h_flex().gap_1().items_center().child(
                 div()
                     .w(px(56.))
@@ -1299,22 +1818,62 @@ impl Grid {
                     .child("行列"),
             );
             for c in origin.col..end_col {
+                let col_selection = sheet.selection.clone();
+                let col_data = self.data.clone();
+                let col_cell = Cell::new(origin.row, c);
                 columns = columns.child(
                     div()
                         .w(px(128.))
                         .flex_none()
+                        .cursor_pointer()
                         .text_xs()
                         .text_color(self.muted_text)
+                        .on_mouse_down(MouseButton::Left, move |event, window, _| {
+                            *col_data.active_sheet.borrow_mut() = Some(sheet_index);
+                            *col_data.active_cell.borrow_mut() = Some(col_cell);
+                            if col_selection.borrow_mut().select_col(
+                                c,
+                                event.modifiers.control,
+                                event.modifiers.shift,
+                            ) {
+                                col_data.set_notice(format!(
+                                    "已选择列 {}（{} 格）",
+                                    c + 1,
+                                    col_data.sheets[sheet_index].rows
+                                ));
+                                window.refresh();
+                            }
+                        })
                         .child(format!("列 {}", c + 1)),
                 );
             }
             grid = grid.child(columns.flex_none());
             for r in origin.row..end_row {
+                let row_selection = sheet.selection.clone();
+                let row_data = self.data.clone();
+                let row_cell = Cell::new(r, origin.col);
                 let mut line = h_flex().gap_1().items_center().child(
                     div()
                         .w(px(56.))
                         .flex_none()
+                        .cursor_pointer()
                         .text_color(self.muted_text)
+                        .on_mouse_down(MouseButton::Left, move |event, window, _| {
+                            *row_data.active_sheet.borrow_mut() = Some(sheet_index);
+                            *row_data.active_cell.borrow_mut() = Some(row_cell);
+                            if row_selection.borrow_mut().select_row(
+                                r,
+                                event.modifiers.control,
+                                event.modifiers.shift,
+                            ) {
+                                row_data.set_notice(format!(
+                                    "已选择行 {}（{} 格）",
+                                    r + 1,
+                                    row_data.sheets[sheet_index].width
+                                ));
+                                window.refresh();
+                            }
+                        })
                         .child(format!("行 {}", r + 1)),
                 );
                 for c in origin.col..end_col {
@@ -1336,17 +1895,19 @@ impl Grid {
                         staged.trim()
                     );
                     let mut input = Input::new(&cell).aria_label(label);
-                    if invalid {
-                        input = input
-                            .bg(self.invalid_background)
-                            .border_color(self.invalid_border);
-                    } else if selected {
-                        let background = if modified {
+                    if selected {
+                        let background = if invalid {
+                            self.invalid_background
+                        } else if modified {
                             self.modified_background
                         } else {
                             self.selection_background
                         };
                         input = input.bg(background).border_color(self.selection_border);
+                    } else if invalid {
+                        input = input
+                            .bg(self.invalid_background)
+                            .border_color(self.invalid_border);
                     } else if modified {
                         input = input
                             .bg(self.modified_background)
@@ -1389,7 +1950,16 @@ impl Grid {
                 grid = grid.child(line.flex_none());
             }
         }
-        v_flex()
+        if rendered_sheets == 0 {
+            grid = grid.child(
+                div()
+                    .flex_none()
+                    .text_sm()
+                    .text_color(self.muted_text)
+                    .child("没有匹配的标定量；可调整筛选或点击「清空筛选」。"),
+            );
+        }
+        let mut root = v_flex()
             .w_full()
             .gap_1()
             .child(toolbar)
@@ -1400,9 +1970,25 @@ impl Grid {
                     .text_color(self.muted_text)
                     .child(status),
             )
-            .child(div().text_sm().child(notice))
-            .child(grid)
-            .into_any_element()
+            .child(div().text_sm().child(notice));
+        if let Some(diff) = diff_text {
+            root = root.child(
+                div()
+                    .w_full()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(self.muted_text.alpha(0.35))
+                    .bg(self.modified_background)
+                    .p_2()
+                    .max_h(px(108.))
+                    .id("grid-diff-scroll")
+                    .overflow_scroll()
+                    .text_xs()
+                    .text_color(self.muted_text)
+                    .child(diff),
+            );
+        }
+        root.child(grid).into_any_element()
     }
 }
 
@@ -1418,8 +2004,105 @@ fn finish_selection(states: &[Rc<RefCell<SelectionState>>], window: &mut Window)
 
 #[cfg(test)]
 mod tests {
-    use super::{Sheet, ascii_preview, cell_message, parse_cell, shape_label};
+    use super::{
+        Change, FilterState, GridData, GridHistory, HISTORY_LIMIT, SelectionState, Sheet,
+        ascii_preview, cell_message, parse_cell, parse_table, shape_label, sheet_metadata_matches,
+        validate_sheet_shape,
+    };
     use openape_desktop_source::editor::{CalibrationMetadata, ascii_values_from_text};
+    use openape_workbench::selection::Cell;
+    use std::cell::RefCell;
+
+    fn data_with(sheets: Vec<Sheet>) -> GridData {
+        GridData {
+            history: RefCell::default(),
+            sheets,
+            notice: RefCell::default(),
+            active_sheet: RefCell::default(),
+            active_cell: RefCell::default(),
+            filter: RefCell::default(),
+            show_diff: std::cell::Cell::new(false),
+        }
+    }
+
+    fn selected_cells(state: &SelectionState) -> Vec<(usize, usize)> {
+        state
+            .selection
+            .cells()
+            .map(|cell| (cell.row, cell.col))
+            .collect()
+    }
+
+    fn escape_state(value: &str) -> String {
+        let mut escaped = String::with_capacity(value.len());
+        for character in value.chars() {
+            match character {
+                '\\' => escaped.push_str("\\\\"),
+                '\n' => escaped.push_str("\\n"),
+                '\r' => escaped.push_str("\\r"),
+                '\t' => escaped.push_str("\\t"),
+                other => escaped.push(other),
+            }
+        }
+        escaped
+    }
+
+    fn serialize_grid(data: &GridData) -> String {
+        let mut lines = vec![
+            format!("active_sheet={:?}", *data.active_sheet.borrow()),
+            format!(
+                "active_cell={:?}",
+                (*data.active_cell.borrow()).map(|cell| (cell.row, cell.col))
+            ),
+            format!("show_diff={}", data.show_diff.get()),
+        ];
+        let filter = data.filter.borrow().clone();
+        lines.push(format!(
+            "filter={}|{}",
+            escape_state(&filter.query),
+            filter.modified_only
+        ));
+        for (sheet_index, sheet) in data.sheets.iter().enumerate() {
+            lines.push(format!(
+                "sheet={sheet_index}|{}|{}|{}|{}|{}|{}",
+                escape_state(&sheet.name),
+                shape_label(&sheet.shape),
+                sheet.rows,
+                sheet.width,
+                sheet.cell_count,
+                sheet.preview_enabled()
+            ));
+            let mut edits = sheet
+                .edits
+                .borrow()
+                .iter()
+                .map(|(&index, value)| (index, value.clone()))
+                .collect::<Vec<_>>();
+            edits.sort_unstable_by_key(|(index, _)| *index);
+            for (index, value) in edits {
+                lines.push(format!("edit={index}|{}", escape_state(&value)));
+            }
+            for cell in sheet.selection.borrow().selection.cells() {
+                lines.push(format!("selected={},{}", cell.row, cell.col));
+            }
+        }
+        let history = data.history.borrow();
+        for (name, stack) in [("undo", &history.undo), ("redo", &history.redo)] {
+            for (batch_index, batch) in stack.iter().enumerate() {
+                lines.push(format!("{name}_batch={batch_index}|{}", batch.len()));
+                for change in batch {
+                    lines.push(format!(
+                        "{name}_change={}|{}|{}|{}",
+                        change.sheet,
+                        change.index,
+                        escape_state(&change.before),
+                        escape_state(&change.after)
+                    ));
+                }
+            }
+        }
+        lines.join("\n")
+    }
 
     #[test]
     fn shape_label_and_cell_message_cover_full_dimensions() {
@@ -1628,6 +2311,334 @@ mod tests {
     }
 
     #[test]
+    fn sheet_shape_validation_reports_zero_overflow_mismatch_and_empty() {
+        assert_eq!(
+            validate_sheet_shape(&[], 3).expect("未声明维度按一维"),
+            (1, 3)
+        );
+        assert_eq!(validate_sheet_shape(&[2, 3], 6).expect("二维"), (2, 3));
+        assert!(
+            validate_sheet_shape(&[], 0)
+                .expect_err("空值")
+                .contains("读取值为空")
+        );
+        assert!(
+            validate_sheet_shape(&[0, 2], 2)
+                .expect_err("零维度")
+                .contains("含 0")
+        );
+        assert!(
+            validate_sheet_shape(&[2, 3], 5)
+                .expect_err("维度不一致")
+                .contains("不一致")
+        );
+        assert!(
+            validate_sheet_shape(&[u32::MAX, u32::MAX, u32::MAX, 4], 4)
+                .expect_err("乘积溢出")
+                .contains("溢出")
+        );
+    }
+
+    #[test]
+    fn selection_state_covers_rows_columns_ctrl_shift_and_out_of_bounds() {
+        let mut state = SelectionState::new(4, 5);
+        assert!(state.begin(Cell::new(1, 2), false, false));
+        state.finish();
+        assert_eq!(selected_cells(&state), [(1, 2)]);
+
+        assert!(state.begin(Cell::new(3, 4), false, false));
+        assert!(state.drag_to(Cell::new(2, 3)));
+        state.finish();
+        assert_eq!(
+            selected_cells(&state),
+            [(2, 3), (2, 4), (3, 3), (3, 4)],
+            "反向拖动按矩形归一"
+        );
+
+        assert!(!state.begin(Cell::new(4, 0), false, false));
+        assert!(!state.begin(Cell::new(0, 5), false, false));
+        assert_eq!(selected_cells(&state).len(), 4);
+
+        assert!(state.begin(Cell::new(1, 1), false, false));
+        assert!(!state.drag_to(Cell::new(4, 4)), "越界拖动被拒绝");
+        state.finish();
+        assert_eq!(
+            selected_cells(&state),
+            [(1, 1)],
+            "越界停在最后有效位置，不改变已有效区域"
+        );
+
+        assert!(state.begin(Cell::new(0, 0), true, false));
+        state.finish();
+        assert_eq!(selected_cells(&state), [(0, 0), (1, 1)]);
+        assert!(state.begin(Cell::new(0, 0), true, false));
+        state.finish();
+        assert_eq!(selected_cells(&state), [(1, 1)], "Ctrl 再次点击切换移除");
+
+        assert!(state.begin(Cell::new(2, 2), false, true));
+        state.finish();
+        assert_eq!(selected_cells(&state).len(), 9, "Shift 从锚点扩展矩形");
+
+        assert!(state.select_row(1, false, false));
+        assert_eq!(
+            selected_cells(&state),
+            [(1, 0), (1, 1), (1, 2), (1, 3), (1, 4)]
+        );
+        assert!(state.select_row(1, true, false));
+        assert!(
+            selected_cells(&state).is_empty(),
+            "Ctrl 点击已选整行可切换取消"
+        );
+        assert!(state.select_row(0, false, false));
+        assert!(state.select_row(2, true, false));
+        assert_eq!(selected_cells(&state).len(), 10, "Ctrl 追加另一整行");
+        assert!(state.select_row(3, false, true));
+        assert_eq!(selected_cells(&state).len(), 10, "Shift 扩展相邻行");
+        assert!(state.is_selected(Cell::new(2, 0)));
+        assert!(state.is_selected(Cell::new(3, 4)));
+        assert!(!state.select_row(4, false, false));
+
+        assert!(state.select_col(4, false, false));
+        assert_eq!(selected_cells(&state), [(0, 4), (1, 4), (2, 4), (3, 4)]);
+        assert!(state.select_col(2, true, false));
+        assert_eq!(selected_cells(&state).len(), 8, "Ctrl 追加整列");
+        assert!(!state.select_col(5, false, false));
+
+        assert!(state.select_all());
+        assert_eq!(selected_cells(&state).len(), 20, "全选覆盖整表");
+        assert!(state.clear());
+        assert!(selected_cells(&state).is_empty());
+        assert!(!state.clear());
+    }
+
+    #[test]
+    fn filter_matches_name_and_shape_and_tracks_query_normalization() {
+        let sheet = Sheet::new(
+            "EngineMap",
+            &[2, 4],
+            &[0.0; 8],
+            None,
+            CalibrationMetadata::default(),
+        )
+        .expect("二维表");
+        assert!(sheet_metadata_matches(&sheet, ""));
+        assert!(sheet_metadata_matches(&sheet, " engine "));
+        assert!(sheet_metadata_matches(&sheet, "2X4"));
+        assert!(!sheet_metadata_matches(&sheet, "4x2"));
+
+        let mut filter = FilterState::default();
+        filter.set_query("  ENGINE  ");
+        assert_eq!(filter.query, "engine");
+        assert!(!filter.modified_only);
+    }
+
+    #[test]
+    fn history_is_bounded_and_discard_prunes_sheet_changes() {
+        let mut history = GridHistory::default();
+        let change = |sheet: usize, index: usize| Change {
+            sheet,
+            index,
+            before: "0".to_owned(),
+            after: (index + 1).to_string(),
+        };
+        for index in 0..(HISTORY_LIMIT + 5) {
+            history.record(vec![change(0, index)]);
+        }
+        assert_eq!(history.undo.len(), HISTORY_LIMIT);
+        assert_eq!(history.undo[0][0].index, 5, "最旧批次被移出");
+
+        let mut undone = 0;
+        while let Some(batch) = history.take(false) {
+            undone += 1;
+            history.complete(false, batch);
+        }
+        assert_eq!(undone, HISTORY_LIMIT);
+        assert!(history.undo.is_empty());
+        assert_eq!(history.redo.len(), HISTORY_LIMIT);
+        assert!(history.take(false).is_none(), "撤销不越界");
+
+        let mut redone = 0;
+        while let Some(batch) = history.take(true) {
+            redone += 1;
+            history.complete(true, batch);
+        }
+        assert_eq!(redone, HISTORY_LIMIT);
+        assert!(history.redo.is_empty());
+        assert_eq!(history.undo.len(), HISTORY_LIMIT);
+        assert!(history.take(true).is_none(), "重做不越界");
+
+        let batch = history.take(false).expect("可撤销批次");
+        history.complete(false, batch);
+        assert_eq!(history.redo.len(), 1);
+        history.record(vec![change(1, 0)]);
+        assert!(history.redo.is_empty(), "新操作清空重做栈");
+
+        history.record(vec![change(0, 1), change(1, 1)]);
+        history.discard_sheet(1);
+        assert!(
+            history
+                .undo
+                .iter()
+                .flatten()
+                .all(|change| change.sheet == 0)
+        );
+
+        let batch = history.take(false).expect("可撤销批次");
+        let remaining = history.undo.len();
+        history.restore(false, batch);
+        assert_eq!(history.undo.len(), remaining + 1, "冲突时可恢复原批次");
+        history.clear();
+        assert!(history.undo.is_empty() && history.redo.is_empty());
+    }
+
+    #[test]
+    fn multi_sheet_selection_and_discard_keep_original_values_untouched() {
+        let curve = Sheet::new(
+            "curve",
+            &[4],
+            &[1.0, 2.0, 3.0, 4.0],
+            Some(&[1.0, 9.0, 3.0, 4.0]),
+            CalibrationMetadata::default(),
+        )
+        .expect("Curve 表");
+        let map = Sheet::new(
+            "map",
+            &[2, 2],
+            &[10.0, 20.0, 30.0, 40.0],
+            Some(&[10.0, 25.0, 30.0, 41.0]),
+            CalibrationMetadata::default(),
+        )
+        .expect("Map 表");
+        let data = data_with(vec![curve, map]);
+
+        data.sheets[0]
+            .selection
+            .borrow_mut()
+            .select_row(0, false, false);
+        data.sheets[1]
+            .selection
+            .borrow_mut()
+            .select_col(1, false, false);
+        assert_eq!(data.selected_sheet_count(), 2);
+        assert_eq!(data.selected_count(), 6);
+        assert_eq!(
+            data.selected_targets().expect("跨表选区"),
+            [(0, 0), (0, 1), (0, 2), (0, 3), (1, 1), (1, 3)]
+        );
+        assert_eq!(data.sheets[0].original_value(1), "2");
+        assert_eq!(data.sheets[0].current_text(1), "9");
+        assert_eq!(data.sheets[1].original_value(1), "20");
+        assert_eq!(data.sheets[1].current_text(1), "25");
+        assert_eq!(
+            data.sheets[1].edits.borrow().len(),
+            2,
+            "选择只改变选区，不触发编辑或写入"
+        );
+
+        data.sheets[0].clear_edits();
+        assert_eq!(data.sheets[0].original_value(1), "2");
+        assert_eq!(data.sheets[0].current_text(1), "2");
+        assert!(!data.sheets[0].has_staged_edits());
+        assert_eq!(data.sheets[1].current_text(1), "25");
+    }
+
+    #[test]
+    fn grid_state_serialization_tracks_drafts_history_and_filter() {
+        let curve = Sheet::new(
+            "curve",
+            &[4],
+            &[1.0, 2.0, 3.0, 4.0],
+            Some(&[1.0, 9.0, 3.0, 4.0]),
+            CalibrationMetadata::default(),
+        )
+        .expect("Curve 表");
+        let map = Sheet::new(
+            "map",
+            &[2, 2],
+            &[10.0, 20.0, 30.0, 40.0],
+            Some(&[10.0, 20.0, 30.0, 41.0]),
+            CalibrationMetadata::default(),
+        )
+        .expect("Map 表");
+        let data = data_with(vec![curve, map]);
+        data.sheets[0]
+            .selection
+            .borrow_mut()
+            .select_row(0, false, false);
+        data.sheets[1]
+            .selection
+            .borrow_mut()
+            .select_col(1, false, false);
+        *data.active_sheet.borrow_mut() = Some(1);
+        *data.active_cell.borrow_mut() = Some(Cell::new(1, 1));
+        data.filter.borrow_mut().set_query(" Map ");
+        data.filter.borrow_mut().modified_only = true;
+        data.show_diff.set(true);
+        data.history.borrow_mut().record(vec![Change {
+            sheet: 0,
+            index: 1,
+            before: "2".to_owned(),
+            after: "9".to_owned(),
+        }]);
+
+        let encoded = serialize_grid(&data);
+        assert!(encoded.contains("active_sheet=Some(1)"), "{encoded}");
+        assert!(encoded.contains("active_cell=Some((1, 1))"), "{encoded}");
+        assert!(encoded.contains("show_diff=true"), "{encoded}");
+        assert!(encoded.contains("filter=map|true"), "{encoded}");
+        assert!(encoded.contains("sheet=0|curve|4|1|4|4|false"), "{encoded}");
+        assert!(encoded.contains("edit=1|9"), "{encoded}");
+        assert!(encoded.contains("selected=0,0"), "{encoded}");
+        assert!(encoded.contains("selected=1,1"), "{encoded}");
+        assert!(encoded.contains("undo_batch=0|1"), "{encoded}");
+        assert!(encoded.contains("undo_change=0|1|2|9"), "{encoded}");
+        assert_eq!(encoded, serialize_grid(&data), "序列化文本确定且可复核");
+
+        data.sheets[0].clear_edits();
+        data.history.borrow_mut().discard_sheet(0);
+        let cleared = serialize_grid(&data);
+        assert!(!cleared.contains("edit=1|9"), "{cleared}");
+        assert!(!cleared.contains("undo_batch"), "{cleared}");
+        assert_eq!(data.sheets[0].original_value(1), "2");
+    }
+
+    #[test]
+    fn parse_table_validates_shape_and_locates_invalid_cells() {
+        let table = parse_table("1\t2\n3\t4\n").expect("合法表格");
+        assert_eq!(
+            table,
+            vec![
+                vec!["1".to_owned(), "2".to_owned()],
+                vec!["3".to_owned(), "4".to_owned()]
+            ]
+        );
+
+        let ragged = parse_table("1\t2\n3").expect_err("列数不一致");
+        assert_eq!(ragged.offset, Some((1, 1)));
+        assert!(ragged.message.contains("应为 2 列"), "{}", ragged.message);
+
+        let empty = parse_table("1\t\n").expect_err("空单元格");
+        assert_eq!(empty.offset, Some((0, 1)));
+        assert!(empty.message.contains("为空"), "{}", empty.message);
+
+        let non_numeric = parse_table("1\tabc").expect_err("非数值");
+        assert_eq!(non_numeric.offset, Some((0, 1)));
+        assert!(
+            non_numeric.message.contains("不是数值"),
+            "{}",
+            non_numeric.message
+        );
+
+        let non_finite = parse_table("1\tNaN").expect_err("非有限数值");
+        assert_eq!(non_finite.offset, Some((0, 1)));
+        assert!(
+            non_finite.message.contains("不是有限数值"),
+            "{}",
+            non_finite.message
+        );
+    }
+
+    #[test]
     fn header_detail_shows_shape_range_raw_hex_and_ascii_preview() {
         let metadata =
             CalibrationMetadata::new(true, Some(b"OPEN\0".to_vec()), Some(0.0), Some(255.0));
@@ -1642,6 +2653,7 @@ mod tests {
         let ok: Result<String, (usize, String)> = Ok("OPEN".to_owned());
         let detail = sheet.header_detail(Some(&ok));
         assert!(detail.contains("完整维度 5"), "{detail}");
+        assert!(detail.contains("维度校验通过"), "{detail}");
         assert!(detail.contains("量程 [0, 255]"), "{detail}");
         assert!(detail.contains("原始 4f 50 45 4e 00"), "{detail}");
         assert!(detail.contains("ASCII 文本 \"OPEN\""), "{detail}");
@@ -1663,6 +2675,9 @@ mod tests {
         let plain = Sheet::new("plain", &[1], &[1.0], None, CalibrationMetadata::default())
             .expect("普通表");
         let detail = plain.header_detail(None);
-        assert_eq!(detail, "完整维度 1 ｜ 单位 - ｜ 量程 - ｜ 原始 -");
+        assert_eq!(
+            detail,
+            "完整维度 1（1 行 × 1 列，共 1 格，维度校验通过） ｜ 单位 - ｜ 量程 - ｜ 原始 -"
+        );
     }
 }

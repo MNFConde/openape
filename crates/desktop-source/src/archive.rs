@@ -731,22 +731,25 @@ impl ExperimentArchive {
 
     /// 返回脱敏副本，不修改原归档。MF4、CDFX 与工程依赖保持原样，
     /// 试验敏感字段、事件、脚本、审计与报告按策略脱敏。
-    pub fn redacted(&self, policy: &Redaction) -> Self {
-        let files = self
-            .files
-            .iter()
-            .map(|file| ArchiveFile {
+    ///
+    /// 报告格式无法保证完整脱敏时返回错误，不生成带泄漏风险的副本。
+    pub fn redacted(&self, policy: &Redaction) -> BoxResult<Self> {
+        let mut files = Vec::with_capacity(self.files.len());
+        for file in &self.files {
+            let bytes = match file.role {
+                Role::Audit => redact_audit(&file.bytes, policy),
+                Role::Script => redact_document(&file.bytes, policy),
+                Role::Report => redact_report(&file.path, &file.bytes, policy)?,
+                _ => file.bytes.clone(),
+            };
+            files.push(ArchiveFile {
                 path: file.path.clone(),
                 role: file.role,
-                bytes: match file.role {
-                    Role::Audit => redact_audit(&file.bytes, policy),
-                    Role::Script | Role::Report => redact_document(&file.bytes, policy),
-                    _ => file.bytes.clone(),
-                },
+                bytes,
                 kind: file.kind,
-            })
-            .collect();
-        Self {
+            });
+        }
+        Ok(Self {
             info: self.info.redacted(policy),
             events: self
                 .events
@@ -757,7 +760,7 @@ impl ExperimentArchive {
             redacted: true,
             files,
             cdfx: self.cdfx.clone(),
-        }
+        })
     }
 
     /// 原子导出到不存在或为空的目录。
@@ -831,9 +834,9 @@ impl ExperimentArchive {
         result
     }
 
-    /// 脱敏并原子导出。
+    /// 脱敏并原子导出；报告格式无法保证完整脱敏时返回错误，不创建目标目录。
     pub fn export_redacted(&self, destination: &Path, policy: &Redaction) -> BoxResult<()> {
-        self.redacted(policy).export(destination)
+        self.redacted(policy)?.export(destination)
     }
 
     /// 从归档目录独立重开。缺件、篡改、未声明文件或无效内容会返回错误；
@@ -2215,16 +2218,271 @@ fn redact_document(bytes: &[u8], policy: &Redaction) -> Vec<u8> {
     redact_text(text, policy).into_bytes()
 }
 
+fn report_extension(path: &str) -> String {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+fn binary_report_format(extension: &str) -> Option<&'static str> {
+    match extension {
+        "png" => Some("PNG 二进制格式"),
+        "pdf" => Some("PDF 二进制格式"),
+        "jpg" | "jpeg" => Some("JPEG 二进制格式"),
+        "gif" => Some("GIF 二进制格式"),
+        "bmp" => Some("BMP 二进制格式"),
+        "webp" => Some("WebP 二进制格式"),
+        "tif" | "tiff" => Some("TIFF 二进制格式"),
+        "ico" => Some("ICO 二进制格式"),
+        "zip" => Some("ZIP 压缩格式"),
+        "gz" | "gzip" => Some("GZIP 压缩格式"),
+        "xz" => Some("XZ 压缩格式"),
+        "bz2" => Some("BZIP2 压缩格式"),
+        "7z" => Some("7Z 压缩格式"),
+        "zst" => Some("ZSTD 压缩格式"),
+        "docx" | "xlsx" | "pptx" => Some("OOXML 压缩包"),
+        "odt" | "ods" | "odp" => Some("OpenDocument 压缩包"),
+        "doc" | "xls" | "ppt" => Some("Office 二进制格式"),
+        "bin" => Some("未知二进制格式"),
+        _ => None,
+    }
+}
+
+fn binary_report_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"%PDF-") {
+        return Some("PDF");
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("PNG");
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return Some("JPEG");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("GIF");
+    }
+    if bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+    {
+        return Some("ZIP");
+    }
+    if bytes.starts_with(b"\x1f\x8b") {
+        return Some("GZIP");
+    }
+    if bytes.starts_with(b"\x7fELF") {
+        return Some("ELF");
+    }
+    if bytes.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") {
+        return Some("OLE");
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(&b"WEBP"[..]) {
+        return Some("WebP");
+    }
+    None
+}
+
+fn report_text<'a>(path: &str, bytes: &'a [u8]) -> BoxResult<&'a str> {
+    if bytes.contains(&0) {
+        return Err(format!(
+            "报告 {path} 含 NUL 字节，疑似二进制内容，无法保证脱敏，已拒绝生成脱敏副本"
+        ));
+    }
+    std::str::from_utf8(bytes)
+        .map_err(|_| format!("报告 {path} 不是有效的 UTF-8 文本，无法保证脱敏，已拒绝生成脱敏副本"))
+}
+
+fn redact_report(path: &str, bytes: &[u8], policy: &Redaction) -> BoxResult<Vec<u8>> {
+    let extension = report_extension(path);
+    if extension.is_empty() {
+        return Err(format!(
+            "报告 {path} 无扩展名，无法保证脱敏，已拒绝生成脱敏副本"
+        ));
+    }
+    if let Some(format) = binary_report_format(&extension) {
+        return Err(format!(
+            "报告 {path} 为 {format}，无法保证脱敏，已拒绝生成脱敏副本"
+        ));
+    }
+    if let Some(format) = binary_report_magic(bytes) {
+        return Err(format!(
+            "报告 {path} 内容为 {format} 二进制格式，无法保证脱敏，已拒绝生成脱敏副本"
+        ));
+    }
+    if matches!(extension.as_str(), "html" | "htm" | "svg" | "xml") {
+        return Err(format!(
+            "报告 {path} 为标记格式，可能包含实体转义或内联资源，当前无法保证完整脱敏，已拒绝生成脱敏副本"
+        ));
+    }
+    match extension.as_str() {
+        "md" | "markdown" | "txt" | "log" => {
+            let text = report_text(path, bytes)?;
+            Ok(redact_text(text, policy).into_bytes())
+        }
+        "json" => {
+            let text = report_text(path, bytes)?;
+            redact_json_report(path, text, policy)
+        }
+        "csv" => {
+            let text = report_text(path, bytes)?;
+            redact_csv_report(path, text, policy)
+        }
+        _ => Err(format!(
+            "报告 {path} 的格式无法保证完整脱敏，已拒绝生成脱敏副本；仅支持纯文本、JSON 与 CSV 报告"
+        )),
+    }
+}
+
+fn redact_json_report(path: &str, text: &str, policy: &Redaction) -> BoxResult<Vec<u8>> {
+    let mut value: Value = serde_json::from_str(text)
+        .map_err(|error| format!("报告 {path} 不是有效 JSON，无法保证脱敏：{error}"))?;
+    redact_json_value(&mut value, policy);
+    let serialized = serde_json::to_string_pretty(&value)
+        .map_err(|error| format!("报告 {path} 脱敏后序列化失败：{error}"))?;
+    Ok(serialized.into_bytes())
+}
+
+fn redact_csv_report(path: &str, text: &str, policy: &Redaction) -> BoxResult<Vec<u8>> {
+    let (bom, text) = match text.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", text),
+    };
+    let mut output = String::with_capacity(text.len() + bom.len());
+    output.push_str(bom);
+    let mut field = String::new();
+    let mut chars = text.chars().peekable();
+    let mut quoted = false;
+    let mut field_started = false;
+    let mut after_quote = false;
+    while let Some(character) = chars.next() {
+        if quoted {
+            if character == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    quoted = false;
+                    after_quote = true;
+                }
+            } else {
+                field.push(character);
+            }
+            continue;
+        }
+        if after_quote {
+            match character {
+                ',' => {
+                    write_csv_field(&mut output, &redact_text(&field, policy));
+                    field.clear();
+                    field_started = false;
+                    after_quote = false;
+                }
+                '\r' if chars.peek() == Some(&'\n') => {
+                    chars.next();
+                    write_csv_field(&mut output, &redact_text(&field, policy));
+                    output.push_str("\r\n");
+                    field.clear();
+                    field_started = false;
+                    after_quote = false;
+                }
+                '\n' => {
+                    write_csv_field(&mut output, &redact_text(&field, policy));
+                    output.push('\n');
+                    field.clear();
+                    field_started = false;
+                    after_quote = false;
+                }
+                _ => {
+                    return Err(format!(
+                        "报告 {path} 的 CSV 引号后存在非法字符，无法保证脱敏"
+                    ));
+                }
+            }
+            continue;
+        }
+        match character {
+            '"' if !field_started => {
+                quoted = true;
+                field_started = true;
+            }
+            '"' => {
+                return Err(format!("报告 {path} 的 CSV 未转义引号非法，无法保证脱敏"));
+            }
+            ',' => {
+                write_csv_field(&mut output, &redact_text(&field, policy));
+                field.clear();
+                field_started = false;
+            }
+            '\r' if chars.peek() == Some(&'\n') => {
+                chars.next();
+                write_csv_field(&mut output, &redact_text(&field, policy));
+                output.push_str("\r\n");
+                field.clear();
+                field_started = false;
+            }
+            '\n' => {
+                write_csv_field(&mut output, &redact_text(&field, policy));
+                output.push('\n');
+                field.clear();
+                field_started = false;
+            }
+            _ => {
+                field.push(character);
+                field_started = true;
+            }
+        }
+    }
+    if quoted {
+        return Err(format!("报告 {path} 的 CSV 引号未闭合，无法保证脱敏"));
+    }
+    if after_quote || field_started || text.ends_with(',') {
+        write_csv_field(&mut output, &redact_text(&field, policy));
+    }
+    Ok(output.into_bytes())
+}
+
+fn write_csv_field(output: &mut String, field: &str) {
+    if field
+        .chars()
+        .any(|character| matches!(character, ',' | '"' | '\n' | '\r'))
+    {
+        output.push('"');
+        for character in field.chars() {
+            if character == '"' {
+                output.push('"');
+            }
+            output.push(character);
+        }
+        output.push('"');
+    } else {
+        output.push_str(field);
+    }
+}
+
 fn redact_json_value(value: &mut Value, policy: &Redaction) {
     match value {
         Value::Object(object) => {
-            for (key, child) in object {
-                if is_sensitive_key(key) {
-                    *child = Value::String(REDACTED.to_owned());
+            let original = std::mem::take(object);
+            let mut redacted = serde_json::Map::with_capacity(original.len());
+            for (key, mut child) in original {
+                let sensitive = is_sensitive_key(&key);
+                let redacted_key = redact_text(&key, policy);
+                if sensitive {
+                    child = Value::String(REDACTED.to_owned());
                 } else {
-                    redact_json_value(child, policy);
+                    redact_json_value(&mut child, policy);
                 }
+                let mut unique_key = redacted_key.clone();
+                let mut suffix = 1usize;
+                while redacted.contains_key(&unique_key) {
+                    unique_key = format!("{redacted_key}#{suffix}");
+                    suffix += 1;
+                }
+                redacted.insert(unique_key, child);
             }
+            *object = redacted;
         }
         Value::Array(items) => {
             for item in items {
@@ -2820,7 +3078,7 @@ mod tests {
         let root = temp_dir("redact");
         let original = sample_archive(&root, false);
         let policy = Redaction::new().secret("s3cr3t");
-        let redacted = original.redacted(&policy);
+        let redacted = original.redacted(&policy).unwrap();
         assert!(redacted.redacted);
         assert_eq!(
             original.info.vin.as_deref(),
@@ -2881,6 +3139,113 @@ mod tests {
                 .as_deref(),
             Some(REDACTED)
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn redacts_report_text_and_structured_formats_without_leaking_escaped_values() {
+        let mut archive = ExperimentArchive::new(sample_info()).unwrap();
+        archive
+            .add_report(
+                "report.csv",
+                b"track,note\n\"TRK-1\",\"prefix a\"\"b, tail\"\n".to_vec(),
+            )
+            .unwrap();
+        archive
+            .add_report(
+                "report.json",
+                br#"{"s3cr3t":"value","note":"keep s3cr3t"}"#.to_vec(),
+            )
+            .unwrap();
+
+        let policy = Redaction::new().secret("s3cr3t").secret("a\"b");
+        let redacted = archive.redacted(&policy).unwrap();
+
+        let csv =
+            String::from_utf8(redacted.file("report/report.csv").unwrap().bytes.clone()).unwrap();
+        assert!(csv.contains(REDACTED), "{csv}");
+        assert!(!csv.contains("a\"\"b"), "{csv}");
+        assert!(!csv.contains("a\"b"), "{csv}");
+
+        let json =
+            String::from_utf8(redacted.file("report/report.json").unwrap().bytes.clone()).unwrap();
+        assert!(json.contains(REDACTED), "{json}");
+        assert!(!json.contains("s3cr3t"), "{json}");
+    }
+
+    #[test]
+    fn rejects_report_formats_that_cannot_be_guaranteed_redacted() {
+        let policy = Redaction::new().secret("s3cr3t");
+        let cases: [(&str, Vec<u8>, &str); 6] = [
+            ("report.png", b"\x89PNG\r\n\x1a\nsecret".to_vec(), "PNG"),
+            ("report.pdf", b"%PDF-1.7\nsecret s3cr3t\n".to_vec(), "PDF"),
+            ("report.html", b"<p>secret s3cr3t</p>".to_vec(), "标记格式"),
+            (
+                "report.svg",
+                b"<svg><text>secret s3cr3t</text></svg>".to_vec(),
+                "标记格式",
+            ),
+            ("report.docx", vec![0x50, 0x4b, 0x03, 0x04], "OOXML"),
+            ("report.bin", vec![0, 1, 2], "二进制"),
+        ];
+        for (name, bytes, expected) in cases {
+            let mut archive = ExperimentArchive::new(sample_info()).unwrap();
+            archive.add_report(name, bytes).unwrap();
+            let error = archive.redacted(&policy).unwrap_err();
+            assert!(error.contains(&format!("report/{name}")), "{error}");
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains("无法保证"), "{error}");
+        }
+
+        let mut disguised = ExperimentArchive::new(sample_info()).unwrap();
+        disguised
+            .add_report("report.md", b"%PDF-1.7\nsecret s3cr3t\n".to_vec())
+            .unwrap();
+        let error = disguised.redacted(&policy).unwrap_err();
+        assert!(error.contains("report/report.md"), "{error}");
+        assert!(error.contains("PDF"), "{error}");
+
+        let mut binary_text = ExperimentArchive::new(sample_info()).unwrap();
+        binary_text
+            .add_report("report.md", vec![0xff, 0xfe, 0xfd])
+            .unwrap();
+        let error = binary_text.redacted(&policy).unwrap_err();
+        assert!(error.contains("UTF-8"), "{error}");
+    }
+
+    #[test]
+    fn rejects_malformed_structured_reports_during_redaction() {
+        let policy = Redaction::new().secret("s3cr3t");
+
+        let mut csv = ExperimentArchive::new(sample_info()).unwrap();
+        csv.add_report("report.csv", b"\"unterminated".to_vec())
+            .unwrap();
+        let error = csv.redacted(&policy).unwrap_err();
+        assert!(error.contains("report/report.csv"), "{error}");
+        assert!(error.contains("CSV"), "{error}");
+
+        let mut json = ExperimentArchive::new(sample_info()).unwrap();
+        json.add_report("report.json", b"{not-json".to_vec())
+            .unwrap();
+        let error = json.redacted(&policy).unwrap_err();
+        assert!(error.contains("report/report.json"), "{error}");
+        assert!(error.contains("JSON"), "{error}");
+    }
+
+    #[test]
+    fn export_redacted_refuses_binary_report_without_creating_destination() {
+        let root = temp_dir("redact-reject-export");
+        let mut archive = ExperimentArchive::new(sample_info()).unwrap();
+        archive
+            .add_report("report.pdf", b"%PDF-1.7\nsecret s3cr3t\n".to_vec())
+            .unwrap();
+        let destination = root.join("redacted");
+        let error = archive
+            .export_redacted(&destination, &Redaction::new().secret("s3cr3t"))
+            .unwrap_err();
+        assert!(error.contains("report/report.pdf"), "{error}");
+        assert!(error.contains("PDF"), "{error}");
+        assert!(!destination.exists(), "拒绝脱敏时不应创建目标目录");
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -94,7 +94,9 @@ jobs:
           python3 -B script/test_check_capabilities.py
       - uses: astral-sh/setup-uv@v6
       - name: 双向验证 MF4 标准事件
-        run: cargo test --locked -p openape-format-mf4 --features asammdf-interop --test events asammdf_reads
+        run: |
+          cargo test --locked -p openape-format-mf4 --features asammdf-interop --test events asammdf_reads
+          OPENAPE_ASAMMDF_INTEROP=1 cargo test --locked -p openape-desktop-source --test live_recording marks_during_pause
       - name: 验证会话层不依赖具体总线后端
         run: |
           tree=$(cargo tree -p openape-session --locked --prefix none)

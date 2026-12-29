@@ -49,8 +49,8 @@ pub(super) fn subscribe(
                     } else {
                         format!("标定 #{number} 已回读，暂无采样时间")
                     };
-                    if let Some(rec) = model.recording.as_mut()
-                        && let Err(e) = rec.mark(number.to_string(), detail)
+                    if let (Some(rec), Some(time_us)) = (model.recording.as_mut(), time)
+                        && let Err(e) = rec.mark_at(time_us, number.to_string(), detail)
                     {
                         model.notice = format!("标定 #{number} 已回读，录制标记失败 · {e}");
                     }

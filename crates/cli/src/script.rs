@@ -248,9 +248,8 @@ fn call_tool(request: &serde_json::Value) -> Result<String, String> {
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
     match name {
-        "project_publish" | "replay_report" | "session_status" | "calibration_write" => {
-            crate::assisted::call(name, arguments)
-        }
+        "workbench_group" | "project_publish" | "replay_report" | "session_status"
+        | "calibration_write" => crate::assisted::call(name, arguments),
         "script_capabilities" => Ok(capabilities()),
         "script_samples" => Ok(samples()),
         "adapter_vector_cases" => Ok(vector_cases_json()),

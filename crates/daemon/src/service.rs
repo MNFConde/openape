@@ -1184,17 +1184,27 @@ fn raw_variable(address: Address, len: usize) -> Result<Variable, Status> {
 /// 把域故障翻成 gRPC 状态。消息带上原始提示，客户端不必再查表。
 pub(crate) fn to_status(fault: Fault) -> Status {
     let diagnostic = Diagnostic::from_fault(&fault);
+    // Fault 的 Display 已包含提示。限制 UTF-8 字节数，给 gRPC 百分号编码留余量。
     let mut message = fault.to_string();
-    if let Some(hint) = fault.hint() {
-        message.push('；');
-        message.push_str(hint);
+    if message.len() > 1024 {
+        message.truncate(message.floor_char_boundary(1024));
+        message.push('…');
     }
     let mut status = Status::failed_precondition(message);
-    attach_diagnostic_metadata(&mut status, &diagnostic);
+    // 只转发公开定位字段，防止新增的内部上下文随结构化头泄露。
+    let public_context = fault.chain().all(|cause| {
+        cause.context_entries().all(|(key, _)| {
+            matches!(
+                key,
+                "symbol" | "field" | "channel" | "location" | "expected" | "actual"
+            )
+        })
+    });
+    attach_diagnostic_metadata(&mut status, &diagnostic, public_context);
     status
 }
 
-fn attach_diagnostic_metadata(status: &mut Status, diagnostic: &Diagnostic) {
+fn attach_diagnostic_metadata(status: &mut Status, diagnostic: &Diagnostic, public_context: bool) {
     let metadata = status.metadata_mut();
     if let Ok(code) = tonic::metadata::MetadataValue::try_from(diagnostic.code().to_string()) {
         metadata.insert("x-openape-code", code);
@@ -1219,7 +1229,10 @@ fn attach_diagnostic_metadata(status: &mut Status, diagnostic: &Diagnostic) {
         "x-openape-detail-level",
         tonic::metadata::MetadataValue::from_static(diagnostic.detail_level().as_str()),
     );
-    if let Ok(payload) = serde_json::to_vec(diagnostic) {
+    if public_context
+        && let Ok(payload) = serde_json::to_vec(diagnostic)
+        && payload.len() <= 2048
+    {
         metadata.insert_bin(
             "x-openape-diagnostic-bin",
             tonic::metadata::MetadataValue::from_bytes(payload.as_slice()),
@@ -1500,6 +1513,27 @@ mod diagnostic_status_tests {
             Some(FaultCode::from_const(Domain::Bus, 1))
         );
         assert!(!decoded.auto_retry_allowed());
+    }
+
+    #[test]
+    fn large_or_private_diagnostics_keep_summary_without_binary_payload() {
+        for fault in [
+            fault_with_diagnostics().with_context("token", "private-token"),
+            fault_with_diagnostics().with_context("actual", "大".repeat(4096)),
+            fault_with_diagnostics().with_hint("大".repeat(4096)),
+        ] {
+            let status = to_status(fault);
+            assert_eq!(metadata_text(&status, "x-openape-code"), Some("4015"));
+            assert_eq!(metadata_text(&status, "x-openape-retry"), Some("never"));
+            assert!(!status.message().contains("private-token"));
+            assert!(status.message().len() <= 1027);
+            assert!(
+                status
+                    .metadata()
+                    .get_bin("x-openape-diagnostic-bin")
+                    .is_none()
+            );
+        }
     }
 
     #[test]

@@ -6,7 +6,9 @@
 
 use std::future::Future;
 
-use openape_diag::{Domain, Fault, FaultCode, Severity};
+use openape_diag::{
+    Cause, DetailLevel, Diagnostic, Domain, Fault, FaultCode, ObjectKind, Severity, Target,
+};
 use openape_proto::write_lease_client::WriteLeaseClient;
 use openape_proto::{ActorRequest, Empty};
 use tonic::metadata::MetadataValue;
@@ -16,6 +18,10 @@ use tonic::{Request, Status};
 const LEASE_HEADER: &str = "x-openape-lease";
 const REASON_HEADER: &str = "x-openape-reason";
 const ACTION_HEADER: &str = "x-openape-action";
+const DIAGNOSTIC_BIN_HEADER: &str = "x-openape-diagnostic-bin";
+const MAX_DIAGNOSTIC_METADATA_BYTES: usize = 64 * 1024;
+/// 在 [`Fault`] 上下文中携带完整诊断 JSON 的内部键。
+pub(crate) const DIAGNOSTIC_CONTEXT_KEY: &str = "__openape_diagnostic";
 
 pub(crate) trait LeaseRpc {
     fn acquire_cli(&mut self, name: &str) -> impl Future<Output = Result<String, Fault>> + Send;
@@ -87,9 +93,14 @@ pub(crate) fn with_lease_metadata<T>(message: T, token: &str) -> Result<Request<
 
 /// 将 daemon 的结构化错误元数据保留到 CLI 的 [`Fault`]。
 pub(crate) fn status_fault(status: Status) -> Fault {
+    let diagnostic = status_diagnostic(&status);
     let reason = metadata_text(&status, REASON_HEADER);
     let action = metadata_text(&status, ACTION_HEADER);
-    let mut message = status.to_string();
+    let mut message = diagnostic
+        .as_ref()
+        .map(|diagnostic| diagnostic.message().to_owned())
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| status.to_string());
     if reason.is_some() || action.is_some() {
         let mut fields = Vec::new();
         if let Some(reason) = reason.as_deref() {
@@ -101,7 +112,13 @@ pub(crate) fn status_fault(status: Status) -> Fault {
         message.push_str(&format!("（{}）", fields.join("，")));
     }
 
-    let mut fault = daemon_fault(message);
+    let mut fault = match &diagnostic {
+        Some(diagnostic) => Fault::new(diagnostic.code(), diagnostic.severity(), message),
+        None => daemon_fault(message),
+    };
+    if let Some(diagnostic) = &diagnostic {
+        fault = attach_diagnostic_fields(fault, diagnostic);
+    }
     if let Some(reason) = reason {
         fault = fault.with_context(REASON_HEADER, reason);
     }
@@ -111,6 +128,174 @@ pub(crate) fn status_fault(status: Status) -> Fault {
             .with_hint(action);
     }
     fault
+}
+
+fn status_diagnostic(status: &Status) -> Option<Diagnostic> {
+    let value = status.metadata().get_bin(DIAGNOSTIC_BIN_HEADER)?;
+    let bytes = value.to_bytes().ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_DIAGNOSTIC_METADATA_BYTES {
+        return None;
+    }
+    serde_json::from_slice(bytes.as_ref()).ok()
+}
+
+fn attach_diagnostic_fields(mut fault: Fault, diagnostic: &Diagnostic) -> Fault {
+    if let Some(target) = diagnostic.target() {
+        fault = attach_target_context(fault, target);
+    }
+    if let Some(expected) = diagnostic.expected() {
+        fault = fault.with_context("expected", expected.to_string());
+    }
+    if let Some(actual) = diagnostic.actual() {
+        fault = fault.with_context("actual", actual.to_string());
+    }
+    if let Some(suggestion) = diagnostic.suggestions().first() {
+        fault = fault.with_hint(suggestion.clone());
+    }
+    for (key, value) in diagnostic.details() {
+        let mapped: Option<&'static str> = match key.as_str() {
+            "symbol" => Some("symbol"),
+            "channel" => Some("channel"),
+            "path" => Some("path"),
+            "field" => Some("field"),
+            "location" => Some("location"),
+            "expected" => Some("expected"),
+            "actual" => Some("actual"),
+            "batch_no" => Some("batch_no"),
+            "backend" => Some("backend"),
+            "capture" => Some("capture"),
+            "daq_list" => Some("daq_list"),
+            "script_code" => Some("script_code"),
+            "topic" => Some("topic"),
+            "target" => Some("target"),
+            "source" => Some("source"),
+            "physical" => Some("physical"),
+            "phase" => Some("phase"),
+            "operation" => Some("operation"),
+            "holder" => Some("holder"),
+            "flag" => Some("flag"),
+            "command" => Some("command"),
+            "cases" => Some("cases"),
+            "capability" => Some("capability"),
+            _ => None,
+        };
+        if let Some(mapped) = mapped
+            && fault.context(mapped).is_none()
+        {
+            fault = fault.with_context(mapped, value.as_str());
+        }
+    }
+    if let Some(cause) = cause_chain(diagnostic.causes(), diagnostic.severity()) {
+        fault = fault.with_cause(cause);
+    }
+    if let Ok(payload) = serde_json::to_string(diagnostic) {
+        fault = fault.with_context(DIAGNOSTIC_CONTEXT_KEY, payload);
+    }
+    fault
+}
+
+fn attach_target_context(fault: Fault, target: &Target) -> Fault {
+    let mut fault = match target.kind() {
+        ObjectKind::Variable => fault.with_context("symbol", target.id()),
+        ObjectKind::Channel => fault.with_context("channel", target.id()),
+        ObjectKind::File => fault.with_context("path", target.id()),
+        kind => fault.with_context("target", format!("{} {}", kind.as_str(), target.id())),
+    };
+    if let Some(field) = target.field() {
+        fault = fault.with_context("field", field);
+    }
+    if let Some(source) = target.source() {
+        fault = fault.with_context("location", source.to_string());
+    }
+    fault
+}
+
+fn cause_chain(causes: &[Cause], severity: Severity) -> Option<Fault> {
+    let mut chain: Option<Fault> = None;
+    for cause in causes.iter().rev() {
+        let code = cause
+            .code()
+            .unwrap_or_else(|| FaultCode::from_const(Domain::Internal, 1));
+        let mut inner = Fault::new(code, severity, cause.message());
+        if let Some(target) = cause.target() {
+            inner = attach_target_context(inner, target);
+        }
+        if let Some(next) = chain {
+            inner = inner.with_cause(next);
+        }
+        chain = Some(inner);
+    }
+    chain
+}
+
+/// 取出随 [`Fault`] 传递的结构化诊断。
+pub(crate) fn carried_diagnostic(fault: &Fault) -> Option<Diagnostic> {
+    let payload = fault.context(DIAGNOSTIC_CONTEXT_KEY)?;
+    serde_json::from_str(payload).ok()
+}
+
+/// 在内部携带值损坏时重建不含该键的结构化诊断。
+pub(crate) fn diagnostic_without_carry(fault: &Fault) -> Diagnostic {
+    let mut diagnostic = Diagnostic::new(fault.code(), fault.severity(), fault.message());
+    if let Some(target) = fault_target(fault) {
+        diagnostic = diagnostic.with_target(target);
+    }
+    if let Some(expected) = fault.context("expected") {
+        diagnostic = diagnostic.with_expected(expected);
+    }
+    if let Some(actual) = fault.context("actual") {
+        diagnostic = diagnostic.with_actual(actual);
+    }
+    if let Some(hint) = fault.hint() {
+        diagnostic = diagnostic.with_suggestion(hint.to_owned());
+    }
+    for cause in fault.chain().skip(1) {
+        let mut mapped = Cause::new(cause.message()).with_code(cause.code());
+        if let Some(target) = fault_target(cause) {
+            mapped = mapped.with_target(target);
+        }
+        diagnostic = diagnostic.with_cause(mapped);
+    }
+    for (key, value) in fault.context_entries() {
+        if key != DIAGNOSTIC_CONTEXT_KEY {
+            diagnostic = diagnostic.with_detail(DetailLevel::Summary, key, || value.to_owned());
+        }
+    }
+    diagnostic
+}
+
+fn fault_target(fault: &Fault) -> Option<Target> {
+    let symbol = fault.context("symbol");
+    let channel = fault.context("channel");
+    let path = fault.context("path");
+    let field = fault.context("field");
+    let source = fault.context("location").and_then(parse_source_location);
+    let (kind, id) = if let Some(id) = symbol {
+        (ObjectKind::Variable, id)
+    } else if let Some(id) = channel {
+        (ObjectKind::Channel, id)
+    } else {
+        (ObjectKind::File, path?)
+    };
+    let mut target = Target::new(kind, id);
+    if let Some(field) = field {
+        target = target.with_field(field);
+    }
+    if let Some(source) = source {
+        target = target.with_source(source);
+    }
+    Some(target)
+}
+
+fn parse_source_location(text: &str) -> Option<openape_diag::SourceLocation> {
+    let (line, column) = match text.split_once(':') {
+        Some((line, column)) => (line.parse().ok()?, column.parse().ok()?),
+        None => (text.parse().ok()?, 0),
+    };
+    if line == 0 {
+        return None;
+    }
+    Some(openape_diag::SourceLocation::new(line, column, 0))
 }
 
 fn metadata_text(status: &Status, key: &'static str) -> Option<String> {
@@ -252,6 +437,45 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("server-token")
         );
+    }
+
+    #[test]
+    fn structured_status_keeps_location_without_leaking_transport_fields() {
+        let diagnostic = Diagnostic::from_fault(
+            &Fault::new(
+                FaultCode::from_const(Domain::Session, 15),
+                Severity::Error,
+                "量程错误",
+            )
+            .with_context("symbol", "gain")
+            .with_context("field", "map[1]")
+            .with_context("expected", "0..100")
+            .with_context("actual", "105")
+            .with_hint("检查单位"),
+        );
+        let mut status = Status::failed_precondition("量程错误");
+        status.metadata_mut().insert_bin(
+            DIAGNOSTIC_BIN_HEADER,
+            MetadataValue::from_bytes(&serde_json::to_vec(&diagnostic).expect("序列化")),
+        );
+        let fault = status_fault(status);
+        assert_eq!(carried_diagnostic(&fault), Some(diagnostic));
+        let json = crate::output::render_fault(&fault, true);
+        assert!(!json.contains(DIAGNOSTIC_CONTEXT_KEY));
+        assert!(json.contains("map[1]") && json.contains("gain"));
+        for payload in [
+            b"private-broken".to_vec(),
+            vec![0; MAX_DIAGNOSTIC_METADATA_BYTES + 1],
+        ] {
+            let mut status = Status::failed_precondition("原始错误");
+            status
+                .metadata_mut()
+                .insert_bin(DIAGNOSTIC_BIN_HEADER, MetadataValue::from_bytes(&payload));
+            let fault = status_fault(status);
+            assert!(fault.message().contains("原始错误"));
+            assert!(!fault.message().contains("private-broken"));
+            assert!(carried_diagnostic(&fault).is_none());
+        }
     }
 
     #[test]

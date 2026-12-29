@@ -7,16 +7,20 @@ use tokio::{
 };
 
 async fn request(expected: f64) -> (Intent, TcpStream) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("监听");
-    let mut client = TcpStream::connect(listener.local_addr().expect("地址"))
-        .await
-        .expect("连接");
-    let mut bytes = serde_json::to_vec(&p::AssistedAction::CalibrationWrite {
+    file_or_device_request(p::AssistedAction::CalibrationWrite {
         symbol: "cal_kp".into(),
         expected,
         value: 2.5,
     })
-    .expect("序列化");
+    .await
+}
+
+async fn file_or_device_request(action: p::AssistedAction) -> (Intent, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("监听");
+    let mut client = TcpStream::connect(listener.local_addr().expect("地址"))
+        .await
+        .expect("连接");
+    let mut bytes = serde_json::to_vec(&action).expect("序列化");
     bytes.push(b'\n');
     client.write_all(&bytes).await.expect("请求");
     (Intent::accept(listener).await.expect("待确认"), client)
@@ -73,6 +77,104 @@ async fn approval_and_baseline_are_required_before_demo_write() {
             .expect("人工核对"),
         "cal_kp = 2.5"
     );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn tcp_half_close_and_extra_bytes_require_fresh_approval_without_write() {
+    use tokio::io::AsyncReadExt;
+    let daemon = DemoHarness::start("assisted-tcp-guard").await;
+
+    let (intent, mut client) = request(1.5).await;
+    client.shutdown().await.expect("客户端半关闭写侧");
+    let (_stop, rx) = oneshot::channel();
+    let result = intent.approve(daemon.port, rx).await;
+    assert!(
+        matches!(&result, Err(error) if error.starts_with("MCP_STOP")),
+        "半关闭客户端必须被拒绝：{result:?}"
+    );
+    let mut wire = String::new();
+    client
+        .read_to_string(&mut wire)
+        .await
+        .expect("半关闭客户端仍应读取拒绝回执");
+    assert_eq!(
+        serde_json::from_str::<Result<String, String>>(&wire).expect("解析半关闭回执"),
+        result
+    );
+    drop(client);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("监听");
+    let mut client = TcpStream::connect(listener.local_addr().expect("地址"))
+        .await
+        .expect("连接");
+    let mut bytes = serde_json::to_vec(&p::AssistedAction::CalibrationWrite {
+        symbol: "cal_kp".into(),
+        expected: 1.5,
+        value: 2.5,
+    })
+    .expect("序列化");
+    bytes.extend_from_slice(b"\nextra\n");
+    client.write_all(&bytes).await.expect("请求及额外字节");
+    match Intent::accept(listener).await {
+        Err(error) => assert_eq!(error, "请求过长或不完整"),
+        Ok(intent) => {
+            // TCP 允许分包，后续数据也必须在批准时被拦截。
+            let (_stop, rx) = oneshot::channel();
+            let error = intent
+                .approve(daemon.port, rx)
+                .await
+                .expect_err("拒绝额外数据");
+            assert!(error.starts_with("MCP_STOP") || error.starts_with("MCP_DISCONNECTED"));
+        }
+    }
+    drop(client);
+    assert!(audits(daemon.port).await.is_empty());
+
+    let (intent, mut client) = request(1.5).await;
+    assert!(intent.summary().contains("cal_kp"));
+    assert!(audits(daemon.port).await.is_empty());
+    let mut human = acquired(&daemon).await;
+    assert_eq!(
+        call(&mut human, Action::Read("cal_kp".into()))
+            .await
+            .expect("核对原值"),
+        "cal_kp = 1.5"
+    );
+    call(&mut human, Action::Release)
+        .await
+        .expect("释放人工写权");
+    assert!(audits(daemon.port).await.is_empty());
+
+    let (_stop, rx) = oneshot::channel();
+    let result = intent
+        .approve(daemon.port, rx)
+        .await
+        .expect("新连接显式批准");
+    assert!(result.contains("cal_kp"), "{result}");
+    let mut wire = String::new();
+    client
+        .read_to_string(&mut wire)
+        .await
+        .expect("新连接应读取批准回执");
+    assert_eq!(
+        serde_json::from_str::<Result<String, String>>(&wire).expect("解析批准回执"),
+        Ok(result)
+    );
+    let records = audits(daemon.port).await;
+    assert_eq!(records.len(), 1);
+    assert!(records[0].actor.contains("mcp"), "{:?}", records[0].actor);
+    assert_eq!(records[0].symbol, "cal_kp");
+    assert_eq!(compact_hex(&records[0].before_hex), "0000c03f");
+    assert_eq!(compact_hex(&records[0].after_hex), "00002040");
+    let mut human = acquired(&daemon).await;
+    assert_eq!(
+        call(&mut human, Action::Read("cal_kp".into()))
+            .await
+            .expect("人工回读"),
+        "cal_kp = 2.5"
+    );
+    assert_eq!(audits(daemon.port).await.len(), 1);
     daemon.stop().await;
 }
 
@@ -157,4 +259,107 @@ async fn marks_one_event_per_confirmed_batch_and_none_on_conflict() {
         assert!(rx.try_recv().is_err());
     }
     daemon.stop().await;
+}
+
+#[tokio::test]
+async fn approved_files_use_local_targets_and_hide_paths() -> Result<(), Box<dyn std::error::Error>>
+{
+    use openape_desktop_source::{
+        portable::ExportPurpose, project::prepare_export, recording::save_window,
+    };
+    use tokio::io::AsyncReadExt;
+    let root = std::env::temp_dir().join(format!(
+        "openape-private-files-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root)?;
+    let path = root.join("local.oape");
+    let layout = Layout::capture(&Workbench::new(NonZeroUsize::MIN));
+    let prepare = || {
+        prepare_export(
+            "schema_version = 2",
+            &layout,
+            &root,
+            ExportPurpose::SignalProfile,
+        )
+    };
+    for stopped in [true, false] {
+        let (intent, mut client) =
+            file_or_device_request(p::AssistedAction::ProjectPublish {}).await;
+        let (tx, rx) = oneshot::channel();
+        if stopped {
+            drop(tx);
+        }
+        let result = intent.publish(prepare()?, path.clone(), rx).await;
+        assert_eq!(result.is_ok(), !stopped);
+        assert_eq!(path.exists(), !stopped);
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).await?;
+        assert_eq!(
+            serde_json::from_str::<Result<String, String>>(&wire)?,
+            result
+        );
+    }
+    PortableProject::read(&path)?;
+    let track = save_window(&root, "rpm", &[(0, 1.), (1000, 2.), (2000, 3.)])?;
+    for valid in [false, true] {
+        let (intent, mut client) = file_or_device_request(p::AssistedAction::ReplayReport {}).await;
+        let (_tx, rx) = oneshot::channel();
+        let source = if valid {
+            track.path.clone()
+        } else {
+            root.join("private.mf4")
+        };
+        let result = intent.export_report(vec![source], root.clone(), rx).await;
+        assert_eq!(result.is_ok(), valid);
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).await?;
+        assert!(!wire.contains("private"));
+        assert_eq!(wire.contains("MCP_UNKNOWN"), !valid);
+    }
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_approval_is_bound_to_page_and_members() {
+    let mut data = Workbench::new(NonZeroUsize::MIN);
+    data.restore_pages(
+        vec![
+            ("工况".into(), vec!["A/rpm".into(), "B/rpm".into()]),
+            ("其他".into(), vec![]),
+        ],
+        0,
+    )
+    .expect("分页");
+    for case in ["switch", "remove", "stop", "approve"] {
+        let snapshot = Layout::capture(&data);
+        let (intent, _client) = file_or_device_request(p::AssistedAction::WorkbenchGroup {
+            page: "工况".into(),
+            operation: "create".into(),
+            group: "转速".into(),
+            members: vec![],
+        })
+        .await;
+        let (tx, rx) = oneshot::channel();
+        match case {
+            "switch" => assert!(data.show_page(1)),
+            "remove" => data.remove("B/rpm"),
+            "stop" => drop(tx),
+            _ => {}
+        }
+        let before = Layout::capture(&data);
+        let result = intent.apply_group(&mut data, &snapshot, rx).await;
+        if case == "approve" {
+            result.expect("批准");
+            assert_eq!(data.page_group_collapsed("转速"), Some(false));
+        } else {
+            assert!(result.is_err());
+            assert_eq!(before, Layout::capture(&data));
+            snapshot.restore(&mut data).expect("恢复");
+        }
+    }
 }

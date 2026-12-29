@@ -72,6 +72,12 @@ impl Intent {
     /// 由已验证的参数生成，不能由调用方指定展示文案。
     pub fn summary(&self) -> String {
         match &self.action {
+            AssistedAction::WorkbenchGroup {
+                page,
+                operation,
+                group,
+                members,
+            } => format!("工况 {page:?} · {operation} · 组 {group:?} · {members:?}"),
             AssistedAction::ProjectPublish {} => "发布已预览的工程包".into(),
             AssistedAction::ReplayReport {} => "导出当前回放的原始 MF4 和 SVG 报告到本机".into(),
             AssistedAction::SessionStatus {} => "主通道 · 查询写权和标定目录".into(),
@@ -92,11 +98,77 @@ impl Intent {
     /// 清单中的稳定标识，取自已验证的请求类型。
     pub fn capability(&self) -> &'static str {
         match self.action {
+            AssistedAction::WorkbenchGroup { .. } => "workbench.group",
             AssistedAction::ProjectPublish {} => "project.publish",
             AssistedAction::ReplayReport {} => "replay.report",
             AssistedAction::SessionStatus {} => "session.status",
             AssistedAction::CalibrationWrite { .. } => "calibration.scalar_write",
         }
+    }
+
+    /// 本机同步应用，回执异步发送。审批快照变化、断连或接管均阻止变更。
+    pub fn apply_group(
+        self,
+        data: &mut openape_workbench::Workbench,
+        snapshot: &crate::project::Layout,
+        mut stop: oneshot::Receiver<()>,
+    ) -> impl std::future::Future<Output = Result<String, String>> + Send + 'static {
+        let result = (|| {
+            let AssistedAction::WorkbenchGroup {
+                page,
+                operation,
+                group,
+                members,
+            } = &self.action
+            else {
+                return Err("MCP_ARGUMENT: 请求类型错误".into());
+            };
+            if data.page_names().nth(data.active_page()) != Some(page.as_str())
+                || &crate::project::Layout::capture(data) != snapshot
+            {
+                return Err("MCP_STOP: 工况或选量已改变，需重新审批".into());
+            }
+            if members.len() > 32
+                || (operation != "assign" && !members.is_empty())
+                || [group, page].iter().any(|s| {
+                    s.trim() != s.as_str()
+                        || s.chars().count() > 64
+                        || s.chars().any(char::is_control)
+                })
+            {
+                return Err("MCP_ARGUMENT: 分组参数无效".into());
+            }
+            self.connected(&mut stop)?;
+            let changed = match operation.as_str() {
+                "create" => data.create_page_group(group),
+                "remove" => data.remove_page_group(group),
+                "collapse" | "expand" => {
+                    data.set_page_group_collapsed(group, operation == "collapse")
+                }
+                "share" => data
+                    .share_page_group(group)
+                    .map_err(|e| format!("MCP_ARGUMENT: {e}"))
+                    .map(|_| true)?,
+                "split" => data
+                    .split_page_group(group)
+                    .map_err(|e| format!("MCP_ARGUMENT: {e}"))
+                    .map(|_| true)?,
+                "assign" => data
+                    .set_page_group_members(group, members)
+                    .map_err(|e| format!("MCP_ARGUMENT: {e}"))
+                    .map(|_| true)?,
+                "sort" => data.sort_page_group_members(group, false),
+                "hide_chart" | "show_chart" if group.is_empty() => {
+                    data.set_chart_hidden(operation == "hide_chart")
+                }
+                _ => return Err("MCP_ARGUMENT: 未知操作或组名不适用".into()),
+            };
+            if !changed {
+                return Err("MCP_ARGUMENT: 分组不存在或状态未改变".into());
+            }
+            Ok(format!("已执行 · {}", self.summary()))
+        })();
+        async move { self.reply(result).await }
     }
 
     /// 仅发布已逐项预览的本机快照，MCP 不能传入路径、用途或配置。
@@ -167,7 +239,20 @@ impl Intent {
     }
 
     async fn reply(mut self, result: Result<String, String>) -> Result<String, String> {
-        let mut data = serde_json::to_vec(&result).map_err(|e| e.to_string())?;
+        // 文件系统错误可能带有绝对路径，详细信息只留给本机操作者。
+        let wire = match &result {
+            Err(error)
+                if (self.is_report()
+                    || matches!(self.action, AssistedAction::ProjectPublish {}))
+                    && !["MCP_DENIED:", "MCP_STOP:", "MCP_EXPIRED:", "MCP_ARGUMENT:"]
+                        .iter()
+                        .any(|code| error.starts_with(code)) =>
+            {
+                Err("MCP_UNKNOWN: 文件操作未确认，请在桌面检查结果，禁止自动重试")
+            }
+            other => other.as_ref().map_err(String::as_str),
+        };
+        let mut data = serde_json::to_vec(&wire).map_err(|e| e.to_string())?;
         data.push(b'\n');
         if !matches!(
             timeout(Duration::from_secs(2), self.socket.write_all(&data)).await,
@@ -191,7 +276,10 @@ impl Intent {
     }
 
     async fn execute(&self, port: u16, stop: &mut oneshot::Receiver<()>) -> Result<String, String> {
-        if self.is_report() || matches!(self.action, AssistedAction::ProjectPublish {}) {
+        if self.capability() == "workbench.group"
+            || self.is_report()
+            || matches!(self.action, AssistedAction::ProjectPublish {})
+        {
             return Err("MCP_ARGUMENT: 需要桌面提供当前回放或工程预览".into());
         }
         self.connected(stop)?;
