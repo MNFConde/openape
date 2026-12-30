@@ -18,8 +18,6 @@ use tonic::{Request, Status};
 const LEASE_HEADER: &str = "x-openape-lease";
 const REASON_HEADER: &str = "x-openape-reason";
 const ACTION_HEADER: &str = "x-openape-action";
-const DIAGNOSTIC_BIN_HEADER: &str = "x-openape-diagnostic-bin";
-const MAX_DIAGNOSTIC_METADATA_BYTES: usize = 64 * 1024;
 /// 在 [`Fault`] 上下文中携带完整诊断 JSON 的内部键。
 pub(crate) const DIAGNOSTIC_CONTEXT_KEY: &str = "__openape_diagnostic";
 
@@ -130,13 +128,14 @@ pub(crate) fn status_fault(status: Status) -> Fault {
     fault
 }
 
-fn status_diagnostic(status: &Status) -> Option<Diagnostic> {
-    let value = status.metadata().get_bin(DIAGNOSTIC_BIN_HEADER)?;
-    let bytes = value.to_bytes().ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_DIAGNOSTIC_METADATA_BYTES {
-        return None;
-    }
-    serde_json::from_slice(bytes.as_ref()).ok()
+fn status_diagnostic(status: &tonic::Status) -> Option<Diagnostic> {
+    let metadata = status.metadata();
+    let payload = metadata
+        .get_bin("x-openape-diagnostic-bin")
+        .and_then(|v| v.to_bytes().ok());
+    openape_diag::decode_diagnostic(status.message(), payload.as_deref(), |key| {
+        metadata.get(key)?.to_str().ok()
+    })
 }
 
 fn attach_diagnostic_fields(mut fault: Fault, diagnostic: &Diagnostic) -> Fault {
@@ -231,7 +230,9 @@ fn cause_chain(causes: &[Cause], severity: Severity) -> Option<Fault> {
 /// 取出随 [`Fault`] 传递的结构化诊断。
 pub(crate) fn carried_diagnostic(fault: &Fault) -> Option<Diagnostic> {
     let payload = fault.context(DIAGNOSTIC_CONTEXT_KEY)?;
-    serde_json::from_str(payload).ok()
+    let diagnostic: Diagnostic = serde_json::from_str(payload).ok()?;
+    (diagnostic.code() == fault.code() && diagnostic.severity() == fault.severity())
+        .then_some(diagnostic)
 }
 
 /// 在内部携带值损坏时重建不含该键的结构化诊断。
@@ -321,6 +322,16 @@ fn daemon_fault(message: impl ToString) -> Fault {
 
 #[cfg(test)]
 mod tests {
+    use openape_diag::{ExecutionState, RecoveryState};
+    const DIAGNOSTIC_BIN_HEADER: &str = "x-openape-diagnostic-bin";
+    const DIAGNOSTIC_CODE_HEADER: &str = "x-openape-code";
+    const DIAGNOSTIC_SEVERITY_HEADER: &str = "x-openape-severity";
+    const DIAGNOSTIC_EXECUTION_HEADER: &str = "x-openape-execution";
+    const DIAGNOSTIC_RECOVERY_HEADER: &str = "x-openape-recovery";
+    const DIAGNOSTIC_RETRY_HEADER: &str = "x-openape-retry";
+    const DIAGNOSTIC_DETAIL_LEVEL_HEADER: &str = "x-openape-detail-level";
+    const MAX_DIAGNOSTIC_METADATA_BYTES: usize = 64 * 1024;
+
     use std::sync::{Arc, Mutex};
 
     use tonic::Code;
@@ -476,6 +487,114 @@ mod tests {
             assert!(!fault.message().contains("private-broken"));
             assert!(carried_diagnostic(&fault).is_none());
         }
+    }
+
+    #[test]
+    fn diagnostic_headers_preserve_summary_without_binary_payload() {
+        let mut status = Status::failed_precondition("[4016] 写入结果未知（先读回核对）");
+        let metadata = status.metadata_mut();
+        metadata.insert(DIAGNOSTIC_CODE_HEADER, MetadataValue::from_static("4016"));
+        metadata.insert(
+            DIAGNOSTIC_SEVERITY_HEADER,
+            MetadataValue::from_static("fatal"),
+        );
+        metadata.insert(
+            DIAGNOSTIC_EXECUTION_HEADER,
+            MetadataValue::from_static("unknown"),
+        );
+        metadata.insert(
+            DIAGNOSTIC_RECOVERY_HEADER,
+            MetadataValue::from_static("unknown"),
+        );
+        metadata.insert(
+            DIAGNOSTIC_RETRY_HEADER,
+            MetadataValue::from_static("after_verification"),
+        );
+        metadata.insert(
+            DIAGNOSTIC_DETAIL_LEVEL_HEADER,
+            MetadataValue::from_static("full"),
+        );
+
+        let fault = status_fault(status);
+        assert_eq!(fault.code().get(), 4016);
+        assert_eq!(fault.severity(), Severity::Fatal);
+        assert_eq!(fault.message(), "写入结果未知（先读回核对）");
+
+        let diagnostic = carried_diagnostic(&fault).expect("应从摘要头重建结构化诊断");
+        assert_eq!(diagnostic.code().get(), 4016);
+        assert_eq!(diagnostic.severity(), Severity::Fatal);
+        assert_eq!(diagnostic.execution(), ExecutionState::Unknown);
+        assert_eq!(diagnostic.recovery(), RecoveryState::Unknown);
+        assert_eq!(diagnostic.retry().kind(), "after_verification");
+        assert_eq!(diagnostic.detail_level(), DetailLevel::Full);
+        assert!(!diagnostic.auto_retry_allowed());
+
+        let rendered = crate::output::render_fault(&fault, true);
+        let json: serde_json::Value = serde_json::from_str(&rendered).expect("合法 JSON");
+        assert_eq!(json["code"], 4016);
+        assert_eq!(json["severity"], "fatal");
+        assert_eq!(json["execution"], "unknown");
+        assert_eq!(json["recovery"], "unknown");
+        assert_eq!(json["retry"]["kind"], "after_verification");
+        assert!(!rendered.contains(DIAGNOSTIC_CONTEXT_KEY));
+    }
+
+    #[test]
+    fn conflicting_diagnostic_payload_falls_back_to_headers() {
+        let payload = Diagnostic::new(
+            FaultCode::from_const(Domain::Session, 16),
+            Severity::Error,
+            "错误载荷",
+        );
+        let mut status = Status::failed_precondition("[4015] 量程错误");
+        status.metadata_mut().insert_bin(
+            DIAGNOSTIC_BIN_HEADER,
+            MetadataValue::from_bytes(&serde_json::to_vec(&payload).expect("序列化")),
+        );
+        let metadata = status.metadata_mut();
+        metadata.insert(DIAGNOSTIC_CODE_HEADER, MetadataValue::from_static("4015"));
+        metadata.insert(
+            DIAGNOSTIC_SEVERITY_HEADER,
+            MetadataValue::from_static("error"),
+        );
+        metadata.insert(
+            DIAGNOSTIC_EXECUTION_HEADER,
+            MetadataValue::from_static("rejected"),
+        );
+        metadata.insert(
+            DIAGNOSTIC_RECOVERY_HEADER,
+            MetadataValue::from_static("not_required"),
+        );
+        metadata.insert(DIAGNOSTIC_RETRY_HEADER, MetadataValue::from_static("never"));
+
+        let fault = status_fault(status);
+        assert_eq!(fault.code().get(), 4015);
+        assert_eq!(fault.message(), "量程错误");
+        let diagnostic = carried_diagnostic(&fault).expect("应使用一致的摘要头诊断");
+        assert_eq!(diagnostic.code().get(), 4015);
+        assert_eq!(diagnostic.execution(), ExecutionState::Rejected);
+        assert_eq!(diagnostic.retry().kind(), "never");
+        assert_ne!(diagnostic.message(), "错误载荷");
+    }
+
+    #[test]
+    fn carried_diagnostic_must_match_outer_fault_identity() {
+        let payload = Diagnostic::new(
+            FaultCode::from_const(Domain::Session, 16),
+            Severity::Error,
+            "内部诊断",
+        );
+        let fault = Fault::new(
+            FaultCode::from_const(Domain::Session, 15),
+            Severity::Fatal,
+            "外层故障",
+        )
+        .with_context(
+            DIAGNOSTIC_CONTEXT_KEY,
+            serde_json::to_string(&payload).expect("序列化"),
+        );
+
+        assert!(carried_diagnostic(&fault).is_none());
     }
 
     #[test]

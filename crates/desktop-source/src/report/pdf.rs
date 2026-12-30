@@ -1,5 +1,7 @@
 //! 纯标准库 PDF 1.4 输出：标准对象表、xref、多页汇总和矢量图表。
 
+#[cfg(test)]
+use super::CoordinateBasis;
 use super::ReportDocument;
 use super::chart::{self, Painter, Rgb, TextAnchor};
 use super::support::{
@@ -314,6 +316,11 @@ impl PdfBuilder {
 
 #[cfg(test)]
 pub(super) fn render_chart(chart: &Chart) -> Vec<u8> {
+    render_chart_with_coordinate(chart, None)
+}
+
+#[cfg(test)]
+fn render_chart_with_coordinate(chart: &Chart, coordinate: Option<&CoordinateBasis>) -> Vec<u8> {
     let description = chart::describe(chart);
     let mut content = Vec::new();
     {
@@ -324,7 +331,7 @@ pub(super) fn render_chart(chart: &Chart) -> Vec<u8> {
             CHART_OFFSET_Y,
             PAGE_HEIGHT,
         );
-        chart::paint(chart, &mut painter);
+        chart::paint(chart, coordinate, &mut painter);
     }
     {
         let mut footer = PdfPainter::new(&mut content, 1.0, 0.0, 0.0, PAGE_HEIGHT);
@@ -340,14 +347,16 @@ pub(super) fn render_chart(chart: &Chart) -> Vec<u8> {
     let mut builder = PdfBuilder::new();
     let page = builder.add_page(&content);
     let subject = format!(
-        "{}; units: {}; missing: {}",
+        "{}; coordinate: {}; units: {}; missing: {}; coverage: {}",
         description.detail,
+        coordinate.map_or_else(|| "none".to_owned(), CoordinateBasis::label),
         if description.units.is_empty() {
             "未声明".to_owned()
         } else {
             description.units.join(", ")
         },
-        description.missing
+        description.missing,
+        chart::coverage_label(description.coverage)
     );
     builder.finish(&[page], &description.title, &subject)
 }
@@ -414,8 +423,10 @@ pub(super) fn render_report(report: &ReportDocument) -> Vec<u8> {
                     34.0,
                     116.0,
                     &format!(
-                        "Vehicle {} · {}",
+                        "Vehicle {} · Coverage {}/{} ({})",
                         report.vehicle,
+                        report.total_valid,
+                        report.total_samples,
                         format_percent(if report.total_samples == 0 {
                             0.0
                         } else {
@@ -515,7 +526,7 @@ pub(super) fn render_report(report: &ReportDocument) -> Vec<u8> {
                 CHART_OFFSET_Y,
                 PAGE_HEIGHT,
             );
-            chart::paint(&chart.chart, &mut painter);
+            chart::paint(&chart.chart, chart.coordinate.as_ref(), &mut painter);
         }
         {
             let mut footer = PdfPainter::new(&mut content, 1.0, 0.0, 0.0, PAGE_HEIGHT);
@@ -563,12 +574,14 @@ fn summary_page_count(tracks: usize) -> usize {
 fn report_subject(report: &ReportDocument) -> String {
     let mut units = Vec::new();
     for track in &report.tracks {
-        if !track.unit.trim().is_empty() && !units.iter().any(|unit| unit == &track.unit) {
-            units.push(track.unit.clone());
+        if !track.summary.unit.trim().is_empty()
+            && !units.iter().any(|unit| unit == &track.summary.unit)
+        {
+            units.push(track.summary.unit.clone());
         }
     }
     format!(
-        "OpenAPE replay report; batch {}; units: {}; samples: {}; valid: {}; missing: {}",
+        "OpenAPE replay report; batch {}; units: {}; samples: {}; valid: {}; missing: {}; coverage: {}/{}; time basis: {}",
         report.batch,
         if units.is_empty() {
             "未声明".to_owned()
@@ -577,7 +590,10 @@ fn report_subject(report: &ReportDocument) -> String {
         },
         report.total_samples,
         report.total_valid,
-        report.total_missing
+        report.total_missing,
+        report.total_valid,
+        report.total_samples,
+        super::ORIGINAL_TIME_BASIS
     )
 }
 
@@ -589,12 +605,12 @@ const TRACK_COLUMNS: [(f32, &str, usize); 13] = [
     (310.0, "Samples", 6),
     (355.0, "Valid", 6),
     (400.0, "Missing", 6),
-    (450.0, "Coverage", 8),
-    (510.0, "Gaps", 5),
-    (550.0, "Min", 10),
-    (600.0, "Max", 10),
-    (650.0, "Mean", 10),
-    (700.0, "Range", 20),
+    (450.0, "Coverage N/D", 15),
+    (545.0, "Gaps", 5),
+    (580.0, "Min", 10),
+    (625.0, "Max", 10),
+    (670.0, "Mean", 10),
+    (715.0, "Range", 22),
 ];
 
 fn draw_track_header(painter: &mut PdfPainter<'_>, y: f32) {
@@ -605,21 +621,27 @@ fn draw_track_header(painter: &mut PdfPainter<'_>, y: f32) {
 }
 
 fn draw_track_row(painter: &mut PdfPainter<'_>, track: &super::ReportTrack, y: f32) {
-    let stats = track.stats;
+    let summary = &track.summary;
+    let stats = summary.stats;
     let values = [
         truncate_chars(&track.key, 8),
         truncate_chars(&track.source, 10),
-        truncate_chars(&track.channel, 18),
-        truncate_chars(&unit_or_undeclared(&track.unit), 10),
-        track.samples.to_string(),
-        track.valid.to_string(),
-        track.missing.to_string(),
-        format_percent(track.coverage),
+        truncate_chars(&summary.id, 18),
+        truncate_chars(&unit_or_undeclared(&summary.unit), 10),
+        summary.samples.to_string(),
+        summary.valid.to_string(),
+        summary.missing.to_string(),
+        format!(
+            "{}/{} ({})",
+            summary.valid,
+            summary.samples,
+            format_percent(summary.coverage)
+        ),
         track.gaps.to_string(),
         stats.map_or_else(|| "-".to_owned(), |stats| format_number(stats.min)),
         stats.map_or_else(|| "-".to_owned(), |stats| format_number(stats.max)),
         stats.map_or_else(|| "-".to_owned(), |stats| format_number(stats.mean)),
-        format_time_range(track.first_time_us, track.last_time_us),
+        format_time_range(summary.first_time_us, summary.last_time_us),
     ];
     for ((x, _, max_chars), value) in TRACK_COLUMNS.iter().zip(values.iter()) {
         let value = truncate_chars(value, *max_chars);
@@ -647,5 +669,6 @@ mod tests {
         assert!(bytes.windows(4).any(|window| window == b"xref"));
         assert!(bytes.ends_with(b"%%EOF\n"));
         assert!(bytes.windows(3).any(|window| window == b"rpm"));
+        assert!(bytes.windows(3).any(|window| window == b"0/2"));
     }
 }

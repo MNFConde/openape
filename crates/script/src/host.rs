@@ -10,6 +10,7 @@
 //! - **截止期**：入队、开工、提交三处都查剩余时间；过期不启动，迟到结果丢弃。
 //! - **意图不丢旧换新**：意图队列满了返回忙，绝不为了放新意图把旧意图挤掉。
 
+use std::collections::{BTreeSet, VecDeque};
 use std::time::Instant;
 
 use crate::abi::{
@@ -21,7 +22,6 @@ use crate::engine::{Compiled, Engine};
 use crate::error::ScriptError;
 use crate::metrics::{Latency, StageCounters};
 use crate::{vectors, wire};
-use std::collections::VecDeque;
 
 /// 宿主配置。
 #[derive(Debug, Clone)]
@@ -123,6 +123,24 @@ pub enum SwapOutcome {
         error: ScriptError,
     },
 }
+
+/// 候选预热计划。
+///
+/// 样例只在候选 VM 上执行，用来验证脚本行为与性能门，不进入宿主输出、状态或
+/// 意图队列。宿主会把每个样例的配置代次改为候选代次，批号改为从 1 递增的
+/// 样例行号，建链代次 `epoch` 与输入内容保持不变。单次计划最多接受 16 个样例，
+/// 每个样例还必须满足 ABI 输入上限。
+#[derive(Debug, Clone, Default)]
+pub struct WarmupPlan {
+    /// 按顺序执行的样例批。空表示只做初始化和状态快照校验。
+    pub samples: Vec<BatchIn>,
+    /// 单个样例的宿主侧耗时上限（微秒）。`None` 表示只验正确性；`Some` 至少要求
+    /// 一个样例，不能在没有测量对象时声称通过性能门。
+    pub max_step_us: Option<u64>,
+}
+
+/// 单次候选预热允许的样例批数上限。
+const MAX_WARMUP_SAMPLES: usize = 16;
 
 /// 意图门：只有声明过的可写范围能过。权限、代次、审计由宿主上层再复核。
 #[derive(Debug, Clone, Default)]
@@ -334,7 +352,7 @@ impl ScriptHost {
             fields,
             limits: self.config.limits,
         };
-        let state = self.engine.init(&artifact, &config)?;
+        let state = validate_state_snapshot(&self.engine.init(&artifact, &config)?)?;
         self.state = state;
         self.init_config = Some(config);
         self.generation = generation;
@@ -624,8 +642,54 @@ impl ScriptHost {
         expected_generation: u64,
         stateful: bool,
     ) -> SwapOutcome {
+        self.swap_with_warmup(
+            next,
+            config_digest,
+            expected_generation,
+            stateful,
+            &WarmupPlan::default(),
+        )
+    }
+
+    /// 带样例与性能门的热替换。
+    ///
+    /// 候选先完成初始化、状态快照校验和有状态兼容迁移，再按计划执行样例。样例的
+    /// 状态从迁移后的待激活状态副本开始，其输出、状态与意图全部丢弃，随后恢复
+    /// 旧 VM、重新初始化候选并再次迁移当前状态，确保样例不会污染即将生效的 VM
+    /// 或真实状态。任一步失败都恢复旧版；旧版也恢复不了时停用待核查。
+    pub fn swap_with_warmup(
+        &mut self,
+        next: Compiled,
+        config_digest: &str,
+        expected_generation: u64,
+        stateful: bool,
+        warmup: &WarmupPlan,
+    ) -> SwapOutcome {
         if let Some(error) = self.disabled.clone() {
             return SwapOutcome::Disabled { error };
+        }
+        if warmup.samples.len() > MAX_WARMUP_SAMPLES {
+            return SwapOutcome::Rejected {
+                error: ScriptError::new(
+                    Phase::Host,
+                    Code::LimitsExceeded,
+                    format!(
+                        "候选预热计划有 {} 个样例，超过上限 {MAX_WARMUP_SAMPLES}",
+                        warmup.samples.len()
+                    ),
+                )
+                .advice("保留代表性样例；完整性能基准走独立固定任务集"),
+            };
+        }
+        if warmup.samples.is_empty() && warmup.max_step_us.is_some() {
+            return SwapOutcome::Rejected {
+                error: ScriptError::new(
+                    Phase::Host,
+                    Code::LimitsExceeded,
+                    "指定了候选性能门，但预热样例为空",
+                )
+                .advice("至少提供一个代表样例，或去掉性能门只做初始化与迁移校验"),
+            };
         }
         // 1. 停接旧批并排空：待处理批先跑完（或按截止期丢弃），不留半批状态。
         let _ = self.service();
@@ -676,23 +740,35 @@ impl ScriptHost {
             fields: self.init_config.as_ref().map(|c| c.fields).unwrap_or(0),
             limits: self.config.limits,
         };
-        let fresh = match self.engine.init(&next, &config) {
-            Ok(state) => state,
+        let (mut state, mut carried) = match self.prepare_candidate(&next, &config, stateful) {
+            Ok(prepared) => prepared,
             Err(error) => return self.restore_after_failed_swap(error),
         };
-        // 5. 有状态迁移的准入：状态版本一致、快照能原样往返、无未决事务。
-        let mut carried = false;
-        let state = if stateful || self.config.stateful {
-            match migrate(&self.state, fresh) {
-                Ok(state) => {
-                    carried = true;
-                    state
+        // 5. 候选样例与性能门。样例从迁移后的待激活状态副本开始，绝不提交到宿主。
+        if !warmup.samples.is_empty() {
+            if let Err(error) = self.warm_candidate_samples(&next, &state, generation, warmup) {
+                return self.restore_after_failed_swap(error);
+            }
+            // 样例可能改变 VM 内部全局量。先装回旧版，再重新初始化候选，确保即将
+            // 生效的是干净 VM，而不是带着样例副作用的实例。
+            if let Err(error) = self.restore_previous_engine() {
+                let error = ScriptError::new(
+                    Phase::Host,
+                    error.code(),
+                    format!("候选预热后无法恢复旧版本（{error}），已停用"),
+                )
+                .advice("先隔离当前脚本进程，核查旧制品为何不能重新初始化");
+                self.disable(error.clone());
+                return SwapOutcome::Disabled { error };
+            }
+            match self.prepare_candidate(&next, &config, stateful) {
+                Ok((clean_state, clean_carried)) => {
+                    state = clean_state;
+                    carried = clean_carried;
                 }
                 Err(error) => return self.restore_after_failed_swap(error),
             }
-        } else {
-            fresh
-        };
+        }
         self.artifact = Some(next);
         self.init_config = Some(config);
         self.state = state;
@@ -705,21 +781,115 @@ impl ScriptHost {
         }
     }
 
-    // init 失败时工作进程可能已替换 VM。只有确实恢复了旧引擎才报告拒绝。
-    fn restore_after_failed_swap(&mut self, cause: ScriptError) -> SwapOutcome {
-        let error = match (&self.artifact, &self.init_config) {
-            (Some(previous), Some(config)) => match self.engine.init(previous, config) {
-                Ok(_) => return SwapOutcome::Rejected { error: cause },
-                Err(error) => ScriptError::new(
+    /// 初始化候选并验证快照和状态迁移，返回待激活状态及是否移交状态。
+    fn prepare_candidate(
+        &mut self,
+        candidate: &Compiled,
+        config: &InitConfig,
+        stateful: bool,
+    ) -> Result<(StateSnapshot, bool), ScriptError> {
+        let fresh = validate_state_snapshot(&self.engine.init(candidate, config)?)?;
+        if stateful || self.config.stateful {
+            Ok((migrate(&self.state, fresh)?, true))
+        } else {
+            Ok((fresh, false))
+        }
+    }
+
+    /// 在迁移后的待激活状态副本上顺序执行样例。输出、状态和意图只做完整校验，
+    /// 不提交给宿主。
+    fn warm_candidate_samples(
+        &mut self,
+        candidate: &Compiled,
+        pending_state: &StateSnapshot,
+        generation: u64,
+        plan: &WarmupPlan,
+    ) -> Result<(), ScriptError> {
+        let mut state = pending_state.clone();
+        for (index, sample) in plan.samples.iter().enumerate() {
+            let mut batch = sample.clone();
+            batch.batch_no = (index as u64).saturating_add(1);
+            batch.generation = generation;
+            let encoded_batch = wire::encode_batch(&batch)?;
+            let decoded_batch = wire::decode_batch(&encoded_batch)?;
+            if decoded_batch != batch {
+                return Err(ScriptError::new(
                     Phase::Host,
-                    error.code(),
-                    format!("切换失败（{cause}），旧版本恢复失败（{error}），已停用"),
-                ),
-            },
-            _ => ScriptError::new(
+                    Code::RuntimeError,
+                    format!("候选样例 {} 的输入往返不一致", index + 1),
+                ));
+            }
+            let started = Instant::now();
+            let out = self.engine.step(candidate, &state, &decoded_batch)?;
+            // 跨进程后端会走一遍线格式；进程内后端也按同一契约核对，不能把超限、
+            // 重复键或非有限值带进候选准入结论。
+            let encoded = wire::encode_out(&out)?;
+            let decoded = wire::decode_out(&encoded)?;
+            if decoded != out {
+                return Err(ScriptError::new(
+                    Phase::Host,
+                    Code::RuntimeError,
+                    format!("候选样例 {} 的输出往返不一致", index + 1),
+                ));
+            }
+            if out.intents.len() > self.config.max_intents {
+                return Err(ScriptError::new(
+                    Phase::Host,
+                    Code::Busy,
+                    format!(
+                        "候选样例 {} 产生 {} 条意图，超过宿主上限 {}",
+                        index + 1,
+                        out.intents.len(),
+                        self.config.max_intents
+                    ),
+                ));
+            }
+            for intent in &out.intents {
+                self.gate.check(intent)?;
+            }
+            state = validate_state_snapshot(&StateSnapshot {
+                version: state.version,
+                entries: out.state,
+            })?;
+            let elapsed_us = started.elapsed().as_micros() as u64;
+            if let Some(limit) = plan.max_step_us
+                && elapsed_us > limit
+            {
+                return Err(ScriptError::new(
+                    Phase::Host,
+                    Code::DeadlineMissed,
+                    format!(
+                        "候选样例 {} 耗时 {elapsed_us} 微秒，超过性能门 {limit} 微秒",
+                        index + 1
+                    ),
+                )
+                .expect(format!("≤ {limit} 微秒"), format!("{elapsed_us} 微秒"))
+                .advice("缩小候选脚本每拍工作量；未过性能门时保持旧版本"));
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_previous_engine(&mut self) -> Result<(), ScriptError> {
+        let (Some(previous), Some(config)) = (self.artifact.clone(), self.init_config.clone())
+        else {
+            return Err(ScriptError::new(
                 Phase::Host,
                 Code::NotCompiled,
-                format!("切换失败（{cause}），无已初始化旧版本可恢复"),
+                "没有已初始化旧版本可恢复",
+            ));
+        };
+        self.engine.init(&previous, &config).map(|_| ())
+    }
+
+    // init 失败时工作进程可能已替换 VM。只有确实恢复了旧引擎才报告拒绝。
+    fn restore_after_failed_swap(&mut self, cause: ScriptError) -> SwapOutcome {
+        let error = match self.restore_previous_engine() {
+            Ok(()) => return SwapOutcome::Rejected { error: cause },
+            Err(error) => ScriptError::new(
+                Phase::Host,
+                error.code(),
+                format!("切换失败（{cause}），旧版本恢复失败（{error}），已停用"),
             ),
         };
         self.disable(error.clone());
@@ -762,7 +932,7 @@ impl ScriptHost {
                 if self.config.stateful {
                     migrate(&self.state, fresh)
                 } else {
-                    Ok(fresh)
+                    validate_state_snapshot(&fresh)
                 }
             });
         match result {
@@ -830,6 +1000,7 @@ impl ScriptHost {
 
 /// 有状态迁移：状态版本一致、快照能原样往返，才算兼容。
 fn migrate(previous: &StateSnapshot, fresh: StateSnapshot) -> Result<StateSnapshot, ScriptError> {
+    let fresh = validate_state_snapshot(&fresh)?;
     if previous.version != fresh.version {
         return Err(ScriptError::new(
             Phase::Host,
@@ -841,9 +1012,24 @@ fn migrate(previous: &StateSnapshot, fresh: StateSnapshot) -> Result<StateSnapsh
         )
         .advice("升级脚本时保持 state_version 不变，或显式重新初始化并接受空洞"));
     }
-    let encoded = wire::encode_state(previous)?;
+    validate_state_snapshot(previous)
+}
+
+/// 状态快照准入：键唯一、预算内、有限浮点且线格式往返一致。
+fn validate_state_snapshot(snapshot: &StateSnapshot) -> Result<StateSnapshot, ScriptError> {
+    let mut keys = BTreeSet::new();
+    for entry in &snapshot.entries {
+        if !keys.insert(entry.key.as_str()) {
+            return Err(ScriptError::new(
+                Phase::Host,
+                Code::DuplicateKey,
+                format!("状态快照键重复：{}", entry.key),
+            ));
+        }
+    }
+    let encoded = wire::encode_state(snapshot)?;
     let decoded = wire::decode_state(&encoded)?;
-    if decoded != *previous {
+    if decoded != *snapshot {
         return Err(ScriptError::new(
             Phase::Host,
             Code::StateTooLarge,

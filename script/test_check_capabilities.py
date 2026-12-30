@@ -36,6 +36,10 @@ def tools_for(data):
     ]
 
 
+def registry_for():
+    return copy.deepcopy(checker.load_registry(ROOT))
+
+
 def by_id(data, cap_id):
     for cap in data["capabilities"]:
         if cap.get("id") == cap_id:
@@ -48,11 +52,12 @@ class CapabilityGateTests(unittest.TestCase):
         self.data = load_data()
         self.tools = tools_for(self.data)
 
-    def assertViolation(self, needle, data=None, tools=None):
+    def assertViolation(self, needle, data=None, tools=None, registry=None):
         errors = checker.check(
             ROOT,
             self.data if data is None else data,
             self.tools if tools is None else tools,
+            registry=registry,
         )
         self.assertTrue(errors, f"期望违规包含 {needle!r}")
         self.assertTrue(
@@ -71,6 +76,125 @@ class CapabilityGateTests(unittest.TestCase):
             elif mcp["status"] == "exempt":
                 self.assertEqual(mcp.get("exemption"), "pure_visual", cap["id"])
                 self.assertTrue(mcp.get("reason", "").strip(), cap["id"])
+
+    def test_protocol_cli_and_runtime_registries_match_capabilities(self):
+        registry = registry_for()
+        self.assertEqual(
+            {tool["name"] for tool in registry["tools"]},
+            {tool["name"] for tool in self.tools},
+        )
+        self.assertEqual(
+            set(registry["assisted_tools"]),
+            set(registry["action_tools"]),
+        )
+        self.assertEqual(
+            {tool["name"] for tool in self.tools},
+            set(registry["dispatched"]),
+        )
+        self.assertEqual(
+            checker.check(ROOT, self.data, self.tools, registry=registry),
+            [],
+        )
+
+    def test_registry_drift_is_rejected(self):
+        registry = registry_for()
+        registry["tools"] = [
+            tool
+            for tool in registry["tools"]
+            if tool["name"] != "calibration_write"
+        ]
+        self.assertViolation(
+            "声明的 MCP 工具 calibration_write 未出现在业务注册表",
+            registry=registry,
+        )
+
+        registry = registry_for()
+        registry["tools"].append(
+            {
+                "name": "rogue_tool",
+                "inputSchema": {"type": "object", "properties": {}},
+            }
+        )
+        self.assertViolation(
+            "业务注册表工具 rogue_tool 未在能力清单登记",
+            registry=registry,
+        )
+
+        registry = registry_for()
+        for tool in registry["tools"]:
+            if tool["name"] == "session_status":
+                tool["inputSchema"]["properties"]["extra"] = {"type": "string"}
+        self.assertViolation(
+            "契约与业务注册表不一致",
+            registry=registry,
+        )
+        self.assertViolation(
+            "业务注册表契约与 tools/list 不一致",
+            registry=registry,
+        )
+
+        registry = registry_for()
+        registry["dispatched"].remove("workbench_group")
+        self.assertViolation(
+            "业务注册表工具 workbench_group 在 call_tool 中没有分发",
+            registry=registry,
+        )
+
+        registry = registry_for()
+        registry["dispatched"].add("ghost_tool")
+        self.assertViolation(
+            "call_tool 分发工具 ghost_tool 未在业务注册表登记",
+            registry=registry,
+        )
+
+        registry = registry_for()
+        registry["action_tools"].remove("replay_report")
+        self.assertViolation(
+            "业务协议 AssistedAction 缺少 MCP 协作动作 replay_report",
+            registry=registry,
+        )
+
+        registry = registry_for()
+        registry["assisted_tools"].remove("workbench_group")
+        self.assertViolation(
+            "业务协议动作 workbench_group 未在协作 MCP 注册表登记",
+            registry=registry,
+        )
+
+    def test_dispatch_only_accepts_literal_match_name_arms(self):
+        body = r"""
+            let decoy = "calibration_write";
+            let _ = "script_check";
+            match name {
+                "first" => { match other { "nested" => Ok(decoy), _ => Err(decoy) } }
+                "second" => { Ok(decoy) },
+                "session_status" | "workbench_group" => Ok(decoy),
+                other if other == "marker_preview" => Err("replay_report"),
+                other => Err(format!("project_publish {other}")),
+            }
+        """
+        self.assertEqual(
+            checker._match_name_dispatch_names(body),
+            {"first", "second", "session_status", "workbench_group"},
+        )
+
+    def test_desktop_mcp_requires_confirmation_and_desktop_entry(self):
+        data = copy.deepcopy(self.data)
+        by_id(data, "workbench.group")["permissions"]["human_confirmation"] = False
+        self.assertViolation(
+            "桌面协作 MCP 工具 workbench_group 必须要求人工确认",
+            data=data,
+        )
+
+        data = copy.deepcopy(self.data)
+        workbench = by_id(data, "workbench.group")
+        workbench["human"] = [
+            entry for entry in workbench["human"] if entry["kind"] == "library"
+        ]
+        self.assertViolation(
+            "桌面协作 MCP 工具 workbench_group 必须映射桌面人工入口",
+            data=data,
+        )
 
     def test_first_tools_contract_and_human_entry(self):
         status = by_id(self.data, "session.status")
@@ -307,6 +431,42 @@ class CapabilityGateTests(unittest.TestCase):
                 data = copy.deepcopy(self.data)
                 mutate(by_id(data, "session.channels.list"))
                 self.assertViolation(needle, data=data)
+
+    def test_symbols_and_tests_must_be_real_definitions(self):
+        self.assertTrue(
+            checker._symbol_present(
+                "struct Foo {}\nimpl Foo { fn run(&self) {} }",
+                "Foo::run",
+            )
+        )
+        self.assertFalse(
+            checker._symbol_present(
+                "struct Foo {}\nimpl Bar { fn run(&self) {} }",
+                "Foo::run",
+            )
+        )
+        self.assertFalse(
+            checker._symbol_present(
+                '// impl Foo { fn run() {} }\nconst TEXT: &str = "fn run()";',
+                "Foo::run",
+            )
+        )
+
+        self.assertTrue(
+            checker._test_present("#[test]\nfn real_test() {}", "real_test")
+        )
+        self.assertTrue(
+            checker._test_present(
+                '#[tokio::test(flavor = "multi_thread")]\nasync fn async_test() {}',
+                "async_test",
+            )
+        )
+        self.assertFalse(
+            checker._test_present("fn helper() {}", "helper")
+        )
+        self.assertFalse(
+            checker._test_present("#[cfg(test)]\nfn helper() {}", "helper")
+        )
 
     def test_operation_events_contract_and_diagnostics_must_be_complete(self):
         cases = (

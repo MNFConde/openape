@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Validate script/capabilities.json against real MCP tools, entries and tests."""
+"""Validate capability and protocol registries, live MCP tools, entries and tests."""
 
 import argparse
 import json
 import re
 import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CAPABILITIES = Path("script/capabilities.json")
+SCRIPT_REGISTRY = Path("crates/cli/src/script.rs")
+ASSISTED_REGISTRY = Path("crates/cli/src/assisted.rs")
+ACTION_REGISTRY = Path("crates/proto/src/lib.rs")
 
 ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$")
 TOOL_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -29,6 +33,11 @@ REQUIRED_PERMISSIONS = ("interaction_lease", "write_lease", "human_confirmation"
 FIRST_TOOLS = ("session_status", "calibration_write")
 FIRST_TOOL_HUMAN_ENTRY = "crates/desktop-source/src/editor.rs"
 FIRST_TOOL_HUMAN_SYMBOL = "Editor::run"
+ASSISTED_HUMAN_KINDS = frozenset({"desktop-source", "desktop-ui"})
+TEST_ATTRIBUTE = re.compile(
+    r"^#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*(?:test|rstest|test_case)\b",
+    re.DOTALL,
+)
 
 
 def _non_empty(value):
@@ -47,32 +56,450 @@ def _resolve(root, relative):
     return path
 
 
+def _rust_char_end(text, index):
+    if index + 2 >= len(text):
+        return None
+    if text[index + 1] == "\\":
+        cursor = index + 3
+        limit = min(len(text), index + 24)
+        while cursor < limit:
+            if text[cursor] == "'":
+                return cursor + 1
+            if text[cursor] in "\r\n":
+                return None
+            cursor += 1
+        return None
+    if text[index + 2] == "'":
+        return index + 3
+    return None
+
+
+def _mask_rust(text, mask_strings):
+    """Mask Rust comments, and optionally strings, while preserving offsets."""
+    output = list(text)
+
+    def blank(start, end):
+        for index in range(start, end):
+            if output[index] not in "\r\n":
+                output[index] = " "
+
+    index = 0
+    length = len(text)
+    while index < length:
+        if text.startswith("//", index):
+            end = text.find("\n", index + 2)
+            end = length if end < 0 else end
+            blank(index, end)
+            index = end
+            continue
+        if text.startswith("/*", index):
+            depth = 1
+            cursor = index + 2
+            while cursor < length and depth:
+                if text.startswith("/*", cursor):
+                    depth += 1
+                    cursor += 2
+                elif text.startswith("*/", cursor):
+                    depth -= 1
+                    cursor += 2
+                else:
+                    cursor += 1
+            blank(index, cursor)
+            index = cursor
+            continue
+        if text[index] == "r":
+            cursor = index + 1
+            while cursor < length and text[cursor] == "#":
+                cursor += 1
+            if cursor < length and text[cursor] == '"':
+                hashes = cursor - index - 1
+                terminator = '"' + ("#" * hashes)
+                end = text.find(terminator, cursor + 1)
+                end = length if end < 0 else end + len(terminator)
+                if mask_strings:
+                    blank(index, end)
+                index = end
+                continue
+        if text[index] == '"':
+            cursor = index + 1
+            while cursor < length:
+                if text[cursor] == "\\":
+                    cursor += 2
+                    continue
+                if text[cursor] == '"':
+                    cursor += 1
+                    break
+                cursor += 1
+            if mask_strings:
+                blank(index, cursor)
+            index = cursor
+            continue
+        if text[index] == "'":
+            end = _rust_char_end(text, index)
+            if end is not None:
+                if mask_strings:
+                    blank(index, end)
+                index = end
+                continue
+        index += 1
+    return "".join(output)
+
+
+def _balanced_end(masked, start, opener, closer):
+    depth = 0
+    for index in range(start, len(masked)):
+        if masked[index] == opener:
+            depth += 1
+        elif masked[index] == closer:
+            depth -= 1
+            if depth == 0:
+                return index
+    raise ValueError(f"未闭合的 {opener}")
+
+
+@lru_cache(maxsize=512)
+def _cached_source(path, modified_ns, size):
+    text = Path(path).read_text(encoding="utf-8")
+    return text, _mask_rust(text, mask_strings=True)
+
+
+def _read_source(path):
+    stat = path.stat()
+    return _cached_source(str(path), stat.st_mtime_ns, stat.st_size)
+
+
+def _rust_function_body(text, function):
+    masked = _mask_rust(text, mask_strings=True)
+    pattern = re.compile(rf"\bfn\s+{re.escape(function)}\s*\(")
+    match = pattern.search(masked)
+    if match is None:
+        raise ValueError(f"找不到函数 {function}")
+    open_paren = masked.find("(", match.start())
+    close_paren = _balanced_end(masked, open_paren, "(", ")")
+    open_brace = masked.find("{", close_paren + 1)
+    if open_brace < 0:
+        raise ValueError(f"函数 {function} 没有函数体")
+    close_brace = _balanced_end(masked, open_brace, "{", "}")
+    return text[open_brace + 1:close_brace]
+
+
+def _json_macro_objects(body, label):
+    masked = _mask_rust(body, mask_strings=True)
+    objects = []
+    for match in re.finditer(r"\bjson\s*!\s*\(", masked):
+        open_paren = masked.find("(", match.start())
+        close_paren = _balanced_end(masked, open_paren, "(", ")")
+        payload = _mask_rust(
+            body[open_paren + 1:close_paren],
+            mask_strings=False,
+        ).strip()
+        normalized = []
+        in_string = False
+        escaped = False
+        for index, char in enumerate(payload):
+            if in_string:
+                normalized.append(char)
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+                normalized.append(char)
+                continue
+            if char == ",":
+                cursor = index + 1
+                while cursor < len(payload) and payload[cursor].isspace():
+                    cursor += 1
+                if cursor < len(payload) and payload[cursor] in "}]":
+                    continue
+            normalized.append(char)
+        try:
+            value = json.loads("".join(normalized))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{label} 含无法解析的 json! 对象: {exc}") from exc
+        if not isinstance(value, dict):
+            raise ValueError(f"{label} 的 json! 必须是对象")
+        objects.append(value)
+    return objects
+
+
+def _snake_case(name):
+    first = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", first).lower()
+
+
+def _action_variants(text):
+    masked = _mask_rust(text, mask_strings=True)
+    match = re.search(r"\bpub\s+enum\s+AssistedAction\b", masked)
+    if match is None:
+        raise ValueError("找不到 AssistedAction")
+    prefix = text[max(0, match.start() - 500):match.start()]
+    if not re.search(r'rename_all\s*=\s*"snake_case"', prefix):
+        raise ValueError("AssistedAction 未声明 serde snake_case 命名")
+    open_brace = masked.find("{", match.end())
+    if open_brace < 0:
+        raise ValueError("AssistedAction 没有枚举体")
+    close_brace = _balanced_end(masked, open_brace, "{", "}")
+    body = masked[open_brace + 1:close_brace]
+    variants = []
+    brace = paren = bracket = 0
+    at_start = True
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char == "{":
+            brace += 1
+        elif char == "}":
+            brace -= 1
+        elif char == "(":
+            paren += 1
+        elif char == ")":
+            paren -= 1
+        elif char == "[":
+            bracket += 1
+        elif char == "]":
+            bracket -= 1
+        if brace == paren == bracket == 0:
+            if char == ",":
+                at_start = True
+                index += 1
+                continue
+            if at_start and (char.isalpha() or char == "_"):
+                end = index + 1
+                while end < len(body) and (
+                    body[end].isalnum() or body[end] == "_"
+                ):
+                    end += 1
+                token = body[index:end]
+                if token[0].isupper():
+                    variants.append(token)
+                at_start = False
+                index = end
+                continue
+        index += 1
+    if not variants:
+        raise ValueError("AssistedAction 没有枚举变体")
+    return variants
+
+
+def _pattern_literal_names(pattern):
+    commentless = _mask_rust(pattern, mask_strings=False)
+    names = []
+    expect_literal = True
+    index = 0
+    while index < len(commentless):
+        while index < len(commentless) and commentless[index].isspace():
+            index += 1
+        if index == len(commentless):
+            break
+        if not expect_literal:
+            if commentless[index] != "|":
+                return []
+            expect_literal = True
+            index += 1
+            continue
+        if commentless[index] != '"':
+            return []
+        cursor = index + 1
+        escaped = False
+        while cursor < len(commentless):
+            char = commentless[cursor]
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                break
+            cursor += 1
+        if cursor == len(commentless):
+            return []
+        try:
+            name = json.loads(commentless[index:cursor + 1])
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(name, str) or not TOOL_PATTERN.fullmatch(name):
+            return []
+        names.append(name)
+        expect_literal = False
+        index = cursor + 1
+    if not names or expect_literal:
+        return []
+    return names
+
+
+def _match_name_dispatch_names(body):
+    masked = _mask_rust(body, mask_strings=True)
+    match = re.search(r"\bmatch\s+name\s*\{", masked)
+    if match is None:
+        raise ValueError("call_tool 找不到 match name")
+    open_brace = match.end() - 1
+    close_brace = _balanced_end(masked, open_brace, "{", "}")
+    dispatched = set()
+    pattern_start = open_brace + 1
+    pattern_phase = True
+    delimiters = []
+    index = pattern_start
+    while index < close_brace:
+        char = masked[index]
+        if (
+            pattern_phase
+            and not delimiters
+            and masked.startswith("=>", index)
+        ):
+            dispatched.update(_pattern_literal_names(body[pattern_start:index]))
+            # Rust 允许块表达式分支省略逗号。跳过整个块，避免把下一条
+            # 模式吞入当前表达式，也不采集块内嵌套 match 的字面量。
+            index += 2
+            while index < close_brace and masked[index].isspace():
+                index += 1
+            if index < close_brace and masked[index] == "{":
+                index = _balanced_end(masked, index, "{", "}") + 1
+                while index < close_brace and masked[index].isspace() and body[index].isspace():
+                    index += 1
+                if index < close_brace and masked[index] == ",":
+                    index += 1
+                pattern_start = index
+            else:
+                pattern_phase = False
+            continue
+        if char in "({[":
+            delimiters.append(char)
+        elif char in ")}]":
+            expected = {"}": "{", ")": "(", "]": "["}[char]
+            if delimiters and delimiters[-1] == expected:
+                delimiters.pop()
+        if (
+            not pattern_phase
+            and not delimiters
+            and char == ","
+        ):
+            pattern_phase = True
+            pattern_start = index + 1
+        index += 1
+    return dispatched
+
+
+def load_registry(root):
+    root = Path(root)
+    script_path = _resolve(root, SCRIPT_REGISTRY.as_posix())
+    assisted_path = _resolve(root, ASSISTED_REGISTRY.as_posix())
+    action_path = _resolve(root, ACTION_REGISTRY.as_posix())
+    if script_path is None or not script_path.is_file():
+        raise ValueError(f"找不到 MCP 注册表 {SCRIPT_REGISTRY.as_posix()}")
+    if assisted_path is None or not assisted_path.is_file():
+        raise ValueError(f"找不到协作注册表 {ASSISTED_REGISTRY.as_posix()}")
+    if action_path is None or not action_path.is_file():
+        raise ValueError(f"找不到业务动作注册表 {ACTION_REGISTRY.as_posix()}")
+
+    script_text = script_path.read_text(encoding="utf-8")
+    assisted_text = assisted_path.read_text(encoding="utf-8")
+    action_text = action_path.read_text(encoding="utf-8")
+    script_tools = _rust_function_body(script_text, "tool_list")
+    assisted_tools = _rust_function_body(assisted_text, "tools")
+    call_tool = _rust_function_body(script_text, "call_tool")
+
+    script_objects = _json_macro_objects(script_tools, "script.rs tool_list")
+    assisted_objects = _json_macro_objects(assisted_tools, "assisted.rs tools")
+    if not re.search(
+        r"list\s*\.\s*extend\s*\(\s*crate\s*::\s*assisted\s*::\s*tools\s*\(\s*\)\s*\)",
+        _mask_rust(script_tools, mask_strings=True),
+    ):
+        raise ValueError("script.rs tool_list 未接入 crate::assisted::tools()")
+
+    assisted_names = [entry.get("name") for entry in assisted_objects]
+    if not all(
+        isinstance(name, str) and TOOL_PATTERN.fullmatch(name)
+        for name in assisted_names
+    ):
+        raise ValueError("assisted.rs tools 含无效工具名")
+    action_names = [_snake_case(name) for name in _action_variants(action_text)]
+    dispatched = _match_name_dispatch_names(call_tool)
+    return {
+        "tools": [*script_objects, *assisted_objects],
+        "assisted_tools": assisted_names,
+        "action_tools": action_names,
+        "dispatched": dispatched,
+    }
+
+
 def _symbol_present(text, symbol):
+    return _symbol_present_masked(_mask_rust(text, mask_strings=True), symbol)
+
+
+def _symbol_present_masked(masked, symbol):
     if not isinstance(symbol, str) or not SYMBOL_PATTERN.fullmatch(symbol):
         return False
     if "::" in symbol:
         owner, method = symbol.split("::", 1)
-        type_declared = re.search(
-            rf"\b(?:struct|enum|trait|type)\s+{re.escape(owner)}\b",
-            text,
-        ) or re.search(
-            rf"\bimpl\b[^{{]*\b{re.escape(owner)}\b[^{{]*\{{",
-            text,
-        )
-        method_declared = re.search(rf"\bfn\s+{re.escape(method)}\b", text)
-        return bool(type_declared and method_declared)
+        for match in re.finditer(r"\bimpl\b[^{;]*\{|\btrait\s+\w+\b[^{]*\{", masked):
+            signature = match.group(0)
+            if signature.startswith("impl"):
+                target = re.split(r"\bfor\b", signature, maxsplit=1)[-1]
+            else:
+                target = signature
+            if not re.search(rf"\b{re.escape(owner)}\b", target):
+                continue
+            open_brace = match.end() - 1
+            close_brace = _balanced_end(masked, open_brace, "{", "}")
+            body = masked[open_brace + 1:close_brace]
+            if re.search(rf"\bfn\s+{re.escape(method)}\b", body):
+                return True
+        return False
     return bool(
         re.search(
             rf"\b(?:fn|struct|enum|trait|type)\s+{re.escape(symbol)}\b",
-            text,
+            masked,
         )
     )
 
 
+def _has_preceding_test_attribute(masked_prefix, start):
+    position = start
+    while True:
+        end = position
+        while position > 0 and masked_prefix[position - 1].isspace():
+            position -= 1
+        if position == 0 or masked_prefix[position - 1] != "]":
+            return False
+        depth = 1
+        cursor = position - 1
+        while cursor > 0 and depth:
+            cursor -= 1
+            if masked_prefix[cursor] == "]":
+                depth += 1
+            elif masked_prefix[cursor] == "[":
+                depth -= 1
+        if depth or cursor == 0 or masked_prefix[cursor - 1] != "#":
+            return False
+        attribute = masked_prefix[cursor - 1:end]
+        if TEST_ATTRIBUTE.match(attribute):
+            return True
+        position = cursor - 1
+
+
 def _test_present(text, name):
+    return _test_present_masked(_mask_rust(text, mask_strings=True), name)
+
+
+def _test_present_masked(masked, name):
     if not isinstance(name, str) or not TEST_PATTERN.fullmatch(name):
         return False
-    return bool(re.search(rf"\bfn\s+{re.escape(name)}\b", text))
+    for match in re.finditer(rf"\bfn\s+{re.escape(name)}\b", masked):
+        line_start = masked.rfind("\n", 0, match.start()) + 1
+        modifiers = masked[line_start:match.start()].strip()
+        if modifiers and not re.fullmatch(
+            r"(?:(?:pub(?:\s*\([^)]*\))?|async|unsafe|const|extern)\s*)*",
+            modifiers,
+        ):
+            continue
+        prefix = masked[:line_start].rstrip()
+        if _has_preceding_test_attribute(prefix, len(prefix)):
+            return True
+    return False
 
 
 def _canonical(value):
@@ -95,11 +522,11 @@ def _validate_entry(root, entry, label, errors):
         errors.append(f"{label}: 符号格式无效 {symbol!r}")
         return
     try:
-        text = path.read_text(encoding="utf-8")
+        _, masked = _read_source(path)
     except OSError as exc:
         errors.append(f"{label}: 无法读取 {entry.get('entry')}: {exc}")
         return
-    if not _symbol_present(text, symbol):
+    if not _symbol_present_masked(masked, symbol):
         errors.append(f"{label}: 入口 {entry.get('entry')} 中找不到符号 {symbol}")
     if not _non_empty(entry.get("detail")):
         errors.append(f"{label}: 缺少入口说明 detail")
@@ -118,11 +545,11 @@ def _validate_test(root, test, label, errors):
         errors.append(f"{label}: 测试名格式无效 {name!r}")
         return
     try:
-        text = path.read_text(encoding="utf-8")
+        _, masked = _read_source(path)
     except OSError as exc:
         errors.append(f"{label}: 无法读取 {test.get('path')}: {exc}")
         return
-    if not _test_present(text, name):
+    if not _test_present_masked(masked, name):
         errors.append(f"{label}: {test.get('path')} 中找不到测试 {name}")
 
 
@@ -365,31 +792,59 @@ def _validate_capability(root, cap, seen_ids, declared_tools, errors):
                 errors.append(f"{label}: 豁免能力不得再登记 MCP 缺口")
 
 
-def _parse_tools(tools, errors):
+def _parse_tools(tools, errors, label="tools/list"):
     if not isinstance(tools, list):
-        errors.append("tools/list 结果缺少 tools 列表")
+        if label == "tools/list":
+            errors.append("tools/list 结果缺少 tools 列表")
+        else:
+            errors.append(f"{label} 缺少工具列表")
         return {}
     actual = {}
     for index, tool in enumerate(tools):
         if not isinstance(tool, dict):
-            errors.append(f"tools/list[{index}] 必须是对象")
+            errors.append(f"{label}[{index}] 必须是对象")
             continue
         name = tool.get("name")
         schema = tool.get("inputSchema")
         if not isinstance(name, str) or not TOOL_PATTERN.fullmatch(name):
-            errors.append(f"tools/list[{index}] 工具名无效 {name!r}")
+            errors.append(f"{label}[{index}] 工具名无效 {name!r}")
             continue
         if name in actual:
-            errors.append(f"tools/list 工具重复: {name}")
+            errors.append(f"{label} 工具重复: {name}")
             continue
         if not isinstance(schema, dict):
-            errors.append(f"tools/list 工具 {name} 缺少 inputSchema 对象")
+            errors.append(f"{label} 工具 {name} 缺少 inputSchema 对象")
             continue
         actual[name] = schema
     return actual
 
 
-def check(root, data, tools):
+def _check_registry_capability_policy(registry, capabilities, errors):
+    assisted = set(registry.get("assisted_tools", []))
+    for cap in capabilities:
+        if not isinstance(cap, dict):
+            continue
+        mcp = cap.get("mcp")
+        if not isinstance(mcp, dict) or mcp.get("status") != "implemented":
+            continue
+        tool = mcp.get("tool")
+        if tool not in assisted:
+            continue
+        cap_id = cap.get("id", repr(cap.get("id")))
+        permissions = cap.get("permissions")
+        if not isinstance(permissions, dict) or permissions.get("human_confirmation") is not True:
+            errors.append(f"能力 {cap_id}: 桌面协作 MCP 工具 {tool} 必须要求人工确认")
+        human = cap.get("human")
+        if not isinstance(human, list) or not any(
+            isinstance(entry, dict) and entry.get("kind") in ASSISTED_HUMAN_KINDS
+            for entry in human
+        ):
+            errors.append(
+                f"能力 {cap_id}: 桌面协作 MCP 工具 {tool} 必须映射桌面人工入口"
+            )
+
+
+def check(root, data, tools, registry=None):
     root = Path(root)
     errors = []
     if not isinstance(data, dict):
@@ -421,6 +876,58 @@ def check(root, data, tools):
     for tool in actual_tools:
         if tool not in declared_tools:
             errors.append(f"tools/list 工具 {tool} 未在能力清单登记")
+
+    registry_loaded = registry is not None
+    if registry is None:
+        try:
+            registry = load_registry(root)
+            registry_loaded = True
+        except (OSError, UnicodeError, ValueError) as exc:
+            errors.append(f"业务注册表无法读取: {exc}")
+            registry = {}
+    if registry_loaded:
+        registered_tools = _parse_tools(
+            registry.get("tools"),
+            errors,
+            label="业务注册表",
+        )
+        for tool, meta in declared_tools.items():
+            if tool not in registered_tools:
+                errors.append(
+                    f"能力 {meta['id']} 声明的 MCP 工具 {tool} 未出现在业务注册表"
+                )
+                continue
+            if _canonical(meta["schema"]) != _canonical(registered_tools[tool]):
+                errors.append(
+                    f"能力 {meta['id']} 的 MCP 工具 {tool} 契约与业务注册表不一致"
+                )
+        for tool in registered_tools:
+            if tool not in declared_tools:
+                errors.append(f"业务注册表工具 {tool} 未在能力清单登记")
+        for tool, schema in registered_tools.items():
+            if tool not in actual_tools:
+                errors.append(
+                    f"业务注册表声明的 MCP 工具 {tool} 未出现在 tools/list"
+                )
+                continue
+            if _canonical(schema) != _canonical(actual_tools[tool]):
+                errors.append(
+                    f"MCP 工具 {tool} 的业务注册表契约与 tools/list 不一致"
+                )
+        assisted = set(registry.get("assisted_tools", []))
+        actions = set(registry.get("action_tools", []))
+        for tool in sorted(assisted - actions):
+            errors.append(f"业务协议 AssistedAction 缺少 MCP 协作动作 {tool}")
+        for tool in sorted(actions - assisted):
+            errors.append(f"业务协议动作 {tool} 未在协作 MCP 注册表登记")
+        dispatched = set(registry.get("dispatched", []))
+        for tool in sorted(registered_tools):
+            if tool not in dispatched:
+                errors.append(f"业务注册表工具 {tool} 在 call_tool 中没有分发")
+        for tool in sorted(dispatched - set(registered_tools)):
+            errors.append(f"call_tool 分发工具 {tool} 未在业务注册表登记")
+        _check_registry_capability_policy(registry, capabilities, errors)
+
     for tool in FIRST_TOOLS:
         if tool not in actual_tools:
             errors.append(f"tools/list 缺少首批 MCP 工具 {tool}")
@@ -521,7 +1028,10 @@ def _default_binary(root):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="校验 script/capabilities.json、MCP tools/list、人工入口与测试映射"
+        description=(
+            "校验业务协议、源码注册表、MCP tools/list、能力清单、"
+            "人工入口与测试映射"
+        )
     )
     parser.add_argument("--root", default=str(ROOT), help="仓库根目录")
     parser.add_argument(

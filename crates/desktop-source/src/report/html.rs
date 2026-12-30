@@ -67,7 +67,7 @@ footer { color: var(--muted); font-size: 12px; text-align: center; padding: 8px 
 <div class="card"><strong>{}</strong><span>样本总数</span></div>
 <div class="card"><strong>{}</strong><span>有效样本</span></div>
 <div class="card"><strong class="{}">{}</strong><span>缺测样本</span></div>
-<div class="card"><strong>{}</strong><span>总覆盖率</span></div>
+<div class="card"><strong>{}（{}/{}）</strong><span>总覆盖率（有效/全部）</span></div>
 <div class="card"><strong>{}</strong><span>事件标记</span></div>
 </div>
 </header>
@@ -94,23 +94,26 @@ footer { color: var(--muted); font-size: 12px; text-align: center; padding: 8px 
         } else {
             report.total_valid as f64 / report.total_samples as f64
         }),
+        report.total_valid,
+        report.total_samples,
         report.events.len(),
     );
 
     html.push_str(r#"<section id="summary"><h2>通道统计与缺测</h2><div class="table-wrap"><table><thead><tr>"#);
     html.push_str(
-        r#"<th>录制</th><th>来源</th><th>通道</th><th>单位</th><th class="num">样本</th><th class="num">有效</th><th class="num">缺测</th><th class="num">覆盖率</th><th class="num">时间缺口</th><th class="num">最小</th><th class="num">最大</th><th class="num">平均</th><th class="num">标准差</th><th class="num">中位数</th><th>时间范围</th>"#,
+        r#"<th>录制</th><th>来源</th><th>通道</th><th>单位</th><th class="num">样本</th><th class="num">有效</th><th class="num">缺测</th><th class="num">覆盖率（有效/全部）</th><th class="num">时间缺口</th><th class="num">最小</th><th class="num">最大</th><th class="num">平均</th><th class="num">标准差</th><th class="num">中位数</th><th>原始时标范围</th>"#,
     );
     html.push_str("</tr></thead><tbody>");
     for track in &report.tracks {
-        let stats = track.stats;
-        let unit = unit_or_undeclared(&track.unit);
-        let unit_class = if track.unit.trim().is_empty() {
+        let summary = &track.summary;
+        let stats = summary.stats;
+        let unit = unit_or_undeclared(&summary.unit);
+        let unit_class = if summary.unit.trim().is_empty() {
             "undeclared"
         } else {
             ""
         };
-        let missing_class = if track.missing > 0 { "missing" } else { "" };
+        let missing_class = if summary.missing > 0 { "missing" } else { "" };
         let _ = write!(
             &mut html,
             r#"<tr>
@@ -121,14 +124,19 @@ footer { color: var(--muted); font-size: 12px; text-align: center; padding: 8px 
 </tr>"#,
             html_escape(&track.key),
             html_escape(&track.source),
-            html_escape(&track.channel),
+            html_escape(&summary.id),
             unit_class,
             html_escape(&unit),
-            track.samples,
-            track.valid,
+            summary.samples,
+            summary.valid,
             missing_class,
-            track.missing,
-            format_percent(track.coverage),
+            summary.missing,
+            format_args!(
+                "{}（{}/{}）",
+                format_percent(summary.coverage),
+                summary.valid,
+                summary.samples
+            ),
             track.gaps,
             stats.map_or_else(
                 || "—".to_owned(),
@@ -150,7 +158,10 @@ footer { color: var(--muted); font-size: 12px; text-align: center; padding: 8px 
                 || "—".to_owned(),
                 |stats| html_escape(&format_number(stats.median))
             ),
-            html_escape(&format_time_range(track.first_time_us, track.last_time_us)),
+            html_escape(&format_time_range(
+                summary.first_time_us,
+                summary.last_time_us,
+            )),
         );
     }
     if report.tracks.is_empty() {
@@ -186,16 +197,20 @@ footer { color: var(--muted); font-size: 12px; text-align: center; padding: 8px 
         } else {
             description.units.join("、")
         };
-        let coverage = description.coverage.map_or_else(String::new, |coverage| {
-            format!(" · 覆盖率 {}", format_percent(coverage))
-        });
+        let coordinate = chart
+            .coordinate
+            .as_ref()
+            .map_or_else(String::new, |coordinate| {
+                format!(" · 坐标：{}", coordinate.label())
+            });
+        let coverage = format!(" · 覆盖率 {}", chart::coverage_label(description.coverage));
         let _ = write!(
             &mut html,
             r#"<figure id="chart-{}">
 <h3>{}</h3>
 <div class="chart-svg">{}</div>
 <figcaption>
-<span>单位：{}</span> · <span class="{}">缺测：{}</span>{} · <span>{}</span> ·
+<span>单位：{}</span> · <span class="{}">缺测：{}</span>{} · <span>{}</span>{} ·
 <a href="{}.svg">SVG</a> · <a href="{}.png">PNG</a>
 </figcaption>
 </figure>
@@ -212,6 +227,7 @@ footer { color: var(--muted); font-size: 12px; text-align: center; padding: 8px 
             description.missing,
             coverage,
             html_escape(&description.detail),
+            html_escape(&coordinate),
             html_escape(&chart.name),
             html_escape(&chart.name),
         );
@@ -223,7 +239,7 @@ footer { color: var(--muted); font-size: 12px; text-align: center; padding: 8px 
         html.push_str(r#"<p class="empty">无事件</p>"#);
     } else {
         html.push_str(
-            r#"<div class="table-wrap"><table><thead><tr><th class="num">时间 (µs)</th><th class="num">时间 (s)</th><th class="num">编号</th><th>说明</th></tr></thead><tbody>"#,
+            r#"<div class="table-wrap"><table><thead><tr><th class="num">原始时标 (µs)</th><th class="num">原始时标 (s)</th><th class="num">编号</th><th>说明</th></tr></thead><tbody>"#,
         );
         for (time_us, number, detail) in &report.events {
             let _ = write!(
@@ -250,6 +266,8 @@ mod tests {
 
     #[test]
     fn html_is_self_contained_and_shows_units_and_missing() {
+        let series = crate::analysis::Series::new("xcp:rpm", "rpm", vec![(0, f64::NAN)]);
+        let summary = series.summary();
         let report = ReportDocument {
             title: "回放报告".to_owned(),
             subtitle: "离线回放".to_owned(),
@@ -264,17 +282,9 @@ mod tests {
             tracks: vec![super::super::ReportTrack {
                 key: "track-001".to_owned(),
                 source: "a&b.mf4".to_owned(),
-                channel: "xcp:rpm".to_owned(),
-                unit: "rpm".to_owned(),
-                series: crate::analysis::Series::new("xcp:rpm", "rpm", vec![(0, f64::NAN)]),
-                samples: 1,
-                valid: 0,
-                missing: 1,
-                coverage: 0.0,
-                first_time_us: Some(0),
-                last_time_us: Some(0),
+                series,
+                summary,
                 gaps: 0,
-                stats: None,
             }],
             charts: vec![super::super::ReportChart {
                 name: "track-001-histogram".to_owned(),
@@ -294,6 +304,7 @@ mod tests {
                     total: 0,
                     missing: 1,
                 }),
+                coordinate: None,
             }],
             events: Vec::new(),
         };
@@ -303,6 +314,8 @@ mod tests {
         assert!(html.contains("a&amp;b.mf4"));
         assert!(html.contains("单位：rpm"));
         assert!(html.contains("缺测：1"));
+        assert!(html.contains("0.0%（0/1）"));
+        assert!(html.contains("覆盖率 0.0%（0/1）"));
         assert!(html.contains("report.pdf"));
         assert!(html.contains("track-001-histogram.png"));
         assert!(html.contains("<svg"));

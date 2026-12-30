@@ -22,7 +22,6 @@ const RAW_HEX_HEADER: &str = "x-openape-raw-hex";
 const MIN_HEADER: &str = "x-openape-min";
 const MAX_HEADER: &str = "x-openape-max";
 const REASON_HEADER: &str = "x-openape-reason";
-const DIAGNOSTIC_BIN_HEADER: &str = "x-openape-diagnostic-bin";
 const LEASE_EXPIRED_REASON: &str = "lease_expired";
 const ACTOR_NAME: &str = "desktop";
 const MCP_ACTOR_KIND: &str = "ai";
@@ -32,7 +31,6 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BATCH_ITEMS: usize = 256;
 const MAX_PREVIEW_BYTES: usize = 16 * 1024;
 const MAX_RAW_METADATA_BYTES: usize = 4096;
-const MAX_DIAGNOSTIC_METADATA_BYTES: usize = 64 * 1024;
 
 /// 标定量读取附带的展示与校验元数据。
 ///
@@ -821,12 +819,13 @@ fn status_error(status: &tonic::Status) -> String {
 }
 
 fn status_diagnostic(status: &tonic::Status) -> Option<Diagnostic> {
-    let value = status.metadata().get_bin(DIAGNOSTIC_BIN_HEADER)?;
-    let bytes = value.to_bytes().ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_DIAGNOSTIC_METADATA_BYTES {
-        return None;
-    }
-    serde_json::from_slice(bytes.as_ref()).ok()
+    let metadata = status.metadata();
+    let payload = metadata
+        .get_bin("x-openape-diagnostic-bin")
+        .and_then(|v| v.to_bytes().ok());
+    openape_diag::decode_diagnostic(status.message(), payload.as_deref(), |key| {
+        metadata.get(key)?.to_str().ok()
+    })
 }
 
 fn is_lease_expired(status: &tonic::Status) -> bool {
@@ -1205,6 +1204,13 @@ fn render_commit(
     {
         lines.push(format!("批次: {id}"));
     }
+    if committed
+        && !values.is_empty()
+        && result.written.len() == values.len()
+        && let Some(time_us) = readback_us(metadata)
+    {
+        lines.push(format!("回读时间: {time_us} µs"));
+    }
     let failure = if result.failure.trim().is_empty() {
         if committed { "无" } else { "未说明" }
     } else {
@@ -1289,6 +1295,22 @@ mod tests {
                 render_commit(Default::default(), &metadata, &items).expect_err("无效恢复明细");
             assert!(message.contains("恢复明细无效"));
             assert!(!message.lines().any(|line| line.starts_with("恢复: ")));
+        }
+    }
+
+    #[test]
+    fn receipt_exposes_only_complete_verified_commit_time() {
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        metadata.insert(p::READBACK_US_HEADER, 123456_u64.into());
+        let items = [values("a", vec![1.0])];
+        for (committed, count, visible) in [(true, 1, true), (true, 0, false), (false, 1, false)] {
+            let result = p::BatchWriteResult {
+                committed,
+                written: vec![Default::default(); count],
+                ..Default::default()
+            };
+            let text = render_commit(result, &metadata, &items).unwrap_or_else(|e| e);
+            assert_eq!(text.contains("回读时间: 123456 µs"), visible);
         }
     }
 

@@ -361,13 +361,18 @@ impl Intent {
         result
     }
 
+    /// 仅在等待人工确认时检查。不会读取数据，也不能代替执行前的往返确认。
+    pub fn pending_peer_open(&self) -> bool {
+        matches!(self.socket.peek(&mut [0]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    }
+
     fn connected(&self, stop: &mut oneshot::Receiver<()>) -> Result<(), String> {
         if self.received.elapsed() >= Duration::from_secs(30) {
             return Err("MCP_EXPIRED: 已超时，需重新确认".into());
         }
         // 直接检查非阻塞套接字。异步运行时尚未分发 FIN 时，缓存的就绪位可能仍为假。
         if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty))
-            || !matches!(self.socket.peek(&mut [0]),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
+            || !self.pending_peer_open()
         {
             return Err("MCP_STOP: 已接管、连接中断或收到额外数据".into());
         }
@@ -461,6 +466,34 @@ impl Intent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn pending_peer_detects_half_close_and_extra_bytes() -> std::io::Result<()> {
+        for extra in [false, true] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let mut client = TcpStream::connect(listener.local_addr()?).await?;
+            client
+                .write_all(b"{\"name\":\"session_status\",\"arguments\":{}}\n")
+                .await?;
+            let intent = Intent::accept(listener)
+                .await
+                .map_err(std::io::Error::other)?;
+            assert!(intent.pending_peer_open());
+            if extra {
+                client.write_all(b"x").await?;
+            } else {
+                client.shutdown().await?;
+            }
+            timeout(Duration::from_secs(2), async {
+                while intent.pending_peer_open() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            assert!(!intent.pending_peer_open());
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn expired_request_cannot_connect_to_daemon() -> Result<(), String> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))

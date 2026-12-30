@@ -7,6 +7,8 @@
 
 pub mod blackbox;
 pub mod diagnostic;
+mod diagnostic_wire;
+pub use diagnostic_wire::decode_diagnostic;
 pub mod fault;
 pub mod log;
 pub mod metrics;

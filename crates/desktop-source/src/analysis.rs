@@ -96,6 +96,38 @@ impl Series {
             median: quantile_sorted(&values, 0.5),
         })
     }
+
+    /// 有效样本占全部样本的比例；空序列返回 `None`。
+    pub fn coverage(&self) -> Option<f64> {
+        let valid = self
+            .points
+            .iter()
+            .filter(|(_, value)| value.is_finite())
+            .count();
+        (!self.points.is_empty()).then_some(stats_coverage(
+            valid,
+            self.points.len().saturating_sub(valid),
+        ))
+    }
+
+    /// 汇总统计、单位、缺测、覆盖率和首末时间，供报告与协作入口共用。
+    pub fn summary(&self) -> SeriesSummary {
+        let stats = self.stats();
+        let samples = self.points.len();
+        let valid = stats.map_or(0, |stats| stats.count);
+        let missing = samples.saturating_sub(valid);
+        SeriesSummary {
+            id: self.id.clone(),
+            unit: self.unit.clone(),
+            samples,
+            valid,
+            missing,
+            coverage: stats_coverage(valid, missing),
+            first_time_us: self.points.first().map(|point| point.0),
+            last_time_us: self.points.last().map(|point| point.0),
+            stats,
+        }
+    }
 }
 
 impl From<&Playback> for Series {
@@ -121,6 +153,36 @@ pub struct Stats {
     pub std_dev: f64,
     /// 中位数。
     pub median: f64,
+}
+
+impl Stats {
+    /// 有效样本占有效与缺测样本合计的比例；空统计返回 0。
+    pub fn coverage(&self) -> f64 {
+        stats_coverage(self.count, self.missing)
+    }
+}
+
+/// 单序列汇总，统计、单位、缺测、覆盖率与时间范围一次计算完成。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeriesSummary {
+    /// 稳定通道标识。
+    pub id: String,
+    /// 物理单位；空字符串表示未声明。
+    pub unit: String,
+    /// 全部样本数，包括缺测。
+    pub samples: usize,
+    /// 有效（有限）样本数。
+    pub valid: usize,
+    /// 非有限缺测样本数。
+    pub missing: usize,
+    /// 有效样本 / 全部样本；空序列为 0。
+    pub coverage: f64,
+    /// 首个样本时间戳（微秒）。
+    pub first_time_us: Option<u64>,
+    /// 最后一个样本时间戳（微秒）。
+    pub last_time_us: Option<u64>,
+    /// 有有效样本时的值统计。
+    pub stats: Option<Stats>,
 }
 
 /// 一次录制：名称、多条通道与可选事件锚点。
@@ -186,6 +248,24 @@ pub struct Overlay {
     pub gap_us: Option<u64>,
     /// 对齐后的全部通道。
     pub series: Vec<AlignedSeries>,
+}
+
+impl Overlay {
+    /// 全部叠加通道的有效点 / 全部点；无样本返回 `None`。
+    pub fn coverage(&self) -> Option<f64> {
+        let mut valid = 0usize;
+        let mut missing = 0usize;
+        for series in &self.series {
+            for &(_, value) in &series.points {
+                if value.is_finite() {
+                    valid += 1;
+                } else {
+                    missing += 1;
+                }
+            }
+        }
+        (valid + missing > 0).then_some(stats_coverage(valid, missing))
+    }
 }
 
 /// 对齐多次录制。事件对齐要求每个录制都带锚点。
@@ -273,9 +353,36 @@ pub struct Scatter {
     pub skipped: usize,
 }
 
+impl Scatter {
+    /// 配对消耗的样本占两序列全部样本的比例；无样本返回 `None`。
+    pub fn coverage(&self) -> Option<f64> {
+        let paired = self.points.len().saturating_mul(2);
+        let total = paired
+            .saturating_add(self.x_missing)
+            .saturating_add(self.y_missing)
+            .saturating_add(self.skipped);
+        (total > 0).then_some(paired as f64 / total as f64)
+    }
+}
+
 /// 按时间配对两条序列并生成 XY 散点数据。
 pub fn xy_scatter(x: &Series, y: &Series, pairing: Pairing) -> Scatter {
     let paired = pair_series(x, y, pairing);
+    Scatter {
+        x_id: x.id.clone(),
+        x_unit: x.unit.clone(),
+        y_id: y.id.clone(),
+        y_unit: y.unit.clone(),
+        points: paired.points,
+        x_missing: paired.x_missing,
+        y_missing: paired.y_missing,
+        skipped: paired.skipped,
+    }
+}
+
+/// 按 `align` 生成的时间或事件坐标配对两条序列并生成 XY 散点。
+pub fn xy_scatter_aligned(x: &AlignedSeries, y: &AlignedSeries, pairing: Pairing) -> Scatter {
+    let paired = pair_timed(&x.points, &y.points, pairing);
     Scatter {
         x_id: x.id.clone(),
         x_unit: x.unit.clone(),
@@ -312,6 +419,13 @@ pub struct Histogram {
     pub total: usize,
     /// 非有限缺测数。
     pub missing: usize,
+}
+
+impl Histogram {
+    /// 有效样本 / 全部样本；空直方图为 0。
+    pub fn coverage(&self) -> f64 {
+        stats_coverage(self.total, self.missing)
+    }
 }
 
 /// 计算直方图；`bins` 必须大于 0。
@@ -379,6 +493,13 @@ pub struct BoxPlot {
     pub count: usize,
     /// 非有限缺测数。
     pub missing: usize,
+}
+
+impl BoxPlot {
+    /// 有效样本 / 全部样本；空分组为 0。
+    pub fn coverage(&self) -> f64 {
+        stats_coverage(self.count, self.missing)
+    }
 }
 
 /// 计算单组箱线图统计。
@@ -836,10 +957,71 @@ pub fn condition_coverage(
     y_bins: usize,
     pairing: Pairing,
 ) -> Result<Coverage> {
+    condition_coverage_timed(
+        SeriesLabels {
+            id: &x.id,
+            unit: &x.unit,
+        },
+        &x.points,
+        SeriesLabels {
+            id: &y.id,
+            unit: &y.unit,
+        },
+        &y.points,
+        x_bins,
+        y_bins,
+        pairing,
+    )
+}
+
+/// 按 `align` 生成的时间或事件坐标配对两条序列，再计算工况覆盖。
+pub fn condition_coverage_aligned(
+    x: &AlignedSeries,
+    y: &AlignedSeries,
+    x_bins: usize,
+    y_bins: usize,
+    pairing: Pairing,
+) -> Result<Coverage> {
+    condition_coverage_timed(
+        SeriesLabels {
+            id: &x.id,
+            unit: &x.unit,
+        },
+        &x.points,
+        SeriesLabels {
+            id: &y.id,
+            unit: &y.unit,
+        },
+        &y.points,
+        x_bins,
+        y_bins,
+        pairing,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct SeriesLabels<'a> {
+    id: &'a str,
+    unit: &'a str,
+}
+
+fn condition_coverage_timed<Tx, Ty>(
+    x: SeriesLabels<'_>,
+    x_points: &[(Tx, f64)],
+    y: SeriesLabels<'_>,
+    y_points: &[(Ty, f64)],
+    x_bins: usize,
+    y_bins: usize,
+    pairing: Pairing,
+) -> Result<Coverage>
+where
+    Tx: Copy + Into<i128>,
+    Ty: Copy + Into<i128>,
+{
     if x_bins == 0 || y_bins == 0 {
         return Err(AnalysisError::Invalid("工况覆盖分箱数必须大于 0"));
     }
-    let paired = pair_series(x, y, pairing);
+    let paired = pair_timed(x_points, y_points, pairing);
     if paired.points.is_empty() {
         return Err(AnalysisError::Empty);
     }
@@ -873,10 +1055,10 @@ pub fn condition_coverage(
     }
     let occupied = counts.iter().flatten().filter(|&&count| count > 0).count();
     Ok(Coverage {
-        x_id: x.id.clone(),
-        x_unit: x.unit.clone(),
-        y_id: y.id.clone(),
-        y_unit: y.unit.clone(),
+        x_id: x.id.to_owned(),
+        x_unit: x.unit.to_owned(),
+        y_id: y.id.to_owned(),
+        y_unit: y.unit.to_owned(),
         x_edges,
         y_edges,
         counts,
@@ -1147,13 +1329,21 @@ struct Paired {
 }
 
 fn pair_series(x: &Series, y: &Series, pairing: Pairing) -> Paired {
-    let (xs, x_skipped) = finite_sorted(x);
-    let (ys, y_skipped) = finite_sorted(y);
+    pair_timed(&x.points, &y.points, pairing)
+}
+
+fn pair_timed<Tx, Ty>(x_points: &[(Tx, f64)], y_points: &[(Ty, f64)], pairing: Pairing) -> Paired
+where
+    Tx: Copy + Into<i128>,
+    Ty: Copy + Into<i128>,
+{
+    let (xs, x_skipped) = finite_sorted(x_points);
+    let (ys, y_skipped) = finite_sorted(y_points);
     let tolerance = match pairing {
         Pairing::Exact => 0,
         Pairing::Nearest { tolerance_us } => tolerance_us,
     };
-    let times: Vec<u64> = ys.iter().map(|&(time_us, _)| time_us).collect();
+    let times: Vec<i128> = ys.iter().map(|&(time_us, _)| time_us).collect();
     let mut used = vec![false; ys.len()];
     let mut points = Vec::new();
     let mut x_missing = 0usize;
@@ -1175,21 +1365,24 @@ fn pair_series(x: &Series, y: &Series, pairing: Pairing) -> Paired {
     }
 }
 
-fn finite_sorted(series: &Series) -> (Vec<(u64, f64)>, usize) {
-    let mut points = Vec::with_capacity(series.points.len());
+fn finite_sorted<T>(points: &[(T, f64)]) -> (Vec<(i128, f64)>, usize)
+where
+    T: Copy + Into<i128>,
+{
+    let mut sorted: Vec<(i128, f64)> = Vec::with_capacity(points.len());
     let mut skipped = 0usize;
-    for &(time_us, value) in &series.points {
+    for &(time_us, value) in points {
         if value.is_finite() {
-            points.push((time_us, value));
+            sorted.push((time_us.into(), value));
         } else {
             skipped += 1;
         }
     }
-    points.sort_by_key(|&(time_us, _)| time_us);
-    (points, skipped)
+    sorted.sort_by_key(|&(time_us, _)| time_us);
+    (sorted, skipped)
 }
 
-fn nearest_unused(times: &[u64], target: u64, tolerance: u64, used: &[bool]) -> Option<usize> {
+fn nearest_unused(times: &[i128], target: i128, tolerance: u64, used: &[bool]) -> Option<usize> {
     let split = times.partition_point(|&time| time < target);
     let mut left = split.checked_sub(1);
     let mut right = (split < times.len()).then_some(split);
@@ -1209,6 +1402,7 @@ fn nearest_unused(times: &[u64], target: u64, tolerance: u64, used: &[bool]) -> 
     }
     let left_candidate = left.map(|index| (target.abs_diff(times[index]), index));
     let right_candidate = right.map(|index| (target.abs_diff(times[index]), index));
+    let tolerance = u128::from(tolerance);
     match (left_candidate, right_candidate) {
         (Some(l), Some(r)) => {
             let (distance, index) = if l.0 <= r.0 { l } else { r };
@@ -1217,6 +1411,15 @@ fn nearest_unused(times: &[u64], target: u64, tolerance: u64, used: &[bool]) -> 
         (Some(l), None) => (l.0 <= tolerance).then_some(l.1),
         (None, Some(r)) => (r.0 <= tolerance).then_some(r.1),
         (None, None) => None,
+    }
+}
+
+fn stats_coverage(valid: usize, missing: usize) -> f64 {
+    let total = valid.saturating_add(missing);
+    if total == 0 {
+        0.0
+    } else {
+        valid as f64 / total as f64
     }
 }
 
@@ -2842,6 +3045,111 @@ mod tests {
     }
 
     #[test]
+    fn series_summary_matches_fixed_samples_and_coverage() {
+        let series = Series::new(
+            "xcp:temp",
+            "°C",
+            vec![
+                (10, -2.0),
+                (20, 0.0),
+                (30, 2.0),
+                (40, 6.0),
+                (50, f64::NAN),
+                (60, f64::INFINITY),
+            ],
+        );
+        let summary = series.summary();
+        assert_eq!(summary.id, "xcp:temp");
+        assert_eq!(summary.unit, "°C");
+        assert_eq!(summary.samples, 6);
+        assert_eq!(summary.valid, 4);
+        assert_eq!(summary.missing, 2);
+        assert!((summary.coverage - 4.0 / 6.0).abs() < 1e-12);
+        assert_eq!(summary.first_time_us, Some(10));
+        assert_eq!(summary.last_time_us, Some(60));
+        let stats = summary.stats.expect("有效样本统计");
+        assert_eq!((stats.count, stats.missing), (4, 2));
+        assert_eq!(stats.min, -2.0);
+        assert_eq!(stats.max, 6.0);
+        assert_eq!(stats.mean, 1.5);
+        assert_eq!(stats.median, 1.0);
+        assert!((stats.std_dev - 8.75_f64.sqrt()).abs() < 1e-12);
+        assert!((stats.coverage() - 4.0 / 6.0).abs() < 1e-12);
+        assert!((series.coverage().expect("序列覆盖率") - 4.0 / 6.0).abs() < 1e-12);
+        assert!((histogram(&series, 4).expect("直方图").coverage() - 4.0 / 6.0).abs() < 1e-12);
+        assert!((box_plot(&series).expect("箱线图").coverage() - 4.0 / 6.0).abs() < 1e-12);
+
+        let empty = Series::new("xcp:empty", "", Vec::new());
+        let empty_summary = empty.summary();
+        assert_eq!(empty_summary.samples, 0);
+        assert_eq!(empty_summary.coverage, 0.0);
+        assert_eq!(empty_summary.first_time_us, None);
+        assert_eq!(empty_summary.last_time_us, None);
+        assert!(empty_summary.stats.is_none());
+        assert_eq!(empty.coverage(), None);
+    }
+
+    #[test]
+    fn aligned_pairing_supports_event_relative_negative_times()
+    -> std::result::Result<(), Box<dyn Error>> {
+        let x = Recording {
+            name: "run-a".to_owned(),
+            series: vec![Series::new(
+                "xcp:x",
+                "rpm",
+                vec![(1_000, 10.0), (2_000, 20.0), (3_000, 30.0)],
+            )],
+            event_us: Some(2_000),
+        };
+        let y = Recording {
+            name: "run-b".to_owned(),
+            series: vec![Series::new(
+                "xcp:y",
+                "%",
+                vec![(1_000, 1.0), (2_000, 2.0), (3_000, 3.0)],
+            )],
+            event_us: Some(3_000),
+        };
+        let aligned_x = align(std::slice::from_ref(&x), Alignment::Event)?;
+        let aligned_y = align(std::slice::from_ref(&y), Alignment::Event)?;
+        let overlaid = overlay(&[x, y], Alignment::Event, None)?;
+        assert_eq!(overlaid.coverage(), Some(1.0));
+        assert_eq!(
+            aligned_x[0]
+                .points
+                .iter()
+                .map(|point| point.0)
+                .collect::<Vec<_>>(),
+            vec![-1_000, 0, 1_000]
+        );
+        assert_eq!(
+            aligned_y[0]
+                .points
+                .iter()
+                .map(|point| point.0)
+                .collect::<Vec<_>>(),
+            vec![-2_000, -1_000, 0]
+        );
+
+        let scatter = xy_scatter_aligned(&aligned_x[0], &aligned_y[0], Pairing::Exact);
+        assert_eq!(scatter.points, vec![(10.0, 2.0), (20.0, 3.0)]);
+        assert_eq!(
+            (scatter.x_missing, scatter.y_missing, scatter.skipped),
+            (1, 1, 0)
+        );
+        assert!((scatter.coverage().expect("配对覆盖率") - 2.0 / 3.0).abs() < 1e-12);
+
+        let coverage =
+            condition_coverage_aligned(&aligned_x[0], &aligned_y[0], 2, 2, Pairing::Exact)?;
+        assert_eq!(coverage.samples, 2);
+        assert_eq!(coverage.missing, 2);
+        assert_eq!(coverage.counts, vec![vec![1, 0], vec![0, 1]]);
+        assert_eq!(coverage.occupied, 2);
+        assert_eq!(coverage.coverage(), 0.5);
+        Ok(())
+    }
+
+    #[test]
     fn replay_data_drives_stats_units_and_alignment_overlay()
     -> std::result::Result<(), Box<dyn Error>> {
         let (_cleanup, root) = workspace("replay-overlay");
@@ -2965,6 +3273,7 @@ mod tests {
         assert_eq!(exact.x_missing, 2);
         assert_eq!(exact.y_missing, 1);
         assert_eq!(exact.skipped, 1);
+        assert_eq!(exact.coverage(), Some(0.5));
         let nearest = xy_scatter(&x, &y, Pairing::Nearest { tolerance_us: 1 });
         assert_eq!(
             nearest.points,
@@ -2973,6 +3282,7 @@ mod tests {
         assert_eq!(nearest.x_missing, 1);
         assert_eq!(nearest.y_missing, 0);
         assert_eq!(nearest.skipped, 1);
+        assert_eq!(nearest.coverage(), Some(0.75));
         let svg = Chart::Scatter(exact).to_svg();
         assert!(svg.contains("xcp:rpm [rpm]"));
         assert!(svg.contains("xcp:load [%]"));

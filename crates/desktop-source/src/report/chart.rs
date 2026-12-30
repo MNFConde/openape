@@ -1,7 +1,8 @@
 //! 报告模板中的图表绘制：PNG 与 PDF 共用同一套布局、单位和缺测标注。
 
+use super::CoordinateBasis;
 use super::support::{
-    axis_label, format_number, format_percent, format_signed, unit_or_undeclared,
+    axis_label, format_number, format_percent, format_signed, truncate_chars, unit_or_undeclared,
 };
 use crate::analysis::{
     Alignment, BoxPlot, Chart, Comparison, Contours, Coverage, Heatmap, Histogram, Overlay,
@@ -88,8 +89,40 @@ pub(super) struct ChartDescription {
     pub(super) title: String,
     pub(super) units: Vec<String>,
     pub(super) missing: usize,
-    pub(super) coverage: Option<f64>,
+    pub(super) coverage: CoverageRatio,
     pub(super) detail: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CoverageRatio {
+    pub(super) numerator: usize,
+    pub(super) denominator: usize,
+}
+
+impl CoverageRatio {
+    fn new(numerator: usize, denominator: usize) -> Self {
+        Self {
+            numerator,
+            denominator,
+        }
+    }
+
+    pub(super) fn percent(self) -> f64 {
+        if self.denominator == 0 {
+            0.0
+        } else {
+            self.numerator as f64 / self.denominator as f64
+        }
+    }
+}
+
+pub(super) fn coverage_label(coverage: CoverageRatio) -> String {
+    format!(
+        "{}（{}/{}）",
+        format_percent(coverage.percent()),
+        coverage.numerator,
+        coverage.denominator
+    )
 }
 
 pub(super) fn describe(chart: &Chart) -> ChartDescription {
@@ -106,7 +139,10 @@ pub(super) fn describe(chart: &Chart) -> ChartDescription {
     }
 }
 
-pub(super) fn metadata(chart: &Chart) -> Vec<(String, String)> {
+pub(super) fn metadata(
+    chart: &Chart,
+    coordinate: Option<&CoordinateBasis>,
+) -> Vec<(String, String)> {
     let description = describe(chart);
     vec![
         ("Title".to_owned(), description.title),
@@ -119,11 +155,18 @@ pub(super) fn metadata(chart: &Chart) -> Vec<(String, String)> {
             },
         ),
         ("Missing".to_owned(), description.missing.to_string()),
+        ("Coverage".to_owned(), coverage_label(description.coverage)),
         (
-            "Coverage".to_owned(),
-            description
-                .coverage
-                .map_or_else(|| "—".to_owned(), format_percent),
+            "CoverageNumerator".to_owned(),
+            description.coverage.numerator.to_string(),
+        ),
+        (
+            "CoverageDenominator".to_owned(),
+            description.coverage.denominator.to_string(),
+        ),
+        (
+            "Coordinate".to_owned(),
+            coordinate.map_or_else(|| "—".to_owned(), CoordinateBasis::label),
         ),
         ("Detail".to_owned(), description.detail),
         ("Template".to_owned(), "openape-analysis/1".to_owned()),
@@ -131,25 +174,18 @@ pub(super) fn metadata(chart: &Chart) -> Vec<(String, String)> {
 }
 
 fn describe_overlay(overlay: &Overlay) -> ChartDescription {
-    let mut valid = 0usize;
-    let mut missing = 0usize;
     let mut units = Vec::new();
     for series in &overlay.series {
         push_unit(&mut units, &series.unit);
-        for &(_, value) in &series.points {
-            if value.is_finite() {
-                valid += 1;
-            } else {
-                missing += 1;
-            }
-        }
     }
-    let total = valid + missing;
+    let coverage = overlay_coverage(overlay);
+    let missing = coverage.denominator.saturating_sub(coverage.numerator);
     let mut detail = format!(
-        "对齐: {} · 通道 {} · 有效 {} · 缺测 {}",
+        "对齐: {} · 通道 {} · 有效 {} · 全部 {} · 缺测 {}",
         alignment_label(overlay.alignment),
         overlay.series.len(),
-        valid,
+        coverage.numerator,
+        coverage.denominator,
         missing
     );
     if let Some(gap) = overlay.gap_us {
@@ -162,7 +198,7 @@ fn describe_overlay(overlay: &Overlay) -> ChartDescription {
         title: format!("多录制对齐叠加（{}）", alignment_label(overlay.alignment)),
         units,
         missing,
-        coverage: (total > 0).then_some(valid as f64 / total as f64),
+        coverage,
         detail,
     }
 }
@@ -171,14 +207,17 @@ fn describe_scatter(scatter: &Scatter) -> ChartDescription {
     let mut units = Vec::new();
     push_unit(&mut units, &scatter.x_unit);
     push_unit(&mut units, &scatter.y_unit);
+    let coverage = scatter_coverage(scatter);
+    let missing = coverage.denominator.saturating_sub(coverage.numerator);
     ChartDescription {
         title: format!("XY 散点：{} vs {}", scatter.x_id, scatter.y_id),
         units,
-        missing: scatter.x_missing + scatter.y_missing + scatter.skipped,
-        coverage: None,
+        missing,
+        coverage,
         detail: format!(
-            "配对 {} · X 缺测 {} · Y 缺测 {} · 跳过 {}",
+            "配对 {}（每对计 2 点） · 全部样本 {} · X 未配对 {} · Y 未配对 {} · 非有限跳过 {}",
             scatter.points.len(),
+            coverage.denominator,
             scatter.x_missing,
             scatter.y_missing,
             scatter.skipped
@@ -189,15 +228,16 @@ fn describe_scatter(scatter: &Scatter) -> ChartDescription {
 fn describe_histogram(histogram: &Histogram) -> ChartDescription {
     let mut units = Vec::new();
     push_unit(&mut units, &histogram.unit);
-    let total = histogram.total + histogram.missing;
+    let coverage = histogram_coverage(histogram);
     ChartDescription {
         title: format!("直方图：{}", histogram.id),
         units,
         missing: histogram.missing,
-        coverage: (total > 0).then_some(histogram.total as f64 / total as f64),
+        coverage,
         detail: format!(
-            "有效 {} · 缺测 {} · 分箱 {}",
+            "有效 {} · 全部 {} · 缺测 {} · 分箱 {}",
             histogram.total,
+            coverage.denominator,
             histogram.missing,
             histogram.bins.len()
         ),
@@ -206,20 +246,23 @@ fn describe_histogram(histogram: &Histogram) -> ChartDescription {
 
 fn describe_box(boxes: &[BoxPlot]) -> ChartDescription {
     let mut units = Vec::new();
-    let mut total = 0usize;
-    let mut missing = 0usize;
     for plot in boxes {
         push_unit(&mut units, &plot.unit);
-        total += plot.count;
-        missing += plot.missing;
     }
-    let samples = total + missing;
+    let coverage = box_coverage(boxes);
+    let missing = coverage.denominator.saturating_sub(coverage.numerator);
     ChartDescription {
         title: "箱线图".to_owned(),
         units,
         missing,
-        coverage: (samples > 0).then_some(total as f64 / samples as f64),
-        detail: format!("分组 {} · 有效 {} · 缺测 {}", boxes.len(), total, missing),
+        coverage,
+        detail: format!(
+            "分组 {} · 有效 {} · 全部 {} · 缺测 {}",
+            boxes.len(),
+            coverage.numerator,
+            coverage.denominator,
+            missing
+        ),
     }
 }
 
@@ -229,24 +272,29 @@ fn describe_heatmap(map: &Heatmap) -> ChartDescription {
     push_unit(&mut units, &map.x_unit);
     push_unit(&mut units, &map.y_unit);
     let stats = map.stats();
+    let coverage = map_coverage(map);
+    let missing = coverage.denominator.saturating_sub(coverage.numerator);
     ChartDescription {
         title: format!("Map 热力图：{}", map.id),
         units,
-        missing: stats.map_or(0, |stats| stats.missing),
-        coverage: stats.map(|stats| stats.coverage),
+        missing,
+        coverage,
         detail: match stats {
             Some(stats) => format!(
-                "有效 {} · 缺测 {} · 覆盖率 {} · 范围 [{}, {}]{}",
-                stats.valid,
-                stats.missing,
-                format_percent(stats.coverage),
+                "有效 {} · 全部 {} · 缺测 {} · 覆盖率 {} · 范围 [{}, {}]{}",
+                coverage.numerator,
+                coverage.denominator,
+                missing,
+                coverage_label(coverage),
                 format_number(stats.min),
                 format_number(stats.max),
                 unit_suffix(&map.unit)
             ),
             None => format!(
-                "有效 0 · 缺测 {} · 覆盖率 0.0%",
-                map.values.iter().map(Vec::len).sum::<usize>()
+                "有效 0 · 全部 {} · 缺测 {} · 覆盖率 {}",
+                coverage.denominator,
+                missing,
+                coverage_label(coverage)
             ),
         },
     }
@@ -257,18 +305,20 @@ fn describe_contours(map: &Heatmap, contours: &Contours) -> ChartDescription {
     push_unit(&mut units, &map.unit);
     push_unit(&mut units, &map.x_unit);
     push_unit(&mut units, &map.y_unit);
-    let stats = map.stats();
+    let coverage = map_coverage(map);
+    let missing = coverage.denominator.saturating_sub(coverage.numerator);
     ChartDescription {
         title: format!("Map 等高线：{}", map.id),
         units,
-        missing: stats.map_or(0, |stats| stats.missing),
-        coverage: stats.map(|stats| stats.coverage),
+        missing,
+        coverage,
         detail: format!(
-            "层级 {} · 线段 {} · 缺测单元 {} · 覆盖率 {} · 值单位 {}",
+            "层级 {} · 线段 {} · 全部单元 {} · 缺测单元 {} · 覆盖率 {} · 值单位 {}",
             contours.levels.len(),
             contours.segments.len(),
+            coverage.denominator,
             contours.missing_cells,
-            format_percent(stats.map_or(0.0, |stats| stats.coverage)),
+            coverage_label(coverage),
             if map.unit.is_empty() {
                 "未声明".to_owned()
             } else {
@@ -283,17 +333,20 @@ fn describe_surface(map: &Heatmap, projection: &Projection3d) -> ChartDescriptio
     push_unit(&mut units, &map.unit);
     push_unit(&mut units, &map.x_unit);
     push_unit(&mut units, &map.y_unit);
-    let stats = map.stats();
+    let coverage = map_coverage(map);
+    let missing = coverage.denominator.saturating_sub(coverage.numerator);
     ChartDescription {
         title: format!("Map 三维图：{}", map.id),
         units,
-        missing: stats.map_or(0, |stats| stats.missing),
-        coverage: stats.map(|stats| stats.coverage),
+        missing,
+        coverage,
         detail: format!(
-            "顶点 {} · 曲面单元 {} · 缺测单元 {} · Z 范围 [{}, {}]{} · X{} · Y{}",
+            "顶点 {} · 曲面单元 {} · 全部单元 {} · 缺测单元 {} · 覆盖率 {} · Z 范围 [{}, {}]{} · X{} · Y{}",
             projection.points.len(),
             projection.faces.len(),
+            coverage.denominator,
             projection.missing_cells,
+            coverage_label(coverage),
             format_number(projection.min_value),
             format_number(projection.max_value),
             unit_suffix(&map.unit),
@@ -307,17 +360,18 @@ fn describe_coverage(coverage: &Coverage) -> ChartDescription {
     let mut units = Vec::new();
     push_unit(&mut units, &coverage.x_unit);
     push_unit(&mut units, &coverage.y_unit);
+    let ratio = condition_coverage_ratio(coverage);
     ChartDescription {
         title: format!("工况覆盖：{} × {}", coverage.x_id, coverage.y_id),
         units,
         missing: coverage.missing,
-        coverage: Some(coverage.coverage()),
+        coverage: ratio,
         detail: format!(
-            "样本 {} · 占用 {}/{} · 覆盖率 {} · 缺测 {}",
+            "样本 {} · 占用 {} · 全部 {} · 覆盖率 {} · 缺测 {}",
             coverage.samples,
             coverage.occupied,
             coverage.cells(),
-            format_percent(coverage.coverage()),
+            coverage_label(ratio),
             coverage.missing
         ),
     }
@@ -328,6 +382,7 @@ fn describe_comparison(comparison: &Comparison) -> ChartDescription {
     push_unit(&mut units, &comparison.unit);
     push_unit(&mut units, &comparison.x_unit);
     push_unit(&mut units, &comparison.y_unit);
+    let coverage = comparison_coverage(comparison);
     ChartDescription {
         title: format!(
             "标定前后对比：{} → {}",
@@ -335,18 +390,88 @@ fn describe_comparison(comparison: &Comparison) -> ChartDescription {
         ),
         units,
         missing: comparison.missing,
-        coverage: Some(comparison.coverage()),
+        coverage,
         detail: format!(
-            "有效 {} · 变化 {}（|Δ|>{}） · 缺测 {} · 覆盖率 {} · 平均 Δ {} · 最大 |Δ| {}",
+            "有效 {} · 全部 {} · 变化 {}（|Δ|>{}） · 缺测 {} · 覆盖率 {} · 平均 Δ {} · 最大 |Δ| {}",
             comparison.compared,
+            coverage.denominator,
             comparison.changed,
             format_number(comparison.tolerance),
             comparison.missing,
-            format_percent(comparison.coverage()),
+            coverage_label(coverage),
             format_signed(comparison.mean_delta),
             format_number(comparison.max_abs_delta)
         ),
     }
+}
+
+fn overlay_coverage(overlay: &Overlay) -> CoverageRatio {
+    let mut valid = 0usize;
+    let mut missing = 0usize;
+    for series in &overlay.series {
+        for &(_, value) in &series.points {
+            if value.is_finite() {
+                valid += 1;
+            } else {
+                missing += 1;
+            }
+        }
+    }
+    CoverageRatio::new(valid, valid.saturating_add(missing))
+}
+
+fn scatter_coverage(scatter: &Scatter) -> CoverageRatio {
+    let pairs = scatter
+        .points
+        .iter()
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .count();
+    let valid = pairs.saturating_mul(2);
+    let total = valid
+        .saturating_add(scatter.x_missing)
+        .saturating_add(scatter.y_missing)
+        .saturating_add(scatter.skipped);
+    CoverageRatio::new(valid, total)
+}
+
+fn histogram_coverage(histogram: &Histogram) -> CoverageRatio {
+    CoverageRatio::new(
+        histogram.total,
+        histogram.total.saturating_add(histogram.missing),
+    )
+}
+
+fn box_coverage(boxes: &[BoxPlot]) -> CoverageRatio {
+    let mut valid = 0usize;
+    let mut missing = 0usize;
+    for plot in boxes {
+        valid = valid.saturating_add(plot.count);
+        missing = missing.saturating_add(plot.missing);
+    }
+    CoverageRatio::new(valid, valid.saturating_add(missing))
+}
+
+fn map_coverage(map: &Heatmap) -> CoverageRatio {
+    let total = map.x_axis.len().saturating_mul(map.y_axis.len());
+    let mut valid = 0usize;
+    for row in &map.values {
+        for value in row {
+            if let Some(value) = value
+                && value.is_finite()
+            {
+                valid += 1;
+            }
+        }
+    }
+    CoverageRatio::new(valid.min(total), total)
+}
+
+fn condition_coverage_ratio(coverage: &Coverage) -> CoverageRatio {
+    CoverageRatio::new(coverage.occupied, coverage.cells())
+}
+
+fn comparison_coverage(comparison: &Comparison) -> CoverageRatio {
+    CoverageRatio::new(comparison.compared, comparison.cells())
 }
 
 fn push_unit(units: &mut Vec<String>, unit: &str) {
@@ -371,10 +496,35 @@ fn alignment_label(alignment: Alignment) -> &'static str {
     }
 }
 
-pub(super) fn paint(chart: &Chart, painter: &mut impl Painter) {
+fn alignment_axis_label(alignment: Alignment) -> &'static str {
+    match alignment {
+        Alignment::Time => "原始时标 [s]",
+        Alignment::Start | Alignment::Event => "对齐坐标 [s]",
+    }
+}
+
+fn paint_coordinate(coordinate: Option<&CoordinateBasis>, painter: &mut impl Painter) {
+    if let Some(coordinate) = coordinate {
+        let label = truncate_chars(&coordinate.label(), 72);
+        painter.text(
+            WIDTH / 2.0,
+            54.0,
+            &label,
+            10.0,
+            Rgb::MUTED,
+            TextAnchor::Middle,
+        );
+    }
+}
+
+pub(super) fn paint(
+    chart: &Chart,
+    coordinate: Option<&CoordinateBasis>,
+    painter: &mut impl Painter,
+) {
     match chart {
-        Chart::Overlay(overlay) => paint_overlay(overlay, painter),
-        Chart::Scatter(scatter) => paint_scatter(scatter, painter),
+        Chart::Overlay(overlay) => paint_overlay(overlay, coordinate, painter),
+        Chart::Scatter(scatter) => paint_scatter(scatter, coordinate, painter),
         Chart::Histogram(histogram) => paint_histogram(histogram, painter),
         Chart::BoxPlot(boxes) => paint_box_plot(boxes, painter),
         Chart::Heatmap(map) => match map.validate() {
@@ -390,7 +540,7 @@ pub(super) fn paint(chart: &Chart, painter: &mut impl Painter) {
             Err(error) => paint_error("Map 三维图", &error.to_string(), painter),
         },
         Chart::Coverage(coverage) => match validate_coverage(coverage) {
-            Ok(()) => paint_coverage(coverage, painter),
+            Ok(()) => paint_coverage(coverage, coordinate, painter),
             Err(error) => paint_error("工况覆盖", &error, painter),
         },
         Chart::Comparison(comparison) => match validate_comparison(comparison) {
@@ -818,7 +968,11 @@ fn mix(left: (u8, u8, u8), right: (u8, u8, u8), t: f64) -> Rgb {
     )
 }
 
-fn paint_overlay(overlay: &Overlay, painter: &mut impl Painter) {
+fn paint_overlay(
+    overlay: &Overlay,
+    coordinate: Option<&CoordinateBasis>,
+    painter: &mut impl Painter,
+) {
     if let Some(first) = overlay.series.first() {
         let unit = first.unit.trim();
         if overlay
@@ -841,6 +995,7 @@ fn paint_overlay(overlay: &Overlay, painter: &mut impl Painter) {
         overlay.series.len()
     );
     paint_title(painter, &title);
+    paint_coordinate(coordinate, painter);
     let frame = Frame::new(false);
     let mut x_min = f64::INFINITY;
     let mut x_max = f64::NEG_INFINITY;
@@ -862,12 +1017,14 @@ fn paint_overlay(overlay: &Overlay, painter: &mut impl Painter) {
             valid_count += 1;
         }
     }
+    let coverage = overlay_coverage(overlay);
     let mut note = format!(
-        "Alignment: {} · Series {} · Valid {} · Missing {}",
+        "Alignment: {} · Series {} · Valid {} · Missing {} · 覆盖率 {}",
         alignment_label(overlay.alignment),
         overlay.series.len(),
         valid_count,
-        missing_count
+        missing_count,
+        coverage_label(coverage)
     );
     if let Some(gap) = overlay.gap_us {
         note.push_str(&format!(
@@ -890,7 +1047,12 @@ fn paint_overlay(overlay: &Overlay, painter: &mut impl Painter) {
             .unwrap_or(""),
     );
     let x_axis = Axis {
-        label: "Time [s]".to_owned(),
+        label: coordinate
+            .map_or_else(
+                || alignment_axis_label(overlay.alignment),
+                CoordinateBasis::svg_axis_label,
+            )
+            .to_owned(),
         min: x_range_min,
         max: x_range_max,
         ticks: linear_ticks(x_range_min, x_range_max, 5),
@@ -946,12 +1108,17 @@ fn paint_overlay(overlay: &Overlay, painter: &mut impl Painter) {
     paint_footer(painter, &note);
 }
 
-fn paint_scatter(scatter: &Scatter, painter: &mut impl Painter) {
+fn paint_scatter(
+    scatter: &Scatter,
+    coordinate: Option<&CoordinateBasis>,
+    painter: &mut impl Painter,
+) {
     paint_background(painter);
     paint_title(
         painter,
         &format!("XY Scatter: {} vs {}", scatter.x_id, scatter.y_id),
     );
+    paint_coordinate(coordinate, painter);
     let frame = Frame::new(false);
     let valid: Vec<(f64, f64)> = scatter
         .points
@@ -959,12 +1126,14 @@ fn paint_scatter(scatter: &Scatter, painter: &mut impl Painter) {
         .copied()
         .filter(|(x, y)| x.is_finite() && y.is_finite())
         .collect();
+    let coverage = scatter_coverage(scatter);
     let note = format!(
-        "Paired {} · X missing {} · Y missing {} · Skipped {}",
+        "Paired {} · X missing {} · Y missing {} · Skipped {} · 覆盖率 {}",
         valid.len(),
         scatter.x_missing,
         scatter.y_missing,
-        scatter.skipped
+        scatter.skipped,
+        coverage_label(coverage)
     );
     if valid.is_empty() {
         paint_empty(painter, &frame, &note);
@@ -1017,11 +1186,13 @@ fn paint_histogram(histogram: &Histogram, painter: &mut impl Painter) {
     paint_background(painter);
     paint_title(painter, &format!("Histogram: {}", histogram.id));
     let frame = Frame::new(false);
+    let coverage = histogram_coverage(histogram);
     let note = format!(
-        "Valid {} · Missing {} · Bins {}",
+        "Valid {} · Missing {} · Bins {} · 覆盖率 {}",
         histogram.total,
         histogram.missing,
-        histogram.bins.len()
+        histogram.bins.len(),
+        coverage_label(coverage)
     );
     if histogram.bins.is_empty() {
         paint_empty(painter, &frame, &note);
@@ -1104,8 +1275,13 @@ fn paint_box_plot(boxes: &[BoxPlot], painter: &mut impl Painter) {
     paint_background(painter);
     paint_title(painter, "Box Plot");
     let frame = Frame::new(false);
+    let coverage = box_coverage(boxes);
     if boxes.is_empty() {
-        paint_empty(painter, &frame, "Groups 0");
+        paint_empty(
+            painter,
+            &frame,
+            &format!("Groups 0 · 覆盖率 {}", coverage_label(coverage)),
+        );
         return;
     }
     let mut y_min = f64::INFINITY;
@@ -1200,10 +1376,11 @@ fn paint_box_plot(boxes: &[BoxPlot], painter: &mut impl Painter) {
     paint_footer(
         painter,
         &format!(
-            "Groups {} · Valid {} · Missing {}",
+            "Groups {} · Valid {} · Missing {} · 覆盖率 {}",
             boxes.len(),
             total,
-            missing
+            missing,
+            coverage_label(coverage)
         ),
     );
 }
@@ -1299,6 +1476,7 @@ fn paint_heatmap(map: &Heatmap, painter: &mut impl Painter) {
     };
     draw_axes(painter, &frame, &x_axis, &y_axis);
     let stats = map.stats();
+    let coverage = map_coverage(map);
     let (min, max) = stats.map_or((0.0, 0.0), |stats| (stats.min, stats.max));
     let label_cells = map.values.iter().map(Vec::len).sum::<usize>() <= 64;
     paint_heatmap_cells(map, &frame, min, max, label_cells, painter);
@@ -1317,9 +1495,9 @@ fn paint_heatmap(map: &Heatmap, painter: &mut impl Painter) {
             painter,
             &format!(
                 "Valid {} · Missing {} · Coverage {} · Range [{}, {}]{}",
-                stats.valid,
-                stats.missing,
-                format_percent(stats.coverage),
+                coverage.numerator,
+                coverage.denominator.saturating_sub(coverage.numerator),
+                coverage_label(coverage),
                 format_number(stats.min),
                 format_number(stats.max),
                 unit_suffix(&map.unit)
@@ -1329,8 +1507,9 @@ fn paint_heatmap(map: &Heatmap, painter: &mut impl Painter) {
         paint_footer(
             painter,
             &format!(
-                "Valid 0 · Missing {} · Coverage 0.0%",
-                map.values.iter().map(Vec::len).sum::<usize>()
+                "Valid 0 · Missing {} · Coverage {}",
+                coverage.denominator,
+                coverage_label(coverage)
             ),
         );
     }
@@ -1360,6 +1539,7 @@ fn paint_contours(map: &Heatmap, contours: &Contours, painter: &mut impl Painter
     };
     draw_axes(painter, &frame, &x_axis, &y_axis);
     let stats = map.stats();
+    let coverage = map_coverage(map);
     let (min, max) = stats.map_or((0.0, 0.0), |stats| (stats.min, stats.max));
     for_each_grid_cell(
         &x_bounds,
@@ -1425,11 +1605,12 @@ fn paint_contours(map: &Heatmap, contours: &Contours, painter: &mut impl Painter
     paint_footer(
         painter,
         &format!(
-            "Levels {} · Segments {} · Missing cells {} · Coverage {} · Unit {}",
+            "Levels {} · Segments {} · Missing cells {} · Total cells {} · Coverage {} · Unit {}",
             contours.levels.len(),
             contours.segments.len(),
             contours.missing_cells,
-            format_percent(stats.map_or(0.0, |stats| stats.coverage)),
+            coverage.denominator,
+            coverage_label(coverage),
             unit_or_undeclared(&map.unit)
         ),
     );
@@ -1439,8 +1620,13 @@ fn paint_surface(map: &Heatmap, projection: &Projection3d, painter: &mut impl Pa
     paint_background(painter);
     paint_title(painter, &format!("Map 3D Surface: {}", map.id));
     let frame = Frame::new(true);
+    let coverage = map_coverage(map);
     if projection.points.is_empty() {
-        paint_empty(painter, &frame, "No valid samples");
+        paint_empty(
+            painter,
+            &frame,
+            &format!("No valid samples · 覆盖率 {}", coverage_label(coverage)),
+        );
         return;
     }
     painter.rect(
@@ -1497,10 +1683,12 @@ fn paint_surface(map: &Heatmap, projection: &Projection3d, painter: &mut impl Pa
     paint_footer(
         painter,
         &format!(
-            "Points {} · Faces {} · Missing cells {} · Z range [{}, {}]{} · X{} · Y{}",
+            "Points {} · Faces {} · Missing cells {} · Total cells {} · Coverage {} · Z range [{}, {}]{} · X{} · Y{}",
             projection.points.len(),
             projection.faces.len(),
             projection.missing_cells,
+            coverage.denominator,
+            coverage_label(coverage),
             format_number(projection.min_value),
             format_number(projection.max_value),
             unit_suffix(&map.unit),
@@ -1538,12 +1726,17 @@ fn validate_coverage(coverage: &Coverage) -> Result<(), String> {
     Ok(())
 }
 
-fn paint_coverage(coverage: &Coverage, painter: &mut impl Painter) {
+fn paint_coverage(
+    coverage: &Coverage,
+    coordinate: Option<&CoordinateBasis>,
+    painter: &mut impl Painter,
+) {
     paint_background(painter);
     paint_title(
         painter,
         &format!("Condition Coverage: {} x {}", coverage.x_id, coverage.y_id),
     );
+    paint_coordinate(coordinate, painter);
     let frame = Frame::new(true);
     let x_min = coverage.x_edges[0];
     let x_max = coverage.x_edges[coverage.x_edges.len() - 1];
@@ -1622,7 +1815,7 @@ fn paint_coverage(coverage: &Coverage, painter: &mut impl Painter) {
             coverage.samples,
             coverage.occupied,
             coverage.cells(),
-            format_percent(coverage.coverage()),
+            coverage_label(condition_coverage_ratio(coverage)),
             coverage.missing
         ),
     );
@@ -1771,12 +1964,13 @@ fn paint_comparison(comparison: &Comparison, painter: &mut impl Painter) {
     paint_footer(
         painter,
         &format!(
-            "Compared {} · Changed {} (|d|>{}) · Missing {} · Coverage {} · Mean d {} · Max |d| {}",
+            "Compared {} · Total {} · Changed {} (|d|>{}) · Missing {} · Coverage {} · Mean d {} · Max |d| {}",
             comparison.compared,
+            comparison.cells(),
             comparison.changed,
             format_number(comparison.tolerance),
             comparison.missing,
-            format_percent(comparison.coverage()),
+            coverage_label(comparison_coverage(comparison)),
             format_signed(comparison.mean_delta),
             format_number(comparison.max_abs_delta)
         ),
@@ -1787,6 +1981,7 @@ fn paint_comparison(comparison: &Comparison, painter: &mut impl Painter) {
 mod tests {
     use super::*;
     use crate::analysis::AlignedSeries;
+    use openape_format_mf4::{EVENT_CAUSE_TOOL, EVENT_TYPE_MARKER};
 
     #[derive(Default)]
     struct RecordingPainter {
@@ -1858,7 +2053,58 @@ mod tests {
         let description = describe(&Chart::Heatmap(map));
         assert_eq!(description.missing, 1);
         assert_eq!(description.units, vec!["Nm", "rpm", "%"]);
-        assert!(description.detail.contains("覆盖率 75.0%"));
+        assert_eq!(
+            description.coverage,
+            CoverageRatio {
+                numerator: 3,
+                denominator: 4,
+            }
+        );
+        assert!(description.detail.contains("覆盖率 75.0%（3/4）"));
+    }
+
+    #[test]
+    fn coverage_keeps_sample_and_grid_denominators() {
+        let scatter = Scatter {
+            x_id: "xcp:rpm".to_owned(),
+            x_unit: "rpm".to_owned(),
+            y_id: "can:speed".to_owned(),
+            y_unit: "km/h".to_owned(),
+            points: vec![(1000.0, 10.0)],
+            x_missing: 1,
+            y_missing: 0,
+            skipped: 1,
+        };
+        let description = describe(&Chart::Scatter(scatter));
+        assert_eq!(
+            description.coverage,
+            CoverageRatio {
+                numerator: 2,
+                denominator: 4,
+            }
+        );
+        assert!(description.detail.contains("全部样本 4"));
+
+        let coverage = Coverage {
+            x_id: "xcp:rpm".to_owned(),
+            x_unit: "rpm".to_owned(),
+            y_id: "can:load".to_owned(),
+            y_unit: "%".to_owned(),
+            x_edges: vec![0.0, 1.0],
+            y_edges: vec![0.0, 1.0],
+            counts: vec![vec![1]],
+            samples: 1,
+            missing: 0,
+            occupied: 1,
+        };
+        let description = describe(&Chart::Coverage(coverage));
+        assert_eq!(
+            description.coverage,
+            CoverageRatio {
+                numerator: 1,
+                denominator: 1,
+            }
+        );
     }
 
     #[test]
@@ -1884,13 +2130,64 @@ mod tests {
             ],
         };
         let mut painter = RecordingPainter::default();
-        paint(&Chart::Overlay(overlay), &mut painter);
+        paint(&Chart::Overlay(overlay), None, &mut painter);
         assert_eq!(painter.polylines, 0);
         assert!(
             painter
                 .texts
                 .iter()
                 .any(|text| text.contains("不同单位不能共用同一纵轴"))
+        );
+    }
+
+    #[test]
+    fn overlay_axes_distinguish_original_time_and_aligned_coordinates() {
+        let original = Overlay {
+            alignment: Alignment::Time,
+            gap_us: None,
+            series: vec![AlignedSeries {
+                recording: "track-001".to_owned(),
+                source: 0,
+                id: "xcp:rpm".to_owned(),
+                unit: "rpm".to_owned(),
+                points: vec![(1_000, 1000.0)],
+            }],
+        };
+        let mut painter = RecordingPainter::default();
+        paint(
+            &Chart::Overlay(original),
+            Some(&CoordinateBasis::OriginalTime),
+            &mut painter,
+        );
+        assert!(painter.texts.iter().any(|text| text == "原始时标 [s]"));
+
+        let identity = super::super::EventIdentity {
+            name: "1".to_owned(),
+            comment: "launch".to_owned(),
+            event_type: EVENT_TYPE_MARKER,
+            cause: EVENT_CAUSE_TOOL,
+        };
+        let aligned = Overlay {
+            alignment: Alignment::Event,
+            gap_us: None,
+            series: vec![AlignedSeries {
+                recording: "track-001".to_owned(),
+                source: 0,
+                id: "xcp:rpm".to_owned(),
+                unit: "rpm".to_owned(),
+                points: vec![(-1_000, 1000.0), (0, 1500.0)],
+            }],
+        };
+        let coordinate = CoordinateBasis::AlignedEvent(identity);
+        let mut painter = RecordingPainter::default();
+        paint(&Chart::Overlay(aligned), Some(&coordinate), &mut painter);
+        assert!(painter.texts.iter().any(|text| text == "对齐坐标 [s]"));
+        assert!(painter.texts.iter().any(|text| text.contains("launch")));
+        assert!(
+            painter
+                .texts
+                .iter()
+                .any(|text| text.contains("覆盖率 100.0%（2/2）"))
         );
     }
 }

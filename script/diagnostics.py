@@ -50,6 +50,9 @@ FIXTURE_KEYS = {"path", "format", "sha256"}
 EXPECTATION_KEYS = {"verdict", "outcome"}
 TEST_SCOPE = "test-process"
 GUIDE_SCOPE = "package-guide"
+CASE_TIMEOUT_SECONDS = 180
+GUIDE_TIMEOUT_SECONDS = 600
+ELAPSED_GRACE_SECONDS = 1
 CLEANUP_RECEIPT_KEYS = {
     "scope", "isolated_tmpdir", "entries_removed", "removed", "absent",
     "process_exited", "exit_code", "case_id", "attachment_sha256",
@@ -181,6 +184,37 @@ def _unique_object(pairs):
         require(key not in result, f"预期清单包含重复键: {key}")
         result[key] = value
     return result
+
+
+def _strict_json_loads(payload, label):
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, f"{label}包含重复键: {key}")
+            result[key] = value
+        return result
+
+    def reject_constant(value):
+        raise ValueError(f"{label}包含非有限数值: {value}")
+
+    try:
+        return json.loads(payload, object_pairs_hook=unique_object,
+                          parse_constant=reject_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"{label}不是合法 UTF-8 JSON") from error
+
+
+def _same_json(left, right):
+    def encoded(value):
+        return json.dumps(
+            value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            allow_nan=False,
+        )
+
+    try:
+        return encoded(left) == encoded(right)
+    except (TypeError, ValueError) as error:
+        raise ValueError("诊断证据包含非法的 JSON 数值或类型") from error
 
 
 def validate_manifest(document, root=ROOT):
@@ -732,10 +766,7 @@ def recovery_evidence(case, log):
         require(not entries, "非恢复用例包含恢复证据")
         return {}
     require(len(entries) == 1 and entries[0].startswith("OPENAPE_RECOVERY "), "恢复证据条数不符")
-    try:
-        measured = json.loads(entries[0][len("OPENAPE_RECOVERY "):])
-    except json.JSONDecodeError as error:
-        raise ValueError("恢复实测记录不是合法 JSON") from error
+    measured = _strict_json_loads(entries[0][len("OPENAPE_RECOVERY "):], "恢复实测记录")
     require(json.dumps(measured, sort_keys=True) == json.dumps(expected, sort_keys=True))
     return {"observed": measured}
 
@@ -756,6 +787,9 @@ def test_log_observation(case, log):
         "测试输出顺序异常",
     )
     finished = float(match.group(2)) if match.group(2) is not None else None
+    if finished is not None:
+        require(math.isfinite(finished) and 0 <= finished <= CASE_TIMEOUT_SECONDS,
+                "测试耗时非有限或超过超时限制")
     return {
         "scope": TEST_SCOPE,
         "test": expected,
@@ -826,7 +860,8 @@ def run(root, platform, commit):
                                      OPENAPE_TEST_WORKER=str(worker),
                                      OPENAPE_TEST_SCRIPT_WORKER=str(worker),
                                      OPENAPE_TEST_CLI=str(package / executable(platform, "openape"))),
-                            stdout=output, stderr=subprocess.STDOUT, timeout=180, check=False)
+                            stdout=output, stderr=subprocess.STDOUT,
+                            timeout=CASE_TIMEOUT_SECONDS, check=False)
                     except subprocess.TimeoutExpired as error:
                         raise ValueError(f"诊断用例超时: {row['expected']}") from error
                 require(result.returncode == 0,
@@ -847,30 +882,51 @@ def verify(root, platform, commit, package_hash):
     def read(name):
         path = directory / name
         require(not path.is_symlink())
-        return json.loads(path.read_bytes())
+        return _strict_json_loads(path.read_bytes(), name)
 
+    def validate_versions(rows, label):
+        require(isinstance(rows, list) and rows, f"{label}必须是非空数组")
+        for row in rows:
+            require(isinstance(row, dict), f"{label}用例必须是对象")
+            require(type(row.get("schema_version")) is int
+                    and row["schema_version"] == SCHEMA_VERSION,
+                    f"{label} schema_version 不符")
+
+    stored_plan = read("plan.json")
+    stored_rows = read("results.json")
+    validate_versions(stored_plan, "plan.json")
+    validate_versions(stored_rows, "results.json")
     cases = plan(root, platform, commit, package_hash)
+    require(_same_json(stored_plan, cases), "诊断计划与预期不符")
+    require(len(stored_rows) == len(cases), "诊断结果数量与计划不符")
     package = root / platform
     if package.exists() or package.is_symlink():
         require(package.is_dir() and not package.is_symlink(), "候选包目录无效")
         verify_package_fixtures(package.resolve(), cases)
-    require(read("plan.json") == cases)
-    rows = read("results.json")
-    require(isinstance(rows, list) and len(rows) == len(cases))
+    rows = stored_rows
     for case, row in zip(cases, rows):
         path = directory / case["attachment"]
         require(isinstance(row, dict))
         require(path.parent == directory and not path.is_symlink())
+        require(path.is_file(), f"诊断附件不是普通文件: {case['case_id']}")
+        require(path.stat().st_size > 0, f"诊断附件为空: {case['case_id']}")
         elapsed = row.get("elapsed")
-        require(type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0)
+        require(type(elapsed) in (int, float)
+                and (type(elapsed) is int or math.isfinite(elapsed))
+                and elapsed >= 0, "诊断用例耗时无效")
+        limit = GUIDE_TIMEOUT_SECONDS if case["target"] == GUIDE else (
+            CASE_TIMEOUT_SECONDS + ELAPSED_GRACE_SECONDS)
+        require(elapsed <= limit, f"诊断用例超时: {case['case_id']}")
         expected_hash = digest(path)
         log = path.read_text(encoding="utf8")
         observed = observed_evidence(case, log)
         require("observed" in row, "诊断结果缺少 observed 实测")
-        require(row["observed"] == observed, f"诊断 observed 与实际输出不符: {case['case_id']}")
+        require(_same_json(row["observed"], observed),
+                f"诊断 observed 与实际输出不符: {case['case_id']}")
         require("cleanup_receipt" in row, "诊断结果缺少独立清理回执")
         receipt = validate_cleanup_receipt(case, row["cleanup_receipt"], expected_hash)
-        require(row == dict(case, elapsed=elapsed, status="passed", exit_code=0,
-                            sha256=expected_hash, observed=observed, cleanup_receipt=receipt),
+        require(_same_json(row, dict(
+                    case, elapsed=elapsed, status="passed", exit_code=0,
+                    sha256=expected_hash, observed=observed, cleanup_receipt=receipt)),
                 f"诊断结果与预期不符: {case['case_id']}")
     return len(cases)

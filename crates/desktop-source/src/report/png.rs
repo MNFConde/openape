@@ -1,11 +1,11 @@
 //! 纯标准库 PNG 输出：5×7 位图字体、图表栅格化与真实 PNG/zlib 编码。
 
-use super::ReportDocument;
 use super::chart::{self, Painter, Rgb, TextAnchor};
 use super::support::{
     ascii_text, format_number, format_percent, format_time_range, truncate_chars,
     unit_or_undeclared,
 };
+use super::{CoordinateBasis, ReportDocument};
 use crate::analysis::Chart;
 
 pub(super) struct Raster {
@@ -410,10 +410,10 @@ impl Painter for Raster {
     }
 }
 
-pub(super) fn render_chart(chart: &Chart) -> Vec<u8> {
+pub(super) fn render_chart(chart: &Chart, coordinate: Option<&CoordinateBasis>) -> Vec<u8> {
     let mut raster = Raster::new(chart::WIDTH as usize, chart::HEIGHT as usize);
-    chart::paint(chart, &mut raster);
-    raster.encode_png(&chart::metadata(chart))
+    chart::paint(chart, coordinate, &mut raster);
+    raster.encode_png(&chart::metadata(chart, coordinate))
 }
 
 pub(super) fn render_report(report: &ReportDocument) -> Vec<u8> {
@@ -488,12 +488,12 @@ pub(super) fn render_report(report: &ReportDocument) -> Vec<u8> {
         (330.0, "Unit", 11),
         (410.0, "Valid", 7),
         (465.0, "Missing", 8),
-        (525.0, "Cov", 8),
-        (580.0, "Gaps", 6),
-        (635.0, "Min", 9),
-        (695.0, "Max", 9),
-        (755.0, "Mean", 9),
-        (815.0, "Range", 22),
+        (525.0, "Coverage N/D", 16),
+        (650.0, "Gaps", 6),
+        (700.0, "Min", 9),
+        (750.0, "Max", 9),
+        (800.0, "Mean", 9),
+        (850.0, "Range", 30),
     ];
     let header_y = table_top as f32 + 28.0;
     for (x, label, _) in columns {
@@ -509,20 +509,26 @@ pub(super) fn render_report(report: &ReportDocument) -> Vec<u8> {
     );
     for (row, track) in report.tracks.iter().take(MAX_SUMMARY_ROWS).enumerate() {
         let y = header_y + 30.0 + row as f32 * ROW_HEIGHT as f32;
-        let stats = track.stats;
+        let summary = &track.summary;
+        let stats = summary.stats;
         let values = [
             truncate_chars(&track.key, 10),
             truncate_chars(&track.source, 12),
-            truncate_chars(&track.channel, 18),
-            truncate_chars(&unit_or_undeclared(&track.unit), 11),
-            track.valid.to_string(),
-            track.missing.to_string(),
-            format_percent(track.coverage),
+            truncate_chars(&summary.id, 18),
+            truncate_chars(&unit_or_undeclared(&summary.unit), 11),
+            summary.valid.to_string(),
+            summary.missing.to_string(),
+            format!(
+                "{}/{} ({})",
+                summary.valid,
+                summary.samples,
+                format_percent(summary.coverage)
+            ),
             track.gaps.to_string(),
             stats.map_or_else(|| "—".to_owned(), |stats| format_number(stats.min)),
             stats.map_or_else(|| "—".to_owned(), |stats| format_number(stats.max)),
             stats.map_or_else(|| "—".to_owned(), |stats| format_number(stats.mean)),
-            format_time_range(track.first_time_us, track.last_time_us),
+            format_time_range(summary.first_time_us, summary.last_time_us),
         ];
         for ((x, _, max_chars), value) in columns.iter().zip(values.iter()) {
             let value = truncate_chars(value, *max_chars);
@@ -557,7 +563,7 @@ pub(super) fn render_report(report: &ReportDocument) -> Vec<u8> {
         let left = MARGIN + column * (MINI_WIDTH + MINI_GAP);
         let top = charts_top + row * (MINI_HEIGHT + 18);
         let mut mini = Raster::new(chart::WIDTH as usize, chart::HEIGHT as usize);
-        chart::paint(&chart.chart, &mut mini);
+        chart::paint(&chart.chart, chart.coordinate.as_ref(), &mut mini);
         raster.blit_scaled(&mini, left, top, MINI_WIDTH, MINI_HEIGHT);
         raster.rect(
             left as f32,
@@ -595,15 +601,18 @@ pub(super) fn render_report(report: &ReportDocument) -> Vec<u8> {
         .iter()
         .map(|track| {
             format!(
-                "{} {} unit={} samples={} valid={} missing={} coverage={} gaps={}",
+                "{} {} unit={} samples={} valid={} missing={} coverage={}/{} ({}) gaps={} time_basis={}",
                 track.key,
-                track.channel,
-                unit_or_undeclared(&track.unit),
-                track.samples,
-                track.valid,
-                track.missing,
-                format_percent(track.coverage),
-                track.gaps
+                track.summary.id,
+                unit_or_undeclared(&track.summary.unit),
+                track.summary.samples,
+                track.summary.valid,
+                track.summary.missing,
+                track.summary.valid,
+                track.summary.samples,
+                format_percent(track.summary.coverage),
+                track.gaps,
+                super::ORIGINAL_TIME_BASIS
             )
         })
         .collect::<Vec<_>>()
@@ -615,8 +624,10 @@ pub(super) fn render_report(report: &ReportDocument) -> Vec<u8> {
         (
             "Missing".to_owned(),
             format!(
-                "{} (coverage {})",
+                "{} (coverage {}/{}, {})",
                 report.total_missing,
+                report.total_valid,
+                report.total_samples,
                 format_percent(if report.total_samples == 0 {
                     0.0
                 } else {
@@ -907,12 +918,14 @@ mod tests {
             total: 0,
             missing: 3,
         });
-        let bytes = render_chart(&chart);
+        let bytes = render_chart(&chart, None);
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(bytes.windows(4).any(|window| window == b"IHDR"));
         assert!(bytes.windows(4).any(|window| window == b"IDAT"));
         assert!(bytes.windows(4).any(|window| window == b"IEND"));
         assert!(bytes.windows(6).any(|window| window == b"xcp:rp"));
+        assert!(bytes.windows(15).any(|window| window == b"CoverageNumerat"));
+        assert!(bytes.windows(3).any(|window| window == b"0/3"));
     }
 
     #[test]

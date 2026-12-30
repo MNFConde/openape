@@ -4908,6 +4908,7 @@ dependencies = [
  "openape-sim-ecu",
  "openape-workbench",
  "openape-xcp",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",

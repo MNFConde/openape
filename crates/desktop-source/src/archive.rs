@@ -1,9 +1,11 @@
 //! P10.13 离线试验归档：按车辆、工况和批次打包试验材料并独立校验重开。
 //!
 //! 归档是目录而非单文件。目录内固定包含 `manifest.json` 与 `SHA256SUMS`，
-//! 其余载荷按角色放在 `recordings/`、`events/`、`cdfx/`、`dependencies/`、
-//! `scripts/`、`audit/` 与 `report/`。清单记录逐文件大小、SHA-256、MF4 重开
-//! 摘要、事件计数、CDFX 差异和轴引用；校验清单额外覆盖清单自身。
+//! 其余载荷按角色放置：录制、脚本、审计、报告与单独添加的工程依赖分别位于
+//! `recordings/`、`scripts/`、`audit/`、`report/` 与 `dependencies/`，便携工程
+//! 原有依赖保留其包内安全相对路径；事件与前后 CDFX 固定为 `events/events.json`
+//! 与 `cdfx/` 下三个文件。清单记录逐文件大小、SHA-256、MF4 重开摘要、事件计数、
+//! CDFX 差异和轴引用；校验清单额外覆盖清单自身。
 //!
 //! 导出先写同父目录临时目录，全部校验通过后再整体改名，失败不留下半成品。
 //! 重开从归档目录重新读取并复算：MF4 用独立读端重新解析，CDFX 差异按前后
@@ -355,8 +357,9 @@ pub struct CdfxDiff {
 }
 
 impl CdfxDiff {
-    /// 从前后 CDFX 字节计算差异。优先按 `SW-INSTANCE` 的取值提取，
-    /// 无法提取时退回逐行比较；结果不依赖原始绝对路径，可独立复算。
+    /// 从前后 CDFX 字节计算差异。优先按 `SW-INSTANCE` 的取值提取；
+    /// 取值未变化或无法提取时退回逐行比较，避免单位、轴容器等变化被吞掉。
+    /// 结果不依赖原始绝对路径，可独立复算。
     pub fn compute(before: &[u8], after: &[u8]) -> Self {
         let before_text = decode_text(before);
         let after_text = decode_text(after);
@@ -378,7 +381,9 @@ impl CdfxDiff {
                     after: after_values.map(|values| values.join(", ")),
                 });
             }
-            return Self { changes };
+            if !changes.is_empty() {
+                return Self { changes };
+            }
         }
         Self {
             changes: line_diff(&before_text, &after_text),
@@ -621,8 +626,8 @@ impl ExperimentArchive {
             ));
         }
         let mut staged_paths = Vec::with_capacity(pending.len());
-        for (role, path, bytes, _) in &pending {
-            self.check_new_file(*role, path, bytes, &staged_paths)?;
+        for (role, path, bytes, kind) in &pending {
+            self.check_new_file(*role, path, bytes, *kind, &staged_paths)?;
             staged_paths.push(path.clone());
         }
         for (role, path, bytes, kind) in pending {
@@ -698,8 +703,8 @@ impl ExperimentArchive {
         after: impl Into<Vec<u8>>,
     ) -> BoxResult<()> {
         let pair = CdfxPair::new(before, after)?;
-        let mut detected = scan_axis_references(&pair.before);
-        detected.extend(scan_axis_references(&pair.after));
+        let mut detected = scan_axis_references(&pair.before)?;
+        detected.extend(scan_axis_references(&pair.after)?);
         for reference in detected {
             merge_axis_reference(&mut self.axis_references, reference);
         }
@@ -801,7 +806,7 @@ impl ExperimentArchive {
                 redacted: self.redacted,
                 info: self.info.clone(),
                 event_count: self.events.len() as u64,
-                axis_references: self.merged_axis_references(),
+                axis_references: self.merged_axis_references()?,
                 recordings,
                 entries,
             };
@@ -874,7 +879,7 @@ impl ExperimentArchive {
         bytes: Vec<u8>,
         kind: Option<DependencyKind>,
     ) -> BoxResult<()> {
-        self.check_new_file(role, &path, &bytes, &[])?;
+        self.check_new_file(role, &path, &bytes, kind, &[])?;
         self.files.push(ArchiveFile {
             path,
             role,
@@ -890,16 +895,13 @@ impl ExperimentArchive {
         role: Role,
         path: &str,
         bytes: &[u8],
+        kind: Option<DependencyKind>,
         pending: &[String],
     ) -> BoxResult<()> {
         validate_relative_path(path)?;
+        validate_role_path(role, path)?;
+        validate_role_kind(role, kind)?;
         check_entry_size(path, bytes)?;
-        if role == Role::Project && path != PROJECT_PATH {
-            return Err(format!("工程配置路径必须为 {PROJECT_PATH}"));
-        }
-        if role != Role::Project && path == PROJECT_PATH {
-            return Err(format!("路径 {PROJECT_PATH} 仅用于工程配置"));
-        }
         for internal in [
             MANIFEST_FILE,
             CHECKSUM_FILE,
@@ -973,13 +975,9 @@ impl ExperimentArchive {
                 return Err(format!("载荷文件 {} 的角色非法", file.path));
             }
             validate_relative_path(&file.path)?;
+            validate_role_path(file.role, &file.path)?;
+            validate_role_kind(file.role, file.kind)?;
             check_entry_size(&file.path, &file.bytes)?;
-            if file.role == Role::Project && file.path != PROJECT_PATH {
-                return Err(format!("工程配置路径必须为 {PROJECT_PATH}"));
-            }
-            if file.role != Role::Project && file.path == PROJECT_PATH {
-                return Err(format!("路径 {PROJECT_PATH} 仅用于工程配置"));
-            }
             total = total
                 .checked_add(file.bytes.len() as u64)
                 .ok_or("归档大小溢出")?;
@@ -1017,15 +1015,15 @@ impl ExperimentArchive {
         validate_project(config, dependencies)
     }
 
-    fn merged_axis_references(&self) -> Vec<AxisReference> {
+    fn merged_axis_references(&self) -> BoxResult<Vec<AxisReference>> {
         let mut merged = Vec::new();
         for reference in &self.axis_references {
             merge_axis_reference(&mut merged, reference.clone());
         }
         if let Some(cdfx) = &self.cdfx {
-            for reference in scan_axis_references(&cdfx.before)
+            for reference in scan_axis_references(&cdfx.before)?
                 .into_iter()
-                .chain(scan_axis_references(&cdfx.after))
+                .chain(scan_axis_references(&cdfx.after)?)
             {
                 merge_axis_reference(&mut merged, reference);
             }
@@ -1035,7 +1033,7 @@ impl ExperimentArchive {
                 .cmp(&right.owner)
                 .then_with(|| left.reference.cmp(&right.reference))
         });
-        merged
+        Ok(merged)
     }
 
     fn build_payloads(&self) -> BoxResult<Vec<Payload<'_>>> {
@@ -1143,6 +1141,9 @@ fn read_archive(dir: &Path) -> Result<(ExperimentArchive, Verification), String>
     expected_paths.insert(MANIFEST_FILE.to_owned());
     expected_paths.insert(CHECKSUM_FILE.to_owned());
 
+    let entries_within_limit = manifest.entries.len() <= MAX_ENTRIES;
+    let mut declared_total = 0u64;
+    let mut declared_total_ok = true;
     let mut manifest_valid_paths = BTreeSet::new();
     let mut valid_entries: Vec<&ManifestEntry> = Vec::new();
     for entry in &manifest.entries {
@@ -1154,11 +1155,24 @@ fn read_archive(dir: &Path) -> Result<(ExperimentArchive, Verification), String>
             );
             continue;
         }
-        if entry.path == MANIFEST_FILE || entry.path == CHECKSUM_FILE {
+        if path_conflicts(&entry.path, MANIFEST_FILE) || path_conflicts(&entry.path, CHECKSUM_FILE)
+        {
             push_invalid(
                 &mut invalid,
                 MANIFEST_FILE,
                 format!("条目占用保留路径 {}", entry.path),
+            );
+            continue;
+        }
+        if let Err(error) = validate_role_path(entry.role, &entry.path) {
+            push_invalid(
+                &mut invalid,
+                MANIFEST_FILE,
+                format!(
+                    "条目 {} 与角色 {} 不符：{error}",
+                    entry.path,
+                    entry.role.as_str()
+                ),
             );
             continue;
         }
@@ -1186,6 +1200,13 @@ fn read_archive(dir: &Path) -> Result<(ExperimentArchive, Verification), String>
                 format!("条目 {} 的 sha256 非法", entry.path),
             );
         }
+        if entry.role != Role::Dependency && entry.kind.is_some() {
+            push_invalid(
+                &mut invalid,
+                MANIFEST_FILE,
+                format!("条目 {} 不是工程依赖，不能声明依赖类型", entry.path),
+            );
+        }
         if let Some(kind) = &entry.kind
             && DependencyKind::parse(kind).is_none()
         {
@@ -1195,8 +1216,28 @@ fn read_archive(dir: &Path) -> Result<(ExperimentArchive, Verification), String>
                 format!("条目 {} 的依赖类型无效：{kind}", entry.path),
             );
         }
+        match declared_total.checked_add(entry.size) {
+            Some(total) if total <= MAX_ARCHIVE_BYTES => declared_total = total,
+            Some(total) => {
+                if declared_total_ok {
+                    push_invalid(
+                        &mut invalid,
+                        MANIFEST_FILE,
+                        format!("归档声明总大小 {total} 字节超过上限 {MAX_ARCHIVE_BYTES}"),
+                    );
+                }
+                declared_total = total;
+                declared_total_ok = false;
+            }
+            None => {
+                if declared_total_ok {
+                    push_invalid(&mut invalid, MANIFEST_FILE, "归档声明总大小溢出");
+                }
+                declared_total_ok = false;
+            }
+        }
     }
-    if manifest.entries.len() > MAX_ENTRIES {
+    if !entries_within_limit {
         push_invalid(
             &mut invalid,
             MANIFEST_FILE,
@@ -1283,6 +1324,9 @@ fn read_archive(dir: &Path) -> Result<(ExperimentArchive, Verification), String>
 
     let mut verified_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for entry in &valid_entries {
+        if !entries_within_limit || !declared_total_ok {
+            continue;
+        }
         if !actual_files.contains(&entry.path) {
             continue;
         }
@@ -1429,14 +1473,18 @@ fn read_archive(dir: &Path) -> Result<(ExperimentArchive, Verification), String>
             .first()
             .and_then(|entry| verified_bytes.get(&entry.path));
         if let (Some(before), Some(after)) = (before, after) {
-            scanned_axis_refs.extend(scan_axis_references(before));
-            scanned_axis_refs.extend(scan_axis_references(after));
+            for (path, bytes) in [(CDFX_BEFORE_PATH, before), (CDFX_AFTER_PATH, after)] {
+                match scan_axis_references(bytes) {
+                    Ok(found) => scanned_axis_refs.extend(found),
+                    Err(error) => push_invalid(&mut invalid, path, error),
+                }
+            }
         }
         if let (Some(before), Some(after), Some(diff_bytes)) = (before, after, diff_bytes) {
             match serde_json::from_slice::<CdfxDiff>(diff_bytes) {
                 Ok(stored) => {
-                    cdfx_changes = stored.changes.len();
                     let computed = CdfxDiff::compute(before, after);
+                    cdfx_changes = computed.changes.len();
                     if stored != computed {
                         push_tampered(
                             &mut tampered,
@@ -1463,7 +1511,9 @@ fn read_archive(dir: &Path) -> Result<(ExperimentArchive, Verification), String>
     let mut recordings = Vec::new();
     let mut recording_manifest: BTreeMap<&str, &RecordingSummary> = BTreeMap::new();
     for summary in &manifest.recordings {
-        if let Err(error) = validate_relative_path(&summary.path) {
+        if let Err(error) = validate_relative_path(&summary.path)
+            .and_then(|()| validate_role_path(Role::Recording, &summary.path))
+        {
             push_invalid(
                 &mut invalid,
                 MANIFEST_FILE,
@@ -1922,85 +1972,51 @@ fn merge_axis_reference(merged: &mut Vec<AxisReference>, record: AxisReference) 
     }
 }
 
-fn scan_axis_references(bytes: &[u8]) -> Vec<AxisReference> {
+fn scan_axis_references(bytes: &[u8]) -> BoxResult<Vec<AxisReference>> {
     let text = decode_text(bytes);
-    let mut references = Vec::new();
-    let mut cursor = 0usize;
-    while let Some(offset) = text[cursor..].find("<SW-AXIS-CONTS") {
-        let start = cursor + offset;
-        let Some(tag_end_rel) = text[start..].find('>') else {
-            break;
-        };
-        let tag_end = start + tag_end_rel + 1;
-        let self_closing = text[start..tag_end]
-            .trim_end_matches('>')
-            .trim_end()
-            .ends_with('/');
-        let block_end = if self_closing {
-            tag_end
-        } else {
-            text[tag_end..]
-                .find("</SW-AXIS-CONTS>")
-                .map_or(text.len(), |end| tag_end + end)
-        };
-        let owner = last_short_name(&text[..start]).unwrap_or_else(|| "unknown".to_owned());
-        let block = &text[tag_end..block_end];
-        let mut inner_cursor = 0usize;
-        while let Some(ref_offset) = block[inner_cursor..].find("<SW-INSTANCE-REF") {
-            let ref_start = inner_cursor + ref_offset;
-            let Some(ref_tag_end_rel) = block[ref_start..].find('>') else {
-                break;
-            };
-            let ref_tag_end = ref_start + ref_tag_end_rel + 1;
-            let ref_self_closing = block[ref_start..ref_tag_end]
-                .trim_end_matches('>')
-                .trim_end()
-                .ends_with('/');
-            let (inner_end, next_cursor) = if ref_self_closing {
-                (ref_tag_end, ref_tag_end)
-            } else {
-                match block[ref_tag_end..].find("</SW-INSTANCE-REF>") {
-                    Some(close_rel) => {
-                        let close_start = ref_tag_end + close_rel;
-                        (close_start, close_start + "</SW-INSTANCE-REF>".len())
-                    }
-                    None => (block.len(), block.len()),
-                }
-            };
-            let reference = strip_tags(&block[ref_tag_end..inner_end]);
-            let reference = if reference.is_empty() {
-                "<未填写引用>".to_owned()
-            } else {
-                reference
-            };
-            references.push(AxisReference::unsupported(owner.clone(), reference));
-            inner_cursor = next_cursor;
+    let options = roxmltree::ParsingOptions {
+        nodes_limit: 2_000_000,
+        ..Default::default()
+    };
+    let doc = roxmltree::Document::parse_with_options(&text, options)
+        .map_err(|error| format!("无法核对 CDFX 轴引用：{error}"))?;
+    let mut references = BTreeSet::new();
+    let mut remaining = MAX_MANIFEST_BYTES;
+    for node in doc
+        .descendants()
+        .filter(|n| n.has_tag_name("SW-INSTANCE-REF"))
+    {
+        if !node.ancestors().any(|n| n.has_tag_name("SW-AXIS-CONTS")) {
+            continue;
         }
-        cursor = block_end.max(tag_end);
-    }
-    references
-}
-
-fn last_short_name(prefix: &str) -> Option<String> {
-    let start = prefix.rfind("<SHORT-NAME")?;
-    let open_end = start + prefix[start..].find('>')? + 1;
-    let close = prefix[open_end..].find("</SHORT-NAME>")?;
-    let name = strip_tags(&prefix[open_end..open_end + close]);
-    (!name.is_empty()).then_some(name)
-}
-
-fn strip_tags(segment: &str) -> String {
-    let mut text = String::new();
-    let mut in_tag = false;
-    for ch in segment.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            _ if !in_tag => text.push(ch),
-            _ => {}
+        let owner = node
+            .ancestors()
+            .find(|n| n.has_tag_name("SW-INSTANCE"))
+            .and_then(|instance| instance.children().find(|n| n.has_tag_name("SHORT-NAME")))
+            .and_then(|n| n.text())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        let value: String = node
+            .children()
+            .filter(|n| n.is_text())
+            .filter_map(|n| n.text())
+            .collect();
+        let reference = match value.trim() {
+            "" => "<未填写引用>",
+            name => name,
+        };
+        // 重复引用只计一次，避免同一长实例名按轴数无限放大。
+        if references.insert((owner, reference.to_owned())) {
+            remaining = remaining
+                .checked_sub((owner.len() + reference.len()) as u64)
+                .ok_or("CDFX 轴引用超出归档清单大小限制")?;
         }
     }
-    decode_entities(text.trim())
+    Ok(references
+        .into_iter()
+        .map(|(owner, reference)| AxisReference::unsupported(owner, reference))
+        .collect())
 }
 
 fn xml_instances(text: &str) -> BTreeMap<String, Vec<String>> {
@@ -2588,6 +2604,70 @@ fn validate_path_set(paths: &[String]) -> BoxResult<()> {
     Ok(())
 }
 
+fn validate_role_path(role: Role, path: &str) -> BoxResult<()> {
+    match role {
+        Role::Project if path == PROJECT_PATH => {}
+        Role::Project => {
+            return Err(format!("工程配置路径必须为 {PROJECT_PATH}，实测 {path}"));
+        }
+        Role::Events if path == EVENTS_PATH => {}
+        Role::Events => {
+            return Err(format!("事件文件路径必须为 {EVENTS_PATH}，实测 {path}"));
+        }
+        Role::CdfxBefore if path == CDFX_BEFORE_PATH => {}
+        Role::CdfxBefore => {
+            return Err(format!(
+                "CDFX 前文件路径必须为 {CDFX_BEFORE_PATH}，实测 {path}"
+            ));
+        }
+        Role::CdfxAfter if path == CDFX_AFTER_PATH => {}
+        Role::CdfxAfter => {
+            return Err(format!(
+                "CDFX 后文件路径必须为 {CDFX_AFTER_PATH}，实测 {path}"
+            ));
+        }
+        Role::CdfxDiff if path == CDFX_DIFF_PATH => {}
+        Role::CdfxDiff => {
+            return Err(format!("CDFX 差异路径必须为 {CDFX_DIFF_PATH}，实测 {path}"));
+        }
+        Role::Recording => require_role_dir("录制", path, "recordings")?,
+        Role::Script => require_role_dir("脚本", path, "scripts")?,
+        Role::Audit => require_role_dir("审计", path, "audit")?,
+        Role::Report => require_role_dir("报告", path, "report")?,
+        Role::Dependency => {
+            if path.eq_ignore_ascii_case(PROJECT_PATH) {
+                return Err(format!("路径 {PROJECT_PATH} 仅用于工程配置"));
+            }
+            if let Some(root) = path.split('/').next()
+                && ["events", "cdfx", "recordings", "scripts", "audit", "report"]
+                    .iter()
+                    .any(|reserved| root.eq_ignore_ascii_case(reserved))
+            {
+                return Err(format!("工程依赖路径 {path} 使用了归档保留目录"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_role_dir(label: &str, path: &str, directory: &str) -> BoxResult<()> {
+    if path
+        .strip_prefix(directory)
+        .is_some_and(|rest| rest.starts_with('/'))
+    {
+        Ok(())
+    } else {
+        Err(format!("{label}路径必须位于 {directory}/ 下：{path}"))
+    }
+}
+
+fn validate_role_kind(role: Role, kind: Option<DependencyKind>) -> BoxResult<()> {
+    if role != Role::Dependency && kind.is_some() {
+        return Err(format!("角色 {} 不能携带工程依赖类型", role.as_str()));
+    }
+    Ok(())
+}
+
 fn validate_relative_path(path: &str) -> BoxResult<()> {
     if path.is_empty()
         || path.len() > 512
@@ -2934,12 +3014,23 @@ mod tests {
         let archive = sample_archive(&root, false);
         let out = root.join("archive");
         archive.export(&out).unwrap();
+        fs::remove_file(root.join("source-window.mf4")).unwrap();
 
         let report = ExperimentArchive::verify(&out).unwrap();
         assert!(report.ok(), "{report:?}");
         assert!(!report.redacted);
         assert_eq!(report.events, 2);
-        assert!(report.cdfx_changes >= 1);
+        assert_eq!(report.info.vehicle, "车A");
+        assert_eq!(report.info.condition, "怠速");
+        assert_eq!(report.info.batch, "B-01");
+        assert_eq!(
+            report.info.versions.get("daemon").map(String::as_str),
+            Some("0.5.0")
+        );
+        assert_eq!(
+            report.cdfx_changes,
+            archive.cdfx().unwrap().diff.changes.len()
+        );
         assert!(report.missing.is_empty());
         assert!(report.tampered.is_empty());
         assert!(report.invalid.is_empty());
@@ -2968,6 +3059,15 @@ mod tests {
             reopened.file("project.toml").unwrap().bytes,
             b"schema_version = 1\na2l = \"dependencies/ecu.a2l\"\n"
         );
+        for path in [
+            "dependencies/ecu.a2l",
+            "dependencies/notes.dbc",
+            "scripts/check.lua",
+            "audit/write-audit.jsonl",
+            "report/report.md",
+        ] {
+            assert!(reopened.file(path).is_some(), "重开缺少 {path}");
+        }
 
         let moved = root.join("moved-elsewhere");
         fs::rename(&out, &moved).unwrap();
@@ -3288,6 +3388,20 @@ mod tests {
         assert!(conflict.file("project.toml").is_none());
         assert_eq!(conflict.files().len(), 1);
 
+        let reserved_dependency = PortableProject::new(
+            "schema_version = 1\na2l = \"report/ecu.a2l\"\n",
+            vec![PortableFile::new(
+                "report/ecu.a2l",
+                DependencyKind::A2l,
+                b"ASAP2\n".to_vec(),
+            )],
+        )
+        .unwrap();
+        let mut reserved = ExperimentArchive::new(sample_info()).unwrap();
+        let error = reserved.add_project(&reserved_dependency).unwrap_err();
+        assert!(error.contains("保留目录"), "{error}");
+        assert!(reserved.file("project.toml").is_none());
+
         let mut bad = ExperimentArchive::new(sample_info()).unwrap();
         bad.add_recording("run.mf4", b"not mf4".to_vec()).unwrap();
         let bad_target = root.join("bad-out");
@@ -3327,6 +3441,201 @@ mod tests {
     }
 
     #[test]
+    fn rejects_manifest_role_path_and_kind_mismatches() {
+        let root = temp_dir("manifest-role");
+        let archive = sample_archive(&root, false);
+
+        let role_root = root.join("role-mismatch");
+        archive.export(&role_root).unwrap();
+        mutate_manifest(&role_root, |manifest| {
+            let entry = manifest["entries"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|entry| entry["path"].as_str() == Some("report/report.md"))
+                .unwrap();
+            entry["role"] = json!("dependency");
+            entry["kind"] = json!("a2l");
+        });
+        let report = ExperimentArchive::verify(&role_root).unwrap();
+        assert!(!report.ok());
+        assert!(report.invalid.iter().any(|issue| {
+            issue.path == MANIFEST_FILE
+                && issue.detail.contains("report/report.md")
+                && issue.detail.contains("保留目录")
+        }));
+        assert!(ExperimentArchive::open(&role_root).is_err());
+
+        let path_root = root.join("fixed-path-mismatch");
+        archive.export(&path_root).unwrap();
+        mutate_manifest(&path_root, |manifest| {
+            let entry = manifest["entries"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|entry| entry["path"].as_str() == Some(CDFX_BEFORE_PATH))
+                .unwrap();
+            entry["path"] = json!("cdfx/old.cdfx");
+        });
+        let report = ExperimentArchive::verify(&path_root).unwrap();
+        assert!(!report.ok());
+        assert!(report.invalid.iter().any(|issue| {
+            issue.path == MANIFEST_FILE && issue.detail.contains("CDFX 前文件路径必须为")
+        }));
+        assert!(ExperimentArchive::open(&path_root).is_err());
+
+        let kind_root = root.join("kind-mismatch");
+        archive.export(&kind_root).unwrap();
+        mutate_manifest(&kind_root, |manifest| {
+            let entry = manifest["entries"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|entry| entry["path"].as_str() == Some("report/report.md"))
+                .unwrap();
+            entry["kind"] = json!("a2l");
+        });
+        let report = ExperimentArchive::verify(&kind_root).unwrap();
+        assert!(!report.ok());
+        assert!(report.invalid.iter().any(|issue| {
+            issue.path == MANIFEST_FILE
+                && issue.detail.contains("report/report.md")
+                && issue.detail.contains("不能声明依赖类型")
+        }));
+        assert!(ExperimentArchive::open(&kind_root).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reports_checksum_event_cdfx_size_and_manifest_failures() {
+        let root = temp_dir("verify-negatives");
+        let archive = sample_archive(&root, false);
+
+        let checksum_root = root.join("checksum");
+        archive.export(&checksum_root).unwrap();
+        let mut sums = read_sums(&checksum_root);
+        sums.insert("report/report.md".to_owned(), "0".repeat(64));
+        write_sums(&checksum_root, &sums);
+        let report = ExperimentArchive::verify(&checksum_root).unwrap();
+        assert!(!report.ok());
+        assert!(report.tampered.iter().any(|issue| {
+            issue.path == CHECKSUM_FILE && issue.detail.contains("report/report.md")
+        }));
+        assert!(ExperimentArchive::open(&checksum_root).is_err());
+
+        let missing_sums_root = root.join("missing-sums");
+        archive.export(&missing_sums_root).unwrap();
+        fs::remove_file(missing_sums_root.join(CHECKSUM_FILE)).unwrap();
+        let report = ExperimentArchive::verify(&missing_sums_root).unwrap();
+        assert!(!report.ok());
+        assert!(report.missing.contains(&CHECKSUM_FILE.to_owned()));
+        assert!(ExperimentArchive::open(&missing_sums_root).is_err());
+
+        let events_root = root.join("events");
+        archive.export(&events_root).unwrap();
+        replace_entry(&events_root, EVENTS_PATH, b"not-json");
+        let report = ExperimentArchive::verify(&events_root).unwrap();
+        assert!(!report.ok());
+        assert!(report.invalid.iter().any(|issue| {
+            issue.path == EVENTS_PATH && issue.detail.contains("事件 JSON 无效")
+        }));
+        assert!(ExperimentArchive::open(&events_root).is_err());
+
+        let mf4_root = root.join("mf4");
+        archive.export(&mf4_root).unwrap();
+        replace_entry(&mf4_root, "recordings/run.mf4", b"not-mf4");
+        let report = ExperimentArchive::verify(&mf4_root).unwrap();
+        assert!(!report.ok());
+        assert!(report.tampered.iter().any(|issue| {
+            issue.path == "recordings/run.mf4" && issue.detail.contains("MF4 无法重开")
+        }));
+        assert!(ExperimentArchive::open(&mf4_root).is_err());
+
+        let cdfx_root = root.join("partial-cdfx");
+        archive.export(&cdfx_root).unwrap();
+        fs::remove_file(cdfx_root.join(CDFX_AFTER_PATH)).unwrap();
+        let report = ExperimentArchive::verify(&cdfx_root).unwrap();
+        assert!(!report.ok());
+        assert!(report.missing.contains(&CDFX_AFTER_PATH.to_owned()));
+        assert_eq!(report.cdfx_changes, 0);
+        assert!(ExperimentArchive::open(&cdfx_root).is_err());
+
+        let size_root = root.join("declared-size");
+        archive.export(&size_root).unwrap();
+        mutate_manifest(&size_root, |manifest| {
+            manifest["entries"][0]["size"] = json!(MAX_ARCHIVE_BYTES + 1);
+        });
+        let report = ExperimentArchive::verify(&size_root).unwrap();
+        assert!(!report.ok());
+        assert!(report.invalid.iter().any(|issue| {
+            issue.path == MANIFEST_FILE
+                && issue.detail.contains("归档声明总大小")
+                && issue.detail.contains("超过上限")
+        }));
+        assert!(ExperimentArchive::open(&size_root).is_err());
+
+        let missing_manifest_root = root.join("missing-manifest");
+        archive.export(&missing_manifest_root).unwrap();
+        fs::remove_file(missing_manifest_root.join(MANIFEST_FILE)).unwrap();
+        let error = ExperimentArchive::verify(&missing_manifest_root).unwrap_err();
+        assert!(error.contains("缺少 manifest.json"), "{error}");
+        assert!(ExperimentArchive::open(&missing_manifest_root).is_err());
+
+        let corrupt_manifest_root = root.join("corrupt-manifest");
+        archive.export(&corrupt_manifest_root).unwrap();
+        fs::write(corrupt_manifest_root.join(MANIFEST_FILE), b"{").unwrap();
+        let error = ExperimentArchive::verify(&corrupt_manifest_root).unwrap_err();
+        assert!(error.contains("JSON 无效"), "{error}");
+        assert!(ExperimentArchive::open(&corrupt_manifest_root).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cdfx_diff_and_axis_scan_cover_structural_and_namespaced_changes() {
+        let before = sample_cdfx("6500", false);
+        let after = before.replace("<UNIT-DISPLAY-NAME>rpm", "<UNIT-DISPLAY-NAME>Nm");
+        assert_ne!(before, after);
+        let diff = CdfxDiff::compute(before.as_bytes(), after.as_bytes());
+        assert!(!diff.changes.is_empty());
+        assert!(diff.changes.iter().any(|change| {
+            change
+                .before
+                .as_deref()
+                .is_some_and(|line| line.contains("<UNIT-DISPLAY-NAME>rpm"))
+                && change
+                    .after
+                    .as_deref()
+                    .is_some_and(|line| line.contains("<UNIT-DISPLAY-NAME>Nm"))
+        }));
+
+        let xml = concat!(
+            "<MSRSW xmlns:cdfx='urn:test'><SW-SYSTEMS><SW-SYSTEM><SW-INSTANCE-SPEC><SW-INSTANCE>",
+            "<SHORT-NAME>kf_curve</SHORT-NAME>",
+            "<!-- <SW-AXIS-CONTS><SW-INSTANCE-REF>comment</SW-INSTANCE-REF></SW-AXIS-CONTS> -->",
+            "<SW-AXIS-CONTS-EXT><SW-INSTANCE-REF>extension</SW-INSTANCE-REF></SW-AXIS-CONTS-EXT>",
+            "<cdfx:SW-AXIS-CONTS><cdfx:SW-INSTANCE-REF>cal_axis_x</cdfx:SW-INSTANCE-REF></cdfx:SW-AXIS-CONTS>",
+            "</SW-INSTANCE></SW-INSTANCE-SPEC></SW-SYSTEM></SW-SYSTEMS></MSRSW>"
+        );
+        assert_eq!(
+            scan_axis_references(xml.as_bytes()).expect("合法 XML"),
+            vec![AxisReference::unsupported("kf_curve", "cal_axis_x")]
+        );
+
+        assert!(scan_axis_references(b"<SW-AXIS-CONTS>").is_err());
+        let empty = concat!(
+            "<MSRSW><SW-INSTANCE><SHORT-NAME>map</SHORT-NAME>",
+            "<SW-AXIS-CONTS><SW-INSTANCE-REF/></SW-AXIS-CONTS>",
+            "</SW-INSTANCE></MSRSW>"
+        );
+        assert_eq!(
+            scan_axis_references(empty.as_bytes()).expect("合法 XML"),
+            vec![AxisReference::unsupported("map", "<未填写引用>")]
+        );
+    }
+
+    #[test]
     fn cdfx_diff_tracks_symbols_and_axis_references() {
         let before = sample_cdfx("6500", false);
         let after = sample_cdfx("6600", true);
@@ -3342,10 +3651,14 @@ mod tests {
             }
         );
         assert_eq!(
-            scan_axis_references(after.as_bytes()),
+            scan_axis_references(after.as_bytes()).expect("合法 XML"),
             vec![AxisReference::unsupported("kf_curve", "cal_axis_x")]
         );
-        assert!(scan_axis_references(before.as_bytes()).is_empty());
+        assert!(
+            scan_axis_references(before.as_bytes())
+                .expect("合法 XML")
+                .is_empty()
+        );
 
         let fallback = CdfxDiff::compute(b"a\nb\n", b"a\nc\n");
         assert_eq!(

@@ -76,6 +76,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
       # rust-toolchain.toml 是版本唯一源：这里不写死版本，交给 rustup 读文件
       - name: 按 rust-toolchain.toml 装工具链
         run: rustup show

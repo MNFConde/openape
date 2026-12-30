@@ -7,12 +7,13 @@ mod png;
 mod support;
 
 use crate::{
-    analysis::{self, Alignment, Chart, Pairing, Recording, Series, Stats},
+    analysis::{self, AlignedSeries, Alignment, Chart, Pairing, Recording, Series, SeriesSummary},
     archive::{ExperimentArchive, ExperimentEvent, ExperimentInfo},
-    recording::reopen,
+    recording::{Event, reopen},
 };
+use openape_format_mf4::{EVENT_CAUSE_TOOL, EVENT_TYPE_MARKER};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io::Read as _,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -22,21 +23,14 @@ const MAX_REPORT_RECORDINGS: usize = 20;
 const MAX_REPORT_CHARTS: usize = 128;
 const MAX_REPORT_SAMPLES: usize = 1_000_000;
 const MAX_REPORT_BYTES: u64 = 64 * 1024 * 1024;
+const ORIGINAL_TIME_BASIS: &str = "original_time";
 
 struct ReportTrack {
     key: String,
     source: String,
-    channel: String,
-    unit: String,
     series: Series,
-    samples: usize,
-    valid: usize,
-    missing: usize,
-    coverage: f64,
-    first_time_us: Option<u64>,
-    last_time_us: Option<u64>,
+    summary: SeriesSummary,
     gaps: usize,
-    stats: Option<Stats>,
 }
 
 struct ReportChart {
@@ -44,6 +38,7 @@ struct ReportChart {
     title: String,
     chart: Chart,
     svg: String,
+    coordinate: Option<CoordinateBasis>,
 }
 
 struct ReportDocument {
@@ -60,6 +55,106 @@ struct ReportDocument {
     tracks: Vec<ReportTrack>,
     charts: Vec<ReportChart>,
     events: Vec<(u64, u64, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct EventIdentity {
+    name: String,
+    comment: String,
+    event_type: u8,
+    cause: u8,
+}
+
+impl EventIdentity {
+    fn from_event(event: &Event) -> Self {
+        Self {
+            name: event.name.clone(),
+            comment: event.comment.clone(),
+            event_type: event.event_type,
+            cause: event.cause,
+        }
+    }
+
+    fn is_explicit(&self) -> bool {
+        !self.name.trim().is_empty() || !self.comment.trim().is_empty()
+    }
+
+    fn label(&self) -> String {
+        let name = if self.name.trim().is_empty() {
+            "未命名事件"
+        } else {
+            self.name.trim()
+        };
+        let mut label = name.to_owned();
+        if !self.comment.trim().is_empty() {
+            label.push_str(" · ");
+            label.push_str(self.comment.trim());
+        }
+        if self.event_type != EVENT_TYPE_MARKER || self.cause != EVENT_CAUSE_TOOL {
+            label.push_str(&format!(
+                " · 类型 {} · 原因 {}",
+                self.event_type, self.cause
+            ));
+        }
+        label
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CoordinateBasis {
+    OriginalTime,
+    AlignedStart,
+    AlignedEvent(EventIdentity),
+}
+
+impl CoordinateBasis {
+    fn label(&self) -> String {
+        match self {
+            Self::OriginalTime => "原始时标（各录制未重定零）".to_owned(),
+            Self::AlignedStart => "对齐坐标（各录制首点=0）".to_owned(),
+            Self::AlignedEvent(identity) => {
+                format!("对齐坐标（事件 {} = 0）", identity.label())
+            }
+        }
+    }
+
+    fn svg_axis_label(&self) -> &'static str {
+        match self {
+            Self::OriginalTime => "原始时标 [s]",
+            Self::AlignedStart | Self::AlignedEvent(_) => "对齐坐标 [s]",
+        }
+    }
+}
+
+struct ReportRecording {
+    name: String,
+    series: Series,
+    events: Vec<Event>,
+}
+
+impl ReportRecording {
+    fn analysis_recording(&self, event_us: Option<u64>) -> Recording {
+        Recording {
+            name: self.name.clone(),
+            series: vec![self.series.clone()],
+            event_us,
+        }
+    }
+
+    fn event_anchors(&self) -> BTreeMap<EventIdentity, u64> {
+        let mut anchors: BTreeMap<EventIdentity, u64> = BTreeMap::new();
+        for event in &self.events {
+            let identity = EventIdentity::from_event(event);
+            if !identity.is_explicit() {
+                continue;
+            }
+            anchors
+                .entry(identity)
+                .and_modify(|time| *time = (*time).min(event.timestamp_us))
+                .or_insert(event.timestamp_us);
+        }
+        anchors
+    }
 }
 
 /// 多轨重复记录同一标记时只显示一次。
@@ -145,52 +240,17 @@ pub fn export_replay(paths: &[PathBuf], root: &Path) -> Result<PathBuf, String> 
                     .or_insert(event.timestamp_us);
             }
         }
-        let event_anchor = events
-            .iter()
-            .filter(|event| event.name.parse::<u64>().is_ok())
-            .map(|event| event.timestamp_us)
-            .min()
-            .or_else(|| events.iter().map(|event| event.timestamp_us).min());
         sample_total = add_sample_total(sample_total, playback.points.len())?;
         let series = Series::from_playback(&playback);
         drop(playback);
-        let samples = series.points.len();
-        let missing = series
-            .points
-            .iter()
-            .filter(|(_, value)| !value.is_finite())
-            .count();
-        let valid = samples.saturating_sub(missing);
-        let coverage = if samples == 0 {
-            0.0
-        } else {
-            valid as f64 / samples as f64
-        };
-        let first_time_us = series.points.first().map(|point| point.0);
-        let last_time_us = series.points.last().map(|point| point.0);
+        let summary = series.summary();
         let gaps = time_gap_count(&series.points);
-        let stats = series.stats();
-        let channel = series.id.clone();
-        let unit = series.unit.clone();
         let track = ReportTrack {
             key: key.clone(),
             source,
-            channel,
-            unit,
-            series,
-            samples,
-            valid,
-            missing,
-            coverage,
-            first_time_us,
-            last_time_us,
+            series: series.clone(),
+            summary: summary.clone(),
             gaps,
-            stats,
-        };
-        let recording = Recording {
-            name: key.clone(),
-            series: vec![track.series.clone()],
-            event_us: event_anchor,
         };
 
         let histogram =
@@ -198,73 +258,72 @@ pub fn export_replay(paths: &[PathBuf], root: &Path) -> Result<PathBuf, String> 
                 id: track.series.id.clone(),
                 unit: track.series.unit.clone(),
                 bins: Vec::new(),
-                total: valid,
-                missing,
+                total: summary.valid,
+                missing: summary.missing,
             });
         push_chart(
             &mut archive,
             &mut charts,
             format!("{key}-histogram"),
-            format!("直方图 · {key} · {}", track.channel),
+            format!("直方图 · {key} · {}", summary.id),
             Chart::Histogram(histogram),
+            None,
         )?;
         let boxes = analysis::box_plots(std::slice::from_ref(&track.series)).unwrap_or_default();
-        push_chart(
-            &mut archive,
-            &mut charts,
-            format!("{key}-box"),
-            format!("箱线图 · {key}"),
-            Chart::BoxPlot(boxes),
-        )?;
+        if !boxes.is_empty() {
+            push_chart(
+                &mut archive,
+                &mut charts,
+                format!("{key}-box"),
+                format!("箱线图 · {key} · {}", summary.id),
+                Chart::BoxPlot(boxes),
+                None,
+            )?;
+        }
+        let time_recording = Recording {
+            name: key.clone(),
+            series: vec![track.series.clone()],
+            event_us: None,
+        };
         let time_overlay =
-            analysis::overlay(std::slice::from_ref(&recording), Alignment::Time, None)
+            analysis::overlay(std::slice::from_ref(&time_recording), Alignment::Time, None)
                 .map_err(|e| e.to_string())?;
         push_chart(
             &mut archive,
             &mut charts,
             format!("{key}-time"),
-            format!("时间叠加 · {key}"),
+            format!("原始时标曲线 · {key} · {}", summary.id),
             Chart::Overlay(time_overlay),
+            Some(CoordinateBasis::OriginalTime),
         )?;
 
         archive.add_recording(format!("{key}.mf4"), raw)?;
-        recordings.push(recording);
+        recordings.push(ReportRecording {
+            name: key,
+            series,
+            events,
+        });
         tracks.push(track);
     }
 
     if recordings.len() > 1 {
-        let mut units = Vec::new();
-        let mut seen_units = BTreeSet::new();
+        let mut unit_groups: Vec<(String, Vec<&ReportRecording>)> = Vec::new();
         for recording in &recordings {
-            for series in &recording.series {
-                let unit = series.unit.trim();
-                if seen_units.insert(unit) {
-                    units.push(unit.to_owned());
-                }
+            let unit = recording.series.unit.trim().to_owned();
+            if let Some((_, group)) = unit_groups
+                .iter_mut()
+                .find(|(existing, _)| existing == &unit)
+            {
+                group.push(recording);
+            } else {
+                unit_groups.push((unit, vec![recording]));
             }
         }
-        let multiple_units = units.len() > 1;
-        for (group_index, unit) in units.into_iter().enumerate() {
-            let unit_key = unit.as_str();
-            let group = recordings
+        let multiple_units = unit_groups.len() > 1;
+        for (group_index, (unit, members)) in unit_groups.iter().enumerate() {
+            let group = members
                 .iter()
-                .filter_map(|recording| {
-                    let series = recording
-                        .series
-                        .iter()
-                        .filter(|series| series.unit.trim() == unit_key)
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    if series.is_empty() {
-                        None
-                    } else {
-                        Some(Recording {
-                            name: recording.name.clone(),
-                            series,
-                            event_us: recording.event_us,
-                        })
-                    }
-                })
+                .map(|recording| recording.analysis_recording(None))
                 .collect::<Vec<_>>();
             let suffix = if multiple_units {
                 format!("-{:02}", group_index + 1)
@@ -277,9 +336,9 @@ pub fn export_replay(paths: &[PathBuf], root: &Path) -> Result<PathBuf, String> 
                 unit.as_str()
             };
             let time_title = if multiple_units {
-                format!("多录制按时间叠加 · 单位 {unit_label}")
+                format!("原始时标叠加 · 单位 {unit_label}")
             } else {
-                "多录制按时间叠加".to_owned()
+                "原始时标叠加".to_owned()
             };
             let time_overlay =
                 analysis::overlay(&group, Alignment::Time, None).map_err(|e| e.to_string())?;
@@ -289,44 +348,78 @@ pub fn export_replay(paths: &[PathBuf], root: &Path) -> Result<PathBuf, String> 
                 format!("all-time{suffix}"),
                 time_title,
                 Chart::Overlay(time_overlay),
+                Some(CoordinateBasis::OriginalTime),
             )?;
-            if group.iter().all(|recording| recording.event_us.is_some()) {
+            if group.len() > 1 {
                 let event_title = if multiple_units {
-                    format!("多录制按事件叠加 · 单位 {unit_label}")
+                    format!("首点对齐叠加 · 单位 {unit_label}")
                 } else {
-                    "多录制按事件叠加".to_owned()
+                    "首点对齐叠加".to_owned()
                 };
-                let event_overlay =
-                    analysis::overlay(&group, Alignment::Event, None).map_err(|e| e.to_string())?;
+                let start_overlay =
+                    analysis::overlay(&group, Alignment::Start, None).map_err(|e| e.to_string())?;
                 push_chart(
                     &mut archive,
                     &mut charts,
-                    format!("all-event{suffix}"),
+                    format!("all-start{suffix}"),
                     event_title,
-                    Chart::Overlay(event_overlay),
+                    Chart::Overlay(start_overlay),
+                    Some(CoordinateBasis::AlignedStart),
                 )?;
             }
         }
-        if let (Some(first), Some(second)) = (recordings.first(), recordings.get(1))
-            && let (Some(x), Some(y)) = (first.series.first(), second.series.first())
-        {
-            let scatter = analysis::xy_scatter(x, y, Pairing::Exact);
+
+        let mut event_groups: Vec<(String, EventIdentity, Vec<Recording>)> = Vec::new();
+        for recording in &recordings {
+            let unit = recording.series.unit.trim().to_owned();
+            for (identity, anchor) in recording.event_anchors() {
+                if let Some((_, _, group)) =
+                    event_groups
+                        .iter_mut()
+                        .find(|(group_unit, group_identity, _)| {
+                            group_unit == &unit && group_identity == &identity
+                        })
+                {
+                    group.push(recording.analysis_recording(Some(anchor)));
+                } else {
+                    event_groups.push((
+                        unit.clone(),
+                        identity,
+                        vec![recording.analysis_recording(Some(anchor))],
+                    ));
+                }
+            }
+        }
+        let event_groups = event_groups
+            .into_iter()
+            .filter(|(_, _, group)| group.len() > 1)
+            .collect::<Vec<_>>();
+        let multiple_events = event_groups.len() > 1;
+        for (index, (unit, identity, group)) in event_groups.into_iter().enumerate() {
+            let suffix = if multiple_events {
+                format!("-{:02}", index + 1)
+            } else {
+                String::new()
+            };
+            let unit_label = if unit.is_empty() {
+                "未声明"
+            } else {
+                unit.as_str()
+            };
+            let event_overlay =
+                analysis::overlay(&group, Alignment::Event, None).map_err(|e| e.to_string())?;
             push_chart(
                 &mut archive,
                 &mut charts,
-                "all-scatter".to_string(),
-                format!("XY 散点 · {} vs {}", x.id, y.id),
-                Chart::Scatter(scatter),
+                format!("all-event{suffix}"),
+                format!("事件对齐叠加 · 单位 {unit_label} · {}", identity.label()),
+                Chart::Overlay(event_overlay),
+                Some(CoordinateBasis::AlignedEvent(identity)),
             )?;
-            if let Ok(coverage) = analysis::condition_coverage(x, y, 8, 8, Pairing::Exact) {
-                push_chart(
-                    &mut archive,
-                    &mut charts,
-                    "all-coverage".to_string(),
-                    format!("工况覆盖 · {} × {}", x.id, y.id),
-                    Chart::Coverage(coverage),
-                )?;
-            }
+        }
+
+        if let (Some(first), Some(second)) = (recordings.first(), recordings.get(1)) {
+            push_pair_charts(&mut archive, &mut charts, first, second)?;
         }
     }
 
@@ -341,8 +434,8 @@ pub fn export_replay(paths: &[PathBuf], root: &Path) -> Result<PathBuf, String> 
         archive.add_event(event)?;
     }
 
-    let total_valid = tracks.iter().map(|track| track.valid).sum();
-    let total_missing = tracks.iter().map(|track| track.missing).sum();
+    let total_valid = tracks.iter().map(|track| track.summary.valid).sum();
+    let total_missing = tracks.iter().map(|track| track.summary.missing).sum();
     let mut report = ReportDocument {
         title: "回放离线分析报告".to_owned(),
         subtitle: "离线回放".to_owned(),
@@ -422,17 +515,185 @@ fn push_chart(
     name: String,
     title: String,
     chart: Chart,
+    coordinate: Option<CoordinateBasis>,
 ) -> Result<(), String> {
     ensure_chart_budget(charts.len())?;
-    let svg = chart.to_svg();
-    archive.add_report(format!("{name}.png"), png::render_chart(&chart))?;
+    let description = chart::describe(&chart);
+    let svg = report_svg(
+        chart.to_svg(),
+        &chart,
+        coordinate.as_ref(),
+        description.coverage,
+    );
+    archive.add_report(
+        format!("{name}.png"),
+        png::render_chart(&chart, coordinate.as_ref()),
+    )?;
     charts.push(ReportChart {
         name,
         title,
         chart,
         svg,
+        coordinate,
     });
     Ok(())
+}
+
+fn report_svg(
+    mut svg: String,
+    chart: &Chart,
+    coordinate: Option<&CoordinateBasis>,
+    coverage: chart::CoverageRatio,
+) -> String {
+    if let Some(coordinate) = coordinate
+        && matches!(chart, Chart::Overlay(_))
+    {
+        svg = svg.replace("相对时间 [s]", coordinate.svg_axis_label());
+    }
+    let coverage_text = format!("覆盖率 {}", chart::coverage_label(coverage));
+    let mut detail = support::html_escape(&coverage_text);
+    let mut subtitle = String::new();
+    if let Some(coordinate) = coordinate {
+        let coordinate_label = coordinate.label();
+        detail = format!(
+            "坐标: {} · {}",
+            support::html_escape(&coordinate_label),
+            detail
+        );
+        subtitle = format!(
+            r##"<text x="480" y="54" text-anchor="middle" font-size="10" fill="#6b7280">{}</text>"##,
+            support::html_escape(&support::truncate_chars(&coordinate_label, 72))
+        );
+    }
+    let overlay = format!(
+        r##"<desc>{detail}</desc>{subtitle}<text x="922" y="522" text-anchor="end" font-size="11" fill="#4b5563">{}</text>"##,
+        support::html_escape(&coverage_text)
+    );
+    if let Some(index) = svg.rfind("</svg>") {
+        svg.insert_str(index, &overlay);
+    } else {
+        svg.push_str(&overlay);
+    }
+    svg
+}
+
+fn push_pair_charts(
+    archive: &mut ExperimentArchive,
+    charts: &mut Vec<ReportChart>,
+    first: &ReportRecording,
+    second: &ReportRecording,
+) -> Result<(), String> {
+    let x = &first.series;
+    let y = &second.series;
+    let scatter = analysis::xy_scatter(x, y, Pairing::Exact);
+    push_chart(
+        archive,
+        charts,
+        "all-scatter".to_owned(),
+        format!("XY 散点 · 原始时标配对 · {} vs {}", x.id, y.id),
+        Chart::Scatter(scatter),
+        Some(CoordinateBasis::OriginalTime),
+    )?;
+    if let Ok(coverage) = analysis::condition_coverage(x, y, 8, 8, Pairing::Exact) {
+        push_chart(
+            archive,
+            charts,
+            "all-coverage".to_owned(),
+            format!("工况覆盖 · 原始时标配对 · {} × {}", x.id, y.id),
+            Chart::Coverage(coverage),
+            Some(CoordinateBasis::OriginalTime),
+        )?;
+    }
+
+    let first_start = align_recording(first, Alignment::Start, None)?;
+    let second_start = align_recording(second, Alignment::Start, None)?;
+    let scatter_start = analysis::xy_scatter_aligned(&first_start, &second_start, Pairing::Exact);
+    push_chart(
+        archive,
+        charts,
+        "all-start-scatter".to_owned(),
+        format!("XY 散点 · 首点对齐配对 · {} vs {}", x.id, y.id),
+        Chart::Scatter(scatter_start),
+        Some(CoordinateBasis::AlignedStart),
+    )?;
+    if let Ok(coverage) =
+        analysis::condition_coverage_aligned(&first_start, &second_start, 8, 8, Pairing::Exact)
+    {
+        push_chart(
+            archive,
+            charts,
+            "all-start-coverage".to_owned(),
+            format!("工况覆盖 · 首点对齐配对 · {} × {}", x.id, y.id),
+            Chart::Coverage(coverage),
+            Some(CoordinateBasis::AlignedStart),
+        )?;
+    }
+
+    if let Some((identity, first_event, second_event)) = shared_event(first, second) {
+        let first_event = align_recording(first, Alignment::Event, Some(first_event))?;
+        let second_event = align_recording(second, Alignment::Event, Some(second_event))?;
+        let scatter_event =
+            analysis::xy_scatter_aligned(&first_event, &second_event, Pairing::Exact);
+        push_chart(
+            archive,
+            charts,
+            "all-event-scatter".to_owned(),
+            format!(
+                "XY 散点 · 事件对齐配对（{}） · {} vs {}",
+                identity.label(),
+                x.id,
+                y.id
+            ),
+            Chart::Scatter(scatter_event),
+            Some(CoordinateBasis::AlignedEvent(identity.clone())),
+        )?;
+        if let Ok(coverage) =
+            analysis::condition_coverage_aligned(&first_event, &second_event, 8, 8, Pairing::Exact)
+        {
+            push_chart(
+                archive,
+                charts,
+                "all-event-coverage".to_owned(),
+                format!(
+                    "工况覆盖 · 事件对齐配对（{}） · {} × {}",
+                    identity.label(),
+                    x.id,
+                    y.id
+                ),
+                Chart::Coverage(coverage),
+                Some(CoordinateBasis::AlignedEvent(identity)),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn align_recording(
+    recording: &ReportRecording,
+    alignment: Alignment,
+    event_us: Option<u64>,
+) -> Result<AlignedSeries, String> {
+    let source = recording.analysis_recording(event_us);
+    analysis::align(std::slice::from_ref(&source), alignment)
+        .map_err(|error| error.to_string())?
+        .pop()
+        .ok_or_else(|| "对齐结果为空".to_owned())
+}
+
+fn shared_event(
+    first: &ReportRecording,
+    second: &ReportRecording,
+) -> Option<(EventIdentity, u64, u64)> {
+    let second_events = second.event_anchors();
+    first
+        .event_anchors()
+        .into_iter()
+        .find_map(|(identity, first_us)| {
+            second_events
+                .get(&identity)
+                .copied()
+                .map(|second_us| (identity, first_us, second_us))
+        })
 }
 
 fn time_gap_count(points: &[(u64, f64)]) -> usize {
@@ -456,6 +717,7 @@ fn time_gap_count(points: &[(u64, f64)]) -> usize {
 mod tests {
     use super::*;
     use crate::recording::{Event, save_window_with_events, save_window_with_unit};
+    use openape_format_mf4::EVENT_CAUSE_USER;
 
     #[test]
     fn replay_report_reopens_and_detects_tampering() -> Result<(), Box<dyn std::error::Error>> {
@@ -484,19 +746,29 @@ mod tests {
         let html = std::fs::read_to_string(dir.join("report/report.html"))?;
         assert!(html.contains("data-openape-template=\"replay-report\""));
         assert!(html.contains("[rpm]"));
+        assert!(html.contains("100.0%（3/3）"));
         assert!(html.contains("report.pdf"));
+        let time_svg = std::fs::read_to_string(dir.join("report/track-001-time.svg"))?;
+        assert!(time_svg.contains("原始时标 [s]"));
+        assert!(!time_svg.contains("相对时间 [s]"));
+        assert!(time_svg.contains("覆盖率 100.0%（3/3）"));
         let pdf = std::fs::read(dir.join("report/report.pdf"))?;
         assert!(pdf.starts_with(b"%PDF-1.4"));
         assert!(pdf.windows(4).any(|window| window == b"xref"));
         assert!(pdf.ends_with(b"%%EOF\n"));
+        assert!(pdf.windows(3).any(|window| window == b"3/3"));
         let overview = std::fs::read(dir.join("report/report.png"))?;
         assert!(overview.starts_with(b"\x89PNG\r\n\x1a\n"));
         let data_csv = std::fs::read_to_string(dir.join("report/report.csv"))?;
         assert!(data_csv.contains("unit_readable"));
         assert!(data_csv.contains(",rpm,rpm,"));
+        assert!(data_csv.contains("time_basis"));
+        assert!(data_csv.contains(",original_time\n"));
         let summary_csv = std::fs::read_to_string(dir.join("report/summary.csv"))?;
         assert!(summary_csv.contains("coverage_percent"));
+        assert!(summary_csv.contains("coverage_numerator,coverage_denominator,time_basis"));
         assert!(summary_csv.contains("100.0%"));
+        assert!(summary_csv.contains(",3,3,original_time\n"));
         std::fs::write(dir.join("report/track-001-time.svg"), "edited")?;
         assert!(!ExperimentArchive::verify(&dir)?.ok());
         std::fs::remove_dir_all(root)?;
@@ -530,10 +802,10 @@ mod tests {
         for chart in [
             "all-time-01",
             "all-time-02",
-            "all-event-01",
-            "all-event-02",
             "all-scatter",
             "all-coverage",
+            "all-start-scatter",
+            "all-start-coverage",
             "track-002-histogram",
         ] {
             assert!(dir.join(format!("report/{chart}.svg")).is_file());
@@ -541,15 +813,24 @@ mod tests {
         }
         assert!(!dir.join("report/all-time.svg").exists());
         assert!(!dir.join("report/all-event.svg").exists());
+        assert!(!dir.join("report/all-event-01.svg").exists());
+        assert!(!dir.join("report/all-event-scatter.svg").exists());
         let time_first = std::fs::read_to_string(dir.join("report/all-time-01.svg"))?;
         assert!(time_first.contains("track-001"));
         assert!(time_first.contains("[rpm]"));
+        assert!(time_first.contains("原始时标 [s]"));
         assert!(!time_first.contains("track-002"));
         assert!(!time_first.contains("未声明"));
         let time_second = std::fs::read_to_string(dir.join("report/all-time-02.svg"))?;
         assert!(time_second.contains("track-002"));
+        assert!(time_second.contains("原始时标 [s]"));
         assert!(!time_second.contains("track-001"));
         assert!(!time_second.contains("[rpm]"));
+        let scatter = std::fs::read_to_string(dir.join("report/all-scatter.svg"))?;
+        assert!(scatter.contains("原始时标"));
+        assert!(scatter.contains("覆盖率 100.0%（4/4）"));
+        let start_scatter = std::fs::read_to_string(dir.join("report/all-start-scatter.svg"))?;
+        assert!(start_scatter.contains("对齐坐标"));
         let summary = std::fs::read_to_string(dir.join("report/summary.csv"))?;
         assert!(summary.contains("can:speed,,未声明,"));
         let archive = ExperimentArchive::open(&dir)?;
@@ -579,19 +860,73 @@ mod tests {
             "can:rpm",
             &[(0, 1500.), (1_000_000, 2500.)],
             "rpm",
-            &[Event::marker(250, "2")],
+            &[Event::marker(250, "1")
+                .with_comment("same")
+                .with_cause(EVENT_CAUSE_USER)],
         )?;
         let dir = export_replay(&[first.path, second.path], &root)?;
-        for chart in ["all-time", "all-event"] {
+        for chart in [
+            "all-time",
+            "all-start",
+            "all-scatter",
+            "all-coverage",
+            "all-start-scatter",
+            "all-start-coverage",
+        ] {
             assert!(dir.join(format!("report/{chart}.svg")).is_file());
             assert!(dir.join(format!("report/{chart}.png")).is_file());
         }
         assert!(!dir.join("report/all-time-01.svg").exists());
+        assert!(!dir.join("report/all-event.svg").exists());
+        assert!(!dir.join("report/all-event-scatter.svg").exists());
         let overlay = std::fs::read_to_string(dir.join("report/all-time.svg"))?;
         assert!(overlay.contains("track-001"));
         assert!(overlay.contains("track-002"));
+        assert!(overlay.contains("原始时标 [s]"));
+        assert!(!overlay.contains("对齐坐标 [s]"));
         assert!(overlay.contains("[rpm]"));
         assert!(!overlay.contains("未声明"));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn matching_event_identity_creates_aligned_overlay_and_pair_charts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "openape-report-event-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        std::fs::create_dir(&root)?;
+        let first = save_window_with_events(
+            &root,
+            "xcp:rpm",
+            &[(0, 1000.), (500_000, 1500.), (1_000_000, 2000.)],
+            "rpm",
+            &[Event::marker(500_000, "1")
+                .with_comment("launch")
+                .with_cause(EVENT_CAUSE_USER)],
+        )?;
+        let second = save_window_with_events(
+            &root,
+            "can:rpm",
+            &[(1_000_000, 1500.), (1_500_000, 2000.), (2_000_000, 2500.)],
+            "rpm",
+            &[Event::marker(1_500_000, "1")
+                .with_comment("launch")
+                .with_cause(EVENT_CAUSE_USER)],
+        )?;
+        let dir = export_replay(&[first.path, second.path], &root)?;
+        for chart in ["all-event", "all-event-scatter", "all-event-coverage"] {
+            assert!(dir.join(format!("report/{chart}.svg")).is_file());
+            assert!(dir.join(format!("report/{chart}.png")).is_file());
+        }
+        let overlay = std::fs::read_to_string(dir.join("report/all-event.svg"))?;
+        assert!(overlay.contains("launch"));
+        assert!(overlay.contains("对齐坐标 [s]"));
+        assert!(overlay.contains("事件 1 · launch"));
+        assert!(!overlay.contains("相对时间 [s]"));
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

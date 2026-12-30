@@ -9,6 +9,7 @@ use std::io::{BufRead, Write};
 
 use openape_diag::{
     Diagnostic, Domain, ExecutionState, Fault, FaultCode, RecoveryState, RetryCondition, Severity,
+    Target,
 };
 use openape_script::host::{HostConfig, IntentGate, StepOutcome};
 use openape_script::{
@@ -323,6 +324,11 @@ impl ToolFailure {
         }
     }
 
+    fn with_target(mut self, target: Target) -> Self {
+        self.diagnostic = Box::new((*self.diagnostic).clone().with_target(target));
+        self
+    }
+
     fn from_script(error: &ScriptError) -> Self {
         let (execution, retry) = match error.code() {
             Code::Timeout
@@ -424,8 +430,10 @@ fn script_source(arguments: &serde_json::Value) -> Result<String, ToolFailure> {
         .get("path")
         .and_then(|v| v.as_str())
         .ok_or_else(|| ToolFailure::from_text("MCP_ARGUMENT: 缺少 source 或 path".to_owned()))?;
-    std::fs::read_to_string(path)
-        .map_err(|e| ToolFailure::from_text(format!("MCP_ARGUMENT: 无法读取脚本文件 {e}")))
+    std::fs::read_to_string(path).map_err(|e| {
+        ToolFailure::from_text(format!("MCP_ARGUMENT: 无法读取脚本文件 {path}：{e}"))
+            .with_target(Target::file(path))
+    })
 }
 
 /// 向量核对（一行 JSON）。
@@ -532,6 +540,7 @@ pub fn unreadable(path: &str, message: &str) -> Fault {
         Severity::Error,
         format!("读不了脚本 {path}：{message}"),
     )
+    .with_context("path", path.to_owned())
     .with_hint("检查路径与权限；脚本必须是 UTF-8 文本")
 }
 
@@ -619,5 +628,25 @@ mod tests {
         assert_eq!(structured["execution"], "failed");
         assert_eq!(structured["retry"]["kind"], "after_condition");
         assert_eq!(structured["auto_retry_allowed"], false);
+    }
+
+    #[test]
+    fn unreadable_script_keeps_file_target() {
+        let fault = unreadable("/tmp/demo.lua", "权限不足");
+        let diagnostic = Diagnostic::from_fault(&fault);
+        let target = diagnostic.target().expect("path 应提升为文件对象");
+        assert_eq!(target.kind(), openape_diag::ObjectKind::File);
+        assert_eq!(target.id(), "/tmp/demo.lua");
+    }
+
+    #[test]
+    fn mcp_script_file_error_keeps_file_target() {
+        let response = error_fields(
+            ToolFailure::from_text("MCP_ARGUMENT: 无法读取脚本文件 demo.lua".into())
+                .with_target(Target::file("demo.lua")),
+        );
+        assert_eq!(response["mcp_code"], "MCP_ARGUMENT");
+        assert_eq!(response["target"]["kind"], "file");
+        assert_eq!(response["target"]["id"], "demo.lua");
     }
 }

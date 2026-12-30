@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use openape_cal_core::adapter::{AdapterEvent, EventData};
 use openape_script::abi::{Code, Phase, limits};
 use openape_script::cache::sha256_hex;
-use openape_script::host::{HostConfig, IntentGate, StepOutcome, SwapOutcome};
+use openape_script::host::{HostConfig, IntentGate, StepOutcome, SwapOutcome, WarmupPlan};
 use openape_script::supervisor::{WorkerConfig, WorkerEngine};
 use openape_script::{
     ArtifactCache, BatchIn, Compiled, DtoIn, InitConfig, LoadOptions, RawFrameIn, ScriptError,
@@ -193,6 +193,12 @@ impl ScriptHandle {
     /// 在现有内核锁内做批间切换。交互独占或人工接管待核查期间拒绝切换，写权
     /// 令牌与意图复核路径保持不变。
     pub async fn swap(&self, path: &Path) -> SwapOutcome {
+        self.swap_with_warmup(path, &WarmupPlan::default()).await
+    }
+
+    /// 使用调用方明确提供的隔离样例验证候选。样例不会进入采集、写权或审计链。
+    /// 保留与普通换版相同的编译、接管、配置代次和未确认意图守卫。
+    pub async fn swap_with_warmup(&self, path: &Path, warmup: &WarmupPlan) -> SwapOutcome {
         let Ok(_change) = self.version_change.clone().try_lock_owned() else {
             return SwapOutcome::Rejected {
                 error: ScriptError::new(Phase::Host, Code::Busy, "已有脚本换版或回退在进行"),
@@ -358,7 +364,9 @@ impl ScriptHandle {
         let digest = inner.config_digest.clone();
         let expected = inner.generation;
         let stateful = inner.options.stateful;
-        let outcome = inner.host.swap(compiled, &digest, expected, stateful);
+        let outcome = inner
+            .host
+            .swap_with_warmup(compiled, &digest, expected, stateful, warmup);
         match outcome {
             SwapOutcome::Switched {
                 generation,

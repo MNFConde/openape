@@ -411,10 +411,44 @@ impl Workspace {
                 }
                 cx.notify();
             });
-            cx.background_executor()
-                .timer(Duration::from_secs(30))
-                .await;
-            let _ = this.update(cx, |view, cx| view.decide(id, false, None, cx));
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let waiting = this.update(cx, |view, cx| {
+                    let panel = &mut view.assist;
+                    if panel.generation != id {
+                        return false;
+                    }
+                    let Some(intent) = &panel.pending else {
+                        return false;
+                    };
+                    if !intent.pending_peer_open() {
+                        panel.safety.disconnect(now_ms());
+                        panel.pending = None;
+                        panel.restart = None;
+                        panel.restart_guard = None;
+                        panel.selection = None;
+                        panel.layout = None;
+                        panel.report = None;
+                        panel.export = None;
+                        panel.marker_context = None;
+                        panel.generation += 1;
+                        panel.label = "审批连接中断或收到额外数据，未执行，请重新授权".into();
+                        cx.notify();
+                        return false;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        view.decide(id, false, None, cx);
+                        return false;
+                    }
+                    true
+                });
+                if !matches!(waiting, Ok(true)) {
+                    break;
+                }
+            }
         })
         .detach();
     }

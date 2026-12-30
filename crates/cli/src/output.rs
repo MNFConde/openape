@@ -372,4 +372,38 @@ mod tests {
         assert_eq!(json["retry"]["kind"], "never");
         assert_eq!(json["detail_level"], "summary");
     }
+
+    #[test]
+    fn mismatched_carried_diagnostic_falls_back_to_outer_fault() {
+        let outer_code = FaultCode::from_const(Domain::Session, 15);
+        let outer = Fault::new(outer_code, Severity::Fatal, "外层故障");
+        for carried in [
+            Diagnostic::new(
+                FaultCode::from_const(Domain::Session, 16),
+                Severity::Error,
+                "内部诊断",
+            ),
+            Diagnostic::new(outer_code, Severity::Error, "内部诊断"),
+        ] {
+            let fault = outer.clone().with_context(
+                DIAGNOSTIC_CONTEXT_KEY,
+                serde_json::to_string(
+                    &carried.with_target(openape_diag::Target::variable("wrong")),
+                )
+                .expect("序列化"),
+            );
+
+            let human = render_fault(&fault, false);
+            assert!(human.starts_with("[4015] 外层故障"), "{human}");
+            assert!(!human.contains("wrong"), "{human}");
+
+            let rendered = render_fault(&fault, true);
+            let json: serde_json::Value = serde_json::from_str(&rendered).expect("合法 JSON");
+            assert_eq!(json["code"], 4015);
+            assert_eq!(json["severity"], "fatal");
+            assert_eq!(json["message"], "外层故障");
+            assert!(json.get("target").is_none());
+            assert!(!rendered.contains(DIAGNOSTIC_CONTEXT_KEY));
+        }
+    }
 }

@@ -522,7 +522,7 @@
       ],
       "contract": {
         "input": "symbol（1～64 字节字母/数字/下划线/点）、expected（预期原物理值）、value（目标物理值）；仅单个标量（shape 为空且恰 1 个值）。",
-        "result": "MCP text：代理返回桌面拒绝/冲突/写入结果（含符号、前后十六进制、审计时刻）；写入后经 daemon 读回核对。",
+        "result": "MCP text：代理返回桌面拒绝/冲突/写入结果（含符号、前后十六进制、审计时刻）；写入后经 daemon 读回核对。完整成功且服务提供时标时追加回读时间，单位 µs。",
         "errors": ["MCP_ARGUMENT", "MCP_DENIED", "MCP_OFFLINE", "MCP_EXPIRED", "MCP_STOP", "MCP_CONFLICT", "MCP_NON_SCALAR", "MCP_UNKNOWN", "MCP_DISCONNECTED"]
       },
       "permissions": {"interaction_lease": true, "write_lease": true, "human_confirmation": true, "notes": "仅本机回环；桌面单次人工批准后才申请临时写权，写前须完成连接往返确认，期望值不符或非标量零写入；已下发结果未知禁止重试，桌面不自动接管。"},
@@ -530,9 +530,10 @@
       "diagnostics": ["MCP_ARGUMENT", "MCP_CONFLICT", "MCP_NON_SCALAR", "MCP_DENIED", "MCP_EXPIRED", "MCP_STOP", "MCP_UNKNOWN", "MCP_DISCONNECTED", "写权已过期"],
       "examples": [
         "openape mcp → tools/call calibration_write {symbol:\"cal_kp\",expected:1.5,value:2.5}",
-        "桌面协作栏确认后写入并在界面核对读回值"
+        "桌面协作栏确认后写入并在界面核对读回值，若本次为首个标记且回读时间为 123456 µs，可另行申请 marker_preview {number:1,time_us:123456}"
       ],
       "tests": [
+        {"path": "crates/desktop-source/src/editor.rs", "name": "receipt_exposes_only_complete_verified_commit_time"},
         {"path": "crates/desktop-source/tests/dual_channel/assisted.rs", "name": "approval_and_baseline_are_required_before_demo_write"},
         {"path": "crates/desktop-source/tests/dual_channel/assisted.rs", "name": "tcp_half_close_wrong_reply_and_takeover_at_final_check_never_write"},
         {"path": "crates/desktop-source/tests/dual_channel/assisted.rs", "name": "calibration_write_rejects_non_scalar_targets_without_device_write"},
@@ -618,7 +619,7 @@
       "summary": "编辑器维护首次读取基线，跨批暂存修改，原子校验 256 项上限并生成确认预览。",
       "human": [
         {"kind": "desktop-source", "entry": "crates/desktop-source/src/editor.rs", "symbol": "Editor::stage", "detail": "暂存/撤销与预览"},
-        {"kind": "desktop-ui", "entry": "crates/ui-gpui/src/desktop/grid.rs", "symbol": "Grid::paste_table", "detail": "网格粘贴、填充与撤销"}
+        {"kind": "desktop-ui", "entry": "crates/ui-gpui/src/desktop/grid.rs", "symbol": "GridData::paste_table", "detail": "网格粘贴、填充与撤销"}
       ],
       "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "尚无 MCP 工具，登记至 P10.14。"},
       "cli": [],
@@ -1727,7 +1728,7 @@
       "id": "script.host_runtime",
       "domain": "script",
       "title": "脚本宿主运行、沙箱与热替换",
-      "summary": "daemon 在受限工作进程中运行 Lua 5.4 脚本，支持缓存、热替换、回滚与状态缺口暂停。",
+      "summary": "daemon 在受限工作进程中运行 Lua 5.4 脚本，支持缓存、热替换、回滚与状态缺口暂停。内部显式换版可指定最多 16 批隔离样例及每批耗时上限，未通过时不激活。",
       "human": [
         {"kind": "daemon", "entry": "crates/daemon/src/script.rs", "symbol": "attach", "detail": "openaped --script 挂载脚本宿主"},
         {"kind": "daemon", "entry": "crates/daemon/src/boot.rs", "symbol": "run", "detail": "daemon 启动参数 --script/--script-stateful/--script-worker"}
@@ -1742,6 +1743,8 @@
       "diagnostics": ["脚本报告 JSON", "limits_exceeded", "worker 隔离", "代次与缺口"],
       "examples": ["openaped --script fixtures/script-tasks/adapter-reference.lua --script-report tmp/script.json"],
       "tests": [
+        {"path": "crates/script/tests/lifecycle.rs", "name": "swap_warmup_discards_sample_outputs_state_intents_and_vm_globals"},
+        {"path": "crates/daemon/tests/script_intent.rs", "name": "failed_candidate_keeps_old_script_and_does_not_touch_device"},
         {"path": "crates/script/tests/lifecycle.rs", "name": "hot_swap_switches_stateless_between_batches"},
         {"path": "crates/script/tests/lifecycle.rs", "name": "stateful_pauses_on_gap_and_resumes_only_at_safe_point"},
         {"path": "crates/script/tests/sandbox.rs", "name": "escape_attempts_all_fail_without_side_effects"},

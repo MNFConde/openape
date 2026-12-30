@@ -344,9 +344,9 @@ class ManifestTests(unittest.TestCase):
             "software", "virtual-bus", "udp-sim-ecu",
             "native-fake", "udp-probe", "replay",
         ])
-        self.assertEqual(loaded["case_count"], 95)
-        self.assertEqual(loaded["platform_case_counts"], {"linux": 95, "windows": 95})
-        self.assertEqual(len(loaded["cases"]), 95)
+        self.assertEqual(loaded["case_count"], 100)
+        self.assertEqual(loaded["platform_case_counts"], {"linux": 100, "windows": 100})
+        self.assertEqual(len(loaded["cases"]), 100)
 
     def test_manifest_cases_have_unique_keys_complete_fields_and_recomputable_fixtures(self):
         manifest = self.manifest()
@@ -359,7 +359,7 @@ class ManifestTests(unittest.TestCase):
             for platform in case["platforms"]
         ]
         self.assertEqual(len(platform_keys), len(set(platform_keys)))
-        self.assertEqual(len(platform_keys), 190)
+        self.assertEqual(len(platform_keys), 200)
         self.assertIn("M5-30.03", {case["step"] for case in cases})
 
         for case in cases:
@@ -1264,6 +1264,30 @@ class GuideTests(unittest.TestCase):
         self.assertEqual(discovered, [(self.package, "linux", "127.0.0.1:43210")])
         self.assertEqual(sessions, [self.commands, [self.commands[0], self.commands[-1]]])
 
+    def test_stop_process_rejects_process_that_never_exits(self):
+        class StuckProcess:
+            def __init__(self):
+                self.terminated = False
+                self.killed = False
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.terminated = True
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                raise diagnostics.subprocess.TimeoutExpired("stuck", timeout or 0)
+
+        process = StuckProcess()
+        with self.assertRaisesRegex(ValueError, "无法终止"):
+            diagnostics._stop_process(process, "诊断服务")
+        self.assertTrue(process.terminated)
+        self.assertTrue(process.killed)
+
 
 class EvidenceTests(unittest.TestCase):
     def setUp(self):
@@ -1448,6 +1472,12 @@ class EvidenceTests(unittest.TestCase):
              lambda observed: observed.__setitem__("reacquired", False)),
             ("missing_guide_scope", lambda row: row["target"] == diagnostics.GUIDE,
              lambda observed: observed.pop("scope")),
+            ("bool_as_int_guide", lambda row: row["target"] == diagnostics.GUIDE,
+             lambda observed: observed.__setitem__("reacquired", 1)),
+            ("int_as_float_guide", lambda row: row["target"] == diagnostics.GUIDE,
+             lambda observed: observed.__setitem__(
+                 "request_ids", [float(observed["request_ids"][0]),
+                                 *observed["request_ids"][1:]])),
         ):
             with self.subTest(label=label):
                 self.restore()
@@ -1477,6 +1507,10 @@ class EvidenceTests(unittest.TestCase):
             ("false_removed", lambda receipt: receipt.__setitem__("removed", False)),
             ("false_absent", lambda receipt: receipt.__setitem__("absent", False)),
             ("false_process_exited", lambda receipt: receipt.__setitem__("process_exited", False)),
+            ("int_process_exited", lambda receipt: receipt.__setitem__("process_exited", 1)),
+            ("string_process_exited",
+             lambda receipt: receipt.__setitem__("process_exited", "true")),
+            ("missing_process_exited", lambda receipt: receipt.pop("process_exited")),
             ("negative_entries", lambda receipt: receipt.__setitem__("entries_removed", -1)),
             ("bool_entries", lambda receipt: receipt.__setitem__("entries_removed", True)),
             ("string_entries", lambda receipt: receipt.__setitem__("entries_removed", "0")),
@@ -1532,6 +1566,36 @@ class EvidenceTests(unittest.TestCase):
                     self.write_plan(self.cases[:-1])
                 with self.assertRaises(ValueError):
                     self.verify()
+
+    def test_rejects_invalid_schema_types_duplicate_keys_and_empty_attachments(self):
+        replacements = (
+            ("plan_bool_schema", "plan.json",
+             '"schema_version": 1', '"schema_version": true', "schema_version"),
+            ("results_float_schema", "results.json",
+             '"schema_version": 1', '"schema_version": 1.0', "schema_version"),
+            ("plan_duplicate_key", "plan.json",
+             '"schema_version": 1',
+             '"schema_version": 1, "schema_version": 1', "重复键"),
+            ("results_duplicate_key", "results.json",
+             '"schema_version": 1',
+             '"schema_version": 1, "schema_version": 1', "重复键"),
+        )
+        for label, name, old, new, message in replacements:
+            with self.subTest(label=label):
+                self.restore()
+                path = self.directory / name
+                text = path.read_text(encoding="utf8")
+                self.assertIn(old, text)
+                path.write_text(text.replace(old, new, 1), encoding="utf8")
+                with self.assertRaisesRegex(ValueError, message):
+                    self.verify()
+
+        with self.subTest(label="empty_attachment"):
+            self.restore()
+            path = self.directory / self.cases[0]["attachment"]
+            path.write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "附件为空"):
+                self.verify()
 
     def test_rejects_manifest_missing_and_extra_cases_in_plan_and_results(self):
         manifest = copy.deepcopy(diagnostics.load_manifest())
@@ -1710,6 +1774,30 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.verify()
 
+        with self.subTest(label="duplicate_recovery_key"):
+            self.restore()
+            rows = self.rows()
+            row = next(row for row in rows if row["expected"] in diagnostics.RECOVERY)
+            path = self.directory / row["attachment"]
+            text = path.read_text(encoding="utf8")
+            marker = next(
+                line for line in text.splitlines()
+                if line.startswith("OPENAPE_RECOVERY ")
+            )
+            measured = json.loads(marker[len("OPENAPE_RECOVERY "):])
+            key = next(iter(measured))
+            duplicate = (
+                marker[:-1] + ","
+                + json.dumps(key, ensure_ascii=False)
+                + ":" + json.dumps(measured[key], ensure_ascii=False)
+                + "}"
+            )
+            path.write_text(text.replace(marker, duplicate), encoding="utf8")
+            row["sha256"] = self.sha256(path)
+            self.write_results(rows)
+            with self.assertRaisesRegex(ValueError, "重复键"):
+                self.verify()
+
     def test_rejects_skipped_ignored_and_nonfinite_results(self):
         with self.subTest(label="ignored_log"):
             self.restore()
@@ -1742,9 +1830,31 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.verify()
 
+        for label, finished in (
+            ("log_timeout", "999.00s"),
+            ("log_nonfinite", "9" * 400 + ".00s"),
+        ):
+            with self.subTest(label=label):
+                self.restore()
+                rows = self.rows()
+                row = rows[0]
+                path = self.directory / row["attachment"]
+                path.write_text(
+                    path.read_text(encoding="utf8").replace(
+                        "finished in 0.00s", f"finished in {finished}"),
+                    encoding="utf8",
+                )
+                row["sha256"] = self.sha256(path)
+                self.write_results(rows)
+                with self.assertRaises(ValueError):
+                    self.verify()
+
         for field, value in (
             ("status", "skipped"), ("exit_code", 1), ("elapsed", -1),
             ("elapsed", True), ("elapsed", float("nan")), ("elapsed", "1"),
+            ("elapsed", float("inf")), ("elapsed", 10 ** 400),
+            ("elapsed", diagnostics.CASE_TIMEOUT_SECONDS
+             + diagnostics.ELAPSED_GRACE_SECONDS + 1),
         ):
             with self.subTest(field=field, value=value):
                 self.restore()
@@ -1753,6 +1863,15 @@ class EvidenceTests(unittest.TestCase):
                 self.write_results(rows)
                 with self.assertRaises(ValueError):
                     self.verify()
+
+        with self.subTest(label="guide_elapsed_timeout"):
+            self.restore()
+            rows = self.rows()
+            guide = next(row for row in rows if row["target"] == diagnostics.GUIDE)
+            guide["elapsed"] = diagnostics.GUIDE_TIMEOUT_SECONDS + 1
+            self.write_results(rows)
+            with self.assertRaisesRegex(ValueError, "诊断用例超时"):
+                self.verify()
 
     def test_rejects_forged_logs_recovery_guides_and_attachments(self):
         with self.subTest(label="wrong_test_name"):

@@ -453,7 +453,7 @@ mod production {
     use openape_proto::write_client::WriteClient;
     use openape_proto::write_lease_client::WriteLeaseClient;
     use openape_script::Code;
-    use openape_script::host::SwapOutcome;
+    use openape_script::host::{SwapOutcome, WarmupPlan};
     use tokio::net::UdpSocket;
     use tonic::Request;
 
@@ -1093,7 +1093,11 @@ end
         assert_eq!(untouched["rollback"]["available"].as_bool(), Some(false));
         assert_eq!(harness.read_target(target).await, "aabb");
 
-        let switched_generation = match handle.swap(&b_path).await {
+        let plan = WarmupPlan {
+            samples: vec![openape_script::BatchIn::empty(1, 1, 1, 0)],
+            max_step_us: Some(2_000_000),
+        };
+        let switched_generation = match handle.swap_with_warmup(&b_path, &plan).await {
             SwapOutcome::Switched {
                 generation,
                 carried_state,
@@ -1178,6 +1182,23 @@ end
                 assert_eq!(error.code(), Code::SyntaxError, "{error}");
             }
             other => panic!("语法错误候选必须拒绝：{other:?}"),
+        }
+        // 可编译但首拍失败，必须在激活前拒绝，保留旧脚本与审计。
+        let broken = harness.dir.path().join("swap-broken-step.lua");
+        std::fs::write(
+            &broken,
+            SWAP_STATUS.replace("state.n = state.n + 1", "error('warmup failed')"),
+        )
+        .expect("写入坏样例");
+        let plan = WarmupPlan {
+            samples: vec![openape_script::BatchIn::empty(1, 1, 1, 0)],
+            max_step_us: None,
+        };
+        match handle.swap_with_warmup(&broken, &plan).await {
+            SwapOutcome::Rejected { error } => {
+                assert_eq!(error.code(), Code::RuntimeError, "{error}")
+            }
+            other => panic!("首拍失败候选必须拒绝：{other:?}"),
         }
         let after = wait_for_report(handle.as_ref(), "拒绝后旧脚本继续", |report| {
             number(report, "/batches") >= baseline + 2

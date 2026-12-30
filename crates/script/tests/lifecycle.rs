@@ -7,10 +7,11 @@ use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use openape_script::cache::{ArtifactCache, CacheKey, scratch_dir, sha256_hex};
 use openape_script::engine::lua::LuaEngine;
-use openape_script::host::{HostConfig, IntentGate, StepOutcome, SwapOutcome};
+use openape_script::host::{HostConfig, IntentGate, StepOutcome, SwapOutcome, WarmupPlan};
 use openape_script::{
     BatchIn, Code, Compiled, Engine, InitConfig, LoadOptions, ScriptHost, StateSnapshot,
     StateValue, vectors, wire,
@@ -21,6 +22,7 @@ struct Counting {
     inner: LuaEngine,
     loads: Arc<AtomicUsize>,
     init_budget: Option<usize>,
+    delay_step_generation: Option<(u64, Duration)>,
 }
 
 impl Engine for Counting {
@@ -64,6 +66,11 @@ impl Engine for Counting {
         state: &StateSnapshot,
         batch: &BatchIn,
     ) -> Result<openape_script::BatchOut, openape_script::ScriptError> {
+        if let Some((generation, delay)) = self.delay_step_generation
+            && batch.generation == generation
+        {
+            thread::sleep(delay);
+        }
         self.inner.step(artifact, state, batch)
     }
 }
@@ -95,6 +102,49 @@ function step(state, batch)
 end
 "#;
 
+const SCRIPT_BAD_INIT: &str = r#"
+state_version = 1
+function init(config)
+  error("候选 init 失败")
+end
+function step(state, batch)
+  return {}, {}
+end
+"#;
+
+const SCRIPT_WARM_FAIL: &str = r#"
+state_version = 1
+function init(config) return { n = 0 } end
+function step(state, batch)
+  error("候选样例失败")
+end
+"#;
+
+const SCRIPT_WARM_PROBE: &str = r#"
+local runs = 0
+state_version = 1
+function init(config) return { n = 10 } end
+function step(state, batch)
+  if batch.time_us == 1500 then
+    if batch.generation ~= 1 then error("预热配置代次错误") end
+    if batch.epoch ~= 42 then error("预热建链代次被改写") end
+  end
+  if state.n == 10 then error("预热未使用迁移后的状态") end
+  runs = runs + 1
+  state.n = state.n + 1
+  return { { key = "runs", physical = runs }, { key = "n", physical = state.n } },
+         { { id = batch.batch_no, address = 0x2000, data = "\xAA\xBB" } }
+end
+"#;
+
+const SCRIPT_WARM_ESCALATE: &str = r#"
+state_version = 1
+function init(config) return {} end
+function step(state, batch)
+  return {}, { { id = 1, address = 0x9999, data = "\x01\x02" } }
+end
+"#;
+
 const SLOW_SCRIPT: &str = r#"
 function init(config) return { n = 0 } end
 function step(state, batch)
@@ -121,6 +171,7 @@ fn engine(loads: Arc<AtomicUsize>) -> Counting {
         inner: LuaEngine::new(),
         loads,
         init_budget: None,
+        delay_step_generation: None,
     }
 }
 
@@ -516,6 +567,239 @@ fn failed_vm_restore_disables_after_init_or_migration_failure() {
 }
 
 #[test]
+fn failed_candidate_init_restores_old_vm_and_current_state() {
+    let mut host = host_with(HostConfig {
+        stateful: true,
+        ..HostConfig::default()
+    });
+    host.load(SCRIPT_A, &LoadOptions::default()).expect("编译");
+    host.init("a", 0, 0).expect("启动");
+    host.submit(BatchIn::empty(1, 0, 1, 1_000)).expect("入队");
+    assert!(matches!(host.service()[0], StepOutcome::Committed { .. }));
+    let old_digest = host.artifact().expect("当前制品").artifact_digest.clone();
+
+    let outcome = host.swap(compiled(SCRIPT_BAD_INIT), "b", 0, false);
+    match outcome {
+        SwapOutcome::Rejected { error } => {
+            assert!(error.message().contains("候选 init 失败"), "{error}");
+        }
+        other => panic!("候选初始化失败必须拒绝并继续旧版：{other:?}"),
+    }
+    assert!(host.disabled().is_none(), "旧 VM 已恢复时不得停用");
+    assert_eq!(host.artifact().expect("旧制品").artifact_digest, old_digest);
+    assert_eq!(state_number(host.state()), 1.0, "当前已提交状态不得丢失");
+
+    host.submit(BatchIn::empty(2, 0, 1, 2_000))
+        .expect("旧版入队");
+    match &host.service()[0] {
+        StepOutcome::Committed { out, .. } => {
+            assert_eq!(out.outputs[0].key, "a");
+            assert_eq!(out.outputs[0].physical, 2.0);
+        }
+        other => panic!("恢复后的旧版本必须继续服务：{other:?}"),
+    }
+}
+
+#[test]
+fn swap_warmup_failure_keeps_old_version_and_state() {
+    let mut host = host_with(HostConfig {
+        stateful: true,
+        ..HostConfig::default()
+    });
+    host.load(SCRIPT_A, &LoadOptions::default()).expect("编译");
+    host.init("a", 0, 0).expect("启动");
+    host.submit(BatchIn::empty(1, 0, 1, 1_000)).expect("入队");
+    assert!(matches!(host.service()[0], StepOutcome::Committed { .. }));
+
+    let plan = WarmupPlan {
+        samples: vec![BatchIn::empty(77, 99, 42, 1_500)],
+        max_step_us: None,
+    };
+    let outcome = host.swap_with_warmup(compiled(SCRIPT_WARM_FAIL), "b", 0, false, &plan);
+    match outcome {
+        SwapOutcome::Rejected { error } => {
+            assert!(error.message().contains("候选样例失败"), "{error}");
+        }
+        other => panic!("候选样例失败必须保留旧版：{other:?}"),
+    }
+    assert!(host.disabled().is_none());
+    assert_eq!(state_number(host.state()), 1.0);
+
+    host.submit(BatchIn::empty(2, 0, 1, 2_000))
+        .expect("旧版入队");
+    match &host.service()[0] {
+        StepOutcome::Committed { out, .. } => {
+            assert_eq!(out.outputs[0].key, "a");
+            assert_eq!(out.outputs[0].physical, 2.0);
+        }
+        other => panic!("预热失败后旧版本必须继续服务：{other:?}"),
+    }
+}
+
+#[test]
+fn swap_warmup_discards_sample_outputs_state_intents_and_vm_globals() {
+    let mut host = ScriptHost::new(
+        Box::new(LuaEngine::new()),
+        HostConfig {
+            stateful: true,
+            ..HostConfig::default()
+        },
+        IntentGate::new(vec![(0x2000, 2)]),
+    );
+    host.load(SCRIPT_A, &LoadOptions::default()).expect("编译");
+    host.init("a", 0, 0).expect("启动");
+    host.submit(BatchIn::empty(1, 0, 1, 1_000)).expect("入队");
+    assert!(matches!(host.service()[0], StepOutcome::Committed { .. }));
+
+    let plan = WarmupPlan {
+        samples: vec![BatchIn::empty(77, 99, 42, 1_500)],
+        max_step_us: None,
+    };
+    let outcome = host.swap_with_warmup(compiled(SCRIPT_WARM_PROBE), "cfg-b", 0, true, &plan);
+    match outcome {
+        SwapOutcome::Switched {
+            generation,
+            carried_state,
+        } => {
+            assert_eq!(generation, 1);
+            assert!(carried_state);
+        }
+        other => panic!("候选预热通过后应切换：{other:?}"),
+    }
+    assert_eq!(host.pending_intents(), 0, "样例意图不得入队");
+    assert_eq!(state_number(host.state()), 1.0, "样例推进的状态不得提交");
+
+    host.submit(BatchIn::empty(1, 1, 1, 2_000))
+        .expect("新代次入队");
+    match &host.service()[0] {
+        StepOutcome::Committed { out, .. } => {
+            let runs = out
+                .outputs
+                .iter()
+                .find(|signal| signal.key == "runs")
+                .map(|signal| signal.physical)
+                .expect("runs 输出");
+            let n = out
+                .outputs
+                .iter()
+                .find(|signal| signal.key == "n")
+                .map(|signal| signal.physical)
+                .expect("n 输出");
+            assert_eq!(runs, 1.0, "样例不能污染候选 VM 的全局量");
+            assert_eq!(n, 2.0, "真实批次应从迁移后的状态继续");
+        }
+        other => panic!("新版本必须接上：{other:?}"),
+    }
+    assert_eq!(host.pending_intents(), 1, "只有真实批次可以留下意图");
+}
+
+#[test]
+fn swap_warmup_rejects_sample_over_performance_gate() {
+    let worker = Counting {
+        inner: LuaEngine::new(),
+        loads: Arc::new(AtomicUsize::new(0)),
+        init_budget: None,
+        delay_step_generation: Some((1, Duration::from_millis(10))),
+    };
+    let mut host = ScriptHost::new(
+        Box::new(worker),
+        HostConfig::default(),
+        IntentGate::default(),
+    );
+    host.load(SCRIPT_A, &LoadOptions::default()).expect("编译");
+    host.init("a", 0, 0).expect("启动");
+
+    let plan = WarmupPlan {
+        samples: vec![BatchIn::empty(1, 0, 1, 1_000)],
+        max_step_us: Some(500),
+    };
+    let outcome = host.swap_with_warmup(compiled(SCRIPT_B), "cfg-b", 0, false, &plan);
+    match outcome {
+        SwapOutcome::Rejected { error } => {
+            assert_eq!(error.code(), Code::DeadlineMissed);
+            assert!(error.message().contains("性能门"), "{error}");
+        }
+        other => panic!("超预算样例必须拒绝：{other:?}"),
+    }
+    assert!(host.disabled().is_none());
+    host.submit(BatchIn::empty(1, 0, 1, 2_000))
+        .expect("旧版入队");
+    match &host.service()[0] {
+        StepOutcome::Committed { out, .. } => assert_eq!(out.outputs[0].key, "a"),
+        other => panic!("性能门拒绝后旧版本必须继续服务：{other:?}"),
+    }
+}
+
+#[test]
+fn swap_warmup_rejects_unauthorized_sample_intent_without_queueing() {
+    let mut host = host_with(HostConfig::default());
+    host.load(SCRIPT_A, &LoadOptions::default()).expect("编译");
+    host.init("a", 0, 0).expect("启动");
+
+    let plan = WarmupPlan {
+        samples: vec![BatchIn::empty(1, 0, 1, 1_000)],
+        max_step_us: None,
+    };
+    let outcome = host.swap_with_warmup(compiled(SCRIPT_WARM_ESCALATE), "cfg-b", 0, false, &plan);
+    match outcome {
+        SwapOutcome::Rejected { error } => {
+            assert_eq!(error.code(), Code::UnauthorizedIntent);
+        }
+        other => panic!("越权样例意图必须拒绝：{other:?}"),
+    }
+    assert_eq!(host.pending_intents(), 0);
+    assert!(host.disabled().is_none());
+    host.submit(BatchIn::empty(1, 0, 1, 2_000))
+        .expect("旧版入队");
+    assert!(matches!(host.service()[0], StepOutcome::Committed { .. }));
+}
+
+#[test]
+fn swap_warmup_rejects_empty_performance_gate_and_oversized_plans() {
+    let mut host = host_with(HostConfig::default());
+    host.load(SCRIPT_A, &LoadOptions::default()).expect("编译");
+    host.init("a", 0, 0).expect("启动");
+    let old_digest = host.artifact().expect("当前制品").artifact_digest.clone();
+
+    let empty_gate = WarmupPlan {
+        samples: Vec::new(),
+        max_step_us: Some(500),
+    };
+    match host.swap_with_warmup(compiled(SCRIPT_B), "cfg-b", 0, false, &empty_gate) {
+        SwapOutcome::Rejected { error } => {
+            assert_eq!(error.code(), Code::LimitsExceeded);
+            assert!(error.message().contains("预热样例为空"), "{error}");
+        }
+        other => panic!("空样例不能冒充性能门通过：{other:?}"),
+    }
+
+    let oversized = WarmupPlan {
+        samples: (1..=17)
+            .map(|batch_no| BatchIn::empty(batch_no, 0, 1, batch_no * 1_000))
+            .collect(),
+        max_step_us: None,
+    };
+    match host.swap_with_warmup(compiled(SCRIPT_B), "cfg-b", 0, false, &oversized) {
+        SwapOutcome::Rejected { error } => {
+            assert_eq!(error.code(), Code::LimitsExceeded);
+            assert!(error.message().contains("超过上限"), "{error}");
+        }
+        other => panic!("超量样例必须拒绝：{other:?}"),
+    }
+    assert!(host.disabled().is_none());
+    assert_eq!(
+        host.artifact().expect("当前制品").artifact_digest,
+        old_digest
+    );
+    host.submit(BatchIn::empty(1, 0, 1, 2_000))
+        .expect("旧版入队");
+    match &host.service()[0] {
+        StepOutcome::Committed { out, .. } => assert_eq!(out.outputs[0].key, "a"),
+        other => panic!("无效预热计划不得影响旧版：{other:?}"),
+    }
+}
+
+#[test]
 fn stateless_swap_does_not_clear_pending_intents() {
     let mut host = ScriptHost::new(
         Box::new(LuaEngine::new()),
@@ -694,4 +978,64 @@ fn rollback_preserves_compatible_state_and_rejects_pending_or_disabled() {
         host.rollback(compiled(SCRIPT_A), config),
         SwapOutcome::Disabled { .. }
     ));
+}
+
+#[test]
+fn swap_then_rollback_preserves_compatible_state_and_advances_generation() {
+    let mut host = host_with(HostConfig {
+        stateful: true,
+        ..HostConfig::default()
+    });
+    host.load(SCRIPT_A, &LoadOptions::default()).expect("编译");
+    host.init("cfg", 0, 0).expect("初始化");
+    host.submit(BatchIn::empty(1, 0, 1, 1_000)).expect("首批");
+    assert!(matches!(host.service()[0], StepOutcome::Committed { .. }));
+    let (previous, previous_config) = host.rollback_point().expect("回退点");
+    let previous_digest = previous.meta.artifact_digest.clone();
+
+    assert!(matches!(
+        host.swap(compiled(SCRIPT_B), "cfg-b", 0, true),
+        SwapOutcome::Switched { generation: 1, .. }
+    ));
+    host.submit(BatchIn::empty(1, 1, 1, 2_000))
+        .expect("新版本首批");
+    assert!(matches!(host.service()[0], StepOutcome::Committed { .. }));
+    assert_eq!(state_number(host.state()), 2.0);
+
+    assert!(matches!(
+        host.rollback(previous, previous_config),
+        SwapOutcome::RolledBack { .. }
+    ));
+    assert_eq!(
+        host.artifact().expect("回退制品").artifact_digest,
+        previous_digest
+    );
+    assert_eq!(state_number(host.state()), 2.0, "兼容状态应保留");
+    host.submit(BatchIn::empty(1, 2, 1, 3_000))
+        .expect("回退后新代次");
+    match &host.service()[0] {
+        StepOutcome::Committed { out, .. } => {
+            assert_eq!(out.outputs[0].key, "a");
+            assert_eq!(out.outputs[0].physical, 3.0);
+        }
+        other => panic!("回退后的旧版本必须继续服务：{other:?}"),
+    }
+}
+
+#[test]
+fn rollback_initialization_failure_disables_for_review() {
+    let mut host = host_with(HostConfig::default());
+    host.load(SCRIPT_A, &LoadOptions::default()).expect("编译");
+    host.init("cfg", 0, 0).expect("初始化");
+    let (_, previous_config) = host.rollback_point().expect("回退点");
+
+    match host.rollback(compiled(SCRIPT_BAD_INIT), previous_config) {
+        SwapOutcome::Disabled { error } => {
+            assert!(error.message().contains("候选 init 失败"), "{error}");
+        }
+        other => panic!("回退初始化失败必须停用：{other:?}"),
+    }
+    assert!(host.disabled().is_some());
+    assert!(host.submit(BatchIn::empty(1, 0, 1, 1_000)).is_err());
+    assert_eq!(host.pending_intents(), 0);
 }

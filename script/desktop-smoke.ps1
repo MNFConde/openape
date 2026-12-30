@@ -1223,7 +1223,12 @@ try {
         Click-UiaLabel $uiRecord $restarted.Record $script:win '允许一次请求'
         Click-UiaLabel $uiRecord $restarted.Record $script:win '人工接管'
         [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '允许一次请求')
-        foreach ($case in @("reject","emergency","status","group","selection","invalid-marker","write")){
+        foreach ($case in @("reject","disconnect","emergency","status","group","selection","invalid-marker","write","marker")){
+            if ($case -eq 'write') {
+                Click-UiaLabel $uiRecord $restarted.Record $script:win 'xcp:obs_rpm'
+                Start-Sleep -Milliseconds 500
+                [void](FrameColors $script:win "$prefix.before-write.png")
+            }
             if ($case -eq 'selection') {
                 Click-UiaLabel $uiRecord $restarted.Record $script:win '标定页'
                 Click-UiaLabel $uiRecord $restarted.Record $script:win 'cal_kp'
@@ -1238,11 +1243,23 @@ try {
             $params=@{name='calibration_write';arguments=@{symbol='cal_kp';expected=1.5;value=2.5}}
             if ($case -eq 'group') { $params=@{name='workbench_group';arguments=@{page='工况 1';operation='create';group='动力';members=@()}} }
             if ($case -eq 'selection') { $params=@{name='calibration_selection';arguments=@{channel='A'}} }
+            if ($case -eq 'marker') { $params=@{name='marker_preview';arguments=@{number=1;time_us=$readbackUs}} }
             if ($case -eq 'invalid-marker') { $params=@{name='marker_preview';arguments=@{number=99;time_us=123456}} }
             if ($case -eq 'status') { $params=@{name='session_status';arguments=@{}} }
             $req=@{jsonrpc='2.0';id=1;method='tools/call';params=$params}|ConvertTo-Json -Depth 6 -Compress
             [IO.File]::WriteAllText("$prefix.$case.in",$req+[Environment]::NewLine,$script:utf8)
             $mcp=Start-Process -FilePath $cliPath -ArgumentList 'mcp' -WorkingDirectory $resolvedBin -RedirectStandardInput "$prefix.$case.in" -RedirectStandardOutput "$prefix.$case.out" -PassThru
+            if ($case -eq 'disconnect') {
+                [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '确认本次')
+                $mcp.Kill()
+                if (-not $mcp.WaitForExit(5000)) { throw 'MCP disconnect fixture did not exit' }
+                [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '允许一次请求')
+                if ((Find-UiaElement $script:win '确认本次') -or (Test-Path $auditPath)) {
+                    throw 'Disconnected approval still active or wrote to device'
+                }
+                Log -Level PASS -Message 'MCP disconnect invalidated pending write'
+                continue
+            }
             $choice='确认本次'
             if ($case -eq 'reject') { $choice='拒绝' }
             if ($case -eq 'emergency') { $choice='紧急停止' }
@@ -1261,7 +1278,15 @@ try {
             if ($case -eq 'invalid-marker' -and $row.result.content[0].text -notmatch 'MCP_STOP') {
                 throw 'Missing marker must stop before approval'
             }
-            if ($case -ne 'write'){if (Test-Path $auditPath) { throw "unexpected audit $case" }}
+            if ($case -eq 'write') {
+                if ($row.result.content[0].text -notmatch '(?m)^回读时间: ([0-9]+) µs\r?$') { throw 'Missing verified timestamp' }
+                $readbackUs = [long]$Matches[1]
+            }
+            if ($case -eq 'marker') {
+                if ($row.result.content[0].text -cne "已定位标记 #1 · $readbackUs µs") { throw 'Marker receipt mismatch' }
+                [void](FrameColors $script:win "$prefix.marker.png")
+            }
+            if ($case -notin @('write','marker')){if (Test-Path $auditPath) { throw "unexpected audit $case" }}
             if ($case -eq 'selection') {
                 if ($row.result.content[0].text -notmatch 'cal_kp') { throw 'Missing selected symbol in receipt' }
                 [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '✓  cal_kp')
