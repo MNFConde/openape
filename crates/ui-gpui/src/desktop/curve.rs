@@ -56,6 +56,21 @@ pub(super) struct CurvePanel {
 }
 
 impl CurvePanel {
+    pub(super) fn assisted_cursors(&self) -> [Option<u64>; 2] {
+        self.interaction.cursors
+    }
+    pub(super) fn set_assisted_cursors(
+        &mut self,
+        values: [Option<u64>; 2],
+        cx: &mut Context<Self>,
+    ) {
+        if values != self.interaction.cursors {
+            self.interaction.clear_cursors();
+            self.interaction.cursors = values;
+            cx.notify();
+        }
+    }
+
     pub(super) fn new(model: Entity<WorkspaceModel>, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let model_observer = cx.observe(&model, |this, _, cx| {

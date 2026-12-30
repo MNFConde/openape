@@ -1,6 +1,7 @@
 //! 默认关闭。每次开放只接收一个请求，确认按钮绑定这一条请求的序号。
 use super::*;
 use openape_desktop_source::assist::{HistorySnapshot, Intent};
+use openape_desktop_source::assist_read::{self, ReadKind};
 use openape_workbench::identity::{DataKey, Generation, Kind};
 use openape_workbench::takeover::{
     self, Actor, Binding, Link, OperationClass, OperationId, Parameter, Phase, Reconcile, Safety,
@@ -137,6 +138,11 @@ fn unknown_result(error: &str) -> bool {
 
 #[derive(Default)]
 pub(super) struct Panel {
+    pub(super) diagnostics_open: bool,
+    reading: bool,
+    diagnostics_result: String,
+    completed_query: Option<&'static str>,
+    view_snapshot: Option<openape_workbench::assisted_view::AssistedViewSnapshot>,
     history_snapshot: Option<HistorySnapshot>,
     history_open: bool,
     history_cursor: Option<u64>,
@@ -202,12 +208,132 @@ impl Drop for Panel {
 }
 
 impl Workspace {
+    fn query_local(&mut self, kind: ReadKind, title: &'static str, cx: &mut Context<Self>) {
+        let panel = &mut self.assist;
+        if panel.reading
+            || panel.pending.is_some()
+            || panel.waiting.is_some()
+            || panel.stop.is_some()
+        {
+            return;
+        }
+        panel.completed_query = None;
+        let now = now_ms();
+        panel.generation += 1;
+        let id = panel.generation;
+        let op = OperationId::new(id);
+        let mut intent = assist_intent(id, kind.capability(), false, title.into(), vec![], None);
+        intent.actor = human();
+        intent.class = OperationClass::Query;
+        let begin = panel
+            .sync(now)
+            .and_then(|()| panel.safety.propose(intent, now).map_err(|e| e.to_string()))
+            .and_then(|()| panel.safety.begin_step(op, now).map_err(|e| e.to_string()));
+        if let Err(error) = begin {
+            let _ = panel.safety.cancel(&human(), op, now);
+            panel.diagnostics_result = error;
+            cx.notify();
+            return;
+        }
+        panel.reading = true;
+        panel.diagnostics_result = format!("正在查询 · {title}");
+        let model = self.model.read(cx);
+        let mut restart = model.restart.clone();
+        restart.borrow_and_update();
+        let port = model.port;
+        let task = tokio::spawn(assist_read::read(port, kind));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = task
+                .await
+                .unwrap_or_else(|_| Err("查询任务异常退出".into()));
+            let _ = this.update(cx, |view, cx| {
+                let panel = &mut view.assist;
+                panel.reading = false;
+                let result = if matches!(restart.has_changed(), Ok(false)) {
+                    result
+                } else {
+                    Err("连接变更，请重新查询".into())
+                };
+                let outcome = match &result {
+                    Ok(_) => StepOutcome::Succeeded,
+                    Err(error) => StepOutcome::Failed {
+                        detail: error.clone(),
+                    },
+                };
+                let _ = panel.safety.finish_step(op, outcome, now_ms());
+                panel.diagnostics_result = match result {
+                    Ok(value) => {
+                        panel.completed_query = Some(title);
+                        format!("{title} · {value}")
+                    }
+                    Err(error) => format!("{title} · 未完成 · {error}"),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn diagnostics_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+        use gpui::component::button::Button;
+        let panel = &self.assist;
+        let mut row = h_flex().gap_2().px_4().child("主通道 · 只读");
+        if !panel.reading
+            && panel.waiting.is_none()
+            && panel.pending.is_none()
+            && panel.stop.is_none()
+        {
+            for (kind, title) in [
+                (ReadKind::SessionHealth, "健康状态"),
+                (ReadKind::DiagnosticsMetrics, "运行指标"),
+                (ReadKind::DiagnosticsFaults, "最近故障"),
+                (ReadKind::ProjectCatalog, "工程目录"),
+                (ReadKind::DaqEventsQuery, "DAQ 事件"),
+            ] {
+                row = row.child(
+                    Button::new(kind.capability())
+                        .xsmall()
+                        .label(title)
+                        .on_click(
+                            cx.listener(move |view, _, _, cx| view.query_local(kind, title, cx)),
+                        ),
+                );
+            }
+        }
+        if let Some(title) = panel.completed_query {
+            row = row.child(
+                Button::new("clear-query")
+                    .xsmall()
+                    .label(format!("清除{title}结果"))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.assist.completed_query = None;
+                        view.assist.diagnostics_result.clear();
+                        cx.notify();
+                    })),
+            );
+        }
+        v_flex().w_full().child(row).child(
+            div()
+                .id("local-diagnostics")
+                .px_4()
+                .max_h(px(128.))
+                .overflow_y_scroll()
+                .text_sm()
+                .child(panel.diagnostics_result.clone()),
+        )
+    }
+
     fn invite(&mut self, port: u16, cx: &mut Context<Self>) {
+        if self.assist.reading {
+            return;
+        }
         let panel = &mut self.assist;
         if panel.waiting.is_some() || panel.pending.is_some() || panel.stop.is_some() {
             return;
         }
         panel.history_snapshot = None;
+        panel.view_snapshot = None;
         panel.marker_context = None;
         panel.report = None;
         panel.export = None;
@@ -326,6 +452,19 @@ impl Workspace {
                                     .is_some_and(|(start, end)| (start..=end).contains(&time_us))
                             {
                                 failure = Some("当前图表不可见、标记不唯一或超出数据范围".into());
+                            }
+                        }
+                        if intent.is_view() {
+                            let model = view.model.read(cx);
+                            if model.playback.is_some() {
+                                failure = Some("请先退出回放，再申请实时工况操作".into());
+                            } else {
+                                panel.view_snapshot = Some(
+                                    openape_workbench::assisted_view::AssistedViewSnapshot::capture(
+                                        &model.data,
+                                        view.curve.read(cx).assisted_cursors(),
+                                    ),
+                                );
                             }
                         }
                         if capability == "workbench.group"
@@ -582,6 +721,61 @@ impl Workspace {
         let context = panel.marker_context.take();
         let job = if let Some(snapshot) = panel.history_snapshot.take().filter(|_| accept) {
             tokio::spawn(intent.share_history(snapshot, rx))
+        } else if let Some(snapshot) = panel
+            .view_snapshot
+            .take()
+            .filter(|_| accept && intent.is_view())
+        {
+            let (tx, ready) = oneshot::channel::<(
+                Intent,
+                oneshot::Receiver<()>,
+                oneshot::Sender<tokio::task::JoinHandle<Result<String, String>>>,
+            )>();
+            let mut restart = self.model.read(cx).restart.clone();
+            restart.borrow_and_update();
+            cx.spawn(async move |this, cx| {
+                let Ok((intent, stop, send)) = ready.await else {
+                    return;
+                };
+                let _ = this.update(cx, |view, cx| {
+                    if view.assist.generation != id
+                        || !matches!(view.assist.stop, Some(Some(_)))
+                        || !matches!(restart.has_changed(), Ok(false))
+                        || view.model.read(cx).playback.is_some()
+                    {
+                        let _ = send.send(tokio::spawn(intent.reject()));
+                        return;
+                    }
+                    let mut cursors = view.curve.read(cx).assisted_cursors();
+                    let reply = view.model.update(cx, |model, cx| {
+                        let range = super::curve::marker_range(model);
+                        let reply = intent.apply_view(
+                            &mut model.data,
+                            &mut cursors,
+                            &snapshot,
+                            range,
+                            stop,
+                        );
+                        cx.notify();
+                        reply
+                    });
+                    view.curve
+                        .update(cx, |curve, cx| curve.set_assisted_cursors(cursors, cx));
+                    let _ = send.send(tokio::spawn(reply));
+                });
+            })
+            .detach();
+            tokio::spawn(async move {
+                let (intent, stop) = intent.prepare_view(rx).await?;
+                let (send, result) = oneshot::channel();
+                tx.send((intent, stop, send))
+                    .map_err(|_| "MCP_STOP: 工作台已关闭")?;
+                result
+                    .await
+                    .map_err(|_| "MCP_STOP: 工作台已关闭")?
+                    .await
+                    .map_err(|_| "MCP_UNKNOWN: 请检查工作台")?
+            })
         } else if accept && intent.marker_preview().is_some() {
             let (tx, ready) = oneshot::channel::<(u64, u64, oneshot::Sender<Result<(), String>>)>();
             let mut restart = self.model.read(cx).restart.clone();
@@ -791,7 +985,7 @@ impl Workspace {
                     .label("已核对结果")
                     .on_click(cx.listener(|view, _, _, cx| view.reconcile(cx))),
             );
-        } else {
+        } else if !panel.reading {
             row = row.child(
                 Button::new("invite-ai")
                     .label("允许一次请求")

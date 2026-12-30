@@ -521,3 +521,13 @@ P10.04 补记。每平台预期清单从 95 项扩至 100 项，新增五个候�
 本机 MCP 示例 `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"operation_history","arguments":{}}}`。先在工作台允许接收一条请求，核对范围再批准。仅返回审批前的脱敏历史，拒绝或超时不共享。离线发现入口为 resources/list 和 prompts/list。
 
 本批 Windows 1650×1025 实窗复跑通过，见 tmp/p10dec31/review/ui.log。覆盖拒绝、断连、急停、状态、分组、选量、无效标记、写入、标记定位与历史查询，随后验证页内浮动和停靠，退出无残留 sidecar。此轮没有验证独立窗口跨屏。脚本反例与正例共 85 项通过，诊断 46 项、候选门禁 16 项、能力清单 23 项。
+
+### 2026-12-31 独立标定窗口与受控查询
+
+8690410 后的工作区在 Windows 主机通过独立标定窗口拆出、停靠、重开、关闭和主窗口恢复，见 tmp/p10dec31/review/ui-native-pass.log。混合页的停靠容器在拆窗前后均未向 UIA 暴露表单子树，核对停靠入口后切至标定页验证表单，再回到混合页。显示器丢失与跨屏位置仍需分别核验。
+
+协作栏批准后，可逐次调用 session_health、diagnostics_metrics、diagnostics_faults、project_catalog 或 daq_events_query，参数均为 `{}`。检查返回的 schema_version、capability、truncated、redacted 和 data。上述五项在演示工作台实窗通过。实时视图工具示例为 `workbench_pages {"operation":"add_page","name":"新工况"}`、`workbench_selection {"operation":"snapshot"}`、`workbench_timeline_cursors {"operation":"clear_cursors"}`。本机模块回归见 tmp/p10dec31/review/newtests.log。
+
+Windows 完整协作实窗复跑见 tmp/p10dec31/review/ui21.log。18 个协作场景包含新建工况、选量快照和清除游标，并再次验证独立窗停靠、重开和关闭。双游标取值与过期快照拒绝有模型用例，实窗尚未覆盖全部操作。
+
+补验更正：能力门禁查出健康、指标和故障的桌面人工入口不全。新增独立于 MCP 开关的“本机诊断”，与 MCP 共用五个只读查询和协作事件。tmp/p10dec31/review/ui-manual-pass.log 实窗逐项查询并清除成功结果，之后完成原有 18 个协作场景及独立窗口复验。工作区登记 79 项能力，21 个工具、5 项豁免、53 项缺口。

@@ -19,6 +19,18 @@ pub struct Intent {
 }
 
 impl Intent {
+    fn read_kind(&self) -> Option<crate::assist_read::ReadKind> {
+        use crate::assist_read::ReadKind;
+        match self.action {
+            AssistedAction::DaqEventsQuery {} => Some(ReadKind::DaqEventsQuery),
+            AssistedAction::ProjectCatalog {} => Some(ReadKind::ProjectCatalog),
+            AssistedAction::DiagnosticsFaults {} => Some(ReadKind::DiagnosticsFaults),
+            AssistedAction::DiagnosticsMetrics {} => Some(ReadKind::DiagnosticsMetrics),
+            AssistedAction::SessionHealth {} => Some(ReadKind::SessionHealth),
+            _ => None,
+        }
+    }
+
     /// 只在回环地址监听，接到第一个请求即撤销监听。
     pub async fn listen(port: u16) -> Result<Self, String> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
@@ -53,6 +65,7 @@ impl Intent {
             return Err("请求过长或不完整".into());
         }
         let action: AssistedAction = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        openape_proto::validate_view_action(&action)?;
         if let AssistedAction::CalibrationWrite { symbol, .. } = &action
             && (symbol.is_empty()
                 || symbol.len() > 64
@@ -91,6 +104,17 @@ impl Intent {
             AssistedAction::OperationHistory {} => {
                 "共享本次会话最近 32 条协作事件摘要（不含参数、路径或设备值）".into()
             }
+            AssistedAction::WorkbenchPages { .. }
+            | AssistedAction::WorkbenchSelection { .. }
+            | AssistedAction::WorkbenchTimelineCursors { .. } => format!(
+                "当前工况 · {} · 返回布局或指定游标读数",
+                serde_json::to_string(&self.action).unwrap_or_default()
+            ),
+            AssistedAction::SessionHealth {} => "主通道 · 共享健康状态脱敏摘要".into(),
+            AssistedAction::DiagnosticsMetrics {} => "主通道 · 共享运行指标脱敏摘要".into(),
+            AssistedAction::DiagnosticsFaults {} => "主通道 · 共享最近故障脱敏摘要".into(),
+            AssistedAction::ProjectCatalog {} => "主通道 · 共享工程目录脱敏摘要".into(),
+            AssistedAction::DaqEventsQuery {} => "主通道 · 共享DAQ 事件脱敏摘要".into(),
             AssistedAction::SessionStatus {} => "主通道 · 查询写权和标定目录".into(),
             AssistedAction::CalibrationWrite {
                 symbol,
@@ -136,6 +160,24 @@ impl Intent {
             AssistedAction::ProjectPublish {} => "project.publish",
             AssistedAction::ReplayReport {} => "replay.report",
             AssistedAction::OperationHistory {} => "session.operation_history",
+            AssistedAction::WorkbenchPages { .. } => "workbench.pages",
+            AssistedAction::WorkbenchSelection { .. } => "workbench.selection",
+            AssistedAction::WorkbenchTimelineCursors { .. } => "workbench.timeline_cursors",
+            AssistedAction::SessionHealth {} => {
+                crate::assist_read::ReadKind::SessionHealth.capability()
+            }
+            AssistedAction::DiagnosticsMetrics {} => {
+                crate::assist_read::ReadKind::DiagnosticsMetrics.capability()
+            }
+            AssistedAction::DiagnosticsFaults {} => {
+                crate::assist_read::ReadKind::DiagnosticsFaults.capability()
+            }
+            AssistedAction::ProjectCatalog {} => {
+                crate::assist_read::ReadKind::ProjectCatalog.capability()
+            }
+            AssistedAction::DaqEventsQuery {} => {
+                crate::assist_read::ReadKind::DaqEventsQuery.capability()
+            }
             AssistedAction::SessionStatus {} => "session.status",
             AssistedAction::CalibrationWrite { .. } => "calibration.scalar_write",
         }
@@ -216,6 +258,46 @@ impl Intent {
         }
         .await;
         self.reply(result).await
+    }
+
+    /// 是否绑定当前工作台视图。
+    pub fn is_view(&self) -> bool {
+        matches!(
+            self.action,
+            AssistedAction::WorkbenchPages { .. }
+                | AssistedAction::WorkbenchSelection { .. }
+                | AssistedAction::WorkbenchTimelineCursors { .. }
+        )
+    }
+
+    /// 在批准与实际操作之间验证对端，随后在桌面线程同步比对快照。
+    pub async fn prepare_view(
+        self,
+        mut stop: oneshot::Receiver<()>,
+    ) -> Result<(Self, oneshot::Receiver<()>), String> {
+        if let Err(error) = self.confirm_peer(&mut stop).await {
+            return Err(self.reply(Err(error.clone())).await.err().unwrap_or(error));
+        }
+        Ok((self, stop))
+    }
+
+    /// 工作台线程调用，连接检查与变更之间不让出执行权。
+    pub fn apply_view(
+        self,
+        data: &mut openape_workbench::Workbench,
+        cursors: &mut [Option<u64>; 2],
+        snapshot: &openape_workbench::assisted_view::AssistedViewSnapshot,
+        range: Option<(u64, u64)>,
+        mut stop: oneshot::Receiver<()>,
+    ) -> impl std::future::Future<Output = Result<String, String>> + Send + 'static + use<> {
+        let result = self
+            .connected(&mut stop)
+            .and_then(|()| crate::assist_view::apply(&self.action, data, cursors, snapshot, range));
+        async move {
+            self.reply(result)
+                .await
+                .map(|_| "已完成工况视图操作".to_owned())
+        }
     }
 
     /// 本机同步应用，回执异步发送。审批快照变化、断连或接管均阻止变更。
@@ -340,6 +422,23 @@ impl Intent {
         port: u16,
         mut stop: oneshot::Receiver<()>,
     ) -> Result<String, String> {
+        if let Some(kind) = self.read_kind() {
+            let result = async {
+                self.confirm_peer(&mut stop).await?;
+                let json = tokio::select! {
+                    _ = &mut stop => return Err("MCP_STOP: 查询已取消".into()),
+                    result = crate::assist_read::read(port, kind) => result?,
+                };
+                self.connected(&mut stop)?;
+                Ok(json)
+            }
+            .await;
+            let summary = self.summary();
+            return self
+                .reply(result)
+                .await
+                .map(|_| format!("已完成 · {summary}"));
+        }
         let result = self.execute(port, &mut stop).await;
         self.reply(result).await
     }
@@ -445,7 +544,8 @@ impl Intent {
                 | "calibration.selection"
                 | "workbench.marker_preview"
                 | "session.operation_history"
-        ) || self.is_report()
+        ) || self.is_view()
+            || self.is_report()
             || matches!(self.action, AssistedAction::ProjectPublish {})
         {
             return Err("MCP_ARGUMENT: 需要桌面提供当前回放或工程预览".into());

@@ -336,10 +336,18 @@ fn call_tool(request: &serde_json::Value) -> Result<String, ToolFailure> {
         | "workbench_group"
         | "project_publish"
         | "replay_report"
+        | "session_health"
+        | "diagnostics_metrics"
+        | "diagnostics_faults"
+        | "project_catalog"
+        | "daq_events_query"
         | "operation_history"
         | "session_status"
         | "calibration_write"
-        | "calibration_selection" => {
+        | "calibration_selection"
+        | "workbench_pages"
+        | "workbench_selection"
+        | "workbench_timeline_cursors" => {
             crate::assisted::call(name, arguments).map_err(ToolFailure::from_text)
         }
         "script_capabilities" => Ok(capabilities()),

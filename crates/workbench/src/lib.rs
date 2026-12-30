@@ -1,4 +1,5 @@
 //! 桌面会话的只读投影。仅接收已经解码的值，历史按订阅隔离。
+pub mod assisted_view;
 pub mod downsample;
 pub mod identity;
 mod pages;

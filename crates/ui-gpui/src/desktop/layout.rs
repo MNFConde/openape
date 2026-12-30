@@ -1,11 +1,13 @@
 use std::{cell::Cell, rc::Rc};
 
-use gpui::{Bounds, Pixels, Point, Size};
+use gpui::{App, Bounds, DisplayId, Pixels, Point, Size};
 
 pub(super) const MIN_FLOAT_WIDTH: f32 = 320.;
 pub(super) const MIN_FLOAT_HEIGHT: f32 = 220.;
 const DEFAULT_FLOAT_WIDTH: f32 = 420.;
 const DEFAULT_FLOAT_HEIGHT: f32 = 360.;
+const DEFAULT_NATIVE_WIDTH: f32 = 760.;
+const DEFAULT_NATIVE_HEIGHT: f32 = 620.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Extent {
@@ -66,6 +68,34 @@ impl FloatRect {
         .clamped(bounds)
     }
 
+    pub fn from_bounds(bounds: Bounds<Pixels>) -> Self {
+        Self {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+        }
+    }
+
+    pub fn to_bounds(self) -> Bounds<Pixels> {
+        Bounds::new(
+            gpui::point(gpui::px(self.x), gpui::px(self.y)),
+            gpui::size(gpui::px(self.width), gpui::px(self.height)),
+        )
+    }
+
+    fn initial_global(area: FloatRect) -> Self {
+        let width = DEFAULT_NATIVE_WIDTH.min(area.width.max(1.));
+        let height = DEFAULT_NATIVE_HEIGHT.min(area.height.max(1.));
+        Self {
+            x: area.x + (area.width - width) / 2.,
+            y: area.y + (area.height - height) / 2.,
+            width,
+            height,
+        }
+        .clamped_global(area)
+    }
+
     pub fn clamped(self, bounds: Extent) -> Self {
         let max_width = bounds.width.max(1.);
         let max_height = bounds.height.max(1.);
@@ -83,6 +113,32 @@ impl FloatRect {
             width,
             height,
         }
+    }
+
+    fn clamped_global(self, area: FloatRect) -> Self {
+        let max_width = area.width.max(1.);
+        let max_height = area.height.max(1.);
+        let width = self.width.clamp(MIN_FLOAT_WIDTH.min(max_width), max_width);
+        let height = self
+            .height
+            .clamp(MIN_FLOAT_HEIGHT.min(max_height), max_height);
+        Self {
+            x: self
+                .x
+                .clamp(area.x, (area.x + area.width - width).max(area.x)),
+            y: self
+                .y
+                .clamp(area.y, (area.y + area.height - height).max(area.y)),
+            width,
+            height,
+        }
+    }
+
+    fn contains(self, point: (f32, f32)) -> bool {
+        point.0 >= self.x
+            && point.0 < self.x + self.width
+            && point.1 >= self.y
+            && point.1 < self.y + self.height
     }
 
     fn moved(self, dx: f32, dy: f32, bounds: Extent) -> Self {
@@ -111,12 +167,14 @@ impl FloatRect {
 #[derive(Clone)]
 pub(super) struct Visibility {
     floating: Rc<Cell<bool>>,
+    native: Rc<Cell<bool>>,
 }
 
 impl Visibility {
     fn new() -> Self {
         Self {
             floating: Rc::new(Cell::new(false)),
+            native: Rc::new(Cell::new(false)),
         }
     }
 
@@ -124,8 +182,16 @@ impl Visibility {
         self.floating.get()
     }
 
+    pub fn is_native(&self) -> bool {
+        self.native.get()
+    }
+
     fn set_floating(&self, floating: bool) {
         self.floating.set(floating);
+    }
+
+    fn set_native(&self, native: bool) {
+        self.native.set(native);
     }
 }
 
@@ -170,6 +236,10 @@ impl Controller {
         self.floating.is_some()
     }
 
+    pub fn is_native(&self) -> bool {
+        self.visibility.is_native()
+    }
+
     pub fn dock_side(&self) -> DockSide {
         self.dock_side
     }
@@ -195,6 +265,20 @@ impl Controller {
         self.drag = None;
         self.drop_side = None;
         self.visibility.set_floating(false);
+    }
+
+    pub fn enter_native(&mut self, bounds: Extent) {
+        if let Some(rect) = self.floating.take() {
+            self.last_floating = Some(rect.clamped(bounds));
+        }
+        self.drag = None;
+        self.drop_side = None;
+        self.visibility.set_floating(false);
+        self.visibility.set_native(true);
+    }
+
+    pub fn leave_native(&mut self) {
+        self.visibility.set_native(false);
     }
 
     pub fn floating_rect(&self, bounds: Extent) -> Option<FloatRect> {
@@ -261,6 +345,111 @@ impl Default for Controller {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct NativePlacement {
+    pub display: Option<String>,
+    pub rect: Option<FloatRect>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct DisplayArea {
+    pub id: DisplayId,
+    pub key: String,
+    pub primary: bool,
+    pub visible: FloatRect,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct NativeWindowTarget {
+    pub display: Option<DisplayId>,
+    pub rect: FloatRect,
+}
+
+pub(super) fn display_areas(cx: &App) -> Vec<DisplayArea> {
+    let primary = cx.primary_display().map(|display| display.id());
+    cx.displays()
+        .into_iter()
+        .map(|display| {
+            let id = display.id();
+            let key = display
+                .uuid()
+                .map(|uuid| uuid.to_string())
+                .unwrap_or_else(|_| format!("display:{}", u64::from(id)));
+            let mut visible = FloatRect::from_bounds(display.visible_bounds());
+            if visible.width <= 0. || visible.height <= 0. {
+                visible = FloatRect::from_bounds(display.bounds());
+            }
+            DisplayArea {
+                id,
+                key,
+                primary: primary == Some(id),
+                visible,
+            }
+        })
+        .collect()
+}
+
+fn intersection_area(a: FloatRect, b: FloatRect) -> f32 {
+    let width = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
+    let height = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+    width.max(0.) * height.max(0.)
+}
+
+pub(super) fn display_for_rect(rect: FloatRect, displays: &[DisplayArea]) -> Option<&DisplayArea> {
+    let center = (rect.x + rect.width / 2., rect.y + rect.height / 2.);
+    if let Some(display) = displays
+        .iter()
+        .find(|display| display.visible.contains(center))
+    {
+        return Some(display);
+    }
+    if let Some((display, _)) = displays
+        .iter()
+        .map(|display| (display, intersection_area(rect, display.visible)))
+        .filter(|(_, area)| *area > 0.)
+        .max_by(|(_, left), (_, right)| left.total_cmp(right))
+    {
+        return Some(display);
+    }
+    displays
+        .iter()
+        .find(|display| display.primary)
+        .or_else(|| displays.first())
+}
+
+pub(super) fn recover_native(
+    placement: &NativePlacement,
+    displays: &[DisplayArea],
+) -> NativeWindowTarget {
+    let display = placement
+        .display
+        .as_deref()
+        .and_then(|key| displays.iter().find(|display| display.key == key))
+        .or_else(|| displays.iter().find(|display| display.primary))
+        .or_else(|| displays.first());
+    match display {
+        Some(display) => {
+            let rect = placement
+                .rect
+                .unwrap_or_else(|| FloatRect::initial_global(display.visible))
+                .clamped_global(display.visible);
+            NativeWindowTarget {
+                display: Some(display.id),
+                rect,
+            }
+        }
+        None => NativeWindowTarget {
+            display: None,
+            rect: placement.rect.unwrap_or(FloatRect {
+                x: 0.,
+                y: 0.,
+                width: DEFAULT_NATIVE_WIDTH,
+                height: DEFAULT_NATIVE_HEIGHT,
+            }),
+        },
+    }
+}
+
 fn dock_zone(pointer: (f32, f32), bounds: Extent) -> Option<DockSide> {
     if bounds.width <= 0. || bounds.height <= 0. {
         return None;
@@ -294,6 +483,28 @@ mod tests {
 
     fn bounds() -> Extent {
         Extent::new(1_000., 700.)
+    }
+
+    fn display(
+        id: u64,
+        key: &str,
+        primary: bool,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> DisplayArea {
+        DisplayArea {
+            id: DisplayId::new(id),
+            key: key.into(),
+            primary,
+            visible: FloatRect {
+                x,
+                y,
+                width,
+                height,
+            },
+        }
     }
 
     #[test]
@@ -354,5 +565,96 @@ mod tests {
         assert_eq!(dock_zone((980., 300.), bounds()), Some(DockSide::Right));
         assert_eq!(dock_zone((500., 680.), bounds()), Some(DockSide::Bottom));
         assert_eq!(dock_zone((500., 300.), bounds()), None);
+    }
+
+    #[test]
+    fn native_window_hides_main_panel_until_it_returns() {
+        let mut layout = Controller::new();
+        let visibility = layout.visibility();
+        layout.float(bounds());
+        layout.enter_native(bounds());
+        assert!(layout.is_native());
+        assert!(visibility.is_native());
+        assert!(!layout.is_floating());
+        assert!(!visibility.is_floating());
+
+        layout.leave_native();
+        assert!(!layout.is_native());
+        assert!(!visibility.is_native());
+        assert!(!visibility.is_floating());
+    }
+
+    #[test]
+    fn native_window_restores_on_saved_display_and_clamps_inside_visible_area() {
+        let displays = [
+            display(1, "primary", true, 0., 0., 1_920., 1_040.),
+            display(2, "secondary", false, 1_920., 0., 2_560., 1_440.),
+        ];
+        let placement = NativePlacement {
+            display: Some("secondary".into()),
+            rect: Some(FloatRect {
+                x: 5_000.,
+                y: 1_200.,
+                width: 900.,
+                height: 700.,
+            }),
+        };
+        let target = recover_native(&placement, &displays);
+        assert_eq!(target.display, Some(DisplayId::new(2)));
+        assert_eq!(target.rect.x, 3_580.);
+        assert_eq!(target.rect.y, 740.);
+        assert_eq!(target.rect.width, 900.);
+        assert_eq!(target.rect.height, 700.);
+    }
+
+    #[test]
+    fn missing_native_display_falls_back_to_primary_and_stays_visible() {
+        let displays = [
+            display(1, "primary", true, 0., 0., 1_920., 1_040.),
+            display(2, "third", false, 4_480., 0., 1_920., 1_080.),
+        ];
+        let placement = NativePlacement {
+            display: Some("removed-secondary".into()),
+            rect: Some(FloatRect {
+                x: 3_000.,
+                y: 700.,
+                width: 700.,
+                height: 600.,
+            }),
+        };
+        let target = recover_native(&placement, &displays);
+        assert_eq!(target.display, Some(DisplayId::new(1)));
+        assert!(target.rect.x >= 0.);
+        assert!(target.rect.y >= 0.);
+        assert!(target.rect.x + target.rect.width <= 1_920.);
+        assert!(target.rect.y + target.rect.height <= 1_040.);
+    }
+
+    #[test]
+    fn native_window_display_follows_its_center_across_screens() {
+        let displays = [
+            display(1, "primary", true, 0., 0., 1_920., 1_080.),
+            display(2, "secondary", false, 1_920., 0., 2_560., 1_440.),
+        ];
+        let on_secondary = FloatRect {
+            x: 1_500.,
+            y: 120.,
+            width: 1_000.,
+            height: 700.,
+        };
+        assert_eq!(
+            display_for_rect(on_secondary, &displays).map(|display| display.id),
+            Some(DisplayId::new(2))
+        );
+        let off_screen = FloatRect {
+            x: 8_000.,
+            y: 2_000.,
+            width: 600.,
+            height: 400.,
+        };
+        assert_eq!(
+            display_for_rect(off_screen, &displays).map(|display| display.id),
+            Some(DisplayId::new(1))
+        );
     }
 }

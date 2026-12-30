@@ -1220,10 +1220,19 @@ try {
     $restarted = WaitHealthy -ParentId $script:ui.Id -OldPid $initial.Record.Id; Log -Level PASS -Message "Replacement sidecar PID $($restarted.Record.Id), healthy port $($restarted.Port)"
     if ($VerifyAssist) {
         $auditPath = Join-Path $editorState 'write-audit.jsonl'
+        Click-UiaLabel $uiRecord $restarted.Record $script:win '本机诊断'
+        foreach ($title in @('健康状态','运行指标','最近故障','工程目录','DAQ 事件')) {
+            Click-UiaLabel $uiRecord $restarted.Record $script:win $title
+            Click-UiaLabel $uiRecord $restarted.Record $script:win "清除${title}结果"
+            Log -Level PASS -Message "Local query $title"
+        }
+        Click-UiaLabel $uiRecord $restarted.Record $script:win '收起诊断'
         Click-UiaLabel $uiRecord $restarted.Record $script:win '允许一次请求'
         Click-UiaLabel $uiRecord $restarted.Record $script:win '人工接管'
         [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '允许一次请求')
-        foreach ($case in @("reject","disconnect","emergency","status","group","selection","invalid-marker","write","marker","history")){
+        $readCases = @("session_health","diagnostics_metrics","diagnostics_faults","project_catalog","daq_events_query")
+        $viewCases = @("workbench_pages","workbench_selection","workbench_timeline_cursors")
+        foreach ($case in @("reject","disconnect","emergency","status","group","selection","invalid-marker","write","marker","history") + $readCases + $viewCases){
             if ($case -eq 'write') {
                 Click-UiaLabel $uiRecord $restarted.Record $script:win 'xcp:obs_rpm'
                 Start-Sleep -Milliseconds 500
@@ -1247,6 +1256,10 @@ try {
             if ($case -eq 'marker') { $params=@{name='marker_preview';arguments=@{number=1;time_us=$readbackUs}} }
             if ($case -eq 'invalid-marker') { $params=@{name='marker_preview';arguments=@{number=99;time_us=123456}} }
             if ($case -eq 'history') { $params=@{name='operation_history';arguments=@{}} }
+            if ($case -in $viewCases) { $params=@{name=$case;arguments=@{operation='snapshot'}} }
+            if ($case -eq 'workbench_pages') { $params.arguments = @{operation='add_page';name='MCP Preview'} }
+            if ($case -eq 'workbench_timeline_cursors') { $params.arguments = @{operation='clear_cursors'} }
+            if ($case -in $readCases) { $params=@{name=$case;arguments=@{}} }
             if ($case -eq 'status') { $params=@{name='session_status';arguments=@{}} }
             $req=@{jsonrpc='2.0';id=1;method='tools/call';params=$params}|ConvertTo-Json -Depth 6 -Compress
             [IO.File]::WriteAllText("$prefix.$case.in",$req+[Environment]::NewLine,$script:utf8)
@@ -1301,7 +1314,16 @@ try {
                     if ($page.events[$i].seq -ne ($page.events[$i-1].seq + 1)) { throw 'History sequence gap' }
                 }
             }
-            if ($case -notin @('write','marker','history')){if (Test-Path $auditPath) { throw "unexpected audit $case" }}
+            if ($case -in $readCases) {
+                $result = $row.result.content[0].text | ConvertFrom-Json
+                if ($result.schema_version -ne 1 -or $result.capability.Replace('.','_') -ne $case) { throw "Invalid read result $case" }
+            }
+            if ($case -in $viewCases) {
+                $viewResult = $row.result.content[0].text | ConvertFrom-Json
+                if ($viewResult.schema_version -ne 1 -or $viewResult.pages[$viewResult.active_page].name -ne 'MCP Preview') { throw "Unexpected page $case" }
+                if ($case -eq 'workbench_timeline_cursors' -and ($null -ne $viewResult.cursors[0] -or $null -ne $viewResult.cursors[1])) { throw "Cursors not cleared" }
+            }
+            if ($case -notin @('write','marker','history') -and $case -notin $readCases -and $case -notin $viewCases){if (Test-Path $auditPath) { throw "unexpected audit $case" }}
             if ($case -eq 'selection') {
                 if ($row.result.content[0].text -notmatch 'cal_kp') { throw 'Missing selected symbol in receipt' }
                 [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '✓  cal_kp')
@@ -1323,6 +1345,150 @@ try {
         [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '浮动标定')
         [void](FrameColors $script:win "$prefix.docked.png")
         Log -Level PASS -Message 'Floating and docking calibration'
+function Find-NativeCalibrationWindow($UiRecord, [IntPtr]$MainWindow) {
+    [SmokeWindow]::DpiAware()
+    $processId = [int]$UiRecord.Id
+    $processCondition = New-Object System.Windows.Automation.PropertyCondition -ArgumentList @(
+        [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $processId)
+    $headerCondition = New-Object System.Windows.Automation.PropertyCondition -ArgumentList @(
+        [System.Windows.Automation.AutomationElement]::NameProperty, '标定 · 独立窗口')
+    $dockCondition = New-Object System.Windows.Automation.PropertyCondition -ArgumentList @(
+        [System.Windows.Automation.AutomationElement]::NameProperty, '停靠')
+    $formCondition = New-Object System.Windows.Automation.PropertyCondition -ArgumentList @(
+        [System.Windows.Automation.AutomationElement]::NameProperty, '查询写权与标定量')
+    try {
+        $windows = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+            [System.Windows.Automation.TreeScope]::Children, $processCondition)
+    } catch {
+        return $null
+    }
+    foreach ($candidate in $windows) {
+        $current = $candidate.Current
+        $handle = [IntPtr]$current.NativeWindowHandle
+        if ($handle -eq [IntPtr]::Zero -or $handle -eq $MainWindow -or $current.IsOffscreen) { continue }
+        if (-not [SmokeWindow]::Owned($handle, $processId)) { continue }
+        if ([string]$current.Name -eq 'OpenAPE · 标定') {
+            return [pscustomobject]@{ Window = $handle; Element = $candidate }
+        }
+        $header = $candidate.FindFirst(
+            [System.Windows.Automation.TreeScope]::Descendants, $headerCondition)
+        if ($null -ne $header) {
+            return [pscustomobject]@{ Window = $handle; Element = $candidate }
+        }
+        $dock = $candidate.FindFirst(
+            [System.Windows.Automation.TreeScope]::Descendants, $dockCondition)
+        $form = $candidate.FindFirst(
+            [System.Windows.Automation.TreeScope]::Descendants, $formCondition)
+        if ($null -ne $dock -and $null -ne $form) {
+            return [pscustomobject]@{ Window = $handle; Element = $candidate }
+        }
+    }
+    return $null
+}
+
+function Wait-NativeCalibrationWindow($UiRecord, $DaemonRecord, [IntPtr]$MainWindow, [int]$Seconds = 12) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        if (-not (Alive $UiRecord)) { throw "UI PID $($UiRecord.Id) exited while opening the calibration window" }
+        if (-not (Alive $DaemonRecord)) { throw "Daemon PID $($DaemonRecord.Id) exited while opening the calibration window" }
+        $native = Find-NativeCalibrationWindow $UiRecord $MainWindow
+        if ($null -ne $native -and
+            [SmokeWindow]::Owned($native.Window, [int]$UiRecord.Id) -and
+            [SmokeWindow]::Responsive($native.Window)) {
+            $rect = $native.Element.Current.BoundingRectangle
+            if ($rect.Width -gt 0 -and $rect.Height -gt 0 -and -not $native.Element.Current.IsOffscreen) {
+                return $native
+            }
+        }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'Independent calibration window did not appear in the verified UI process'
+}
+
+function Wait-NativeCalibrationClosed($UiRecord, [IntPtr]$MainWindow, [IntPtr]$NativeWindow, [int]$Seconds = 10) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        $remaining = Find-NativeCalibrationWindow $UiRecord $MainWindow
+        $owned = [SmokeWindow]::Owned($NativeWindow, [int]$UiRecord.Id)
+        if ($null -eq $remaining -and -not $owned) { return }
+        if ($script:ui.HasExited) { throw "UI PID $($UiRecord.Id) exited while closing the calibration window" }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Independent calibration window 0x$($NativeWindow.ToInt64().ToString('X')) remained open"
+}
+
+function Wait-NativeUiaElement($UiRecord, $DaemonRecord, [IntPtr]$NativeWindow, [string]$Label, [int]$Seconds = 8) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        if (-not (Alive $UiRecord) -or -not (Alive $DaemonRecord)) {
+            throw 'Verified UI or daemon stopped while inspecting the calibration window'
+        }
+        if (-not [SmokeWindow]::Owned($NativeWindow, [int]$UiRecord.Id) -or
+            -not [SmokeWindow]::Responsive($NativeWindow)) {
+            throw "Independent calibration window is not owned or responsive for UI PID $($UiRecord.Id)"
+        }
+        $hit = Find-UiaElement $NativeWindow $Label
+        if ($null -ne $hit) { return $hit }
+        Start-Sleep -Milliseconds 120
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Missing or hidden independent calibration UIA element: $Label"
+}
+
+function Click-NativeUiaLabel($UiRecord, $DaemonRecord, [IntPtr]$NativeWindow, [string]$Label, [int]$Seconds = 8) {
+    $hit = Wait-NativeUiaElement $UiRecord $DaemonRecord $NativeWindow $Label $Seconds
+    $point = Convert-RectToClient $NativeWindow $hit.Rect
+    if (-not [SmokeWindow]::Click($NativeWindow, $point.X, $point.Y)) {
+        throw "Click ($($point.X),$($point.Y)) failed for independent calibration window"
+    }
+    Start-Sleep -Milliseconds 400
+}
+
+function Wait-MainCalibrationRestored($UiRecord, $DaemonRecord, [IntPtr]$MainWindow, [int]$Seconds = 10) {
+    # 混合页停靠容器不向 UIA 暴露表单子树。先检查停靠状态，再进入标定页核验同一表单。
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $MainWindow '独立标定')
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $MainWindow '浮动标定')
+    Click-UiaLabel $UiRecord $DaemonRecord $MainWindow '标定页'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $MainWindow '查询写权与标定量')
+    Click-UiaLabel $UiRecord $DaemonRecord $MainWindow '混合页'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $MainWindow '独立标定')
+}
+
+$nativeWindow = [IntPtr]::Zero
+try {
+    Click-UiaLabel $uiRecord $restarted.Record $script:win '独立标定'
+    $native = Wait-NativeCalibrationWindow $uiRecord $restarted.Record $script:win
+    $nativeWindow = $native.Window
+    [void](Wait-NativeUiaElement $uiRecord $restarted.Record $nativeWindow '停靠')
+    [void](Wait-NativeUiaElement $uiRecord $restarted.Record $nativeWindow '查询写权与标定量')
+    Click-NativeUiaLabel $uiRecord $restarted.Record $nativeWindow '停靠'
+    Wait-NativeCalibrationClosed $uiRecord $script:win $nativeWindow
+    Wait-MainCalibrationRestored $uiRecord $restarted.Record $script:win
+    $nativeWindow = [IntPtr]::Zero
+    Log -Level PASS -Message 'Independent calibration window docked and main panel restored'
+
+    Click-UiaLabel $uiRecord $restarted.Record $script:win '独立标定'
+    $native = Wait-NativeCalibrationWindow $uiRecord $restarted.Record $script:win
+    $nativeWindow = $native.Window
+    [void](Wait-NativeUiaElement $uiRecord $restarted.Record $nativeWindow '停靠')
+    [void](Wait-NativeUiaElement $uiRecord $restarted.Record $nativeWindow '查询写权与标定量')
+    if (-not [SmokeWindow]::Close($nativeWindow)) {
+        throw 'PostMessage(WM_CLOSE) failed for the independent calibration window'
+    }
+    Wait-NativeCalibrationClosed $uiRecord $script:win $nativeWindow
+    Wait-MainCalibrationRestored $uiRecord $restarted.Record $script:win
+    $nativeWindow = [IntPtr]::Zero
+    if (-not (Alive $restarted.Record)) { throw 'Daemon exited after closing the independent calibration window' }
+    if (-not [SmokeWindow]::Owned($script:win, [int]$uiRecord.Id) -or
+        -not [SmokeWindow]::Responsive($script:win)) {
+        throw 'Main window failed verification after closing the independent calibration window'
+    }
+    Log -Level PASS -Message 'Independent calibration window reopened, closed, and restored main panel'
+} finally {
+    if ($nativeWindow -ne [IntPtr]::Zero -and
+        [SmokeWindow]::Owned($nativeWindow, [int]$uiRecord.Id)) {
+        [void][SmokeWindow]::Close($nativeWindow)
+    }
+}
         $entries = @(Get-Content -Encoding UTF8 $auditPath | ForEach-Object { $_ | ConvertFrom-Json })
         if ($entries.Count -ne 1 -or $entries[0].actor -notlike 'ai:mcp@*' -or
             $entries[0].symbol -ne 'cal_kp' -or $entries[0].before -ne '0000c03f' -or

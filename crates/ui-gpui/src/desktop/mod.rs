@@ -1,4 +1,5 @@
 mod assist;
+mod calibration_window;
 mod channels;
 mod curve;
 mod editor;
@@ -468,7 +469,7 @@ impl BasePanel for CalibrationPage {
     }
 
     fn visible(&self, _: &App) -> bool {
-        !self.visibility.is_floating()
+        !self.visibility.is_floating() && !self.visibility.is_native()
     }
 }
 
@@ -540,12 +541,14 @@ struct Workspace {
     curve: Entity<curve::CurvePanel>,
     calibration: Entity<CalibrationPage>,
     layout: layout::Controller,
+    native_window: calibration_window::State,
     view: WorkspaceView,
     second_settings: Option<Entity<settings::Settings>>,
     second_form: Option<Entity<editor::Form>>,
     pages: Entity<pagination::Pages>,
     _shortcut: Subscription,
     _model_observer: Subscription,
+    _native_close: Subscription,
 }
 
 impl Workspace {
@@ -658,6 +661,20 @@ impl Workspace {
         });
 
         let model_observer = cx.observe(&model, |_, _, cx| cx.notify());
+        let native_window = calibration_window::State::default();
+        let native_close_state = native_window.clone();
+        let main_window = window.window_handle();
+        let owner = cx.weak_entity();
+        let native_close = cx.on_window_closed(move |app, closed| {
+            if !native_close_state.matches_window(closed) {
+                return;
+            }
+            let _ = main_window.update(app, |_, window, app| {
+                let _ = owner.update(app, |workspace, cx| {
+                    workspace.on_native_window_closed(closed, window, cx);
+                });
+            });
+        });
         let initial_view = model.read(cx).data.view;
         let mut workspace = Self {
             assist: assist::Panel::default(),
@@ -669,18 +686,24 @@ impl Workspace {
             curve: curve_panel,
             calibration: calibration_page,
             layout: workspace_layout,
+            native_window,
             view: WorkspaceView::Observation,
             second_settings,
             second_form,
             pages,
             _shortcut: shortcut,
             _model_observer: model_observer,
+            _native_close: native_close,
         };
         workspace.set_view(initial_view, window, cx);
         workspace
     }
 
     fn set_view(&mut self, view: WorkspaceView, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layout.is_native() && view == WorkspaceView::Calibration {
+            self.native_window.activate(cx);
+            return;
+        }
         if self.view == view {
             return;
         }
@@ -777,6 +800,10 @@ impl Workspace {
     }
 
     fn toggle_calibration_float(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layout.is_native() {
+            self.native_window.activate(cx);
+            return;
+        }
         if self.layout.is_floating() {
             self.restore_calibration(window, cx);
             return;
@@ -814,6 +841,80 @@ impl Workspace {
             self.apply_view_layout(WorkspaceView::Mixed, window, cx);
         } else {
             self.set_view(WorkspaceView::Mixed, window, cx);
+        }
+        window.refresh();
+        cx.notify();
+    }
+
+    fn open_calibration_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.native_window.activate(cx) {
+            cx.notify();
+            return;
+        }
+        if !self.native_window.begin_open() {
+            return;
+        }
+        let placement = self.native_window.placement();
+        let target = layout::recover_native(&placement, &layout::display_areas(cx));
+        self.layout
+            .enter_native(layout::extent(window.viewport_size()));
+        self.area.update(cx, |_, cx| cx.notify());
+        window.refresh();
+        cx.notify();
+
+        let page = self.calibration.clone();
+        let state = self.native_window.clone();
+        let root_state = state.clone();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(target.rect.to_bounds())),
+            display_id: target.display,
+            titlebar: Some(TitlebarOptions {
+                title: Some("OpenAPE · 标定".into()),
+                ..Default::default()
+            }),
+            window_min_size: Some(size(
+                px(layout::MIN_FLOAT_WIDTH),
+                px(layout::MIN_FLOAT_HEIGHT),
+            )),
+            focus: true,
+            ..Default::default()
+        };
+        let task = gpui::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| {
+                calibration_window::NativeCalibrationWindow::new(page, root_state, window, cx)
+            })
+        });
+        cx.spawn(async move |workspace, cx| {
+            if let Err(error) = task.await {
+                state.open_failed();
+                let _ = workspace.update(cx, |workspace, cx| {
+                    workspace.layout.leave_native();
+                    workspace.area.update(cx, |_, cx| cx.notify());
+                    workspace.model.update(cx, |model, cx| {
+                        model.notice = format!("无法打开独立标定窗口：{error}");
+                        cx.notify();
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn on_native_window_closed(
+        &mut self,
+        closed: WindowId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.native_window.mark_closed(closed) {
+            return;
+        }
+        self.layout.leave_native();
+        if self.view == WorkspaceView::Observation {
+            self.set_view(WorkspaceView::Mixed, window, cx);
+        } else {
+            self.area.update(cx, |_, cx| cx.notify());
         }
         window.refresh();
         cx.notify();
@@ -896,6 +997,10 @@ impl Workspace {
     }
 
     fn show_editor_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layout.is_native() {
+            self.native_window.activate(cx);
+            return;
+        }
         if window.has_active_dialog(cx) {
             return;
         }
@@ -948,7 +1053,8 @@ impl Render for Workspace {
         let takeover_allowed = !taking && access.allows(AccessScope::Takeover);
         let capture_allowed = playback || !recording_blocked;
         let calibration_floating = self.layout.is_floating();
-        let floating_rect = if self.view == WorkspaceView::Calibration {
+        let calibration_native = self.layout.is_native();
+        let floating_rect = if self.view == WorkspaceView::Calibration || calibration_native {
             None
         } else {
             self.layout
@@ -960,10 +1066,27 @@ impl Render for Workspace {
             WorkspaceView::Mixed => "OpenAPE   /   混合工作台",
         };
         let content: AnyElement = if self.view == WorkspaceView::Calibration {
-            self.calibration.clone().into_any_element()
+            if calibration_native {
+                v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child("标定编辑器已在独立窗口打开")
+                    .child(
+                        Button::new("calibration-native-focus")
+                            .label("定位独立标定窗口")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.native_window.activate(cx);
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                self.calibration.clone().into_any_element()
+            }
         } else if chart_hidden {
             let below = match self.view {
-                WorkspaceView::Mixed if !calibration_floating => h_flex()
+                WorkspaceView::Mixed if !calibration_floating && !calibration_native => h_flex()
                     .size_full()
                     .child(
                         div()
@@ -1003,6 +1126,9 @@ impl Render for Workspace {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .when(self.assist.diagnostics_open, |row| {
+                row.child(self.diagnostics_bar(cx))
+            })
             .when_some(assist_port, |row, port| {
                 row.child(self.assist_bar(port, cx))
             })
@@ -1066,18 +1192,36 @@ impl Render for Workspace {
                                         this.set_view(WorkspaceView::Mixed, window, cx);
                                     })),
                             )
+                            .when(
+                                self.view != WorkspaceView::Calibration && !calibration_native,
+                                |row| {
+                                    row.child(
+                                        Button::new("calibration-float")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(if calibration_floating {
+                                                "停靠标定"
+                                            } else {
+                                                "浮动标定"
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_calibration_float(window, cx);
+                                            })),
+                                    )
+                                },
+                            )
                             .when(self.view != WorkspaceView::Calibration, |row| {
                                 row.child(
-                                    Button::new("calibration-float")
+                                    Button::new("calibration-native")
                                         .xsmall()
                                         .ghost()
-                                        .label(if calibration_floating {
-                                            "停靠标定"
+                                        .label(if calibration_native {
+                                            "定位标定窗"
                                         } else {
-                                            "浮动标定"
+                                            "独立标定"
                                         })
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.toggle_calibration_float(window, cx);
+                                            this.open_calibration_window(window, cx);
                                         })),
                                 )
                             })
@@ -1124,6 +1268,19 @@ impl Render for Workspace {
                             move |_, window, cx| editor::Form::show(form.clone(), window, cx, None),
                         ))
                     })
+                    .child(
+                        Button::new("diagnostics-toggle")
+                            .xsmall()
+                            .label(if self.assist.diagnostics_open {
+                                "收起诊断"
+                            } else {
+                                "本机诊断"
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.assist.diagnostics_open = !view.assist.diagnostics_open;
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         gpui::component::button::Button::new("settings")
                             .label("连接与配置")

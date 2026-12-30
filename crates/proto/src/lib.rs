@@ -19,6 +19,60 @@ pub mod v1 {
 
 pub use v1::*;
 
+/// 工况页受限操作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkbenchPageOperation {
+    /// 读取当前视图快照。
+    Snapshot,
+    /// 显示指定工况页。
+    ShowPage,
+    /// 新建空工况页并切换。
+    AddPage,
+    /// 重命名当前工况页。
+    RenamePage,
+    /// 移动当前工况页。
+    MovePage,
+    /// 关闭当前工况页。
+    ClosePage,
+    /// 复制当前页选量到目标页。
+    CopySelectionToPage,
+    /// 移动当前页选量到目标页。
+    MoveSelectionToPage,
+    /// 复制或移动单条已选信号。
+    TransferSignal,
+}
+
+/// 当前页选量受限操作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkbenchSelectionOperation {
+    /// 读取当前视图快照。
+    Snapshot,
+    /// 切换一条信号。
+    ToggleSignal,
+    /// 移除一条已选信号。
+    RemoveSignal,
+    /// 清空当前页选量。
+    ClearSelection,
+    /// 切换一条已选信号的共轴状态。
+    ToggleCoaxis,
+}
+
+/// 时间轴双游标受限操作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkbenchTimelineOperation {
+    /// 读取当前视图与游标快照。
+    Snapshot,
+    /// 按给定信号和时间点计算双游标读数。
+    Readout,
+    /// 修改界面 A、B 游标。
+    SetCursors,
+    /// 清除界面双游标。
+    ClearCursors,
+}
+
 /// 本机 MCP 请求。设备地址、授权及操作者均由桌面持有。
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(
@@ -54,6 +108,16 @@ pub enum AssistedAction {
     OperationHistory {},
     /// 当前写权和标定目录。
     SessionStatus {},
+    /// 只读查询主通道DAQ 事件。
+    DaqEventsQuery {},
+    /// 只读查询主通道工程目录。
+    ProjectCatalog {},
+    /// 只读查询主通道最近故障。
+    DiagnosticsFaults {},
+    /// 只读查询主通道运行指标。
+    DiagnosticsMetrics {},
+    /// 只读查询主通道健康状态。
+    SessionHealth {},
     /// 仅限一个有名的标量，提交前核对原值。
     CalibrationWrite {
         /// 工程内符号。
@@ -68,6 +132,48 @@ pub enum AssistedAction {
         /// 通道，仅接受 A 或 B。
         channel: String,
     },
+    /// 读取或调整工况页视图，参数须与受限操作匹配。
+    WorkbenchPages {
+        /// 受限操作。
+        operation: WorkbenchPageOperation,
+        /// 当前页或目标页下标。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+        /// 跨页目标下标。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<usize>,
+        /// 工况页名称。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// 单条信号 ID。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// 单条信号转移是否移动。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        move_item: Option<bool>,
+    },
+    /// 读取或调整当前页信号选量，不访问设备。
+    WorkbenchSelection {
+        /// 受限操作。
+        operation: WorkbenchSelectionOperation,
+        /// 单条信号 ID。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    /// 读取双游标读数或调整桌面游标，不访问设备。
+    WorkbenchTimelineCursors {
+        /// 受限操作。
+        operation: WorkbenchTimelineOperation,
+        /// 只读分析使用的有序信号 ID。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ids: Vec<String>,
+        /// A 游标时间，单位微秒。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        a_us: Option<u64>,
+        /// B 游标时间，单位微秒。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        b_us: Option<u64>,
+    },
 }
 
 /// 成功批次末项回读核对完成时的采集时间，单位微秒。
@@ -78,3 +184,132 @@ pub const CORRELATION_HEADER: &str = "x-openape-correlation";
 pub const TRANSACTION_HEADER: &str = "x-openape-transaction";
 /// 恢复明细，每两字节为请求内零基下标和是否回写（0 原值未变、1 回写核对）。
 pub const RECOVERY_HEADER: &str = "x-openape-recovery-bin";
+
+/// 校验工况、选量与游标请求的参数组合。其他请求由各自入口校验。
+pub fn validate_view_action(action: &AssistedAction) -> Result<(), String> {
+    use crate::{
+        WorkbenchPageOperation as PageOp, WorkbenchSelectionOperation as SelectionOp,
+        WorkbenchTimelineOperation as TimelineOp,
+    };
+
+    match action {
+        AssistedAction::WorkbenchPages {
+            operation,
+            index,
+            target,
+            name,
+            id,
+            move_item,
+        } => {
+            let shape_ok = match *operation {
+                PageOp::Snapshot | PageOp::ClosePage => {
+                    index.is_none()
+                        && target.is_none()
+                        && name.is_none()
+                        && id.is_none()
+                        && move_item.is_none()
+                }
+                PageOp::ShowPage | PageOp::MovePage => {
+                    index.is_some()
+                        && target.is_none()
+                        && name.is_none()
+                        && id.is_none()
+                        && move_item.is_none()
+                }
+                PageOp::AddPage | PageOp::RenamePage => {
+                    index.is_none()
+                        && target.is_none()
+                        && name.is_some()
+                        && id.is_none()
+                        && move_item.is_none()
+                }
+                PageOp::CopySelectionToPage | PageOp::MoveSelectionToPage => {
+                    index.is_none()
+                        && target.is_some()
+                        && name.is_none()
+                        && id.is_none()
+                        && move_item.is_none()
+                }
+                PageOp::TransferSignal => {
+                    index.is_none()
+                        && target.is_some()
+                        && name.is_none()
+                        && id.is_some()
+                        && move_item.is_some()
+                }
+            };
+            if !shape_ok {
+                return Err("MCP_ARGUMENT: workbench_pages 参数与 operation 不匹配".into());
+            }
+            if let Some(name) = name {
+                validate_view_name(name)?;
+            }
+            if let Some(id) = id {
+                validate_view_signal(id)?;
+            }
+        }
+        AssistedAction::WorkbenchSelection { operation, id } => {
+            let expect_id = match *operation {
+                SelectionOp::Snapshot | SelectionOp::ClearSelection => false,
+                SelectionOp::ToggleSignal
+                | SelectionOp::RemoveSignal
+                | SelectionOp::ToggleCoaxis => true,
+            };
+            if id.is_some() != expect_id {
+                return Err("MCP_ARGUMENT: workbench_selection 参数与 operation 不匹配".into());
+            }
+            if let Some(id) = id {
+                validate_view_signal(id)?;
+            }
+        }
+        AssistedAction::WorkbenchTimelineCursors {
+            operation,
+            ids,
+            a_us,
+            b_us,
+        } => {
+            let shape_ok = match *operation {
+                TimelineOp::Snapshot => ids.is_empty() && a_us.is_none() && b_us.is_none(),
+                TimelineOp::Readout => {
+                    !ids.is_empty() && ids.len() <= 256 && a_us.is_some() && b_us.is_some()
+                }
+                TimelineOp::SetCursors => ids.is_empty() && (a_us.is_some() || b_us.is_some()),
+                TimelineOp::ClearCursors => ids.is_empty() && a_us.is_none() && b_us.is_none(),
+            };
+            if !shape_ok {
+                return Err(
+                    "MCP_ARGUMENT: workbench_timeline_cursors 参数与 operation 不匹配".into(),
+                );
+            }
+            if matches!(*operation, TimelineOp::Readout) {
+                for (index, id) in ids.iter().enumerate() {
+                    validate_view_signal(id)?;
+                    if ids[..index].iter().any(|seen| seen == id) {
+                        return Err("MCP_ARGUMENT: workbench_timeline_cursors.ids 不得重复".into());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_view_name(value: &str) -> Result<(), String> {
+    if value.trim().is_empty()
+        || value.trim() != value
+        || value.chars().count() > 64
+        || value.chars().any(char::is_control)
+    {
+        return Err("MCP_ARGUMENT: 工况页名称须为 1～64 个字符且无首尾空白或控制字符".into());
+    }
+    Ok(())
+}
+
+fn validate_view_signal(value: &str) -> Result<(), String> {
+    if value.trim().is_empty() || value.chars().count() > 256 || value.chars().any(char::is_control)
+    {
+        return Err("MCP_ARGUMENT: 信号 ID 为空、过长或含控制字符".into());
+    }
+    Ok(())
+}
