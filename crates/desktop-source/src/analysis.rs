@@ -1227,6 +1227,10 @@ pub enum Chart {
 impl Chart {
     /// 按统一模板渲染 SVG；输出确定，不含运行时时间戳。
     pub fn to_svg(&self) -> String {
+        self.svg_with_comparison_title("标定前后对比")
+    }
+
+    pub(crate) fn svg_with_comparison_title(&self, title: &str) -> String {
         match self {
             Self::Overlay(overlay) => overlay_svg(overlay),
             Self::Scatter(scatter) => scatter_svg(scatter),
@@ -1249,8 +1253,8 @@ impl Chart {
                 Err(error) => error_svg("工况覆盖", &error.to_string()),
             },
             Self::Comparison(comparison) => match validate_comparison(comparison) {
-                Ok(()) => comparison_svg(comparison),
-                Err(error) => error_svg("标定前后对比", &error.to_string()),
+                Ok(()) => comparison_svg(comparison, title),
+                Err(error) => error_svg(title, &error.to_string()),
             },
         }
     }
@@ -2900,9 +2904,9 @@ fn validate_comparison(comparison: &Comparison) -> Result<()> {
     Ok(())
 }
 
-fn comparison_svg(comparison: &Comparison) -> String {
+fn comparison_svg(comparison: &Comparison, title: &str) -> String {
     let mut output = svg_start(&format!(
-        "标定前后对比：{} → {}",
+        "{title}：{} → {}",
         comparison.before_id, comparison.after_id
     ));
     let frame = Frame::new(true);

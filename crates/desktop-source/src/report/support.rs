@@ -166,7 +166,7 @@ pub(super) fn normalize_readable(text: &str) -> String {
             "覆盖计数与分箱边界不一致",
             "coverage counts do not match edges",
         ),
-        ("标定前后对比", "calibration comparison"),
+        ("录制均值对比", "recording mean comparison"),
         (
             "不同单位不能共用同一纵轴",
             "different units cannot share one value axis",

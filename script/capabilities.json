@@ -2826,9 +2826,14 @@
       ],
       "examples": [
         "打开回放后点击“导出 MF4 和图表”，核对 report-<batch> 内的原始 MF4、HTML/PNG/PDF、CSV 与 SVG/PNG 图表",
-        "调用 replay_report 并在桌面核对后批准，MCP 仅返回归档目录名"
+        "调用 replay_report 并在桌面核对后批准，MCP 仅返回归档目录名",
+        "打开两次同通道同单位录制，核对首点对齐的均值对比以及配对样本密度图"
       ],
       "tests": [
+        {
+          "path": "crates/desktop-source/src/report.rs",
+          "name": "multi_recording_report_renders_density_contours_surface_and_comparison"
+        },
         {
           "path": "crates/desktop-source/src/report.rs",
           "name": "replay_report_reopens_and_detects_tampering"

@@ -1489,6 +1489,8 @@ try {
         [void][SmokeWindow]::Close($nativeWindow)
     }
 }
+        Click-UiaLabel $uiRecord $restarted.Record $script:win '浮动标定'
+        [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '停靠标定')
         $entries = @(Get-Content -Encoding UTF8 $auditPath | ForEach-Object { $_ | ConvertFrom-Json })
         if ($entries.Count -ne 1 -or $entries[0].actor -notlike 'ai:mcp@*' -or
             $entries[0].symbol -ne 'cal_kp' -or $entries[0].before -ne '0000c03f' -or
@@ -1507,6 +1509,32 @@ try {
     } while ([DateTime]::UtcNow -lt $deadline)
     if ($children.Count -or $alive.Count) { throw 'Sidecar remained after the UI window closed' }
     $script:ui.Dispose(); $script:ui = $null; $script:win = [IntPtr]::Zero
+    if ($VerifyAssist) {
+        $layoutPath = Join-Path $editorState 'desktop-layout.v1'
+        $snapshot = Get-Content -Encoding UTF8 -LiteralPath $layoutPath
+        if ($snapshot -cnotcontains 'view=mixed' -or $snapshot -cnotcontains 'surface=floating') {
+            throw 'Missing mixed floating layout on shutdown'
+        }
+        $auditBefore = (Get-FileHash -LiteralPath $auditPath -Algorithm SHA256).Hash
+        $reopen = Start-VerifiedUi 'Layout reopen' $uiPath ('--demo --state-dir "{0}"' -f $editorState) "$prefix.layout-reopen"
+        try {
+            Assert-VerifiedWindow $reopen.Ui $reopen.Daemon $reopen.Window
+            foreach ($label in @('停靠标定','允许一次请求')) {
+                [void](Wait-UiaElement $reopen.Ui $reopen.Daemon $reopen.Window $label)
+            }
+            if ((Find-UiaElement $reopen.Window '确认本次') -or (Find-UiaElement $reopen.Window '人工接管')) {
+                throw 'Unexpected collaboration after reopening'
+            }
+            Click-UiaLabel $reopen.Ui $reopen.Daemon $reopen.Window '停靠标定'
+            [void](Wait-UiaElement $reopen.Ui $reopen.Daemon $reopen.Window '浮动标定')
+        } finally {
+            Stop-VerifiedUi $reopen
+        }
+        if ((Get-FileHash -LiteralPath $auditPath -Algorithm SHA256).Hash -ne $auditBefore) {
+            throw 'Write audit changed on layout reopen'
+        }
+        Log -Level PASS -Message 'Restored floating layout across processes without approval or writes'
+    }
     if ($VerifyWorkspace) { Verify-Workspace $uiPath $cliPath $prefix $replayPath $dbcPath $a2lPath }
     if ($VerifyAdvanced) { Verify-Advanced $uiPath $cliPath $prefix }
     if (-not $script:listener.Server.IsBound -or ([Net.IPEndPoint]$script:listener.LocalEndpoint).Port -ne $script:occupied) { throw 'Occupied-port listener was affected' }

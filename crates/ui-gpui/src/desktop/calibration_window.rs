@@ -79,6 +79,13 @@ impl State {
         self.0.borrow().placement.clone()
     }
 
+    pub fn restore_placement(&self, placement: layout::NativePlacement) {
+        let mut inner = self.0.borrow_mut();
+        if inner.window.is_none() && !inner.opening {
+            inner.placement = placement;
+        }
+    }
+
     fn record(&self, window: &Window, cx: &App) {
         let rect = layout::FloatRect::from_bounds(window.bounds());
         let displays = layout::display_areas(cx);
@@ -154,5 +161,26 @@ impl Render for NativeCalibrationWindow {
                     ),
             )
             .child(div().flex_1().min_h_0().child(self.page.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{State, layout};
+
+    #[test]
+    fn saved_placement_is_available_before_the_native_window_opens() {
+        let state = State::default();
+        let placement = layout::NativePlacement {
+            display: Some("secondary".into()),
+            rect: Some(layout::FloatRect {
+                x: 2_100.,
+                y: 140.,
+                width: 900.,
+                height: 700.,
+            }),
+        };
+        state.restore_placement(placement.clone());
+        assert_eq!(state.placement(), placement);
     }
 }

@@ -2,6 +2,7 @@
 mod chart;
 mod csv;
 mod html;
+mod maps;
 mod pdf;
 mod png;
 mod support;
@@ -520,7 +521,7 @@ fn push_chart(
     ensure_chart_budget(charts.len())?;
     let description = chart::describe(&chart);
     let svg = report_svg(
-        chart.to_svg(),
+        chart.svg_with_comparison_title("录制均值对比"),
         &chart,
         coordinate.as_ref(),
         description.coverage,
@@ -595,13 +596,13 @@ fn push_pair_charts(
         Some(CoordinateBasis::OriginalTime),
     )?;
     if let Ok(coverage) = analysis::condition_coverage(x, y, 8, 8, Pairing::Exact) {
-        push_chart(
+        push_coverage_family(
             archive,
             charts,
-            "all-coverage".to_owned(),
-            format!("工况覆盖 · 原始时标配对 · {} × {}", x.id, y.id),
-            Chart::Coverage(coverage),
-            Some(CoordinateBasis::OriginalTime),
+            coverage,
+            "all",
+            "原始时标配对",
+            &CoordinateBasis::OriginalTime,
         )?;
     }
 
@@ -619,15 +620,16 @@ fn push_pair_charts(
     if let Ok(coverage) =
         analysis::condition_coverage_aligned(&first_start, &second_start, 8, 8, Pairing::Exact)
     {
-        push_chart(
+        push_coverage_family(
             archive,
             charts,
-            "all-start-coverage".to_owned(),
-            format!("工况覆盖 · 首点对齐配对 · {} × {}", x.id, y.id),
-            Chart::Coverage(coverage),
-            Some(CoordinateBasis::AlignedStart),
+            coverage,
+            "all-start",
+            "首点对齐配对",
+            &CoordinateBasis::AlignedStart,
         )?;
     }
+    push_comparison_chart(archive, charts, &first_start, &second_start)?;
 
     if let Some((identity, first_event, second_event)) = shared_event(first, second) {
         let first_event = align_recording(first, Alignment::Event, Some(first_event))?;
@@ -650,22 +652,98 @@ fn push_pair_charts(
         if let Ok(coverage) =
             analysis::condition_coverage_aligned(&first_event, &second_event, 8, 8, Pairing::Exact)
         {
-            push_chart(
+            let coordinate = CoordinateBasis::AlignedEvent(identity.clone());
+            push_coverage_family(
                 archive,
                 charts,
-                "all-event-coverage".to_owned(),
-                format!(
-                    "工况覆盖 · 事件对齐配对（{}） · {} × {}",
-                    identity.label(),
-                    x.id,
-                    y.id
-                ),
-                Chart::Coverage(coverage),
-                Some(CoordinateBasis::AlignedEvent(identity)),
+                coverage,
+                "all-event",
+                &format!("事件对齐配对（{}）", identity.label()),
+                &coordinate,
             )?;
         }
     }
     Ok(())
+}
+
+fn push_coverage_family(
+    archive: &mut ExperimentArchive,
+    charts: &mut Vec<ReportChart>,
+    coverage: analysis::Coverage,
+    prefix: &str,
+    context: &str,
+    coordinate: &CoordinateBasis,
+) -> Result<(), String> {
+    let pair = format!("{} × {}", coverage.x_id, coverage.y_id);
+    let map = maps::density_map(&coverage)?;
+    push_chart(
+        archive,
+        charts,
+        format!("{prefix}-coverage"),
+        format!("工况覆盖 · {context} · {pair}"),
+        Chart::Coverage(coverage),
+        Some(coordinate.clone()),
+    )?;
+    push_chart(
+        archive,
+        charts,
+        format!("{prefix}-density"),
+        format!("样本密度热力图 · {context} · {pair}"),
+        Chart::Heatmap(map.clone()),
+        Some(coordinate.clone()),
+    )?;
+    let levels = maps::contour_levels(&map);
+    if !levels.is_empty() {
+        let contours = analysis::contour_chart(&map, &levels).map_err(|error| error.to_string())?;
+        push_chart(
+            archive,
+            charts,
+            format!("{prefix}-density-contours"),
+            format!("样本密度等高线 · {context} · {pair}"),
+            contours,
+            Some(coordinate.clone()),
+        )?;
+    }
+    let surface =
+        analysis::surface_chart(&map, maps::SURFACE_AZIMUTH_DEG, maps::SURFACE_ELEVATION_DEG)
+            .map_err(|error| error.to_string())?;
+    push_chart(
+        archive,
+        charts,
+        format!("{prefix}-density-surface"),
+        format!("样本密度三维图 · {context} · {pair}"),
+        surface,
+        Some(coordinate.clone()),
+    )?;
+    Ok(())
+}
+
+fn push_comparison_chart(
+    archive: &mut ExperimentArchive,
+    charts: &mut Vec<ReportChart>,
+    before: &AlignedSeries,
+    after: &AlignedSeries,
+) -> Result<(), String> {
+    let Some((before_map, after_map)) = maps::comparison_maps(before, after, maps::COMPARISON_BINS)
+    else {
+        return Ok(());
+    };
+    let comparison =
+        analysis::compare_maps(&before_map, &after_map, 0.0).map_err(|error| error.to_string())?;
+    if comparison.compared == 0 {
+        return Ok(());
+    }
+    push_chart(
+        archive,
+        charts,
+        "all-comparison".to_owned(),
+        format!(
+            "录制均值对比 · 同通道首点对齐均值 · {} → {}",
+            before.recording, after.recording
+        ),
+        Chart::Comparison(comparison),
+        Some(CoordinateBasis::AlignedStart),
+    )
 }
 
 fn align_recording(
@@ -804,8 +882,10 @@ mod tests {
             "all-time-02",
             "all-scatter",
             "all-coverage",
+            "all-density",
             "all-start-scatter",
             "all-start-coverage",
+            "all-start-density",
             "track-002-histogram",
         ] {
             assert!(dir.join(format!("report/{chart}.svg")).is_file());
@@ -815,6 +895,7 @@ mod tests {
         assert!(!dir.join("report/all-event.svg").exists());
         assert!(!dir.join("report/all-event-01.svg").exists());
         assert!(!dir.join("report/all-event-scatter.svg").exists());
+        assert!(!dir.join("report/all-comparison.svg").exists());
         let time_first = std::fs::read_to_string(dir.join("report/all-time-01.svg"))?;
         assert!(time_first.contains("track-001"));
         assert!(time_first.contains("[rpm]"));
@@ -879,6 +960,7 @@ mod tests {
         assert!(!dir.join("report/all-time-01.svg").exists());
         assert!(!dir.join("report/all-event.svg").exists());
         assert!(!dir.join("report/all-event-scatter.svg").exists());
+        assert!(!dir.join("report/all-comparison.svg").exists());
         let overlay = std::fs::read_to_string(dir.join("report/all-time.svg"))?;
         assert!(overlay.contains("track-001"));
         assert!(overlay.contains("track-002"));
@@ -918,7 +1000,14 @@ mod tests {
                 .with_cause(EVENT_CAUSE_USER)],
         )?;
         let dir = export_replay(&[first.path, second.path], &root)?;
-        for chart in ["all-event", "all-event-scatter", "all-event-coverage"] {
+        for chart in [
+            "all-event",
+            "all-event-scatter",
+            "all-event-coverage",
+            "all-event-density",
+            "all-event-density-contours",
+            "all-event-density-surface",
+        ] {
             assert!(dir.join(format!("report/{chart}.svg")).is_file());
             assert!(dir.join(format!("report/{chart}.png")).is_file());
         }
@@ -927,6 +1016,81 @@ mod tests {
         assert!(overlay.contains("对齐坐标 [s]"));
         assert!(overlay.contains("事件 1 · launch"));
         assert!(!overlay.contains("相对时间 [s]"));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn multi_recording_report_renders_density_contours_surface_and_comparison()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "openape-report-maps-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        std::fs::create_dir(&root)?;
+        let first = save_window_with_unit(
+            &root,
+            "xcp:rpm",
+            &[(0, 1000.), (1_000_000, 2000.), (2_000_000, 3000.)],
+            "rpm",
+        )?;
+        let second =
+            save_window_with_unit(&root, "xcp:rpm", &[(0, 1100.), (2_000_000, 3400.)], "rpm")?;
+        let dir = export_replay(&[first.path, second.path], &root)?;
+        for chart in [
+            "all-density",
+            "all-density-contours",
+            "all-density-surface",
+            "all-start-density",
+            "all-start-density-contours",
+            "all-start-density-surface",
+            "all-comparison",
+        ] {
+            assert!(dir.join(format!("report/{chart}.svg")).is_file());
+            assert!(dir.join(format!("report/{chart}.png")).is_file());
+        }
+
+        let density = std::fs::read_to_string(dir.join("report/all-density.svg"))?;
+        assert!(density.contains("Map 热力图"));
+        assert!(density.contains("样本密度"));
+        assert!(density.contains("[样本数]"));
+        assert!(density.contains("[rpm]"));
+        assert!(density.contains("覆盖率 100.0%（64/64）"));
+
+        let contours = std::fs::read_to_string(dir.join("report/all-density-contours.svg"))?;
+        assert!(contours.contains("Map 等高线"));
+        assert!(contours.contains("层级 4"));
+        assert!(!contours.contains("线段 0 "));
+
+        let surface = std::fs::read_to_string(dir.join("report/all-density-surface.svg"))?;
+        assert!(surface.contains("Map 三维图"));
+        assert!(surface.contains("顶点 64"));
+        assert!(surface.contains("曲面单元 49"));
+
+        let comparison = std::fs::read_to_string(dir.join("report/all-comparison.svg"))?;
+        assert!(comparison.contains("录制均值对比"));
+        assert!(!comparison.contains("标定前后对比"));
+        assert!(comparison.contains("track-001（前）"));
+        assert!(comparison.contains("track-002（后）"));
+        assert!(comparison.contains("有效 2"));
+        assert!(comparison.contains("缺测 1"));
+        assert!(comparison.contains("覆盖率 66.7%（2/3）"));
+
+        let html = std::fs::read_to_string(dir.join("report/report.html"))?;
+        for title in [
+            "样本密度热力图",
+            "样本密度等高线",
+            "样本密度三维图",
+            "录制均值对比",
+        ] {
+            assert!(html.contains(title));
+        }
+        let png = std::fs::read(dir.join("report/all-density.png"))?;
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let pdf = std::fs::read(dir.join("report/report.pdf"))?;
+        assert!(pdf.starts_with(b"%PDF-1.4"));
+        assert!(pdf.windows(4).any(|window| window == b"xref"));
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

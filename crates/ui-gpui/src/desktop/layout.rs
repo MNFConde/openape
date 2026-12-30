@@ -4,6 +4,10 @@ use gpui::{App, Bounds, DisplayId, Pixels, Point, Size};
 
 pub(super) const MIN_FLOAT_WIDTH: f32 = 320.;
 pub(super) const MIN_FLOAT_HEIGHT: f32 = 220.;
+pub(super) const MIN_MAIN_WIDTH: f32 = 960.;
+pub(super) const MIN_MAIN_HEIGHT: f32 = 560.;
+pub(super) const DEFAULT_MAIN_WIDTH: f32 = 1320.;
+pub(super) const DEFAULT_MAIN_HEIGHT: f32 = 820.;
 const DEFAULT_FLOAT_WIDTH: f32 = 420.;
 const DEFAULT_FLOAT_HEIGHT: f32 = 360.;
 const DEFAULT_NATIVE_WIDTH: f32 = 760.;
@@ -45,6 +49,14 @@ pub(super) enum DockSide {
     #[default]
     Right,
     Bottom,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Surface {
+    #[default]
+    Docked,
+    Floating,
+    Native,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -116,12 +128,14 @@ impl FloatRect {
     }
 
     fn clamped_global(self, area: FloatRect) -> Self {
+        self.clamped_global_with_min(area, MIN_FLOAT_WIDTH, MIN_FLOAT_HEIGHT)
+    }
+
+    fn clamped_global_with_min(self, area: FloatRect, min_width: f32, min_height: f32) -> Self {
         let max_width = area.width.max(1.);
         let max_height = area.height.max(1.);
-        let width = self.width.clamp(MIN_FLOAT_WIDTH.min(max_width), max_width);
-        let height = self
-            .height
-            .clamp(MIN_FLOAT_HEIGHT.min(max_height), max_height);
+        let width = self.width.clamp(min_width.min(max_width), max_width);
+        let height = self.height.clamp(min_height.min(max_height), max_height);
         Self {
             x: self
                 .x
@@ -162,6 +176,13 @@ impl FloatRect {
         }
         .clamped(bounds)
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ControllerSnapshot {
+    pub dock_side: DockSide,
+    pub surface: Surface,
+    pub floating: Option<FloatRect>,
 }
 
 #[derive(Clone)]
@@ -242,6 +263,42 @@ impl Controller {
 
     pub fn dock_side(&self) -> DockSide {
         self.dock_side
+    }
+
+    pub fn snapshot(&self) -> ControllerSnapshot {
+        let surface = if self.is_native() {
+            Surface::Native
+        } else if self.floating.is_some() {
+            Surface::Floating
+        } else {
+            Surface::Docked
+        };
+        ControllerSnapshot {
+            dock_side: self.dock_side,
+            surface,
+            floating: self.floating.or(self.last_floating),
+        }
+    }
+
+    pub fn restore(&mut self, snapshot: &ControllerSnapshot, bounds: Extent) {
+        self.dock_side = snapshot.dock_side;
+        self.last_floating = snapshot.floating.map(|rect| rect.clamped(bounds));
+        self.floating = None;
+        self.drag = None;
+        self.drop_side = None;
+        self.visibility.set_floating(false);
+        self.visibility.set_native(false);
+        match snapshot.surface {
+            Surface::Docked => {}
+            Surface::Floating => {
+                self.floating = Some(
+                    self.last_floating
+                        .unwrap_or_else(|| FloatRect::initial(bounds)),
+                );
+                self.visibility.set_floating(true);
+            }
+            Surface::Native => self.visibility.set_native(true),
+        }
     }
 
     pub fn float(&mut self, bounds: Extent) {
@@ -450,6 +507,22 @@ pub(super) fn recover_native(
     }
 }
 
+pub(super) fn recover_main(
+    placement: &NativePlacement,
+    displays: &[DisplayArea],
+) -> Option<NativeWindowTarget> {
+    let rect = placement.rect?;
+    let display = placement
+        .display
+        .as_deref()
+        .and_then(|key| displays.iter().find(|display| display.key == key))
+        .or_else(|| display_for_rect(rect, displays))?;
+    Some(NativeWindowTarget {
+        display: Some(display.id),
+        rect: rect.clamped_global_with_min(display.visible, MIN_MAIN_WIDTH, MIN_MAIN_HEIGHT),
+    })
+}
+
 fn dock_zone(pointer: (f32, f32), bounds: Extent) -> Option<DockSide> {
     if bounds.width <= 0. || bounds.height <= 0. {
         return None;
@@ -582,6 +655,115 @@ mod tests {
         assert!(!layout.is_native());
         assert!(!visibility.is_native());
         assert!(!visibility.is_floating());
+    }
+
+    #[test]
+    fn controller_snapshot_restores_dock_float_and_native_states() {
+        let mut source = Controller::new();
+        source.dock(Some(DockSide::Bottom), bounds());
+        let docked = source.snapshot();
+        assert_eq!(docked.surface, Surface::Docked);
+        assert_eq!(docked.dock_side, DockSide::Bottom);
+
+        source.float(bounds());
+        source.begin_resize((500., 300.));
+        source.drag_to((620., 420.), (620., 420.), bounds());
+        source.finish_drag();
+        let floating = source.snapshot();
+        assert_eq!(floating.surface, Surface::Floating);
+        assert!(floating.floating.is_some());
+
+        let mut restored_float = Controller::new();
+        restored_float.restore(&floating, bounds());
+        assert!(restored_float.is_floating());
+        assert_eq!(restored_float.floating_rect(bounds()), floating.floating);
+
+        source.enter_native(bounds());
+        let native = source.snapshot();
+        assert_eq!(native.surface, Surface::Native);
+        let mut restored_native = Controller::new();
+        restored_native.restore(&native, bounds());
+        assert!(restored_native.is_native());
+        assert!(!restored_native.is_floating());
+        restored_native.leave_native();
+        restored_native.float(bounds());
+        assert_eq!(
+            restored_native.floating_rect(bounds()),
+            floating.floating,
+            "独立窗口停靠或关闭后仍应复用上次浮动矩形"
+        );
+    }
+
+    #[test]
+    fn floating_restore_clamps_into_the_current_viewport() {
+        let mut layout = Controller::new();
+        layout.restore(
+            &ControllerSnapshot {
+                dock_side: DockSide::Left,
+                surface: Surface::Floating,
+                floating: Some(FloatRect {
+                    x: 50_000.,
+                    y: -4_000.,
+                    width: 50.,
+                    height: 20.,
+                }),
+            },
+            bounds(),
+        );
+        let rect = layout.floating_rect(bounds()).unwrap();
+        assert_eq!(rect.width, MIN_FLOAT_WIDTH);
+        assert_eq!(rect.height, MIN_FLOAT_HEIGHT);
+        assert!(rect.x >= 0. && rect.y >= 0.);
+        assert!(rect.x + rect.width <= bounds().width);
+        assert!(rect.y + rect.height <= bounds().height);
+    }
+
+    #[test]
+    fn main_window_restores_secondary_display_and_enforces_minimum_size() {
+        let displays = [
+            display(1, "primary", true, 0., 0., 1_920., 1_040.),
+            display(2, "secondary", false, 1_920., 0., 2_560., 1_440.),
+        ];
+        let placement = NativePlacement {
+            display: Some("secondary".into()),
+            rect: Some(FloatRect {
+                x: 9_000.,
+                y: 2_000.,
+                width: 700.,
+                height: 500.,
+            }),
+        };
+        let target = recover_main(&placement, &displays).unwrap();
+        assert_eq!(target.display, Some(DisplayId::new(2)));
+        assert_eq!(target.rect.width, MIN_MAIN_WIDTH);
+        assert_eq!(target.rect.height, MIN_MAIN_HEIGHT);
+        assert!(target.rect.x >= 1_920.);
+        assert!(target.rect.y >= 0.);
+        assert!(target.rect.x + target.rect.width <= 1_920. + 2_560.);
+        assert!(target.rect.y + target.rect.height <= 1_440.);
+    }
+
+    #[test]
+    fn main_window_missing_display_falls_back_to_primary() {
+        let displays = [
+            display(1, "primary", true, 0., 0., 1_920., 1_040.),
+            display(2, "other", false, 1_920., 0., 1_920., 1_080.),
+        ];
+        let placement = NativePlacement {
+            display: Some("removed-display".into()),
+            rect: Some(FloatRect {
+                x: 4_400.,
+                y: 900.,
+                width: 1_400.,
+                height: 900.,
+            }),
+        };
+        let target = recover_main(&placement, &displays).unwrap();
+        assert_eq!(target.display, Some(DisplayId::new(1)));
+        assert!(target.rect.x >= 0.);
+        assert!(target.rect.y >= 0.);
+        assert!(target.rect.x + target.rect.width <= 1_920.);
+        assert!(target.rect.y + target.rect.height <= 1_040.);
     }
 
     #[test]

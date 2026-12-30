@@ -5,6 +5,7 @@ mod curve;
 mod editor;
 mod grid;
 mod layout;
+mod layout_store;
 mod markers;
 use markers::Marker;
 mod pagination;
@@ -25,7 +26,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use openape_desktop_source::{recording::live::Recorder, subscribe_segmented};
 use openape_workbench::{Access, AccessScope, Status, Workbench};
-use std::{cell::RefCell, num::NonZeroUsize, time::Duration};
+use std::{cell::RefCell, num::NonZeroUsize, path::PathBuf, time::Duration};
 
 const HISTORY_POINTS: usize = 1024;
 
@@ -543,16 +544,28 @@ struct Workspace {
     layout: layout::Controller,
     native_window: calibration_window::State,
     view: WorkspaceView,
+    state_dir: Option<PathBuf>,
+    layout_ready: bool,
+    main_placement: layout::NativePlacement,
     second_settings: Option<Entity<settings::Settings>>,
     second_form: Option<Entity<editor::Form>>,
     pages: Entity<pagination::Pages>,
     _shortcut: Subscription,
     _model_observer: Subscription,
     _native_close: Subscription,
+    _main_close: Subscription,
+    _window_bounds: Subscription,
+    _on_quit: Subscription,
 }
 
 impl Workspace {
-    fn new(host: crate::host::Host, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        host: crate::host::Host,
+        state_dir: Option<PathBuf>,
+        restored_layout: Option<layout_store::Snapshot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let extra = channels::secondary_port(host.port);
         let primary = if matches!(extra, Ok(Some(_))) {
             channels::Channel::Primary
@@ -591,6 +604,12 @@ impl Workspace {
                 project.config
             })
             .unwrap_or_default();
+        if let Some(snapshot) = restored_layout.as_ref() {
+            model.update(cx, |model, _| {
+                model.data.view = snapshot.view;
+                model.data.set_chart_hidden(snapshot.chart_hidden);
+            });
+        }
         let settings = cx.new(|cx| settings::Settings::new(model.clone(), config, window, cx));
         let second_settings = model.read(cx).secondary.clone().map(|second| {
             cx.new(|cx| settings::Settings::new(second, Default::default(), window, cx))
@@ -662,6 +681,9 @@ impl Workspace {
 
         let model_observer = cx.observe(&model, |_, _, cx| cx.notify());
         let native_window = calibration_window::State::default();
+        if let Some(snapshot) = restored_layout.as_ref() {
+            native_window.restore_placement(snapshot.native.clone());
+        }
         let native_close_state = native_window.clone();
         let main_window = window.window_handle();
         let owner = cx.weak_entity();
@@ -675,7 +697,26 @@ impl Workspace {
                 });
             });
         });
-        let initial_view = model.read(cx).data.view;
+        let main_window_id = window.window_handle().window_id();
+        let main_close_owner = cx.weak_entity();
+        let main_close = cx.on_window_closed(move |app, closed| {
+            if closed != main_window_id {
+                return;
+            }
+            let _ = main_close_owner.update(app, |workspace, cx| {
+                workspace.persist_layout(cx);
+            });
+        });
+        let window_bounds = cx.observe_window_bounds(window, |workspace, window, cx| {
+            workspace.record_main_placement(window, cx);
+        });
+        let on_quit = cx.on_app_quit(|workspace, cx| {
+            workspace.persist_layout(cx);
+            std::future::ready(())
+        });
+        let initial_view = restored_layout
+            .as_ref()
+            .map_or(model.read(cx).data.view, |snapshot| snapshot.view);
         let mut workspace = Self {
             assist: assist::Panel::default(),
             model,
@@ -688,15 +729,45 @@ impl Workspace {
             layout: workspace_layout,
             native_window,
             view: WorkspaceView::Observation,
+            state_dir,
+            layout_ready: false,
+            main_placement: layout::NativePlacement::default(),
             second_settings,
             second_form,
             pages,
             _shortcut: shortcut,
             _model_observer: model_observer,
             _native_close: native_close,
+            _main_close: main_close,
+            _window_bounds: window_bounds,
+            _on_quit: on_quit,
         };
-        workspace.set_view(initial_view, window, cx);
+        if let Some(snapshot) = restored_layout.as_ref() {
+            workspace
+                .layout
+                .restore(&snapshot.layout, layout::extent(window.viewport_size()));
+        }
+        workspace.apply_view(initial_view, window, cx);
+        if restored_layout
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.layout.surface == layout::Surface::Native)
+        {
+            workspace.open_calibration_window(window, cx);
+        }
+        workspace.record_main_placement(window, cx);
+        workspace.layout_ready = true;
         workspace
+    }
+
+    fn apply_view(&mut self, view: WorkspaceView, window: &mut Window, cx: &mut Context<Self>) {
+        self.form.update(cx, |form, cx| {
+            form.set_dedicated(view == WorkspaceView::Calibration, window, cx)
+        });
+        self.view = view;
+        self.model.update(cx, |model, _| model.data.view = view);
+        window.refresh();
+        self.apply_view_layout(view, window, cx);
+        cx.notify();
     }
 
     fn set_view(&mut self, view: WorkspaceView, window: &mut Window, cx: &mut Context<Self>) {
@@ -707,14 +778,37 @@ impl Workspace {
         if self.view == view {
             return;
         }
-        self.form.update(cx, |form, cx| {
-            form.set_dedicated(view == WorkspaceView::Calibration, window, cx)
-        });
-        self.view = view;
-        self.model.update(cx, |model, _| model.data.view = view);
-        window.refresh();
-        self.apply_view_layout(view, window, cx);
-        cx.notify();
+        self.apply_view(view, window, cx);
+        self.persist_layout(cx);
+    }
+
+    fn record_main_placement(&mut self, window: &Window, cx: &App) {
+        let rect = layout::FloatRect::from_bounds(window.bounds());
+        let displays = layout::display_areas(cx);
+        let display = layout::display_for_rect(rect, &displays).map(|display| display.key.clone());
+        self.main_placement = layout::NativePlacement {
+            display,
+            rect: Some(rect),
+        };
+    }
+
+    fn persist_layout(&self, cx: &App) {
+        if !self.layout_ready {
+            return;
+        }
+        let Some(state_dir) = self.state_dir.as_deref() else {
+            return;
+        };
+        let snapshot = layout_store::Snapshot {
+            view: self.view,
+            chart_hidden: self.model.read(cx).data.chart_hidden(),
+            main: self.main_placement.clone(),
+            layout: self.layout.snapshot(),
+            native: self.native_window.placement(),
+        };
+        if let Err(error) = layout_store::save(state_dir, &snapshot) {
+            eprintln!("布局保存失败：{error}");
+        }
     }
 
     fn apply_view_layout(
@@ -809,6 +903,7 @@ impl Workspace {
             return;
         }
         self.layout.float(layout::extent(window.viewport_size()));
+        self.persist_layout(cx);
         self.area.update(cx, |_, cx| cx.notify());
         window.refresh();
         cx.notify();
@@ -827,6 +922,7 @@ impl Workspace {
         }
         window.refresh();
         cx.notify();
+        self.persist_layout(cx);
     }
 
     fn dock_calibration(
@@ -844,6 +940,7 @@ impl Workspace {
         }
         window.refresh();
         cx.notify();
+        self.persist_layout(cx);
     }
 
     fn open_calibration_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -858,6 +955,7 @@ impl Workspace {
         let target = layout::recover_native(&placement, &layout::display_areas(cx));
         self.layout
             .enter_native(layout::extent(window.viewport_size()));
+        self.persist_layout(cx);
         self.area.update(cx, |_, cx| cx.notify());
         window.refresh();
         cx.notify();
@@ -889,6 +987,7 @@ impl Workspace {
                 state.open_failed();
                 let _ = workspace.update(cx, |workspace, cx| {
                     workspace.layout.leave_native();
+                    workspace.persist_layout(cx);
                     workspace.area.update(cx, |_, cx| cx.notify());
                     workspace.model.update(cx, |model, cx| {
                         model.notice = format!("无法打开独立标定窗口：{error}");
@@ -918,6 +1017,7 @@ impl Workspace {
         }
         window.refresh();
         cx.notify();
+        self.persist_layout(cx);
     }
 
     fn floating_calibration(&self, rect: layout::FloatRect, cx: &Context<Self>) -> AnyElement {
@@ -1242,6 +1342,7 @@ impl Render for Workspace {
                                             model.data.set_chart_hidden(!model.data.chart_hidden());
                                             cx.notify();
                                         });
+                                        this.persist_layout(cx);
                                     })),
                             ),
                     )
@@ -1468,6 +1569,7 @@ impl Render for Workspace {
                             if let Some(side) = this.layout.finish_drag() {
                                 this.dock_calibration(side, window, cx);
                             } else {
+                                this.persist_layout(cx);
                                 cx.notify();
                             }
                         },
@@ -1475,6 +1577,7 @@ impl Render for Workspace {
                     .on_drop::<layout::ResizeHandle>(cx.listener(
                         |this, _: &layout::ResizeHandle, _, cx| {
                             this.layout.finish_drag();
+                            this.persist_layout(cx);
                             cx.notify();
                         },
                     ))
@@ -1576,6 +1679,21 @@ fn format_number(value: f64) -> String {
 }
 
 pub(super) fn run(host: crate::host::Host) {
+    let state_dir = layout_store::state_dir_from_args(std::env::args().skip(1)).or_else(|| {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|p| !p.is_empty())
+            .map(|p| PathBuf::from(p).join("OpenAPE"))
+    });
+    let (state_dir, restored_layout) = match state_dir {
+        Some(dir) => match layout_store::load(&dir) {
+            Ok(saved) => (Some(dir), saved),
+            Err(error) => {
+                eprintln!("无法读取布局，保留原文件并使用默认布局：{error}");
+                (None, None)
+            }
+        },
+        None => (None, None),
+    };
     gpui::application()
         .with_assets(gpui::assets::Assets)
         .run(move |cx| {
@@ -1587,19 +1705,42 @@ pub(super) fn run(host: crate::host::Host) {
                 std::future::ready(())
             })
             .detach();
-            let bounds = Bounds::centered(None, size(px(1320.), px(820.)), cx);
+            let main_target = restored_layout.as_ref().and_then(|saved| {
+                let displays = layout::display_areas(cx);
+                layout::recover_main(&saved.main, &displays)
+            });
+            let (bounds, display_id) = match main_target {
+                Some(target) => (target.rect.to_bounds(), target.display),
+                None => (
+                    Bounds::centered(
+                        None,
+                        size(
+                            px(layout::DEFAULT_MAIN_WIDTH),
+                            px(layout::DEFAULT_MAIN_HEIGHT),
+                        ),
+                        cx,
+                    ),
+                    None,
+                ),
+            };
             gpui::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    display_id,
                     titlebar: Some(TitlebarOptions {
                         title: Some("OpenAPE · 观测工作台".into()),
                         ..Default::default()
                     }),
-                    window_min_size: Some(size(px(960.), px(560.))),
+                    window_min_size: Some(size(
+                        px(layout::MIN_MAIN_WIDTH),
+                        px(layout::MIN_MAIN_HEIGHT),
+                    )),
                     ..Default::default()
                 },
                 cx,
-                move |window, cx| cx.new(|cx| Workspace::new(host, window, cx)),
+                move |window, cx| {
+                    cx.new(|cx| Workspace::new(host, state_dir, restored_layout, window, cx))
+                },
             )
             .detach_and_log_err(cx);
             cx.activate(true);

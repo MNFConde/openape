@@ -385,7 +385,7 @@ fn describe_comparison(comparison: &Comparison) -> ChartDescription {
     let coverage = comparison_coverage(comparison);
     ChartDescription {
         title: format!(
-            "标定前后对比：{} → {}",
+            "录制均值对比：{} → {}",
             comparison.before_id, comparison.after_id
         ),
         units,
@@ -528,15 +528,24 @@ pub(super) fn paint(
         Chart::Histogram(histogram) => paint_histogram(histogram, painter),
         Chart::BoxPlot(boxes) => paint_box_plot(boxes, painter),
         Chart::Heatmap(map) => match map.validate() {
-            Ok(()) => paint_heatmap(map, painter),
+            Ok(()) => {
+                paint_heatmap(map, painter);
+                paint_coordinate(coordinate, painter);
+            }
             Err(error) => paint_error("Map 热力图", &error.to_string(), painter),
         },
         Chart::Contours { map, contours } => match map.validate() {
-            Ok(()) => paint_contours(map, contours, painter),
+            Ok(()) => {
+                paint_contours(map, contours, painter);
+                paint_coordinate(coordinate, painter);
+            }
             Err(error) => paint_error("Map 等高线", &error.to_string(), painter),
         },
         Chart::Surface { map, projection } => match map.validate() {
-            Ok(()) => paint_surface(map, projection, painter),
+            Ok(()) => {
+                paint_surface(map, projection, painter);
+                paint_coordinate(coordinate, painter);
+            }
             Err(error) => paint_error("Map 三维图", &error.to_string(), painter),
         },
         Chart::Coverage(coverage) => match validate_coverage(coverage) {
@@ -544,8 +553,11 @@ pub(super) fn paint(
             Err(error) => paint_error("工况覆盖", &error, painter),
         },
         Chart::Comparison(comparison) => match validate_comparison(comparison) {
-            Ok(()) => paint_comparison(comparison, painter),
-            Err(error) => paint_error("标定前后对比", &error, painter),
+            Ok(()) => {
+                paint_comparison(comparison, painter);
+                paint_coordinate(coordinate, painter);
+            }
+            Err(error) => paint_error("录制均值对比", &error, painter),
         },
     }
 }
@@ -1986,6 +1998,9 @@ mod tests {
     #[derive(Default)]
     struct RecordingPainter {
         texts: Vec<String>,
+        rects: usize,
+        lines: usize,
+        polygons: usize,
         polylines: usize,
     }
 
@@ -1999,9 +2014,12 @@ mod tests {
             _fill: Option<Rgb>,
             _stroke: Option<(Rgb, f32)>,
         ) {
+            self.rects += 1;
         }
 
-        fn line(&mut self, _x1: f32, _y1: f32, _x2: f32, _y2: f32, _color: Rgb, _width: f32) {}
+        fn line(&mut self, _x1: f32, _y1: f32, _x2: f32, _y2: f32, _color: Rgb, _width: f32) {
+            self.lines += 1;
+        }
 
         fn polyline(&mut self, _points: &[(f32, f32)], _color: Rgb, _width: f32) {
             self.polylines += 1;
@@ -2013,6 +2031,7 @@ mod tests {
             _fill: Option<Rgb>,
             _stroke: Option<(Rgb, f32)>,
         ) {
+            self.polygons += 1;
         }
 
         fn circle(
@@ -2189,5 +2208,100 @@ mod tests {
                 .iter()
                 .any(|text| text.contains("覆盖率 100.0%（2/2）"))
         );
+    }
+
+    #[test]
+    fn map_contours_surface_and_comparison_paint_expected_marks() {
+        let before = Heatmap::new(
+            "before",
+            "Nm",
+            "rpm",
+            "%",
+            vec![0.0, 1.0, 2.0],
+            vec![0.0, 1.0],
+            vec![
+                vec![Some(0.0), Some(1.0), Some(2.0)],
+                vec![Some(1.0), Some(2.0), Some(3.0)],
+            ],
+        )
+        .expect("before map");
+        let after = Heatmap::new(
+            "after",
+            "Nm",
+            "rpm",
+            "%",
+            vec![0.0, 1.0, 2.0],
+            vec![0.0, 1.0],
+            vec![
+                vec![Some(0.5), Some(1.5), Some(2.5)],
+                vec![Some(1.5), Some(2.5), Some(3.5)],
+            ],
+        )
+        .expect("after map");
+
+        let mut painter = RecordingPainter::default();
+        paint(
+            &Chart::Heatmap(before.clone()),
+            Some(&CoordinateBasis::OriginalTime),
+            &mut painter,
+        );
+        assert!(painter.rects > 0);
+        assert!(
+            painter
+                .texts
+                .iter()
+                .any(|text| text.contains("Map Heatmap: before"))
+        );
+        assert!(painter.texts.iter().any(|text| text.contains("[Nm]")));
+        assert!(painter.texts.iter().any(|text| text.contains("原始时标")));
+
+        let contours = crate::analysis::contours(&before, &[0.5, 1.5, 2.5]).expect("contours");
+        let mut painter = RecordingPainter::default();
+        paint(
+            &Chart::Contours {
+                map: before.clone(),
+                contours,
+            },
+            None,
+            &mut painter,
+        );
+        assert!(painter.lines > 0);
+        assert!(
+            painter
+                .texts
+                .iter()
+                .any(|text| text.contains("Map Contours: before"))
+        );
+        assert!(painter.texts.iter().any(|text| text.contains("Levels 3")));
+
+        let projection = crate::analysis::project_map(&before, 35.0, 30.0).expect("projection");
+        let mut painter = RecordingPainter::default();
+        paint(
+            &Chart::Surface {
+                map: before.clone(),
+                projection,
+            },
+            None,
+            &mut painter,
+        );
+        assert_eq!(painter.polygons, 2);
+        assert!(
+            painter
+                .texts
+                .iter()
+                .any(|text| text.contains("Map 3D Surface: before"))
+        );
+
+        let comparison = crate::analysis::compare_maps(&before, &after, 0.1).expect("comparison");
+        let mut painter = RecordingPainter::default();
+        paint(&Chart::Comparison(comparison), None, &mut painter);
+        assert!(painter.rects > 0);
+        assert!(
+            painter
+                .texts
+                .iter()
+                .any(|text| text.contains("Calibration Comparison: before -> after"))
+        );
+        assert!(painter.texts.iter().any(|text| text.contains("Compared 6")));
     }
 }
