@@ -7,10 +7,12 @@
 
 use std::io::{BufRead, Write};
 
-use openape_diag::{Domain, Fault, FaultCode, Severity};
+use openape_diag::{
+    Diagnostic, Domain, ExecutionState, Fault, FaultCode, RecoveryState, RetryCondition, Severity,
+};
 use openape_script::host::{HostConfig, IntentGate, StepOutcome};
 use openape_script::{
-    ABI_VERSION, BatchIn, Capability, DtoIn, Limits, LoadOptions, RawFrameIn, ScriptError,
+    ABI_VERSION, BatchIn, Capability, Code, DtoIn, Limits, LoadOptions, RawFrameIn, ScriptError,
     ScriptHost, SignalIn, engine, vectors,
 };
 
@@ -171,10 +173,7 @@ pub fn mcp_server() -> i32 {
                     "content": [{"type": "text", "text": text}],
                     "isError": false,
                 }),
-                Err(text) => serde_json::json!({
-                    "content": [{"type": "text", "text": text}],
-                    "isError": true,
-                }),
+                Err(failure) => failure.response(),
             },
             other => {
                 let _ = writeln!(
@@ -238,11 +237,147 @@ fn tool_list() -> Vec<serde_json::Value> {
     list
 }
 
-fn call_tool(request: &serde_json::Value) -> Result<String, String> {
+fn mcp_code(text: &str) -> &'static str {
+    for code in [
+        "MCP_ARGUMENT",
+        "MCP_DENIED",
+        "MCP_OFFLINE",
+        "MCP_EXPIRED",
+        "MCP_STOP",
+        "MCP_CONFLICT",
+        "MCP_NON_SCALAR",
+        "MCP_UNKNOWN",
+        "MCP_DISCONNECTED",
+    ] {
+        if text == code
+            || text
+                .strip_prefix(code)
+                .is_some_and(|rest| rest.starts_with(':'))
+        {
+            return code;
+        }
+    }
+    "MCP_UNKNOWN"
+}
+
+struct ToolFailure {
+    text: String,
+    mcp_code: &'static str,
+    diagnostic: Box<Diagnostic>,
+}
+
+impl ToolFailure {
+    fn from_text(text: String) -> Self {
+        let mcp_code = mcp_code(&text);
+        let (fault_code, retry) = match mcp_code {
+            "MCP_ARGUMENT" => (
+                FaultCode::from_const(Domain::Internal, 1),
+                RetryCondition::after_condition("修正 MCP 工具参数后重试"),
+            ),
+            "MCP_DENIED" => (
+                FaultCode::from_const(Domain::Session, 48),
+                RetryCondition::manual("需人工重新批准"),
+            ),
+            "MCP_OFFLINE" => (
+                FaultCode::from_const(Domain::Session, 4),
+                RetryCondition::after_condition("确认桌面协作可用后重试"),
+            ),
+            "MCP_EXPIRED" => (
+                FaultCode::from_const(Domain::Session, 49),
+                RetryCondition::manual("需人工重新确认"),
+            ),
+            "MCP_STOP" => (
+                FaultCode::from_const(Domain::Session, 50),
+                RetryCondition::manual("已取消或接管，需人工确认"),
+            ),
+            "MCP_CONFLICT" => (
+                FaultCode::from_const(Domain::Session, 51),
+                RetryCondition::after_condition("重新读取确认后重试"),
+            ),
+            "MCP_NON_SCALAR" => (
+                FaultCode::from_const(Domain::Session, 52),
+                RetryCondition::after_condition("改选单个标量后重试"),
+            ),
+            "MCP_DISCONNECTED" => (
+                FaultCode::from_const(Domain::Session, 54),
+                RetryCondition::after_verification("回执未送达，先核对设备与审计"),
+            ),
+            _ => (
+                FaultCode::from_const(Domain::Session, 53),
+                RetryCondition::never("结果未知或未识别，禁止重试"),
+            ),
+        };
+        let (execution, recovery) = if matches!(mcp_code, "MCP_UNKNOWN" | "MCP_DISCONNECTED") {
+            (ExecutionState::Unknown, RecoveryState::Unknown)
+        } else {
+            (ExecutionState::Rejected, RecoveryState::NotRequired)
+        };
+        let diagnostic = Diagnostic::new(fault_code, Severity::Error, text.clone())
+            .with_execution(execution)
+            .with_recovery(recovery)
+            .with_retry(retry);
+        Self {
+            text,
+            mcp_code,
+            diagnostic: Box::new(diagnostic),
+        }
+    }
+
+    fn from_script(error: &ScriptError) -> Self {
+        let (execution, retry) = match error.code() {
+            Code::Timeout
+            | Code::WorkerCrash
+            | Code::WorkerUnavailable
+            | Code::DeadlineMissed
+            | Code::Busy
+            | Code::CacheCorrupt
+            | Code::NotCompiled => (
+                ExecutionState::Failed,
+                RetryCondition::after_condition("确认脚本宿主与制品可用后重试"),
+            ),
+            _ => (
+                ExecutionState::Rejected,
+                RetryCondition::never("修正脚本后重新校验"),
+            ),
+        };
+        let diagnostic = Diagnostic::from_fault(&error.fault())
+            .with_execution(execution)
+            .with_recovery(RecoveryState::NotRequired)
+            .with_retry(retry);
+        Self {
+            text: error.to_json(),
+            mcp_code: error.code().as_str(),
+            diagnostic: Box::new(diagnostic),
+        }
+    }
+
+    fn response(self) -> serde_json::Value {
+        let mut structured = match serde_json::to_value(&self.diagnostic) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        structured.insert("ok".to_owned(), serde_json::Value::Bool(false));
+        structured.insert(
+            "mcp_code".to_owned(),
+            serde_json::Value::String(self.mcp_code.to_owned()),
+        );
+        structured.insert(
+            "auto_retry_allowed".to_owned(),
+            serde_json::Value::Bool(self.diagnostic.auto_retry_allowed()),
+        );
+        serde_json::json!({
+            "content": [{"type": "text", "text": self.text}],
+            "isError": true,
+            "structuredContent": serde_json::Value::Object(structured),
+        })
+    }
+}
+
+fn call_tool(request: &serde_json::Value) -> Result<String, ToolFailure> {
     let name = request
         .pointer("/params/name")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "缺少工具名".to_owned())?;
+        .ok_or_else(|| ToolFailure::from_text("MCP_ARGUMENT: 缺少工具名".to_owned()))?;
     let arguments = request
         .pointer("/params/arguments")
         .cloned()
@@ -253,7 +388,9 @@ fn call_tool(request: &serde_json::Value) -> Result<String, String> {
         | "replay_report"
         | "session_status"
         | "calibration_write"
-        | "calibration_selection" => crate::assisted::call(name, arguments),
+        | "calibration_selection" => {
+            crate::assisted::call(name, arguments).map_err(ToolFailure::from_text)
+        }
         "script_capabilities" => Ok(capabilities()),
         "script_samples" => Ok(samples()),
         "adapter_vector_cases" => Ok(vector_cases_json()),
@@ -261,30 +398,33 @@ fn call_tool(request: &serde_json::Value) -> Result<String, String> {
             let source = script_source(&arguments)?;
             match vectors::verify_script(&source) {
                 Ok(report) => Ok(report.to_json()),
-                Err(error) => Err(error.to_json()),
+                Err(error) => Err(ToolFailure::from_script(&error)),
             }
         }
         "script_check" => {
             let source = script_source(&arguments)?;
             match check(&source) {
                 Ok(message) => Ok(message),
-                Err(error) => Err(error.to_json()),
+                Err(error) => Err(ToolFailure::from_script(&error)),
             }
         }
-        other => Err(format!("未知工具 {other}")),
+        other => Err(ToolFailure::from_text(format!(
+            "MCP_ARGUMENT: 未知工具 {other}"
+        ))),
     }
 }
 
 /// 从工具参数里取脚本源码：给 source 用 source，否则读 path。
-fn script_source(arguments: &serde_json::Value) -> Result<String, String> {
+fn script_source(arguments: &serde_json::Value) -> Result<String, ToolFailure> {
     if let Some(source) = arguments.get("source").and_then(|v| v.as_str()) {
         return Ok(source.to_owned());
     }
     let path = arguments
         .get("path")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "缺少 source 或 path".to_owned())?;
-    std::fs::read_to_string(path).map_err(|e| format!("读不了 {path}：{e}"))
+        .ok_or_else(|| ToolFailure::from_text("MCP_ARGUMENT: 缺少 source 或 path".to_owned()))?;
+    std::fs::read_to_string(path)
+        .map_err(|e| ToolFailure::from_text(format!("MCP_ARGUMENT: 无法读取脚本文件 {e}")))
 }
 
 /// 向量核对（一行 JSON）。
@@ -408,4 +548,75 @@ pub fn limits_json() -> String {
         "intents": openape_script::abi::limits::INTENTS,
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn error_fields(failure: ToolFailure) -> serde_json::Value {
+        let response = failure.response();
+        assert_eq!(response["isError"], true);
+        response["structuredContent"].clone()
+    }
+
+    #[test]
+    fn mcp_prefixes_and_unknown_use_conservative_retry() {
+        let argument = error_fields(ToolFailure::from_text("MCP_ARGUMENT: bad".into()));
+        assert_eq!(argument["mcp_code"], "MCP_ARGUMENT");
+        assert_eq!(argument["code"], 9001);
+        assert_eq!(argument["execution"], "rejected");
+        assert_eq!(argument["retry"]["kind"], "after_condition");
+        assert_eq!(argument["auto_retry_allowed"], false);
+
+        let invalid = error_fields(ToolFailure::from_text("MCP_DENIED_EXTRA: bad".into()));
+        assert_eq!(invalid["mcp_code"], "MCP_UNKNOWN");
+        let unknown = error_fields(ToolFailure::from_text("plain error".into()));
+        assert_eq!(unknown["mcp_code"], "MCP_UNKNOWN");
+        assert_eq!(unknown["code"], 4053);
+        assert_eq!(unknown["execution"], "unknown");
+        assert_eq!(unknown["recovery"], "unknown");
+        assert_eq!(unknown["retry"]["kind"], "never");
+        assert_eq!(unknown["auto_retry_allowed"], false);
+
+        let disconnected = error_fields(ToolFailure::from_text("MCP_DISCONNECTED: gone".into()));
+        assert_eq!(disconnected["mcp_code"], "MCP_DISCONNECTED");
+        assert_eq!(disconnected["code"], 4054);
+        assert_eq!(disconnected["execution"], "unknown");
+        assert_eq!(disconnected["retry"]["kind"], "after_verification");
+        assert_eq!(disconnected["auto_retry_allowed"], false);
+    }
+
+    #[test]
+    fn script_errors_use_code_enum_and_keep_legacy_text() {
+        let syntax = ScriptError::new(
+            openape_script::Phase::Compile,
+            openape_script::Code::SyntaxError,
+            "bad script",
+        );
+        let failure = ToolFailure::from_script(&syntax);
+        let legacy = failure.text.clone();
+        let response = failure.response();
+        assert_eq!(response["content"][0]["text"], legacy);
+        let structured = &response["structuredContent"];
+        assert_eq!(structured["mcp_code"], "syntax_error");
+        assert_eq!(structured["code"], 4040);
+        assert_eq!(structured["execution"], "rejected");
+        assert_eq!(structured["retry"]["kind"], "never");
+        assert_eq!(structured["auto_retry_allowed"], false);
+        assert_eq!(structured["details"]["phase"], "compile");
+        assert_eq!(structured["details"]["script_code"], "syntax_error");
+
+        let timeout = ScriptError::new(
+            openape_script::Phase::Host,
+            openape_script::Code::Timeout,
+            "slow",
+        );
+        let structured = error_fields(ToolFailure::from_script(&timeout));
+        assert_eq!(structured["mcp_code"], "timeout");
+        assert_eq!(structured["code"], 4043);
+        assert_eq!(structured["execution"], "failed");
+        assert_eq!(structured["retry"]["kind"], "after_condition");
+        assert_eq!(structured["auto_retry_allowed"], false);
+    }
 }

@@ -166,6 +166,8 @@ def _validate_events(events, label, errors):
         for key in ("gap", "owner", "note"):
             if not _non_empty(events.get(key)):
                 errors.append(f"{label}: operation_events.{key} 不能为空")
+    elif status == "present" and _non_empty(events.get("gap")):
+        errors.append(f"{label}: operation_events.gap 在 present 状态必须为空")
 
 
 def _validate_special_schema(tool, schema, label, errors):

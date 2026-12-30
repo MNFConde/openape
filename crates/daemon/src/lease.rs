@@ -1,5 +1,6 @@
 //! 写权只验证服务端签发的凭据。署名用于审计，网关独立授权接管方法。
 use crate::service::OpenApeService;
+use openape_diag::{Diagnostic, ExecutionState, RetryCondition, Target};
 use openape_proto as p;
 use openape_session::{
     Actor, ActorKind, LeaseError, LeaseErrorCode, LeaseState, LeaseToken, LeaseView, WriteLeaseBook,
@@ -27,12 +28,28 @@ pub(crate) fn error(e: LeaseError) -> Status {
         LeaseErrorCode::EntropyUnavailable => Code::Unavailable,
         _ => Code::PermissionDenied,
     };
-    denied(
+    let mut status = denied(
         code,
         e.message(),
         e.code().as_str(),
         e.next_action().as_str(),
-    )
+    );
+    // 交互与写权共用租约簿。只携带公开原因，不回传凭据或原始请求。
+    let fault = e.to_fault();
+    let field = match e.code() {
+        LeaseErrorCode::InvalidActor => "actor",
+        LeaseErrorCode::InvalidTtl => "ttl",
+        LeaseErrorCode::EntropyUnavailable | LeaseErrorCode::Held => "lease",
+        _ => "token",
+    };
+    let diagnostic = Diagnostic::new(fault.code(), fault.severity(), fault.message())
+        .with_target(Target::session("lease").with_field(field))
+        .with_actual(e.code().as_str())
+        .with_execution(ExecutionState::Rejected)
+        .with_suggestion(fault.hint().unwrap_or(e.next_action().as_str()))
+        .with_retry(RetryCondition::after_condition(e.next_action().as_str()));
+    crate::service::attach_diagnostic_metadata(&mut status, &diagnostic, true);
+    status
 }
 
 pub(crate) fn token<T>(request: &Request<T>) -> Result<LeaseToken, Status> {

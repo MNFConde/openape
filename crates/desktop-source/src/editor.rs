@@ -463,9 +463,9 @@ impl Editor {
         let channel = self.channel().await?;
         match self.read_responses(&channel, &symbols, &token).await {
             Ok(responses) => self.apply_read(responses),
-            Err(RpcError::LeaseExpired) => {
-                Err("写权已过期，未读取；本地草稿已保留，请重新申请写权后再读取".to_owned())
-            }
+            Err(RpcError::LeaseExpired(detail)) => Err(format!(
+                "写权已过期，未读取；本地草稿已保留，请重新申请写权后再读取。{detail}"
+            )),
             Err(RpcError::Other(error)) => Err(error),
         }
     }
@@ -612,20 +612,18 @@ impl Editor {
         let token = self.require_lease()?;
         match self.verify_commit_baseline(channel, values, &token).await {
             Ok(()) => {}
-            Err(RpcError::LeaseExpired) => {
-                return Err(
-                    "写权已过期，已阻止写入；本地草稿已保留，请重新申请写权并重新读取核对后再提交"
-                        .to_owned(),
-                );
+            Err(RpcError::LeaseExpired(detail)) => {
+                return Err(format!(
+                    "写权已过期，已阻止写入；本地草稿已保留，请重新申请写权并重新读取核对后再提交。{detail}"
+                ));
             }
             Err(RpcError::Other(error)) => return Err(error),
         }
         match self.prepare_writes(channel, values, &token).await {
             Ok(writes) => Ok((writes, token)),
-            Err(RpcError::LeaseExpired) => Err(
-                "写权已过期，已阻止写入；本地草稿已保留，请重新申请写权并重新读取核对后再提交"
-                    .to_owned(),
-            ),
+            Err(RpcError::LeaseExpired(detail)) => Err(format!(
+                "写权已过期，已阻止写入；本地草稿已保留，请重新申请写权并重新读取核对后再提交。{detail}"
+            )),
             Err(RpcError::Other(error)) => Err(error),
         }
     }
@@ -797,13 +795,13 @@ fn signed<T>(message: T, token: &str) -> Result<Request<T>, String> {
 }
 
 enum RpcError {
-    LeaseExpired,
+    LeaseExpired(String),
     Other(String),
 }
 
 fn classify_status(status: tonic::Status) -> RpcError {
     if is_lease_expired(&status) {
-        RpcError::LeaseExpired
+        RpcError::LeaseExpired(status_error(&status))
     } else {
         RpcError::Other(status_error(&status))
     }

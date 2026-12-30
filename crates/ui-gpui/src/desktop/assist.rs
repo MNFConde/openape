@@ -122,17 +122,14 @@ pub(super) struct Panel {
 }
 
 impl Panel {
-    fn open(&mut self, at_ms: u64) -> Result<(), String> {
+    fn sync(&mut self, at_ms: u64) -> Result<(), String> {
         if self.safety.link() != Link::Connected {
             self.safety.connect(at_ms);
-            self.safety.resync(0, at_ms).map_err(|e| e.to_string())?;
         }
-        if self.safety.ai_allowed() {
+        if self.safety.synced() {
             return Ok(());
         }
-        self.safety
-            .authorize_ai(&human(), at_ms)
-            .map_err(|e| e.to_string())
+        self.safety.sync_local(at_ms).map_err(|e| e.to_string())
     }
 
     fn history(&self) -> String {
@@ -180,8 +177,18 @@ impl Workspace {
         panel.export = None;
         panel.selection = None;
         panel.layout = None;
-        if let Err(error) = panel.open(now_ms()) {
+        let now = now_ms();
+        if let Err(error) = panel.sync(now) {
             panel.label = format!("未开放 · {error}");
+            cx.notify();
+            return;
+        }
+        // 「允许一次请求」是人工明确授权入口。连接、重同步和重启监视本身绝不
+        // 恢复 AI 授权；接管、急停和核对后的旧授权仍须由本次人工操作解除。
+        if !panel.safety.ai_allowed()
+            && let Err(error) = panel.safety.authorize_ai(&human(), now)
+        {
+            panel.label = format!("未授权 · {error}");
             cx.notify();
             return;
         }
@@ -716,5 +723,99 @@ impl Workspace {
         } else {
             row.child(div().child(history))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Actor, Link, OperationId, Panel, TaskId, assist_intent, human};
+    use openape_workbench::takeover::{Block, Delivery, ObservedEvent, ObservedKind};
+
+    fn observed(seq: u64) -> ObservedEvent {
+        ObservedEvent {
+            seq,
+            at_ms: 100 + seq,
+            task: TaskId::new(1),
+            operation: OperationId::new(1),
+            actor: Actor::ai("mcp"),
+            capability: "session.status".into(),
+            channel: "主通道".into(),
+            summary: "查询状态".into(),
+            targets: Vec::new(),
+            progress: None,
+            kind: ObservedKind::Intent,
+        }
+    }
+
+    #[test]
+    fn sync_uses_local_snapshot_without_automatic_authorization() {
+        let mut panel = Panel::default();
+        panel.sync(10).expect("连接并同步");
+        assert_eq!(panel.safety.link(), Link::Connected);
+        assert!(panel.safety.synced());
+        assert_eq!(panel.safety.last_seq(), None);
+        assert_eq!(panel.safety.block(), Some(Block::NotAuthorized));
+        assert!(!panel.safety.ai_authorized());
+
+        panel.safety.takeover(&human(), 11).expect("人工接管");
+        panel.safety.disconnect(12);
+        panel.sync(13).expect("重连并重同步");
+        assert_eq!(panel.safety.block(), Some(Block::TakenOver));
+        assert!(!panel.safety.ai_authorized());
+
+        panel.safety.authorize_ai(&human(), 14).expect("人工授权");
+        assert!(panel.safety.ai_allowed());
+        panel.sync(15).expect("已同步连接保持");
+        assert!(panel.safety.ai_allowed());
+    }
+
+    #[test]
+    fn sync_rejects_own_snapshot_after_observed_gap() {
+        let mut panel = Panel::default();
+        panel.sync(10).expect("连接并同步");
+        assert!(matches!(
+            panel.safety.observe(observed(2)),
+            Delivery::Gap {
+                expected: 1,
+                got: 2
+            }
+        ));
+        let error = panel.sync(11).expect_err("缺口不得由自身快照解除");
+        assert!(error.contains("需要同步快照与历史"), "{error}");
+        assert!(!panel.safety.synced());
+        assert_eq!(panel.safety.block(), Some(Block::EventGap));
+    }
+
+    #[test]
+    fn sync_rejects_own_snapshot_while_operation_is_unresolved() {
+        let mut panel = Panel::default();
+        panel.sync(10).expect("连接并同步");
+        panel.safety.authorize_ai(&human(), 11).expect("人工授权");
+        panel
+            .safety
+            .propose(
+                assist_intent(
+                    1,
+                    "calibration.scalar_write",
+                    false,
+                    "cal_kp 1.5 → 2.5".into(),
+                    Vec::new(),
+                ),
+                12,
+            )
+            .expect("提交操作");
+        panel
+            .safety
+            .confirm(&human(), OperationId::new(1), 13)
+            .expect("人工确认");
+        panel
+            .safety
+            .begin_step(OperationId::new(1), 14)
+            .expect("开始写入");
+        panel.safety.disconnect(15);
+        let error = panel.sync(16).expect_err("未核对状态不得由自身快照解除");
+        assert!(error.contains("必须先核对"), "{error}");
+        assert!(!panel.safety.synced());
+        assert_eq!(panel.safety.unresolved_current(), Some(OperationId::new(1)));
     }
 }

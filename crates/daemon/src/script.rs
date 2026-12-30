@@ -20,12 +20,13 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use openape_cal_core::adapter::{AdapterEvent, EventData};
-use openape_script::abi::limits;
+use openape_script::abi::{Code, Phase, limits};
 use openape_script::cache::sha256_hex;
-use openape_script::host::{HostConfig, IntentGate, StepOutcome};
+use openape_script::host::{HostConfig, IntentGate, StepOutcome, SwapOutcome};
 use openape_script::supervisor::{WorkerConfig, WorkerEngine};
 use openape_script::{
-    ArtifactCache, BatchIn, DtoIn, LoadOptions, RawFrameIn, ScriptHost, SignalIn, TxIntent,
+    ArtifactCache, BatchIn, Compiled, DtoIn, InitConfig, LoadOptions, RawFrameIn, ScriptError,
+    ScriptHost, SignalIn, TxIntent,
 };
 use openape_session::EventReader;
 use tokio::task::JoinHandle;
@@ -133,7 +134,11 @@ struct Inner {
     host: ScriptHost,
     options: ScriptOptions,
     generation: u64,
+    config_generation: u64,
+    config_digest: String,
     epoch: Option<u64>,
+    state_dir: Option<PathBuf>,
+    rollback: Option<RollbackTarget>,
     report: ScriptReport,
     started: Instant,
     last_report: Option<Instant>,
@@ -141,9 +146,19 @@ struct Inner {
     tick_us: u64,
 }
 
+/// 显式回退目标：成功切换前的制品、初始化配置与报告路径。
+#[derive(Clone)]
+struct RollbackTarget {
+    compiled: Compiled,
+    config: InitConfig,
+    path: PathBuf,
+}
+
 /// 脚本运行时的可共享句柄。
 pub struct ScriptHandle {
+    version_change: Arc<tokio::sync::Mutex<()>>,
     inner: Arc<tokio::sync::Mutex<Inner>>,
+    state: Weak<AppState>,
     cancel: tokio::sync::watch::Sender<bool>,
     tasks: tokio::sync::Mutex<ScriptTasks>,
 }
@@ -170,6 +185,304 @@ impl ScriptHandle {
     pub async fn report_json(&self) -> String {
         let inner = self.inner.lock().await;
         inner.report_json()
+    }
+
+    /// 显式从 `path` 装载并切换到新脚本；不会监听文件变化。
+    ///
+    /// 只有调用本方法时才读取 `path`。候选编译失败时旧版继续服务；编译成功后
+    /// 在现有内核锁内做批间切换。交互独占或人工接管待核查期间拒绝切换，写权
+    /// 令牌与意图复核路径保持不变。
+    pub async fn swap(&self, path: &Path) -> SwapOutcome {
+        let Ok(_change) = self.version_change.clone().try_lock_owned() else {
+            return SwapOutcome::Rejected {
+                error: ScriptError::new(Phase::Host, Code::Busy, "已有脚本换版或回退在进行"),
+            };
+        };
+        if *self.cancel.borrow() {
+            return self
+                .reject(ScriptError::new(
+                    Phase::Host,
+                    Code::Busy,
+                    "脚本正在收工，不能切换",
+                ))
+                .await;
+        }
+        let Some(application) = self.state.upgrade() else {
+            return self
+                .reject(ScriptError::new(
+                    Phase::Host,
+                    Code::Busy,
+                    "脚本所属 daemon 状态已释放，不能切换",
+                ))
+                .await;
+        };
+        // 在访问候选路径之前检查独占。编译不占用在途许可，激活前按批处理
+        // 相同的锁顺序重新申请，避免接管等待期间形成读锁重入。
+        if let Err(status) = application.interaction.script_permit().await {
+            return self
+                .reject(ScriptError::new(Phase::Host, Code::Busy, status.message()))
+                .await;
+        }
+        let (options, state_dir, disabled, unconfirmed, baseline) = {
+            let inner = self.inner.lock().await;
+            (
+                inner.options.clone(),
+                inner.state_dir.clone(),
+                inner.host.disabled().cloned(),
+                inner.report.intents_unconfirmed != 0,
+                (inner.generation, inner.epoch),
+            )
+        };
+        if let Some(error) = disabled {
+            let mut inner = self.inner.lock().await;
+            inner.rollback = None;
+            inner.report_error(&error);
+            return SwapOutcome::Disabled { error };
+        }
+        if unconfirmed {
+            return self
+                .reject(
+                    ScriptError::new(
+                        Phase::Host,
+                        Code::Busy,
+                        "存在未确认的脚本写入，不能切换版本",
+                    )
+                    .advice("先核对设备读回与审计，再重启或重新挂载脚本"),
+                )
+                .await;
+        }
+        let compile_generation = generation_of(&application).await;
+        let mapping = match mapping_digest(&application) {
+            Ok(mapping) => mapping,
+            Err(message) => {
+                return self
+                    .reject(ScriptError::new(Phase::Load, Code::CacheCorrupt, message))
+                    .await;
+            }
+        };
+        let candidate = path.to_owned();
+        let (_change, candidate_result) = match tokio::task::spawn_blocking(move || {
+            let compile = || {
+                let source = std::fs::read_to_string(&candidate).map_err(|error| {
+                    ScriptError::new(
+                        Phase::Load,
+                        Code::CompileFailed,
+                        format!("读不了 {}：{error}", candidate.display()),
+                    )
+                })?;
+                compile_candidate(&options, state_dir.as_deref(), &source, &mapping)
+            };
+            (_change, compile())
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                return self
+                    .reject(ScriptError::new(
+                        Phase::Load,
+                        Code::WorkerUnavailable,
+                        error.to_string(),
+                    ))
+                    .await;
+            }
+        };
+        let compiled = match candidate_result {
+            Ok(compiled) => compiled,
+            Err(error) => return self.reject(error).await,
+        };
+        let mut inner = self.inner.lock().await;
+        let _permit = match application.interaction.script_permit().await {
+            Ok(permit) => permit,
+            Err(status) => {
+                let error = ScriptError::new(Phase::Host, Code::Busy, status.message());
+                inner.report_error(&error);
+                return SwapOutcome::Rejected { error };
+            }
+        };
+        if *self.cancel.borrow() {
+            let error = ScriptError::new(Phase::Host, Code::Busy, "脚本正在收工，不能切换");
+            inner.report_error(&error);
+            return SwapOutcome::Rejected { error };
+        }
+        let current_generation = generation_of(&application).await;
+        if current_generation != compile_generation || baseline != (inner.generation, inner.epoch) {
+            let error = ScriptError::new(
+                Phase::Host,
+                Code::StaleGeneration,
+                "换版编译期间脚本、连接或有效配置已变化，请重新发起显式切换",
+            )
+            .advice("先读取新的配置代次，再重新切换脚本");
+            inner.report_error(&error);
+            return SwapOutcome::Rejected { error };
+        }
+        if current_generation != inner.config_generation {
+            let error = ScriptError::new(
+                Phase::Host,
+                Code::StaleGeneration,
+                format!(
+                    "有效配置代次 {current_generation} 尚未在本批脚本中对齐（当前 {}），暂不能切换",
+                    inner.config_generation
+                ),
+            )
+            .advice("等待下一批采集完成后再重新发起显式切换");
+            inner.report_error(&error);
+            return SwapOutcome::Rejected { error };
+        }
+        if inner.report.intents_unconfirmed != 0 {
+            let error = ScriptError::new(
+                Phase::Host,
+                Code::Busy,
+                "存在未确认的脚本写入，不能切换版本",
+            )
+            .advice("先核对设备读回与审计，再重启或重新挂载脚本");
+            inner.report_error(&error);
+            return SwapOutcome::Rejected { error };
+        }
+        if let Some(error) = inner.host.disabled().cloned() {
+            inner.rollback = None;
+            inner.report_error(&error);
+            return SwapOutcome::Disabled { error };
+        }
+        let Some((compiled_previous, config_previous)) = inner.host.rollback_point() else {
+            let error =
+                ScriptError::new(Phase::Host, Code::NotCompiled, "当前脚本没有可保存的回退点");
+            inner.report_error(&error);
+            return SwapOutcome::Rejected { error };
+        };
+        let previous = RollbackTarget {
+            compiled: compiled_previous,
+            config: config_previous,
+            path: inner.options.path.clone(),
+        };
+        let digest = inner.config_digest.clone();
+        let expected = inner.generation;
+        let stateful = inner.options.stateful;
+        let outcome = inner.host.swap(compiled, &digest, expected, stateful);
+        match outcome {
+            SwapOutcome::Switched {
+                generation,
+                carried_state,
+            } => {
+                inner.generation = generation;
+                inner.options.path = path.to_path_buf();
+                inner.rollback = Some(previous);
+                inner.write_report(true);
+                SwapOutcome::Switched {
+                    generation,
+                    carried_state,
+                }
+            }
+            other => {
+                if matches!(&other, SwapOutcome::Disabled { .. }) {
+                    inner.rollback = None;
+                }
+                if let SwapOutcome::Rejected { error } | SwapOutcome::Disabled { error } = &other {
+                    inner.report.last_detail = Some(error.to_string());
+                }
+                inner.write_report(true);
+                other
+            }
+        }
+    }
+
+    /// 显式回退到上一次成功切换前的版本；只回退一次，不会自动触发。
+    pub async fn rollback(&self) -> SwapOutcome {
+        let Ok(_change) = self.version_change.clone().try_lock_owned() else {
+            return SwapOutcome::Rejected {
+                error: ScriptError::new(Phase::Host, Code::Busy, "已有脚本换版或回退在进行"),
+            };
+        };
+        if *self.cancel.borrow() {
+            return self
+                .reject(ScriptError::new(
+                    Phase::Host,
+                    Code::Busy,
+                    "脚本正在收工，不能回退",
+                ))
+                .await;
+        }
+        let Some(application) = self.state.upgrade() else {
+            return self
+                .reject(ScriptError::new(
+                    Phase::Host,
+                    Code::Busy,
+                    "脚本所属 daemon 状态已释放，不能回退",
+                ))
+                .await;
+        };
+        let mut inner = self.inner.lock().await;
+        let _permit = match application.interaction.script_permit().await {
+            Ok(permit) => permit,
+            Err(status) => {
+                let error = ScriptError::new(Phase::Host, Code::Busy, status.message());
+                inner.report_error(&error);
+                return SwapOutcome::Rejected { error };
+            }
+        };
+        if *self.cancel.borrow() {
+            let error = ScriptError::new(Phase::Host, Code::Busy, "脚本正在收工，不能回退");
+            inner.report_error(&error);
+            return SwapOutcome::Rejected { error };
+        }
+        if let Some(error) = inner.host.disabled().cloned() {
+            inner.rollback = None;
+            inner.report_error(&error);
+            return SwapOutcome::Disabled { error };
+        }
+        if generation_of(&application).await != inner.config_generation {
+            let error = ScriptError::new(
+                Phase::Host,
+                Code::StaleGeneration,
+                "有效配置已变化，当前脚本尚未对齐，暂不能回退",
+            )
+            .advice("等待下一批采集完成后再重新发起显式回退");
+            inner.report_error(&error);
+            return SwapOutcome::Rejected { error };
+        }
+        let Some(previous) = inner.rollback.clone() else {
+            let error = ScriptError::new(Phase::Host, Code::NotCompiled, "没有可回退的上一版脚本")
+                .advice("先成功切换一次脚本，再显式回退");
+            inner.report_error(&error);
+            return SwapOutcome::Rejected { error };
+        };
+        if inner.report.intents_unconfirmed != 0 {
+            let error = ScriptError::new(
+                Phase::Host,
+                Code::Busy,
+                "存在未确认的脚本写入，回退有未知副作用，已停用待核查",
+            )
+            .advice("先核对设备读回与审计，再重启或人工恢复");
+            inner.host.disable(error.clone());
+            inner.rollback = None;
+            inner.report_error(&error);
+            return SwapOutcome::Disabled { error };
+        }
+        let outcome = inner.host.rollback(previous.compiled, previous.config);
+        match outcome {
+            SwapOutcome::RolledBack { reason } => {
+                inner.generation = inner.generation.saturating_add(1);
+                inner.options.path = previous.path;
+                inner.rollback = None;
+                inner.write_report(true);
+                SwapOutcome::RolledBack { reason }
+            }
+            other => {
+                if matches!(&other, SwapOutcome::Disabled { .. }) {
+                    inner.rollback = None;
+                }
+                if let SwapOutcome::Rejected { error } | SwapOutcome::Disabled { error } = &other {
+                    inner.report.last_detail = Some(error.to_string());
+                }
+                inner.write_report(true);
+                other
+            }
+        }
+    }
+
+    async fn reject(&self, error: ScriptError) -> SwapOutcome {
+        self.inner.lock().await.report_error(&error);
+        SwapOutcome::Rejected { error }
     }
 
     /// 在安全点停止脚本运行时，并等待喂流与报告任务回收。
@@ -211,6 +524,7 @@ impl Inner {
             "tick_us": self.tick_us,
             "stateful": self.options.stateful,
             "generation": self.generation,
+            "config_generation": self.config_generation,
             "uptime_ms": self.started.elapsed().as_millis() as u64,
             "batches": report.batches,
             "last_batch": report.last_batch,
@@ -247,8 +561,18 @@ impl Inner {
                 "max_us": latency.max(),
             },
             "cross_tick_ratio": self.host.cross_tick_ratio(),
+            "rollback": {
+                "available": self.rollback.is_some(),
+                "script": self.rollback.as_ref().map(|target| target.path.display().to_string()),
+            },
+            "unconfirmed_review": self.report.intents_unconfirmed != 0,
         })
         .to_string()
+    }
+
+    fn report_error(&mut self, error: &ScriptError) {
+        self.report.last_detail = Some(error.to_string());
+        self.write_report(true);
     }
 
     /// 报告落盘：临时文件写完再 rename，读到的永远是完整的一份。
@@ -414,19 +738,9 @@ fn build_handle(
         .ok_or_else(|| "没有工作进程路径".to_owned())?;
     let engine = WorkerEngine::new(WorkerConfig::new(program).with_watchdog(WATCHDOG));
     let gate = IntentGate::new(writable_ranges(state));
-    let host_config = HostConfig {
-        period_us: options.tick_us,
-        stateful: options.stateful,
-        ..HostConfig::default()
-    };
-    let mut host = ScriptHost::new(Box::new(engine), host_config, gate);
+    let mut host = ScriptHost::new(Box::new(engine), host_config(options), gate);
     if let Some(dir) = state_dir {
-        let cache_dir = dir.join(SCRIPT_CACHE_DIR);
-        if dir.is_symlink() || cache_dir.is_symlink() {
-            return Err("脚本状态或缓存目录不能是符号链接".into());
-        }
-        let cache = ArtifactCache::open(&cache_dir)
-            .map_err(|error| format!("缓存目录 {} 不可用：{error}", cache_dir.display()))?;
+        let cache = open_script_cache(dir)?;
         host.load_cached(
             &source,
             &LoadOptions::default(),
@@ -438,7 +752,8 @@ fn build_handle(
     }
     .map_err(|error| error.to_string())?;
     let generation = current_generation(state);
-    host.init("startup", generation, 0)
+    let config_digest = "startup".to_owned();
+    host.init(&config_digest, generation, 0)
         .map_err(|error| error.to_string())?;
     let (reports, report) = match options.report.clone() {
         Some(path) => {
@@ -449,20 +764,68 @@ fn build_handle(
     };
     let (cancel, _) = tokio::sync::watch::channel(false);
     Ok(Arc::new(ScriptHandle {
+        version_change: Arc::new(tokio::sync::Mutex::new(())),
         inner: Arc::new(tokio::sync::Mutex::new(Inner {
             host,
             options: options.clone(),
             generation,
+            config_generation: generation,
+            config_digest,
             epoch: None,
+            state_dir: state_dir.map(Path::to_path_buf),
+            rollback: None,
             report: ScriptReport::default(),
             started: Instant::now(),
             last_report: None,
             reports,
             tick_us: options.tick_us,
         })),
+        state: Arc::downgrade(state),
         cancel,
         tasks: tokio::sync::Mutex::new(ScriptTasks { feed: None, report }),
     }))
+}
+
+fn host_config(options: &ScriptOptions) -> HostConfig {
+    HostConfig {
+        period_us: options.tick_us,
+        stateful: options.stateful,
+        ..HostConfig::default()
+    }
+}
+
+fn open_script_cache(state_dir: &Path) -> Result<ArtifactCache, String> {
+    let cache_dir = state_dir.join(SCRIPT_CACHE_DIR);
+    if state_dir.is_symlink() || cache_dir.is_symlink() {
+        return Err("脚本状态或缓存目录不能是符号链接".into());
+    }
+    ArtifactCache::open(&cache_dir)
+        .map_err(|error| format!("缓存目录 {} 不可用：{error}", cache_dir.display()))
+}
+
+/// 编译候选脚本但不改动当前宿主；缓存命中与否都不影响旧版继续服务。
+fn compile_candidate(
+    options: &ScriptOptions,
+    state_dir: Option<&Path>,
+    source: &str,
+    mapping: &str,
+) -> Result<Compiled, ScriptError> {
+    let program = options.worker.clone().ok_or_else(|| {
+        ScriptError::new(Phase::Load, Code::WorkerUnavailable, "没有工作进程路径")
+    })?;
+    let engine = WorkerEngine::new(WorkerConfig::new(program).with_watchdog(WATCHDOG));
+    let mut host = ScriptHost::new(
+        Box::new(engine),
+        host_config(options),
+        IntentGate::default(),
+    );
+    if let Some(dir) = state_dir {
+        let cache = open_script_cache(dir)
+            .map_err(|message| ScriptError::new(Phase::Load, Code::CacheCorrupt, message))?;
+        host.compile_cached(source, &LoadOptions::default(), &cache, mapping)
+    } else {
+        host.compile(source, &LoadOptions::default())
+    }
 }
 
 /// 当前有效映射摘要：配置（含适配字段映射）、输入档与变量树。
@@ -740,13 +1103,16 @@ async fn flush(
     if let Some(last) = batch.last_seq {
         inner.report.seq_last = Some(last);
     }
-    if generation != inner.generation || inner.epoch != Some(epoch) {
+    if generation != inner.config_generation || inner.epoch != Some(epoch) {
         // 配置换过代：按新代次重新 init，旧状态不留（无状态路径）。
         let digest = format!("generation-{generation}");
         match inner.host.init(&digest, generation, 0) {
             Ok(()) => {
+                inner.config_generation = generation;
                 inner.generation = generation;
+                inner.config_digest = digest;
                 inner.epoch = Some(epoch);
+                inner.rollback = None;
             }
             Err(error) => {
                 inner.report.last_detail = Some(error.to_string());
@@ -790,8 +1156,8 @@ async fn flush(
                     continue;
                 }
                 let token = parse_token(&inner.options.lease);
-                // 意图逐条执行：出现未确认就停手，本批剩余的不再下发（不重放）。
-                let mut stop = false;
+                // 意图逐条执行：出现未确认就停手，后续批也禁止下发，核查后须重新挂载。
+                let mut stop = inner.report.intents_unconfirmed != 0;
                 for (_, intent) in &queued {
                     if stop || state_gone || is_cancelled(cancel) {
                         inner.report.intents_skipped += 1;
@@ -803,7 +1169,12 @@ async fn flush(
                         continue;
                     };
                     let outcome = OpenApeService::new(application)
-                        .execute_script_intent(token.as_ref(), inner.generation, epoch, intent)
+                        .execute_script_intent(
+                            token.as_ref(),
+                            inner.config_generation,
+                            epoch,
+                            intent,
+                        )
                         .await;
                     match &outcome {
                         IntentOutcome::Executed { .. } => inner.report.intents_executed += 1,

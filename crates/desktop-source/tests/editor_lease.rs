@@ -97,6 +97,20 @@ fn expired_status() -> Status {
     status
         .metadata_mut()
         .insert(ACTION_HEADER, MetadataValue::from_static("acquire_lease"));
+    let diagnostic = openape_diag::Diagnostic::new(
+        openape_diag::FaultCode::from_const(openape_diag::Domain::Session, 21),
+        openape_diag::Severity::Error,
+        status.message(),
+    )
+    .with_execution(openape_diag::ExecutionState::Rejected)
+    .with_actual("lease_expired")
+    .with_retry(openape_diag::RetryCondition::after_condition(
+        "acquire_lease",
+    ));
+    status.metadata_mut().insert_bin(
+        "x-openape-diagnostic-bin",
+        MetadataValue::from_bytes(&serde_json::to_vec(&diagnostic).expect("编码诊断")),
+    );
     status
 }
 
@@ -423,6 +437,10 @@ async fn expired_lease_reacquire_preserves_draft_and_commit_uses_new_lease() {
         .await
         .expect_err("提交时过期不得自动重新申请写权");
     assert!(error.contains("写权已过期"), "{error}");
+    assert!(
+        error.contains("[4021]") && error.contains("lease_expired"),
+        "{error}"
+    );
     assert!(error.contains("本地草稿已保留"), "{error}");
     let state = harness.mock.snapshot();
     assert_eq!(state.acquired.len(), 2, "不得自动重新申请");
@@ -465,6 +483,10 @@ async fn commit_never_reacquires_and_blocks_conflict_after_explicit_reacquire() 
         .await
         .expect_err("过期令牌不得自动重新申请或写入");
     assert!(error.contains("写权已过期"), "{error}");
+    assert!(
+        error.contains("[4021]") && error.contains("lease_expired"),
+        "{error}"
+    );
     assert!(error.contains("本地草稿已保留"), "{error}");
     let state = harness.mock.snapshot();
     assert_eq!(state.acquired.len(), 1, "提交不得自动重新申请写权");
@@ -509,6 +531,10 @@ async fn read_never_reacquires_and_preserves_draft_on_conflict_after_explicit_re
         .await
         .expect_err("过期令牌读取应要求显式重新申请");
     assert!(error.contains("写权已过期"), "{error}");
+    assert!(
+        error.contains("[4021]") && error.contains("lease_expired"),
+        "{error}"
+    );
     assert!(error.contains("本地草稿已保留"), "{error}");
     assert_eq!(
         harness.mock.snapshot().acquired.len(),

@@ -1144,7 +1144,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "c03e6ac937d77df8953f57b6095c2807c080ac17a9631f78f09310f845289c43"
+          "sha256": "c00b134d515f114ca476fcec0f1d93228fea814151a97631c44385134f35f0df"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -1157,7 +1157,7 @@
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
         }
       ],
-      "fixture_sha256": "f53ef43b0e9c0fda154fb115c6e9304a22f617c052db5edc59318218a32dabf8",
+      "fixture_sha256": "879e8fd0865764086d51107cbedd51d977cc87ecf0f07d964fd29985a7e1abdc",
       "injection": "回环 UDP SimEcu + fixtures/elf/test.elf；分别注入无令牌、错代次、越界地址、错误长度意图",
       "expectation": {
         "verdict": "passed",
@@ -1187,7 +1187,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "c03e6ac937d77df8953f57b6095c2807c080ac17a9631f78f09310f845289c43"
+          "sha256": "c00b134d515f114ca476fcec0f1d93228fea814151a97631c44385134f35f0df"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -1200,7 +1200,7 @@
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
         }
       ],
-      "fixture_sha256": "f53ef43b0e9c0fda154fb115c6e9304a22f617c052db5edc59318218a32dabf8",
+      "fixture_sha256": "879e8fd0865764086d51107cbedd51d977cc87ecf0f07d964fd29985a7e1abdc",
       "injection": "回环 UDP SimEcu + fixtures/elf/test.elf；持有效写权与代次提交 2 字节意图",
       "expectation": {
         "verdict": "passed",
@@ -1230,7 +1230,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "c03e6ac937d77df8953f57b6095c2807c080ac17a9631f78f09310f845289c43"
+          "sha256": "c00b134d515f114ca476fcec0f1d93228fea814151a97631c44385134f35f0df"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -1243,7 +1243,7 @@
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
         }
       ],
-      "fixture_sha256": "f53ef43b0e9c0fda154fb115c6e9304a22f617c052db5edc59318218a32dabf8",
+      "fixture_sha256": "879e8fd0865764086d51107cbedd51d977cc87ecf0f07d964fd29985a7e1abdc",
       "injection": "回环 UDP SimEcu + fixtures/elf/test.elf；提交前中止从站使写入应答不明",
       "expectation": {
         "verdict": "passed",
@@ -3045,7 +3045,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "c03e6ac937d77df8953f57b6095c2807c080ac17a9631f78f09310f845289c43"
+          "sha256": "c00b134d515f114ca476fcec0f1d93228fea814151a97631c44385134f35f0df"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -3053,7 +3053,7 @@
           "sha256": "092d164b5d4d976002b682bf6592f2d7556994f9f4041e1a5c6eab4cc38ddb36"
         }
       ],
-      "fixture_sha256": "b407ad6fe7d4fd6f20aa902b2b19e6eccb252fbf8a0e2de3b35a734b0330d766",
+      "fixture_sha256": "1ba548dba0b346e7ea9c80f06f628e4960890489207172e4d421ee9d2f74a825",
       "injection": "两个 TestDir 分别创建独立临时目录，在 writer/audit.jsonl 写入标记后清理 reader 目录",
       "expectation": {
         "verdict": "passed",
@@ -3081,7 +3081,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "c03e6ac937d77df8953f57b6095c2807c080ac17a9631f78f09310f845289c43"
+          "sha256": "c00b134d515f114ca476fcec0f1d93228fea814151a97631c44385134f35f0df"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -3094,7 +3094,7 @@
           "sha256": "acd6a7ca593f53b199bdad36ad9de7781050f5bc6f73581bc14aef8b5a1ffabe"
         }
       ],
-      "fixture_sha256": "6b64b761d108aaa9b3ad0fa86e899f13ec66ef807f24f619a5ae7b0248770e5f",
+      "fixture_sha256": "cd6df63c14a7791cd03c496ade211f0f47ab89ac300903dbb0aeebc8e7f39f8e",
       "injection": "AppState::idle + 真实 openape-script-worker 装载 fixtures/script-tasks/link-adapter.lua，随后释放 AppState 强引用",
       "expectation": {
         "verdict": "passed",
@@ -3124,7 +3124,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "c03e6ac937d77df8953f57b6095c2807c080ac17a9631f78f09310f845289c43"
+          "sha256": "c00b134d515f114ca476fcec0f1d93228fea814151a97631c44385134f35f0df"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -3137,7 +3137,7 @@
           "sha256": "acd6a7ca593f53b199bdad36ad9de7781050f5bc6f73581bc14aef8b5a1ffabe"
         }
       ],
-      "fixture_sha256": "6b64b761d108aaa9b3ad0fa86e899f13ec66ef807f24f619a5ae7b0248770e5f",
+      "fixture_sha256": "cd6df63c14a7791cd03c496ade211f0f47ab89ac300903dbb0aeebc8e7f39f8e",
       "injection": "同一 AppState::idle 上连续两次 script::attach 装载 link-adapter.lua",
       "expectation": {
         "verdict": "passed",
@@ -3166,7 +3166,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "c03e6ac937d77df8953f57b6095c2807c080ac17a9631f78f09310f845289c43"
+          "sha256": "c00b134d515f114ca476fcec0f1d93228fea814151a97631c44385134f35f0df"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -3179,7 +3179,7 @@
           "sha256": "acd6a7ca593f53b199bdad36ad9de7781050f5bc6f73581bc14aef8b5a1ffabe"
         }
       ],
-      "fixture_sha256": "6b64b761d108aaa9b3ad0fa86e899f13ec66ef807f24f619a5ae7b0248770e5f",
+      "fixture_sha256": "cd6df63c14a7791cd03c496ade211f0f47ab89ac300903dbb0aeebc8e7f39f8e",
       "injection": "AppState::idle 装载 link-adapter.lua 后各重复两次调用 handle.shutdown 与 script::shutdown",
       "expectation": {
         "verdict": "passed",
@@ -3207,7 +3207,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "c03e6ac937d77df8953f57b6095c2807c080ac17a9631f78f09310f845289c43"
+          "sha256": "c00b134d515f114ca476fcec0f1d93228fea814151a97631c44385134f35f0df"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -3220,7 +3220,7 @@
           "sha256": "acd6a7ca593f53b199bdad36ad9de7781050f5bc6f73581bc14aef8b5a1ffabe"
         }
       ],
-      "fixture_sha256": "6b64b761d108aaa9b3ad0fa86e899f13ec66ef807f24f619a5ae7b0248770e5f",
+      "fixture_sha256": "cd6df63c14a7791cd03c496ade211f0f47ab89ac300903dbb0aeebc8e7f39f8e",
       "injection": "AppState::idle 装载 link-adapter.lua 并调用 handle.shutdown，读取最终 JSON 报告",
       "expectation": {
         "verdict": "passed",

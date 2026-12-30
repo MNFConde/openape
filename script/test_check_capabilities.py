@@ -271,6 +271,43 @@ class CapabilityGateTests(unittest.TestCase):
         by_id(data, "session.channels.list")["tests"][0]["path"] = "../outside.rs"
         self.assertViolation("测试文件不存在或越出仓库", data=data)
 
+    def test_malformed_human_entries_and_test_mappings_are_rejected(self):
+        cases = (
+            (
+                lambda cap: cap.__setitem__("human", ["cli"]),
+                "入口必须是对象",
+            ),
+            (
+                lambda cap: cap["human"][0].__setitem__("kind", "web"),
+                "未知入口类型 'web'",
+            ),
+            (
+                lambda cap: cap["human"][0].__setitem__("symbol", "bad-symbol"),
+                "符号格式无效",
+            ),
+            (
+                lambda cap: cap["human"][0].pop("detail"),
+                "缺少入口说明 detail",
+            ),
+            (
+                lambda cap: cap.__setitem__("tests", ["cli"]),
+                "测试映射必须是对象",
+            ),
+            (
+                lambda cap: cap["tests"][0].__setitem__("name", "bad-name"),
+                "测试名格式无效",
+            ),
+            (
+                lambda cap: cap["tests"][0].__setitem__("path", ""),
+                "测试文件不存在或越出仓库",
+            ),
+        )
+        for mutate, needle in cases:
+            with self.subTest(needle=needle):
+                data = copy.deepcopy(self.data)
+                mutate(by_id(data, "session.channels.list"))
+                self.assertViolation(needle, data=data)
+
     def test_operation_events_contract_and_diagnostics_must_be_complete(self):
         cases = (
             (
@@ -334,6 +371,239 @@ class CapabilityGateTests(unittest.TestCase):
                 data = copy.deepcopy(self.data)
                 mutate(by_id(data, cap_id))
                 self.assertViolation(needle, data=data)
+
+    def test_operation_visibility_missing_or_inconsistent_is_rejected(self):
+        cases = (
+            (
+                lambda cap: cap.pop("operation_events"),
+                "operation_events 必须是对象",
+            ),
+            (
+                lambda cap: cap.__setitem__("operation_events", []),
+                "operation_events 必须是对象",
+            ),
+            (
+                lambda cap: cap["operation_events"].pop("status"),
+                "operation_events.status 无效",
+            ),
+            (
+                lambda cap: cap["operation_events"].pop("current"),
+                "operation_events.current 不能为空",
+            ),
+            (
+                lambda cap: cap["operation_events"].pop("gap"),
+                "operation_events.gap 不能为空",
+            ),
+            (
+                lambda cap: cap["operation_events"].pop("owner"),
+                "operation_events.owner 不能为空",
+            ),
+            (
+                lambda cap: cap["operation_events"].pop("note"),
+                "operation_events.note 不能为空",
+            ),
+            (
+                lambda cap: cap["operation_events"].__setitem__("status", "present"),
+                "operation_events.gap 在 present 状态必须为空",
+            ),
+        )
+        for mutate, needle in cases:
+            with self.subTest(needle=needle):
+                data = copy.deepcopy(self.data)
+                mutate(by_id(data, "workbench.group"))
+                self.assertViolation(needle, data=data)
+
+        data = copy.deepcopy(self.data)
+        events = by_id(data, "workbench.group")["operation_events"]
+        events["status"] = "present"
+        events.pop("gap")
+        events.pop("owner")
+        events["note"] = "当前事件已接入"
+        self.assertEqual(checker.check(ROOT, data, self.tools), [])
+
+    def test_contract_and_mcp_contract_breaks_are_rejected(self):
+        cases = (
+            (
+                "session.channels.list",
+                lambda cap: cap.pop("contract"),
+                "contract 必须是对象",
+            ),
+            (
+                "session.channels.list",
+                lambda cap: cap.__setitem__("contract", []),
+                "contract 必须是对象",
+            ),
+            (
+                "session.channels.list",
+                lambda cap: cap["contract"].__setitem__("input", " "),
+                "contract.input 不能为空",
+            ),
+            (
+                "session.channels.list",
+                lambda cap: cap["contract"].__setitem__("result", ""),
+                "contract.result 不能为空",
+            ),
+            (
+                "session.channels.list",
+                lambda cap: cap["contract"].__setitem__("errors", ""),
+                "contract.errors 须为非空字符串列表",
+            ),
+            (
+                "session.channels.list",
+                lambda cap: cap["contract"].__setitem__("errors", ["ok", ""]),
+                "contract.errors 须为非空字符串列表",
+            ),
+            (
+                "session.channels.list",
+                lambda cap: cap["contract"].__setitem__("errors", ["ok", 1]),
+                "contract.errors 须为非空字符串列表",
+            ),
+            (
+                "session.status",
+                lambda cap: cap.pop("mcp"),
+                "mcp 必须是对象",
+            ),
+            (
+                "workbench.group",
+                lambda cap: cap["mcp"].__setitem__("status", "later"),
+                "mcp.status 无效",
+            ),
+            (
+                "workbench.group",
+                lambda cap: cap["mcp"].pop("contract"),
+                "mcp.contract 必须是对象",
+            ),
+            (
+                "workbench.group",
+                lambda cap: cap["mcp"].__setitem__("contract", []),
+                "mcp.contract 必须是对象",
+            ),
+            (
+                "workbench.group",
+                lambda cap: cap["mcp"]["contract"].__setitem__("input_schema", []),
+                "inputSchema 必须是对象",
+            ),
+            (
+                "workbench.group",
+                lambda cap: cap["mcp"]["contract"]["input_schema"].__setitem__(
+                    "type", "array"
+                ),
+                "inputSchema.type 必须是 object",
+            ),
+            (
+                "workbench.group",
+                lambda cap: cap["mcp"]["contract"]["input_schema"].__setitem__(
+                    "properties", []
+                ),
+                "inputSchema.properties 必须是对象",
+            ),
+            (
+                "workbench.group",
+                lambda cap: cap["mcp"]["contract"].__setitem__("result_type", "json"),
+                "结果类型必须为 text",
+            ),
+            (
+                "workbench.group",
+                lambda cap: cap["mcp"]["contract"].__setitem__("scalar_only", "no"),
+                "mcp.contract.scalar_only 必须是布尔值",
+            ),
+            (
+                "workbench.group",
+                lambda cap: cap["mcp"]["contract"].__setitem__("errors", []),
+                "mcp.contract.errors 须为非空字符串列表",
+            ),
+            (
+                "workbench.group",
+                lambda cap: cap["mcp"]["contract"].__setitem__(
+                    "errors", ["MCP_ARGUMENT", 1]
+                ),
+                "mcp.contract.errors 须为非空字符串列表",
+            ),
+            (
+                "session.channels.list",
+                lambda cap: cap.__setitem__("permissions", []),
+                "permissions 必须是对象",
+            ),
+            (
+                "session.channels.list",
+                lambda cap: cap["permissions"].__setitem__(
+                    "interaction_lease", "yes"
+                ),
+                "permissions.interaction_lease 必须是布尔值",
+            ),
+            (
+                "session.channels.list",
+                lambda cap: cap["permissions"].__setitem__("write_lease", None),
+                "permissions.write_lease 必须是布尔值",
+            ),
+            (
+                "session.channels.list",
+                lambda cap: cap["permissions"].__setitem__(
+                    "human_confirmation", 1
+                ),
+                "permissions.human_confirmation 必须是布尔值",
+            ),
+        )
+        for cap_id, mutate, needle in cases:
+            with self.subTest(cap_id=cap_id, needle=needle):
+                data = copy.deepcopy(self.data)
+                mutate(by_id(data, cap_id))
+                self.assertViolation(needle, data=data)
+
+    def test_tools_list_contract_breaks_are_rejected(self):
+        def tool_named(tools, name):
+            return next(tool for tool in tools if tool["name"] == name)
+
+        cases = (
+            ({}, "tools/list 结果缺少 tools 列表"),
+            (["not-an-object"], "tools/list[0] 必须是对象"),
+            (
+                self.tools + [{"name": "bad name", "inputSchema": {"type": "object"}}],
+                "工具名无效",
+            ),
+            (
+                self.tools + [copy.deepcopy(self.tools[0])],
+                "tools/list 工具重复",
+            ),
+            (
+                self.tools + [{"name": "missing_schema"}],
+                "缺少 inputSchema 对象",
+            ),
+        )
+        for tools, needle in cases:
+            with self.subTest(needle=needle):
+                self.assertViolation(needle, tools=tools)
+
+        status = copy.deepcopy(self.tools)
+        tool_named(status, "session_status")["inputSchema"]["properties"] = {
+            "extra": {"type": "string"}
+        }
+        self.assertViolation("session_status 必须无参数", tools=status)
+
+        write = copy.deepcopy(self.tools)
+        tool_named(write, "calibration_write")["inputSchema"].pop("required")
+        self.assertViolation(
+            "calibration_write 必须且只能要求 symbol/expected/value 三个参数",
+            tools=write,
+        )
+
+        properties = copy.deepcopy(self.tools)
+        tool_named(properties, "session_status")["inputSchema"]["properties"] = []
+        self.assertViolation(
+            "inputSchema.properties 必须是对象", tools=properties
+        )
+
+        extra = copy.deepcopy(self.tools)
+        tool_named(extra, "calibration_write")["inputSchema"][
+            "additionalProperties"
+        ] = True
+        self.assertViolation(
+            "calibration_write 必须禁用额外参数", tools=extra
+        )
+
+        plain = copy.deepcopy(self.tools)
+        tool_named(plain, "workbench_group")["inputSchema"] = []
+        self.assertViolation("缺少 inputSchema 对象", tools=plain)
 
     def test_exemptions_and_gaps_must_be_explicit(self):
         cases = (
@@ -443,6 +713,38 @@ class CapabilityGateTests(unittest.TestCase):
                 )
             self.assertEqual(code, 1)
             self.assertIn("VIOLATION:", out.getvalue())
+
+    def test_main_rejects_contract_and_visibility_violations(self):
+        (ROOT / "tmp").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(
+            dir=ROOT / "tmp", prefix="check-capabilities-bad-"
+        ) as temp:
+            data = copy.deepcopy(self.data)
+            by_id(data, "session.channels.list")["contract"]["errors"] = []
+            by_id(data, "workbench.group").pop("operation_events")
+            capabilities = Path(temp) / "capabilities.json"
+            capabilities.write_text(
+                json.dumps(data, ensure_ascii=False), encoding="utf-8"
+            )
+            tools = Path(temp) / "tools.json"
+            tools.write_text(
+                json.dumps({"result": {"tools": self.tools}}), encoding="utf-8"
+            )
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                code = checker.main(
+                    [
+                        "--root",
+                        str(ROOT),
+                        "--capabilities",
+                        str(capabilities),
+                        "--tools-json",
+                        str(tools),
+                    ]
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("VIOLATION:", out.getvalue())
+            self.assertIn("contract.errors 须为非空字符串列表", out.getvalue())
+            self.assertIn("operation_events 必须是对象", out.getvalue())
 
 
 if __name__ == "__main__":

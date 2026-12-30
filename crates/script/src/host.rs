@@ -240,10 +240,19 @@ impl ScriptHost {
         source: &str,
         options: &LoadOptions,
     ) -> Result<ArtifactMeta, ScriptError> {
+        let compiled = self.compile(source, options)?;
+        Ok(self.adopt_load(compiled, source))
+    }
+
+    /// 只编译源码，不替换当前已装载制品（显式换版的候选阶段用）。
+    pub fn compile(
+        &mut self,
+        source: &str,
+        options: &LoadOptions,
+    ) -> Result<Compiled, ScriptError> {
         let mut options = options.clone();
         options.limits = self.config.limits;
-        let compiled = self.engine.load(source, &options)?;
-        Ok(self.adopt_load(compiled, source))
+        self.engine.load(source, &options)
     }
 
     /// 经本机受控目录的制品缓存装载并编译源码。
@@ -258,6 +267,18 @@ impl ScriptHost {
         cache: &ArtifactCache,
         mapping_digest: &str,
     ) -> Result<ArtifactMeta, ScriptError> {
+        let compiled = self.compile_cached(source, options, cache, mapping_digest)?;
+        Ok(self.adopt_load(compiled, source))
+    }
+
+    /// 经缓存编译候选制品，但不替换当前已装载制品。
+    pub fn compile_cached(
+        &mut self,
+        source: &str,
+        options: &LoadOptions,
+        cache: &ArtifactCache,
+        mapping_digest: &str,
+    ) -> Result<Compiled, ScriptError> {
         let mut options = options.clone();
         options.limits = self.config.limits;
         let key = CacheKey {
@@ -268,8 +289,7 @@ impl ScriptHost {
             target: self.engine.target().to_owned(),
             mapping_digest: mapping_digest.to_owned(),
         };
-        let compiled = cache.compile(&key, source, &options, self.engine.as_mut())?;
-        Ok(self.adopt_load(compiled, source))
+        cache.compile(&key, source, &options, self.engine.as_mut())
     }
 
     fn adopt_load(&mut self, compiled: Compiled, source: &str) -> ArtifactMeta {
@@ -290,6 +310,11 @@ impl ScriptHost {
     /// 当前制品元信息。
     pub fn artifact(&self) -> Option<&ArtifactMeta> {
         self.artifact.as_ref().map(|compiled| &compiled.meta)
+    }
+
+    /// 当前已初始化制品与配置的副本；显式回退时交给 [`Self::rollback`]。
+    pub fn rollback_point(&self) -> Option<(Compiled, InitConfig)> {
+        Some((self.artifact.clone()?, self.init_config.clone()?))
     }
 
     /// 初始化：代次变了必须重新 init。

@@ -448,9 +448,12 @@ mod production {
     use openape_cal_core::Role;
     use openape_daemon::server;
     use openape_proto as p;
+    use openape_proto::interaction_client::InteractionClient;
     use openape_proto::session_client::SessionClient;
     use openape_proto::write_client::WriteClient;
     use openape_proto::write_lease_client::WriteLeaseClient;
+    use openape_script::Code;
+    use openape_script::host::SwapOutcome;
     use tokio::net::UdpSocket;
     use tonic::Request;
 
@@ -523,7 +526,7 @@ function step(state, batch)
   end
   state.last = batch.seq
   local sum = 0
-  for i = 1, 4000000 do sum = sum + i end
+  for i = 1, 6000000 do sum = sum + i end
   return { { key = "spin", physical = (sum % 1000) * 1.0 } }, {}
 end
 "#;
@@ -540,6 +543,43 @@ function step(state, batch)
   state.runs = state.runs + 1
   return { { key = "runs", physical = state.runs * 1.0 } },
          { { id = batch.batch_no, address = __TARGET__, data = "\xAA\xBB" } }
+end
+"#;
+
+    /// 换版脚本：每个新宿主实例只写一次，写入值用于核对实际运行版本。
+    const SWAP_A: &str = r#"
+state_version = 1
+function init(config) return { wrote = 0 } end
+function step(state, batch)
+  local intents = {}
+  if state.wrote == 0 then
+    state.wrote = 1
+    intents[#intents + 1] = { id = batch.batch_no, address = __TARGET__, data = "\xAA\xBB" }
+  end
+  return { { key = "swap_a", physical = 1.0 } }, intents
+end
+"#;
+
+    const SWAP_B: &str = r#"
+state_version = 1
+function init(config) return { wrote = 0 } end
+function step(state, batch)
+  local intents = {}
+  if state.wrote == 0 then
+    state.wrote = 1
+    intents[#intents + 1] = { id = batch.batch_no, address = __TARGET__, data = "\xCC\xDD" }
+  end
+  return { { key = "swap_b", physical = 2.0 } }, intents
+end
+"#;
+
+    /// 无事务脚本：用于只核对切换是否发生、设备命令是否保持为零的场景。
+    const SWAP_STATUS: &str = r#"
+state_version = 1
+function init(config) return { n = 0 } end
+function step(state, batch)
+  state.n = state.n + 1
+  return { { key = "swap_status", physical = state.n * 1.0 } }, {}
 end
 "#;
 
@@ -671,6 +711,33 @@ end
                 .into_inner();
             let holder = grant.holder.expect("写权归属");
             (grant.token, holder.actor)
+        }
+
+        async fn read_target(&self, target: u64) -> String {
+            let mut reader = SessionClient::connect(self.url.clone())
+                .await
+                .expect("连接读服务");
+            let read = reader
+                .read_memory(Request::new(p::ReadRequest {
+                    address: format!("0x{target:x}"),
+                    len: 2,
+                }))
+                .await
+                .expect("读回目标地址")
+                .into_inner();
+            compact_hex(&read.data_hex)
+        }
+
+        async fn audit(&self) -> Vec<p::AuditEntry> {
+            let mut writer = WriteClient::connect(self.url.clone())
+                .await
+                .expect("连接写服务");
+            writer
+                .list_audit(Request::new(p::Empty {}))
+                .await
+                .expect("查询审计")
+                .into_inner()
+                .entries
         }
     }
 
@@ -822,11 +889,13 @@ end
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn stateful_worker_pauses_after_real_udp_event_gap_without_write_or_audit() {
-        // 160 路 4 字节信号 → 每个 4 字节信号独占一个 ODT（载荷上限 7 字节），
-        // 1 ms 节拍每拍 160 条 XcpDto 事件；事件流容量 1024，覆盖窗口约 6.4 ms。
-        // 正常批运行 Lua 循环期间广播仍在写入，
-        // 真实广播缓冲被覆盖 → 下一批 take_skipped() 报缺口 → 有状态宿主暂停。
-        let samples: Vec<boot::SampleSpec> = (0..160)
+        // 24 路 4 字节信号 → 每个 4 字节信号独占一个 ODT（载荷上限 7 字节），
+        // 1 ms 节拍每拍 24 条 XcpDto 事件；事件流容量 1024，覆盖窗口约 42.7 ms。
+        // 模拟 ECU 落后时最多一次性补发 32 拍（768 条，低于容量），不会在首批
+        // 消费前误触发缺口。每个正常批执行 6,000,000 次真实 Lua 循环（非 sleep）
+        // 制造消费停顿，持续出帧下广播缓冲被覆盖；下一批由 take_skipped()
+        // 报缺口 → 有状态宿主暂停，脚本连续性哨兵不得越过缺口发出写意图。
+        let samples: Vec<boot::SampleSpec> = (0..24)
             .map(|index| boot::SampleSpec {
                 address: 0x6000 + index * 4,
                 len: 4,
@@ -844,6 +913,7 @@ end
             "有状态脚本在真实缺口后暂停",
             |report| {
                 number(report, "/batches") >= 3
+                    && number(report, "/counters/completed") > 0
                     && number(report, "/counters/dropped") >= 2
                     && number(report, "/counters/gaps") >= 1
                     && number(report, "/events_gap") >= 1
@@ -852,12 +922,14 @@ end
         )
         .await;
         let completed = number(&report, "/counters/completed");
+        assert!(completed > 0, "缺口前应至少完成一批：{report}");
         let seen = number(&report, "/batches");
         let later = wait_for_report(handle.as_ref(), "暂停后继续收批", |next| {
             number(next, "/batches") >= seen + 3
         })
         .await;
         assert_eq!(number(&later, "/counters/completed"), completed);
+        assert_eq!(later["consistent"].as_bool(), Some(true));
         assert_eq!(report["stateful"].as_bool(), Some(true));
         assert_eq!(number(&report, "/counters/failed"), 0);
         assert_eq!(number(&report, "/intents/executed"), 0, "{report}");
@@ -892,8 +964,14 @@ end
         let final_report = shutdown_and_read_report(handle.as_ref(), &report_path).await;
         assert!(number(&final_report, "/events_gap") >= 1);
         assert!(number(&final_report, "/counters/gaps") >= 1);
+        assert!(number(&final_report, "/counters/dropped") >= 2);
         assert_eq!(number(&final_report, "/counters/completed"), completed);
+        assert_eq!(final_report["stateful"].as_bool(), Some(true));
+        assert_eq!(number(&final_report, "/counters/failed"), 0);
         assert_eq!(number(&final_report, "/intents/executed"), 0);
+        assert_eq!(number(&final_report, "/intents/rejected"), 0);
+        assert_eq!(number(&final_report, "/intents/unconfirmed"), 0);
+        assert_eq!(number(&final_report, "/intents/pending"), 0);
         assert_eq!(final_report["consistent"].as_bool(), Some(true));
         assert!(
             final_report["script"]
@@ -965,5 +1043,264 @@ end
             "最终报告应指向实际脚本：{}",
             final_report["script"]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn explicit_swap_and_rollback_keep_lease_audit_and_no_file_watch() {
+        let harness = Harness::start(
+            "script-swap-rollback",
+            Duration::from_millis(10),
+            vec![boot::SampleSpec {
+                address: 0x3000,
+                len: 2,
+            }],
+        )
+        .await;
+        let target = harness.writable_target();
+        let (token, holder_actor) = harness.lease("script-swap").await;
+        let a_source = SWAP_A.replace("__TARGET__", &format!("0x{target:x}"));
+        let (handle, report_path) =
+            harness.attach_script("swap-a.lua", &a_source, false, 5_000, Some(token));
+        let initial = wait_for_report(handle.as_ref(), "旧版脚本首拍写入", |report| {
+            number(report, "/batches") >= 2
+                && number(report, "/intents/executed") >= 1
+                && report["consistent"].as_bool() == Some(true)
+        })
+        .await;
+        assert_eq!(number(&initial, "/intents/executed"), 1, "{initial}");
+        let baseline_batches = number(&initial, "/batches");
+        assert_eq!(harness.read_target(target).await, "aabb");
+        assert_eq!(harness.audit().await.len(), 1);
+
+        let b_path = harness.dir.path().join("swap-b.lua");
+        std::fs::write(
+            &b_path,
+            SWAP_B.replace("__TARGET__", &format!("0x{target:x}")),
+        )
+        .expect("写候选脚本");
+        let untouched =
+            wait_for_report(handle.as_ref(), "未调用切换不自动换版", |report| {
+                number(report, "/batches") >= baseline_batches + 2
+                    && number(report, "/intents/executed") == 1
+            })
+            .await;
+        assert!(
+            untouched["script"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("swap-a.lua")),
+            "未显式调用切换时不得自动换版：{untouched}"
+        );
+        assert_eq!(untouched["rollback"]["available"].as_bool(), Some(false));
+        assert_eq!(harness.read_target(target).await, "aabb");
+
+        let switched_generation = match handle.swap(&b_path).await {
+            SwapOutcome::Switched {
+                generation,
+                carried_state,
+            } => {
+                assert!(!carried_state, "无状态脚本换版不应携带旧状态");
+                generation
+            }
+            other => panic!("显式换版应成功：{other:?}"),
+        };
+        let after_swap = wait_for_report(handle.as_ref(), "新版脚本写入", |report| {
+            report["script"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("swap-b.lua"))
+                && number(report, "/intents/executed") >= 2
+                && number(report, "/generation") == switched_generation
+        })
+        .await;
+        assert_eq!(after_swap["rollback"]["available"].as_bool(), Some(true));
+        assert!(
+            after_swap["rollback"]["script"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("swap-a.lua")),
+            "报告应标出可回退版本：{after_swap}"
+        );
+        assert_eq!(harness.read_target(target).await, "ccdd");
+        let audit = harness.audit().await;
+        assert_eq!(audit.len(), 2, "换版后写意图仍须逐条审计");
+        assert!(audit.iter().all(|entry| entry.actor == holder_actor));
+
+        match handle.rollback().await {
+            SwapOutcome::RolledBack { .. } => {}
+            other => panic!("显式回退应成功：{other:?}"),
+        }
+        let after_rollback = wait_for_report(handle.as_ref(), "回退后旧版写入", |report| {
+            report["script"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("swap-a.lua"))
+                && number(report, "/intents/executed") >= 3
+                && number(report, "/generation") > switched_generation
+        })
+        .await;
+        assert_eq!(
+            after_rollback["rollback"]["available"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(harness.read_target(target).await, "aabb");
+        assert_eq!(harness.audit().await.len(), 3, "回退后的写入仍须审计");
+
+        let final_report = shutdown_and_read_report(handle.as_ref(), &report_path).await;
+        assert!(
+            final_report["script"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("swap-a.lua")),
+            "最终报告应指回旧版脚本：{final_report}"
+        );
+        assert_eq!(final_report["consistent"].as_bool(), Some(true));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn failed_candidate_keeps_old_script_and_does_not_touch_device() {
+        let harness = Harness::start(
+            "script-swap-invalid",
+            Duration::from_millis(10),
+            vec![boot::SampleSpec {
+                address: 0x3000,
+                len: 2,
+            }],
+        )
+        .await;
+        let (handle, report_path) =
+            harness.attach_script("swap-live.lua", SWAP_STATUS, false, 5_000, None);
+        let before = wait_for_report(handle.as_ref(), "旧脚本运行", |report| {
+            number(report, "/batches") >= 2 && report["consistent"].as_bool() == Some(true)
+        })
+        .await;
+        let baseline = number(&before, "/batches");
+        let commands = harness.commands();
+        let bad = harness.dir.path().join("swap-invalid.lua");
+        std::fs::write(&bad, "function step(state, batch)\n  return {}, {}\n").expect("写候选脚本");
+        match handle.swap(&bad).await {
+            SwapOutcome::Rejected { error } => {
+                assert_eq!(error.code(), Code::SyntaxError, "{error}");
+            }
+            other => panic!("语法错误候选必须拒绝：{other:?}"),
+        }
+        let after = wait_for_report(handle.as_ref(), "拒绝后旧脚本继续", |report| {
+            number(report, "/batches") >= baseline + 2
+                && report["script"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("swap-live.lua"))
+        })
+        .await;
+        assert_eq!(
+            number(&after, "/counters/failed"),
+            0,
+            "换版失败不得让旧脚本失败"
+        );
+        assert_eq!(number(&after, "/intents/executed"), 0);
+        assert_eq!(harness.commands(), commands, "失败的候选不得产生设备命令");
+        let _ = shutdown_and_read_report(handle.as_ref(), &report_path).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn interaction_lease_blocks_swap_until_released() {
+        let harness = Harness::start(
+            "script-swap-interaction",
+            Duration::from_millis(10),
+            vec![boot::SampleSpec {
+                address: 0x3000,
+                len: 2,
+            }],
+        )
+        .await;
+        let (handle, report_path) =
+            harness.attach_script("swap-interaction-a.lua", SWAP_STATUS, false, 5_000, None);
+        let before = wait_for_report(handle.as_ref(), "交互独占前旧脚本运行", |report| {
+            number(report, "/batches") >= 2 && report["consistent"].as_bool() == Some(true)
+        })
+        .await;
+        let baseline = number(&before, "/batches");
+        let b_path = harness.dir.path().join("swap-interaction-b.lua");
+        std::fs::write(&b_path, format!("{SWAP_STATUS}\n-- version b\n")).expect("写候选脚本");
+
+        let mut interaction = InteractionClient::connect(harness.url.clone())
+            .await
+            .expect("连接交互服务");
+        let grant = interaction
+            .acquire(Request::new(p::ActorRequest {
+                kind: "human".to_owned(),
+                name: "operator".to_owned(),
+            }))
+            .await
+            .expect("申请交互独占")
+            .into_inner();
+        match handle.swap(&b_path).await {
+            SwapOutcome::Rejected { error } => {
+                assert_eq!(error.code(), Code::Busy, "{error}");
+                assert!(error.message().contains("独占操作"), "{error}");
+            }
+            other => panic!("交互独占期间必须拒绝切换：{other:?}"),
+        }
+        let held = wait_for_report(
+            handle.as_ref(),
+            "交互独占期间旧脚本继续",
+            |report| {
+                number(report, "/batches") >= baseline + 2
+                    && report["script"]
+                        .as_str()
+                        .is_some_and(|path| path.ends_with("swap-interaction-a.lua"))
+            },
+        )
+        .await;
+        assert_eq!(held["rollback"]["available"].as_bool(), Some(false));
+
+        let mut release = Request::new(p::Empty {});
+        release.metadata_mut().insert(
+            "x-openape-interaction",
+            grant.token.parse().expect("交互令牌"),
+        );
+        interaction.release(release).await.expect("释放交互独占");
+        match handle.swap(&b_path).await {
+            SwapOutcome::Switched { .. } => {}
+            other => panic!("释放交互独占后显式切换应成功：{other:?}"),
+        }
+        let after = wait_for_report(handle.as_ref(), "释放后新版运行", |report| {
+            report["script"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("swap-interaction-b.lua"))
+                && number(report, "/batches") > baseline
+        })
+        .await;
+        assert_eq!(after["rollback"]["available"].as_bool(), Some(true));
+        let _ = shutdown_and_read_report(handle.as_ref(), &report_path).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_takeover_blocks_swap_before_reading_candidate() {
+        let dir = TestDir::create("script-swap-takeover");
+        std::fs::write(
+            dir.path().join("takeover.pending"),
+            "{\"requires_review\":true}\n",
+        )
+        .expect("写接管待核查记录");
+        let mut state = AppState::idle(Arc::new(Metrics::new()));
+        state.bind_state_dir(dir.path()).expect("绑定状态目录");
+        let state = Arc::new(state);
+        let report_path = dir.path().join("takeover-report.json");
+        let handle = script::attach(&state, &script_args(&dir, &report_path))
+            .expect("接管封锁不阻止既有脚本挂载")
+            .expect("应返回脚本句柄");
+        let missing = dir.path().join("never-read.lua");
+        for outcome in [handle.swap(&missing).await, handle.rollback().await] {
+            match outcome {
+                SwapOutcome::Rejected { error } => {
+                    assert_eq!(error.code(), Code::Busy, "{error}");
+                    assert!(error.message().contains("人工接管待核查"), "{error}");
+                }
+                other => panic!("接管待核查期间必须拒绝切换或回退：{other:?}"),
+            }
+        }
+        let final_report = shutdown_and_read_report(handle.as_ref(), &report_path).await;
+        assert!(
+            final_report["script"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("link-adapter.lua")),
+            "被拒的切换不得改写报告路径：{final_report}"
+        );
+        assert_eq!(final_report["rollback"]["available"].as_bool(), Some(false));
     }
 }

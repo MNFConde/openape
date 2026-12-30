@@ -180,6 +180,24 @@ async fn interaction_methods_reject_expired_token_and_admit_new_session() {
         error.metadata().get("x-openape-reason").expect("原因"),
         "lease_expired"
     );
+    let bytes = error
+        .metadata()
+        .get_bin("x-openape-diagnostic-bin")
+        .expect("租约诊断")
+        .to_bytes()
+        .expect("二进制元数据");
+    let diagnostic: openape_diag::Diagnostic = serde_json::from_slice(&bytes).expect("解码");
+    assert_eq!(diagnostic.code().to_string(), "4021");
+    assert_eq!(
+        diagnostic.execution(),
+        openape_diag::ExecutionState::Rejected
+    );
+    assert_eq!(
+        diagnostic.target().and_then(|target| target.field()),
+        Some("token")
+    );
+    assert!(!diagnostic.auto_retry_allowed());
+    assert!(!String::from_utf8_lossy(&bytes).contains(&old_wire));
     let mut release = Request::new(p::Empty {});
     release
         .metadata_mut()

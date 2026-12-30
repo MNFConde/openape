@@ -7,8 +7,8 @@
 //! # 接口说明
 //!
 //! 1. **连接与同步**：初始状态为断开。先调用 [`Safety::connect`]，再在取得
-//!    服务端快照与历史后调用 [`Safety::resync`]，`last_seq` 表示快照已经覆盖
-//!    的最大事件序号，之后新事件从 `last_seq + 1` 开始接收。
+//!    权威快照与历史后使用 [`Safety::resync`] 提交真实水位。没有远程观察流的
+//!    本机单次协作使用 [`Safety::sync_local`]，保留操作与审计且不补造水位。
 //! 2. **人工授权**：首次同步或断连、事件缺口、接管、紧急停止之后，AI 操作
 //!    默认阻断。人工核对在途结果并通过 [`Safety::authorize_ai`] 明确授权后，
 //!    AI 才能重新提交命令。人工来源的恢复通道在同步完成后不受 AI 授权限制，
@@ -1032,6 +1032,7 @@ pub struct Safety {
     link: Link,
     synced: bool,
     gap: bool,
+    observed_stream: bool,
     last_seq: Option<u64>,
     stats: Stats,
     authorized: bool,
@@ -1089,6 +1090,7 @@ impl Safety {
             link: Link::Disconnected,
             synced: false,
             gap: false,
+            observed_stream: false,
             last_seq: None,
             stats: Stats::default(),
             authorized: false,
@@ -1117,7 +1119,7 @@ impl Safety {
         self.synced
     }
 
-    /// 最近一次同步或接收事件后的水位。
+    /// 最近一次同步或接收事件后的水位；未消费观察事件流时为空。
     pub fn last_seq(&self) -> Option<u64> {
         self.last_seq
     }
@@ -1324,7 +1326,9 @@ impl Safety {
         self.interrupt_operations(&actor, at_ms, "观测断开");
     }
 
-    /// 用权威快照与历史的水位完成同步。`last_seq` 表示已覆盖的最大事件序号。
+    /// 直接用事件流水位完成同步。`last_seq` 表示已覆盖的最大事件序号。
+    ///
+    /// 仅使用来自权威快照与历史的真实水位。
     pub fn resync(&mut self, last_seq: u64, at_ms: u64) -> Result<(), SafetyError> {
         if self.link == Link::Disconnected {
             return Err(SafetyError::Blocked(Block::Disconnected));
@@ -1332,6 +1336,7 @@ impl Safety {
         if last_seq == u64::MAX {
             return Err(SafetyError::SequenceExhausted);
         }
+        self.observed_stream = true;
         self.synced = true;
         self.gap = false;
         self.last_seq = Some(last_seq);
@@ -1348,8 +1353,38 @@ impl Safety {
         Ok(())
     }
 
+    /// 本机单次协作无需远程水位。保留本地审计、接管与急停锁存，不恢复授权。
+    pub fn sync_local(&mut self, at_ms: u64) -> Result<(), SafetyError> {
+        if self.link == Link::Disconnected {
+            return Err(SafetyError::Blocked(Block::Disconnected));
+        }
+        if self.gap {
+            return Err(SafetyError::Blocked(Block::EventGap));
+        }
+        if let Some(operation) = self.unresolved_current() {
+            return Err(SafetyError::ReconcileRequired(operation));
+        }
+        if self.observed_stream || self.last_seq.is_some() {
+            return Err(SafetyError::Blocked(Block::AwaitingSync));
+        }
+        self.synced = true;
+        self.authorized = false;
+        self.stats.resyncs += 1;
+        self.push_audit(
+            at_ms,
+            AuditAction::Resynced,
+            Actor::system("desktop"),
+            None,
+            "本机单次协作，无远程观察水位",
+            None,
+            None,
+        );
+        Ok(())
+    }
+
     /// 接收一条共享操作事件。按序去重，缺口立即阻断 AI 并触发在途核对。
     pub fn observe(&mut self, event: ObservedEvent) -> Delivery {
+        self.observed_stream = true;
         if self.link == Link::Disconnected {
             return Delivery::Offline;
         }
@@ -4191,5 +4226,62 @@ mod tests {
         );
         safety.authorize_ai(&human(), 14).expect("人工授权");
         assert!(safety.propose(query_intent(2, 94), 15).is_ok());
+    }
+
+    #[test]
+    fn local_snapshot_resync_rejects_observed_gap() {
+        let mut safety = Safety::new();
+        safety.connect(1);
+        safety.resync(0, 2).expect("观察流初始同步");
+        assert_eq!(
+            safety.observe(observed(3, 96, 1, ObservedKind::Intent)),
+            Delivery::Gap {
+                expected: 1,
+                got: 3
+            }
+        );
+        assert_eq!(safety.block(), Some(Block::EventGap));
+        assert_eq!(
+            safety.sync_local(4),
+            Err(SafetyError::Blocked(Block::EventGap))
+        );
+        assert!(!safety.synced());
+        assert_eq!(safety.block(), Some(Block::EventGap));
+    }
+
+    #[test]
+    fn local_snapshot_resync_rejects_unresolved_operation() {
+        let mut safety = ready();
+        safety
+            .propose(query_intent(1, 97), 10)
+            .expect("提交当前操作");
+        assert_eq!(
+            safety
+                .begin_step(OperationId::new(1), 11)
+                .expect("开始步骤"),
+            0
+        );
+        safety.disconnect(12);
+        safety.connect(13);
+        assert_eq!(
+            safety.sync_local(14),
+            Err(SafetyError::ReconcileRequired(OperationId::new(1)))
+        );
+        assert!(!safety.synced());
+        assert_eq!(safety.unresolved_current(), Some(OperationId::new(1)));
+    }
+
+    #[test]
+    fn local_snapshot_resync_rejects_real_observation_stream_history() {
+        let mut safety = Safety::new();
+        safety.connect(1);
+        safety.resync(0, 2).expect("观察流初始同步");
+        safety.disconnect(3);
+        safety.connect(4);
+        assert_eq!(
+            safety.sync_local(5),
+            Err(SafetyError::Blocked(Block::AwaitingSync))
+        );
+        assert!(!safety.synced());
     }
 }

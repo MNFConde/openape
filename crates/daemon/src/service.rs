@@ -1299,7 +1299,11 @@ pub(crate) fn to_status(fault: Fault) -> Status {
     status
 }
 
-fn attach_diagnostic_metadata(status: &mut Status, diagnostic: &Diagnostic, public_context: bool) {
+pub(crate) fn attach_diagnostic_metadata(
+    status: &mut Status,
+    diagnostic: &Diagnostic,
+    public_context: bool,
+) {
     let metadata = status.metadata_mut();
     if let Ok(code) = tonic::metadata::MetadataValue::try_from(diagnostic.code().to_string()) {
         metadata.insert("x-openape-code", code);

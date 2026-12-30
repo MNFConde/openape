@@ -102,6 +102,10 @@ fn assisted_tools_validate_before_sending_and_ignore_notifications() {
     );
     for row in &rows[1..5] {
         assert_eq!(row["result"]["isError"], true);
+        let diagnostic = &row["result"]["structuredContent"];
+        assert_eq!(diagnostic["mcp_code"], "MCP_ARGUMENT");
+        assert_eq!(diagnostic["auto_retry_allowed"], false);
+        assert_eq!(diagnostic["execution"], "rejected");
         assert!(
             row["result"]["content"][0]["text"]
                 .as_str()
@@ -110,5 +114,9 @@ fn assisted_tools_validate_before_sending_and_ignore_notifications() {
         );
     }
     assert_eq!(rows[5]["result"]["isError"], true);
+    let denial = &rows[5]["result"]["structuredContent"];
+    assert_eq!(denial["mcp_code"], "MCP_DENIED");
+    assert_eq!(denial["auto_retry_allowed"], false);
+    assert_eq!(denial["retry"]["kind"], "manual");
     assert_eq!(rows[5]["result"]["content"][0]["text"], "MCP_DENIED");
 }
