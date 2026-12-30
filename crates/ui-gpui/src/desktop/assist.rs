@@ -309,8 +309,10 @@ impl Workspace {
                             if panel.marker_context.is_none()
                                 || view.view == WorkspaceView::Calibration
                                 || model.data.chart_hidden()
+                                || !super::curve::marker_range(model)
+                                    .is_some_and(|(start, end)| (start..=end).contains(&time_us))
                             {
-                                failure = Some("当前图表不可见或找不到唯一标记".into());
+                                failure = Some("当前图表不可见、标记不唯一或超出数据范围".into());
                             }
                         }
                         if capability == "workbench.group"
@@ -378,7 +380,11 @@ impl Workspace {
                         if let Some(error) = failure {
                             panel.label = error;
                             tokio::spawn(async move {
-                                let _ = intent.reject().await;
+                                if intent.marker_preview().is_some() {
+                                    let _ = intent.marker_unavailable().await;
+                                } else {
+                                    let _ = intent.reject().await;
+                                }
                             });
                         } else if let Err(error) = panel.safety.propose(
                             assist_intent(

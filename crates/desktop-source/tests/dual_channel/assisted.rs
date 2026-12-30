@@ -535,6 +535,23 @@ async fn marker_preview_requires_a_live_approval() {
 
     {
         let (intent, mut client) = file_or_device_request(action()).await;
+        let error = intent
+            .marker_unavailable()
+            .await
+            .expect_err("失效标记必须停止");
+        assert!(error.starts_with("MCP_STOP:"));
+        let mut wire = String::new();
+        client
+            .read_to_string(&mut wire)
+            .await
+            .expect("读取目标失效回执");
+        assert_eq!(
+            serde_json::from_str::<Result<String, String>>(wire.trim()).expect("解析目标失效回执"),
+            Err(error)
+        );
+    }
+    {
+        let (intent, mut client) = file_or_device_request(action()).await;
         assert_eq!(intent.capability(), "workbench.marker_preview");
         assert_eq!(intent.marker_preview(), Some((NUMBER, TIME_US)));
         let (tx, rx) = oneshot::channel::<()>();

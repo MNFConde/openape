@@ -1223,7 +1223,7 @@ try {
         Click-UiaLabel $uiRecord $restarted.Record $script:win '允许一次请求'
         Click-UiaLabel $uiRecord $restarted.Record $script:win '人工接管'
         [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '允许一次请求')
-        foreach ($case in @("reject","emergency","status","group","selection","write")){
+        foreach ($case in @("reject","emergency","status","group","selection","invalid-marker","write")){
             if ($case -eq 'selection') {
                 Click-UiaLabel $uiRecord $restarted.Record $script:win '标定页'
                 Click-UiaLabel $uiRecord $restarted.Record $script:win 'cal_kp'
@@ -1238,6 +1238,7 @@ try {
             $params=@{name='calibration_write';arguments=@{symbol='cal_kp';expected=1.5;value=2.5}}
             if ($case -eq 'group') { $params=@{name='workbench_group';arguments=@{page='工况 1';operation='create';group='动力';members=@()}} }
             if ($case -eq 'selection') { $params=@{name='calibration_selection';arguments=@{channel='A'}} }
+            if ($case -eq 'invalid-marker') { $params=@{name='marker_preview';arguments=@{number=99;time_us=123456}} }
             if ($case -eq 'status') { $params=@{name='session_status';arguments=@{}} }
             $req=@{jsonrpc='2.0';id=1;method='tools/call';params=$params}|ConvertTo-Json -Depth 6 -Compress
             [IO.File]::WriteAllText("$prefix.$case.in",$req+[Environment]::NewLine,$script:utf8)
@@ -1251,10 +1252,15 @@ try {
                 if ((Find-UiaElement $script:win '确认本次') -or $mcp.HasExited) { throw 'Approval bypass while paused' }
                 Click-UiaLabel $uiRecord $restarted.Record $script:win '恢复审批'
             }
-            Click-UiaLabel $uiRecord $restarted.Record $script:win $choice
+            if ($case -ne 'invalid-marker') {
+                Click-UiaLabel $uiRecord $restarted.Record $script:win $choice
+            }
             if (-not $mcp.WaitForExit(12000)) { throw 'mcp timeout' }
             $row=Get-Content -Encoding UTF8 "$prefix.$case.out" |ConvertFrom-Json
-            if ($row.id -ne 1 -or $row.result.isError -ne ($case -in @('reject','emergency'))) {throw "unexpected result $case"}
+            if ($row.id -ne 1 -or $row.result.isError -ne ($case -in @('reject','emergency','invalid-marker'))) {throw "unexpected result $case"}
+            if ($case -eq 'invalid-marker' -and $row.result.content[0].text -notmatch 'MCP_STOP') {
+                throw 'Missing marker must stop before approval'
+            }
             if ($case -ne 'write'){if (Test-Path $auditPath) { throw "unexpected audit $case" }}
             if ($case -eq 'selection') {
                 if ($row.result.content[0].text -notmatch 'cal_kp') { throw 'Missing selected symbol in receipt' }

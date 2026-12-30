@@ -111,19 +111,7 @@ impl CurvePanel {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let model = self.model.read(cx);
-        let range = match &model.playback {
-            Some(tracks) => tracks
-                .iter()
-                .filter_map(|t| t.points.first().map(|v| v.0))
-                .min()
-                .zip(
-                    tracks
-                        .iter()
-                        .filter_map(|t| t.points.last().map(|v| v.0))
-                        .max(),
-                ),
-            None => selected_time_range(&model.data, model.selected()),
-        };
+        let range = marker_range(model);
         let Some((start, end)) = range else {
             return Err("MCP_STOP: 当前没有图表数据".into());
         };
@@ -1998,6 +1986,22 @@ fn curve_lane(
                 .child(div().flex_1().min_h_0().child(chart)),
         )
         .into_any_element()
+}
+
+pub(super) fn marker_range(model: &WorkspaceModel) -> Option<(u64, u64)> {
+    match &model.playback {
+        Some(tracks) => tracks
+            .iter()
+            .filter_map(|t| t.points.first().map(|v| v.0))
+            .min()
+            .zip(
+                tracks
+                    .iter()
+                    .filter_map(|t| t.points.last().map(|v| v.0))
+                    .max(),
+            ),
+        None => selected_time_range(&model.data, model.selected()),
+    }
 }
 
 fn selected_time_range(data: &Workbench, selected: &[String]) -> Option<(u64, u64)> {

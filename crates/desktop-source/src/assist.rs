@@ -173,6 +173,17 @@ impl Intent {
         }
     }
 
+    /// 桌面预检未通过时明确区分目标失效与人工拒绝。
+    pub async fn marker_unavailable(self) -> Result<String, String> {
+        if self.marker_preview().is_none() {
+            return self.reject().await;
+        }
+        self.reply(Err(
+            "MCP_STOP: 当前图表不可见、标记不唯一或超出数据范围，请核对后重新申请".into(),
+        ))
+        .await
+    }
+
     /// 人工确认后在桌面线程核对目标并定位，异步返回回执。
     pub async fn apply_marker<F: std::future::Future<Output = Result<(), String>>>(
         self,

@@ -1977,7 +1977,7 @@
         "MCP_EXPIRED",
         "MCP_STOP",
         "MCP_UNKNOWN",
-        "找不到唯一标记或图表不可见"
+        "MCP_STOP 对应图表不可见、标记不唯一或超出数据范围"
       ],
       "examples": [
         "openape mcp → tools/call marker_preview {\"number\":7,\"time_us\":123456}",
