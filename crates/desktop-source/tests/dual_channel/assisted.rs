@@ -515,3 +515,97 @@ async fn interrupted_mcp_final_check_closes_old_interaction_and_requires_fresh_a
     );
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn marker_preview_requires_a_live_approval() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt as _;
+
+    const NUMBER: u64 = 7;
+    const TIME_US: u64 = 123_456;
+    let action = || p::AssistedAction::MarkerPreview {
+        number: NUMBER,
+        time_us: TIME_US,
+    };
+
+    let encoded = serde_json::to_value(action()).expect("序列化标记预览请求");
+    assert_eq!(encoded["name"], "marker_preview");
+    assert_eq!(encoded["arguments"]["number"].as_u64(), Some(NUMBER));
+    assert_eq!(encoded["arguments"]["time_us"].as_u64(), Some(TIME_US));
+
+    {
+        let (intent, mut client) = file_or_device_request(action()).await;
+        assert_eq!(intent.capability(), "workbench.marker_preview");
+        assert_eq!(intent.marker_preview(), Some((NUMBER, TIME_US)));
+        let (tx, rx) = oneshot::channel::<()>();
+        drop(tx);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_apply = Arc::clone(&calls);
+        let result = intent
+            .apply_marker(rx, move |_, _| async move {
+                calls_for_apply.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        let error = result.expect_err("取消后不得执行标记预览");
+        assert!(error.starts_with("MCP_STOP"), "{error}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let mut wire = String::new();
+        client
+            .read_to_string(&mut wire)
+            .await
+            .expect("读取取消回执");
+        assert_eq!(
+            serde_json::from_str::<Result<String, String>>(wire.trim()).expect("解析取消回执"),
+            Err(error)
+        );
+    }
+
+    {
+        let (intent, mut client) = file_or_device_request(action()).await;
+        assert_eq!(intent.capability(), "workbench.marker_preview");
+        assert_eq!(intent.marker_preview(), Some((NUMBER, TIME_US)));
+        let (_tx, rx) = oneshot::channel::<()>();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_apply = Arc::clone(&calls);
+        let run = intent.apply_marker(rx, move |number, time_us| async move {
+            assert_eq!((number, time_us), (NUMBER, TIME_US));
+            calls_for_apply.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let (result, ()) = tokio::join!(run, acknowledge(&mut client));
+        let message = result.expect("批准后应执行标记预览");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let mut wire = String::new();
+        client
+            .read_to_string(&mut wire)
+            .await
+            .expect("读取批准回执");
+        assert_eq!(
+            serde_json::from_str::<Result<String, String>>(wire.trim()).expect("解析批准回执"),
+            Ok(message)
+        );
+    }
+
+    {
+        let (intent, mut client) = file_or_device_request(action()).await;
+        assert_eq!(intent.capability(), "workbench.marker_preview");
+        assert_eq!(intent.marker_preview(), Some((NUMBER, TIME_US)));
+        client.shutdown().await.expect("客户端断开连接");
+        let (_tx, rx) = oneshot::channel::<()>();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_apply = Arc::clone(&calls);
+        let result = intent
+            .apply_marker(rx, move |_, _| async move {
+                calls_for_apply.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        let error = result.expect_err("断连后不得执行标记预览");
+        assert!(
+            error.starts_with("MCP_STOP") || error.starts_with("MCP_DISCONNECTED"),
+            "{error}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}

@@ -7,8 +7,9 @@ use std::{
     time::Duration,
 };
 
-pub(crate) fn tools() -> [Value; 6] {
+pub(crate) fn tools() -> [Value; 7] {
     [
+        json!({"name":"marker_preview","description":"请求人工确认，在当前图表定位指定编号和微秒时刻的标记。仅调整视图。","inputSchema":{"type":"object","properties":{"number":{"type":"integer","minimum":0},"time_us":{"type":"integer","minimum":0}},"required":["number","time_us"],"additionalProperties":false}}),
         json!({"name":"workbench_group","description":"人工批准后操作当前页分组。assign 覆盖该组成员，其他操作 members 须为空。图表显隐 group 须为空。","inputSchema":{"type": "object", "properties": {"page": {"type": "string", "minLength": 1, "maxLength": 64}, "operation": {"type": "string", "enum": ["create", "remove", "collapse", "expand", "share", "split", "assign", "sort", "hide_chart", "show_chart"]}, "group": {"type": "string", "maxLength": 64}, "members": {"type": "array", "items": {"type": "string"}, "maxItems": 32, "uniqueItems": true}}, "required": ["page", "operation", "group", "members"], "additionalProperties": false}}),
         json!({"name":"project_publish","description":"请求桌面发布已预览的工程包。用途、清单、路径均由人工指定和确认。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"replay_report","description":"请求人工确认，将桌面当前回放的 MF4、趋势图、直方图和箱线图保存在本机。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
@@ -51,10 +52,12 @@ fn exchange(
     let mut response = String::new();
     let mut reader = BufReader::new(stream.take(1024 * 1024));
     reader.read_line(&mut response)?;
-    if matches!(action, AssistedAction::CalibrationWrite { .. })
-        && let Some(nonce) = response
-            .strip_prefix("OPENAPE-CHECK ")
-            .and_then(|v| v.strip_suffix('\n'))
+    if matches!(
+        action,
+        AssistedAction::CalibrationWrite { .. } | AssistedAction::MarkerPreview { .. }
+    ) && let Some(nonce) = response
+        .strip_prefix("OPENAPE-CHECK ")
+        .and_then(|v| v.strip_suffix('\n'))
         && nonce.len() == 16
         && nonce.bytes().all(|b| b.is_ascii_hexdigit())
     {

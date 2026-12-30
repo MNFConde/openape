@@ -28,6 +28,13 @@ pub use v1::*;
     deny_unknown_fields
 )]
 pub enum AssistedAction {
+    /// 在当前桌面图表中定位已存在的标记。不更改录制、采集或标定。
+    MarkerPreview {
+        /// 标记编号。
+        number: u64,
+        /// 与编号共同绑定的时间。
+        time_us: u64,
+    },
     /// 仅改变当前工况页的本地视图。
     WorkbenchGroup {
         /// 当前工况名。

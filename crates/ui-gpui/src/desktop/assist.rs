@@ -17,6 +17,28 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
+fn marker_context(
+    model: &WorkspaceModel,
+    number: u64,
+    time_us: u64,
+) -> Option<(Vec<PathBuf>, String)> {
+    let mut candidates = model
+        .markers
+        .iter()
+        .filter(|m| m.number == number && m.time_us == time_us);
+    let detail = candidates.next()?.detail.clone();
+    if candidates.next().is_some() {
+        return None;
+    }
+    let paths = model
+        .playback
+        .iter()
+        .flatten()
+        .map(|track| track.path.clone())
+        .collect();
+    Some((paths, detail))
+}
+
 fn human() -> Actor {
     Actor::human("desktop")
 }
@@ -62,6 +84,8 @@ fn assist_intent(
         vec![Step::new("人工确认后执行标定写入", StepKind::Write)]
     } else if capability == "calibration.selection" {
         vec![Step::new("审批后载入各页标定选量", StepKind::Local)]
+    } else if capability == "workbench.marker_preview" {
+        vec![Step::new("人工确认后定位当前图表标记", StepKind::Local)]
     } else if capability == "workbench.group" {
         vec![Step::new("人工确认后调整当前工况视图", StepKind::Local)]
     } else if report {
@@ -107,6 +131,7 @@ fn unknown_result(error: &str) -> bool {
 
 #[derive(Default)]
 pub(super) struct Panel {
+    marker_context: Option<(Vec<PathBuf>, String)>,
     generation: u64,
     waiting: Option<tokio::task::AbortHandle>,
     pending: Option<Intent>,
@@ -173,6 +198,7 @@ impl Workspace {
         if panel.waiting.is_some() || panel.pending.is_some() || panel.stop.is_some() {
             return;
         }
+        panel.marker_context = None;
         panel.report = None;
         panel.export = None;
         panel.selection = None;
@@ -277,7 +303,20 @@ impl Workspace {
                                 failure = Some("指定标定通道不可用".into());
                             }
                         }
-                        if capability == "workbench.group" || intent.selection_channel().is_some() {
+                        if let Some((number, time_us)) = intent.marker_preview() {
+                            let model = view.model.read(cx);
+                            panel.marker_context = marker_context(model, number, time_us);
+                            if panel.marker_context.is_none()
+                                || view.view == WorkspaceView::Calibration
+                                || model.data.chart_hidden()
+                            {
+                                failure = Some("当前图表不可见或找不到唯一标记".into());
+                            }
+                        }
+                        if capability == "workbench.group"
+                            || intent.selection_channel().is_some()
+                            || intent.marker_preview().is_some()
+                        {
                             let data = &view.model.read(cx).data;
                             panel.layout = Some((
                                 openape_desktop_source::project::Layout::capture(data),
@@ -486,7 +525,45 @@ impl Workspace {
             }
         });
         cx.notify();
-        let job = if let Some((snapshot, _)) = layout.filter(|_| accept) {
+        let context = panel.marker_context.take();
+        let job = if accept && intent.marker_preview().is_some() {
+            let (tx, ready) = oneshot::channel::<(u64, u64, oneshot::Sender<Result<(), String>>)>();
+            let mut restart = self.model.read(cx).restart.clone();
+            restart.borrow_and_update();
+            cx.spawn(async move |this, cx| {
+                let Ok((number, time_us, reply)) = ready.await else {
+                    return;
+                };
+                let result = this
+                    .update(cx, |view, cx| {
+                        let model = view.model.read(cx);
+                        if view.assist.generation != id
+                            || !matches!(view.assist.stop, Some(Some(_)))
+                            || !matches!(restart.has_changed(), Ok(false))
+                            || view.view == WorkspaceView::Calibration
+                            || context.is_none()
+                            || context != marker_context(model, number, time_us)
+                            || layout.is_none_or(|(snapshot, _)| {
+                                snapshot
+                                    != openape_desktop_source::project::Layout::capture(&model.data)
+                            })
+                        {
+                            return Err("MCP_STOP: 标记或视图已变更，请重新确认".into());
+                        }
+                        view.curve
+                            .update(cx, |curve, cx| curve.preview_approved(number, time_us, cx))
+                    })
+                    .unwrap_or_else(|_| Err("MCP_STOP: 工作台已关闭".into()));
+                let _ = reply.send(result);
+            })
+            .detach();
+            tokio::spawn(intent.apply_marker(rx, move |number, time_us| async move {
+                let (reply, result) = oneshot::channel();
+                tx.send((number, time_us, reply))
+                    .map_err(|_| "MCP_STOP: 工作台已关闭")?;
+                result.await.map_err(|_| "MCP_STOP: 工作台已关闭")?
+            }))
+        } else if let Some((snapshot, _)) = layout.filter(|_| accept) {
             if intent.selection_channel().is_some() {
                 self.model.update(cx, |model, cx| {
                     tokio::spawn(intent.apply_selection(

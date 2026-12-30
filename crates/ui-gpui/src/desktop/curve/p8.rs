@@ -754,3 +754,59 @@ fn segment_ranges_ignore_empty_or_out_of_bounds_breaks() {
     assert_eq!(segment_ranges(5, &[]), vec![(0, 5)]);
     assert_eq!(segment_ranges(5, &[0, 2, 2, 5, 8]), vec![(0, 2), (2, 5)]);
 }
+
+#[test]
+fn group_shared_axis_warns_for_case_sensitive_units_without_conversion() {
+    let mut data = live_model(16);
+    let ids = vec!["A/voltage".to_owned(), "B/voltage".to_owned()];
+    data.restore_pages(vec![("电压".to_owned(), ids.clone())], 0)
+        .expect("工况");
+    assert!(data.create_page_group("对比"));
+    data.set_page_group_members("对比", &ids).expect("分组成员");
+    data.share_page_group("对比").expect("按组共轴");
+    for (time, a, b) in [(0, 1.0, 1_000.0), (10, 2.0, 2_000.0)] {
+        ingest(&mut data, &ids[0], time, a);
+        ingest(&mut data, &ids[1], time, b);
+    }
+    let metas = vec![
+        SignalMeta {
+            unit: "mV".into(),
+            period_us: 10,
+        },
+        SignalMeta {
+            unit: "MV".into(),
+            period_us: 10,
+        },
+    ];
+
+    let (shared_entries, independent_entries) =
+        partition_shared_entries(data.selected(), data.shared_members());
+    assert_eq!(
+        shared_entries,
+        vec![(0_usize, ids[0].clone()), (1_usize, ids[1].clone())]
+    );
+    assert!(independent_entries.is_empty());
+
+    let window = TimeWindow {
+        start_us: 0,
+        end_us: 10,
+    };
+    let shared = prepare_shared_axis(&shared_entries, &metas, &data, window, 32).expect("共轴");
+    assert_eq!(shared.series.len(), 2);
+    assert_eq!(shared.series[0].points, vec![(0, 1.0), (10, 2.0)]);
+    assert_eq!(shared.series[1].points, vec![(0, 1_000.0), (10, 2_000.0)]);
+    assert_eq!(shared.series[0].domain, shared.series[1].domain);
+    assert_eq!(shared.series[0].domain, padded_domain(1.0, 2_000.0));
+    assert!(
+        shared
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("单位不同") && note.contains("mV / MV"))
+    );
+
+    assert!(data.split_page_group("对比").is_ok());
+    assert!(data.shared_members().is_empty());
+    let (shared_entries, _) = partition_shared_entries(data.selected(), data.shared_members());
+    assert!(shared_entries.is_empty());
+    assert!(prepare_shared_axis(&shared_entries, &metas, &data, window, 32).is_none());
+}

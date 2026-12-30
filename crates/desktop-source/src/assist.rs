@@ -74,6 +74,9 @@ impl Intent {
     /// 由已验证的参数生成，不能由调用方指定展示文案。
     pub fn summary(&self) -> String {
         match &self.action {
+            AssistedAction::MarkerPreview { number, time_us } => {
+                format!("定位标记 #{number} · {time_us} µs")
+            }
             AssistedAction::CalibrationSelection { channel } => {
                 format!("通道 {channel:?} · 汇总各页标定选量（仅替换输入，不读取设备）")
             }
@@ -112,6 +115,7 @@ impl Intent {
     /// 清单中的稳定标识，取自已验证的请求类型。
     pub fn capability(&self) -> &'static str {
         match self.action {
+            AssistedAction::MarkerPreview { .. } => "workbench.marker_preview",
             AssistedAction::CalibrationSelection { .. } => "calibration.selection",
             AssistedAction::WorkbenchGroup { .. } => "workbench.group",
             AssistedAction::ProjectPublish {} => "project.publish",
@@ -159,6 +163,32 @@ impl Intent {
             ))
         })();
         async move { self.reply(result).await }
+    }
+
+    /// 只在标记预览请求中返回定位键。
+    pub fn marker_preview(&self) -> Option<(u64, u64)> {
+        match self.action {
+            AssistedAction::MarkerPreview { number, time_us } => Some((number, time_us)),
+            _ => None,
+        }
+    }
+
+    /// 人工确认后在桌面线程核对目标并定位，异步返回回执。
+    pub async fn apply_marker<F: std::future::Future<Output = Result<(), String>>>(
+        self,
+        mut stop: oneshot::Receiver<()>,
+        show: impl FnOnce(u64, u64) -> F,
+    ) -> Result<String, String> {
+        let result = async {
+            let (number, time_us) = self
+                .marker_preview()
+                .ok_or("MCP_ARGUMENT: 不是标记预览请求")?;
+            self.confirm_peer(&mut stop).await?;
+            show(number, time_us).await?;
+            Ok(format!("已定位标记 #{number} · {time_us} µs"))
+        }
+        .await;
+        self.reply(result).await
     }
 
     /// 本机同步应用，回执异步发送。审批快照变化、断连或接管均阻止变更。
@@ -348,10 +378,10 @@ impl Intent {
             Ok::<_, std::io::Error>(answer == probe.as_bytes())
         };
         tokio::select! {
-            _ = &mut *stop => return Err("MCP_STOP: 已接管，未写入".into()),
+            _ = &mut *stop => return Err("MCP_STOP: 已接管，未执行".into()),
             result = timeout(Duration::from_secs(2), exchange) => {
                 if !matches!(result, Ok(Ok(true))) {
-                    return Err("MCP_STOP: 写前连接确认失败，未写入，请重新申请".into());
+                    return Err("MCP_STOP: 执行前连接确认失败，未执行，请重新申请".into());
                 }
             }
         }
@@ -361,7 +391,7 @@ impl Intent {
     async fn execute(&self, port: u16, stop: &mut oneshot::Receiver<()>) -> Result<String, String> {
         if matches!(
             self.capability(),
-            "workbench.group" | "calibration.selection"
+            "workbench.group" | "calibration.selection" | "workbench.marker_preview"
         ) || self.is_report()
             || matches!(self.action, AssistedAction::ProjectPublish {})
         {

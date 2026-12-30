@@ -110,19 +110,25 @@ class CandidateGateTests(unittest.TestCase):
                     "running 1 test",
                     f"test {row['expected']} ... ok",
                 ]
-                extra = {}
                 if row["expected"] in diagnostics.RECOVERY:
                     observed = diagnostics.RECOVERY[row["expected"]]
                     lines.append("OPENAPE_RECOVERY " + json.dumps(observed))
-                    extra["observed"] = observed
                 lines.append(
                     "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
                 )
                 path.write_text("\n".join(lines) + "\n")
                 if row["target"] == diagnostics.GUIDE:
                     path.write_bytes(json.dumps(diagnostics.SUMMARY, sort_keys=True).encode())
+                row["observed"] = diagnostics.observed_evidence(
+                    row, path.read_text(encoding="utf8"))
+                row["cleanup_receipt"] = diagnostics.cleanup_receipt(
+                    diagnostics.GUIDE_SCOPE if row["target"] == diagnostics.GUIDE
+                    else diagnostics.TEST_SCOPE,
+                    0,
+                )
                 row.update(status="passed", elapsed=1, exit_code=0,
-                           sha256=self.sha256(path), **extra)
+                           sha256=self.sha256(path))
+                row["cleanup_receipt"].update(case_id=row["case_id"], attachment_sha256=row["sha256"])
             (directory / "results.json").write_text(json.dumps(cases))
 
     def test_diagnostics_reject_bad_identity_missing_and_untrusted_evidence(self):

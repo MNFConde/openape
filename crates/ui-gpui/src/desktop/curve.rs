@@ -104,6 +104,62 @@ impl CurvePanel {
         }
     }
 
+    pub(super) fn preview_approved(
+        &mut self,
+        number: u64,
+        time_us: u64,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let model = self.model.read(cx);
+        let range = match &model.playback {
+            Some(tracks) => tracks
+                .iter()
+                .filter_map(|t| t.points.first().map(|v| v.0))
+                .min()
+                .zip(
+                    tracks
+                        .iter()
+                        .filter_map(|t| t.points.last().map(|v| v.0))
+                        .max(),
+                ),
+            None => selected_time_range(&model.data, model.selected()),
+        };
+        let Some((start, end)) = range else {
+            return Err("MCP_STOP: 当前没有图表数据".into());
+        };
+        if model.data.chart_hidden()
+            || !(start..=end).contains(&time_us)
+            || model
+                .markers
+                .iter()
+                .filter(|m| m.number == number && m.time_us == time_us)
+                .count()
+                != 1
+        {
+            return Err("MCP_STOP: 标记不唯一或已不在当前图表范围内".into());
+        }
+        self.interaction
+            .focus_marker(ChartMarker { number, time_us }, range);
+        cx.notify();
+        Ok(())
+    }
+
+    fn jump_marker(
+        &mut self,
+        direction: MarkerDirection,
+        full_range: Option<(u64, u64)>,
+        cx: &mut Context<Self>,
+    ) {
+        let markers = snapshot_markers(self.model.read(cx));
+        if self
+            .interaction
+            .jump_marker(markers.as_slice(), direction, full_range)
+            .is_some()
+        {
+            cx.notify();
+        }
+    }
+
     fn refresh_recordings(&mut self, cx: &mut Context<Self>) {
         if self.recordings.loading {
             return;
@@ -656,6 +712,17 @@ impl Viewport {
         }
     }
 
+    fn focus_time(&mut self, full_start: u64, full_end: u64, time_us: u64) {
+        if full_end <= full_start {
+            self.time_center = 0.5;
+            return;
+        }
+        let fraction = ((time_us.saturating_sub(full_start)) as f64
+            / (full_end - full_start) as f64)
+            .clamp(0.0, 1.0);
+        self.time_center = clamp_view_center(fraction, self.time_zoom);
+    }
+
     fn value_window(&self, auto_min: f64, auto_max: f64) -> (f64, f64) {
         let (minimum, maximum) = if auto_min <= auto_max {
             (auto_min, auto_max)
@@ -682,6 +749,12 @@ fn clamp_view_center(center: f64, zoom: f64) -> f64 {
     center.clamp(half, 1.0 - half)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkerDirection {
+    Previous,
+    Next,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct CurveInteraction {
     viewport: Viewport,
@@ -690,6 +763,7 @@ struct CurveInteraction {
     drag: Option<DragState>,
     armed_cursor: Option<usize>,
     cursors: [Option<u64>; 2],
+    preview_marker: Option<ChartMarker>,
 }
 
 impl CurveInteraction {
@@ -725,6 +799,31 @@ impl CurveInteraction {
         self.armed_cursor = None;
         self.cursors = [None; 2];
         self.drag = None;
+    }
+
+    fn clear_preview_marker(&mut self) -> bool {
+        self.preview_marker.take().is_some()
+    }
+
+    fn jump_marker(
+        &mut self,
+        markers: &[ChartMarker],
+        direction: MarkerDirection,
+        full_range: Option<(u64, u64)>,
+    ) -> Option<ChartMarker> {
+        let target = adjacent_marker(markers, self.preview_marker, direction)?;
+        self.focus_marker(target, full_range);
+        Some(target)
+    }
+
+    fn focus_marker(&mut self, target: ChartMarker, full_range: Option<(u64, u64)>) {
+        self.preview_marker = Some(target);
+        self.hover_source = None;
+        self.hover_fraction = None;
+        self.drag = None;
+        if let Some((start, end)) = full_range {
+            self.viewport.focus_time(start, end, target.time_us);
+        }
     }
 
     fn pointer_down(
@@ -945,6 +1044,7 @@ struct ChartView {
     time_window: TimeWindow,
     viewport: Viewport,
     hover: Option<f32>,
+    preview_marker: Option<ChartMarker>,
     colors: ChartColors,
 }
 
@@ -954,6 +1054,7 @@ struct PlotOptions {
     full_range: Option<(u64, u64)>,
     viewport: Viewport,
     hover: Option<f32>,
+    preview_marker: Option<ChartMarker>,
 }
 
 #[derive(Clone, Copy)]
@@ -1062,6 +1163,13 @@ impl Render for CurvePanel {
                 .into_any_element();
         }
         let markers = snapshot_markers(self.model.read(cx));
+        let preview_marker = self
+            .interaction
+            .preview_marker
+            .filter(|marker| markers.contains(marker));
+        self.interaction.preview_marker = preview_marker;
+        let preview_detail =
+            preview_marker.and_then(|marker| marker_detail_at(self.model.read(cx), marker));
         let readout_colors = ReadoutColors {
             dark: theme.is_dark(),
             border: theme.border,
@@ -1085,6 +1193,11 @@ impl Render for CurvePanel {
             let window = self.interaction.viewport.time_window(start, end);
             let hover = self.interaction.hover_for(PLAYBACK_SOURCE);
             let hover_detail = hover_marker_detail(self.model.read(cx), &markers, window, hover);
+            let focus_detail = if hover.is_some() {
+                hover_detail.as_ref()
+            } else {
+                preview_detail.as_ref()
+            };
             let visible = tracks
                 .iter()
                 .map(|track| visible_slice(&track.points, window, pixels))
@@ -1110,6 +1223,7 @@ impl Render for CurvePanel {
                     time_window: window,
                     viewport: self.interaction.viewport,
                     hover,
+                    preview_marker,
                     colors: ChartColors {
                         border: theme.border,
                         grid: theme.chart_grid,
@@ -1121,7 +1235,9 @@ impl Render for CurvePanel {
                 },
             );
             let name = format!("MF4 回放 · {} 路 · Ctrl 拖动 A，Alt 拖动 B", tracks.len());
-            let pointer = hover.map(|x| window.time_at(f64::from(x)));
+            let pointer = hover
+                .map(|x| window.time_at(f64::from(x)))
+                .or(preview_marker.map(|marker| marker.time_us));
             let mut readouts = v_flex()
                 .id("mf4-readouts")
                 .max_h(px(146.))
@@ -1136,7 +1252,16 @@ impl Render for CurvePanel {
                     .aria_value(summary.clone())
                     .child(summary),
             );
-            if let Some(detail) = hover_detail.as_ref() {
+            if !markers.is_empty() {
+                readouts = readouts.child(marker_nav_controls(
+                    view.clone(),
+                    markers.as_slice(),
+                    preview_marker,
+                    Some((start, end)),
+                    theme.muted_foreground,
+                ));
+            }
+            if let Some(detail) = focus_detail {
                 readouts = readouts.child(marker_detail_view(
                     detail,
                     readout_colors,
@@ -1289,6 +1414,28 @@ impl Render for CurvePanel {
             (None, Some(marker)) => Some(marker_hover_bar(marker, readout_colors)),
             (None, None) => None,
         };
+        let preview_bar = if selected_count > 0
+            && hover_info.is_none()
+            && hover_marker.is_none()
+            && let (Some(marker), Some(detail)) = (preview_marker, preview_detail.as_ref())
+        {
+            let rows = {
+                let model = self.model.read(cx);
+                build_hover_rows(&model.data, model.selected(), &metas, marker.time_us)
+            };
+            Some(marker_preview_readout(&rows, detail, readout_colors))
+        } else {
+            None
+        };
+        let marker_controls = (selected_count > 0 && !markers.is_empty()).then(|| {
+            marker_nav_controls(
+                view.clone(),
+                markers.as_slice(),
+                preview_marker,
+                full_range,
+                theme.muted_foreground,
+            )
+        });
 
         let mut header_tail = h_flex().flex_none().items_center().gap_1().child(
             div()
@@ -1366,6 +1513,7 @@ impl Render for CurvePanel {
                     time_window: visible_window,
                     viewport: self.interaction.viewport,
                     hover,
+                    preview_marker,
                     colors: ChartColors {
                         border: theme.border,
                         grid: theme.chart_grid,
@@ -1478,6 +1626,7 @@ impl Render for CurvePanel {
                 full_range,
                 viewport: self.interaction.viewport,
                 hover: self.interaction.hover_fraction,
+                preview_marker,
             };
             let list_markers = markers.clone();
             let hover_source = self.interaction.hover_source;
@@ -1573,6 +1722,8 @@ impl Render for CurvePanel {
             .child(recording_area)
             .child(header)
             .children(axis_note_bar)
+            .children(marker_controls)
+            .children(preview_bar)
             .children(hover_bar)
             .child(div().flex_1().min_h_0().child(content))
             .into_any_element()
@@ -1599,6 +1750,84 @@ fn chart_toggle_button(view: Entity<CurvePanel>, hidden: bool) -> AnyElement {
         });
     })
     .into_any_element()
+}
+
+fn marker_nav_controls(
+    view: Entity<CurvePanel>,
+    markers: &[ChartMarker],
+    preview_marker: Option<ChartMarker>,
+    full_range: Option<(u64, u64)>,
+    muted: Hsla,
+) -> AnyElement {
+    let marker_count = markers.len();
+    let at_edge = |direction| {
+        preview_marker.is_some() && adjacent_marker(markers, preview_marker, direction).is_none()
+    };
+    let title = match preview_marker {
+        Some(marker) => format!(
+            "标定标记 #{} · {} µs · 共 {marker_count} 个",
+            marker.number, marker.time_us
+        ),
+        None => format!("标定标记 {marker_count} 个 · 可前后跳转预览"),
+    };
+    let prev_view = view.clone();
+    let next_view = view.clone();
+    let mut row = h_flex()
+        .w_full()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(muted)
+                .child(title),
+        )
+        .child(
+            Button::new("curve-marker-prev")
+                .xsmall()
+                .ghost()
+                .label("上一标记")
+                .disabled(at_edge(MarkerDirection::Previous))
+                .tooltip("跳到上一标定标记并预览该时刻")
+                .on_click(move |_, _, cx| {
+                    prev_view.update(cx, |this, cx| {
+                        this.jump_marker(MarkerDirection::Previous, full_range, cx);
+                    });
+                }),
+        )
+        .child(
+            Button::new("curve-marker-next")
+                .xsmall()
+                .ghost()
+                .label("下一标记")
+                .disabled(at_edge(MarkerDirection::Next))
+                .tooltip("跳到下一标定标记并预览该时刻")
+                .on_click(move |_, _, cx| {
+                    next_view.update(cx, |this, cx| {
+                        this.jump_marker(MarkerDirection::Next, full_range, cx);
+                    });
+                }),
+        );
+    if preview_marker.is_some() {
+        row = row.child(
+            Button::new("curve-marker-clear")
+                .xsmall()
+                .ghost()
+                .label("取消预览")
+                .tooltip("保留当前视窗，仅清除标记预览")
+                .on_click(move |_, _, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.interaction.clear_preview_marker() {
+                            cx.notify();
+                        }
+                    });
+                }),
+        );
+    }
+    row.into_any_element()
 }
 
 fn curve_lane(
@@ -1667,6 +1896,7 @@ fn curve_lane(
             time_window: window,
             viewport: options.viewport,
             hover: options.hover,
+            preview_marker: options.preview_marker,
             colors: ChartColors {
                 border: theme.border,
                 grid: theme.chart_grid,
@@ -1811,6 +2041,27 @@ fn visible_markers(markers: &[ChartMarker], window: TimeWindow) -> Vec<ChartMark
     visible
 }
 
+fn adjacent_marker(
+    markers: &[ChartMarker],
+    current: Option<ChartMarker>,
+    direction: MarkerDirection,
+) -> Option<ChartMarker> {
+    let key = |marker: &ChartMarker| (marker.time_us, marker.number);
+    let current = current
+        .filter(|marker| markers.contains(marker))
+        .as_ref()
+        .map(key);
+    let candidates = markers.iter().copied();
+    match direction {
+        MarkerDirection::Previous => candidates
+            .filter(|marker| current.is_none_or(|at| key(marker) < at))
+            .max_by_key(key),
+        MarkerDirection::Next => candidates
+            .filter(|marker| current.is_none_or(|at| key(marker) > at))
+            .min_by_key(key),
+    }
+}
+
 fn marker_at_hover(
     markers: &[ChartMarker],
     window: TimeWindow,
@@ -1840,6 +2091,18 @@ fn marker_at_hover(
     best.map(|(_, marker)| marker)
 }
 
+fn marker_detail_at(model: &WorkspaceModel, marker: ChartMarker) -> Option<MarkerDetail> {
+    model
+        .markers
+        .iter()
+        .find(|candidate| candidate.number == marker.number && candidate.time_us == marker.time_us)
+        .map(|marker| MarkerDetail {
+            number: marker.number,
+            time_us: marker.time_us,
+            detail: marker.detail.clone(),
+        })
+}
+
 fn hover_marker_detail(
     model: &WorkspaceModel,
     markers: &[ChartMarker],
@@ -1847,15 +2110,7 @@ fn hover_marker_detail(
     hover: Option<f32>,
 ) -> Option<MarkerDetail> {
     let hovered = marker_at_hover(markers, window, hover)?;
-    model
-        .markers
-        .iter()
-        .find(|marker| marker.number == hovered.number && marker.time_us == hovered.time_us)
-        .map(|marker| MarkerDetail {
-            number: marker.number,
-            time_us: marker.time_us,
-            detail: marker.detail.clone(),
-        })
+    marker_detail_at(model, hovered)
 }
 
 fn history_value_range(history: &VecDeque<SamplePoint>) -> Option<(f64, f64)> {
@@ -2256,8 +2511,38 @@ fn hover_readout(
     marker: Option<&MarkerDetail>,
     colors: ReadoutColors,
 ) -> AnyElement {
+    readout_bar(
+        rows,
+        format!("指针 {hover_time} µs"),
+        marker.map(|detail| (detail, "curve-marker-detail")),
+        colors,
+        "curve-hover-list",
+    )
+}
+
+fn marker_preview_readout(
+    rows: &[HoverRow],
+    detail: &MarkerDetail,
+    colors: ReadoutColors,
+) -> AnyElement {
+    readout_bar(
+        rows,
+        format!("标记预览 · {} µs", detail.time_us),
+        Some((detail, "curve-marker-preview")),
+        colors,
+        "curve-marker-preview-list",
+    )
+}
+
+fn readout_bar(
+    rows: &[HoverRow],
+    title: String,
+    marker: Option<(&MarkerDetail, &'static str)>,
+    colors: ReadoutColors,
+    list_id: &'static str,
+) -> AnyElement {
     let list = div()
-        .id("curve-hover-list")
+        .id(list_id)
         .w_full()
         .max_h(px(HOVER_LIST_MAX_HEIGHT))
         .overflow_y_scroll()
@@ -2293,19 +2578,15 @@ fn hover_readout(
             h_flex()
                 .items_center()
                 .gap_2()
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("指针 {hover_time} µs")),
-                )
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                 .child(
                     div()
                         .text_color(colors.foreground)
                         .child(format!("{} 路 · 按信号顺序", rows.len())),
                 ),
         );
-    if let Some(detail) = marker {
-        readout = readout.child(marker_detail_view(detail, colors, "curve-marker-detail"));
+    if let Some((detail, id)) = marker {
+        readout = readout.child(marker_detail_view(detail, colors, id));
     }
     readout.child(list).into_any_element()
 }
@@ -2654,6 +2935,7 @@ fn paint_curve_chart(
     }
 
     let hovered_marker = marker_at_hover(markers, view.time_window, view.hover);
+    let previewed_marker = view.preview_marker;
     let plot_left = plot.left().as_f32();
     let plot_right = plot.right().as_f32();
     let plot_top = plot.top().as_f32();
@@ -2664,17 +2946,16 @@ fn paint_curve_chart(
     for marker in visible_markers(markers, view.time_window) {
         let fraction = view.time_window.fraction_of(marker.time_us) as f32;
         let x = plot_left + plot_width_px * fraction.clamp(0.0, 1.0);
-        let hovered = hovered_marker.is_some_and(|hovered| {
-            hovered.number == marker.number && hovered.time_us == marker.time_us
-        });
-        let mut line = PathBuilder::stroke(px(if hovered { 2.0 } else { 1.0 }));
-        if !hovered {
+        let hovered = hovered_marker == Some(marker);
+        let active = hovered || previewed_marker == Some(marker);
+        let mut line = PathBuilder::stroke(px(if active { 2.0 } else { 1.0 }));
+        if !active {
             line = line.dash_array(&[px(4.), px(3.)]);
         }
         line.move_to(point(px(x), plot.top()));
         line.line_to(point(px(x), plot.bottom()));
         if let Ok(path) = line.build() {
-            let color = if hovered {
+            let color = if active {
                 view.colors.warning
             } else {
                 view.colors.warning.opacity(0.68)
@@ -2711,7 +2992,7 @@ fn paint_curve_chart(
                 point(px(left), px(y)),
                 size(px(width), px(MARKER_BADGE_HEIGHT)),
             ),
-            hovered,
+            active,
         ));
     }
 
@@ -2992,10 +3273,11 @@ pub(super) fn curve_color(index: usize, dark: bool) -> Rgba {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChartMarker, MarkerDetail, PLOT_BOTTOM, PLOT_LEFT, PLOT_RIGHT, PLOT_TOP, SignalMeta,
-        TimeWindow, Viewport, build_hover_rows, combined_points_domain, marker_at_hover,
-        padded_domain, playback_period_us, playback_track_readout, playback_value_at, plot_bounds,
-        plot_fraction, shared_axis_warning, visible_markers, visible_samples,
+        ChartMarker, CurveInteraction, MarkerDetail, MarkerDirection, PLOT_BOTTOM, PLOT_LEFT,
+        PLOT_RIGHT, PLOT_TOP, SignalMeta, TimeWindow, Viewport, adjacent_marker, build_hover_rows,
+        combined_points_domain, hover_value, marker_at_hover, padded_domain, playback_period_us,
+        playback_track_readout, playback_value_at, plot_bounds, plot_fraction, shared_axis_warning,
+        visible_markers, visible_samples,
     };
     use gpui::{Bounds, point, px, size};
     use openape_desktop_source::recording::Playback;
@@ -3580,6 +3862,222 @@ mod tests {
             marker_at_hover(&markers, window, Some(0.5)).map(|marker| marker.number),
             Some(4)
         );
+    }
+
+    #[test]
+    fn marker_navigation_follows_time_order_and_preserves_cursors() {
+        let markers = [
+            ChartMarker {
+                number: 3,
+                time_us: 50,
+            },
+            ChartMarker {
+                number: 1,
+                time_us: 10,
+            },
+            ChartMarker {
+                number: 2,
+                time_us: 20,
+            },
+            ChartMarker {
+                number: 0,
+                time_us: 50,
+            },
+        ];
+        let first = ChartMarker {
+            number: 1,
+            time_us: 10,
+        };
+        let second = ChartMarker {
+            number: 2,
+            time_us: 20,
+        };
+        let third = ChartMarker {
+            number: 0,
+            time_us: 50,
+        };
+        let last = ChartMarker {
+            number: 3,
+            time_us: 50,
+        };
+        assert_eq!(
+            adjacent_marker(&markers, None, MarkerDirection::Next),
+            Some(first)
+        );
+        assert_eq!(
+            adjacent_marker(&markers, None, MarkerDirection::Previous),
+            Some(last)
+        );
+        assert_eq!(
+            adjacent_marker(&markers, Some(first), MarkerDirection::Previous),
+            None
+        );
+        assert_eq!(
+            adjacent_marker(&markers, Some(last), MarkerDirection::Next),
+            None
+        );
+        assert_eq!(
+            adjacent_marker(&markers, Some(third), MarkerDirection::Previous),
+            Some(second)
+        );
+        assert_eq!(
+            adjacent_marker(&markers, Some(third), MarkerDirection::Next),
+            Some(last)
+        );
+
+        let mut interaction = CurveInteraction::default();
+        interaction.viewport.zoom_time(4.0, 0.5);
+        interaction.cursors = [Some(15), Some(40)];
+        interaction.armed_cursor = Some(1);
+        interaction.hover_source = Some(2);
+        interaction.hover_fraction = Some(0.75);
+        interaction.preview_marker = Some(ChartMarker {
+            number: 99,
+            time_us: 999,
+        });
+
+        assert_eq!(
+            interaction.jump_marker(&markers, MarkerDirection::Next, Some((0, 100))),
+            Some(first)
+        );
+        assert_eq!(interaction.preview_marker, Some(first));
+        assert_eq!(interaction.hover_source, None);
+        assert_eq!(interaction.hover_fraction, None);
+        assert_eq!(interaction.cursors, [Some(15), Some(40)]);
+        assert_eq!(interaction.armed_cursor, Some(1));
+        assert_eq!(interaction.viewport.time_zoom, 4.0);
+        let window = interaction.viewport.time_window(0, 100);
+        assert!(window.start_us <= first.time_us && first.time_us <= window.end_us);
+
+        assert_eq!(
+            interaction.jump_marker(&markers, MarkerDirection::Next, None),
+            Some(second)
+        );
+        assert_eq!(
+            interaction.jump_marker(&markers, MarkerDirection::Next, None),
+            Some(third)
+        );
+        assert_eq!(
+            interaction.jump_marker(&markers, MarkerDirection::Next, None),
+            Some(last)
+        );
+        assert_eq!(
+            interaction.jump_marker(&markers, MarkerDirection::Next, None),
+            None
+        );
+        assert_eq!(interaction.preview_marker, Some(last));
+        assert_eq!(
+            interaction.jump_marker(&markers, MarkerDirection::Previous, None),
+            Some(third)
+        );
+        assert!(interaction.clear_preview_marker());
+        assert_eq!(interaction.preview_marker, None);
+        assert!(!interaction.clear_preview_marker());
+        assert_eq!(interaction.cursors, [Some(15), Some(40)]);
+        assert_eq!(interaction.armed_cursor, Some(1));
+    }
+
+    #[test]
+    fn marker_focus_keeps_zoom_and_clamps_time_window() {
+        let mut viewport = Viewport::default();
+        viewport.zoom_time(4.0, 0.5);
+        viewport.focus_time(0, 1_000, 250);
+        assert_eq!(
+            viewport.time_window(0, 1_000),
+            TimeWindow {
+                start_us: 125,
+                end_us: 375,
+            }
+        );
+        viewport.focus_time(0, 1_000, 0);
+        assert_eq!(
+            viewport.time_window(0, 1_000),
+            TimeWindow {
+                start_us: 0,
+                end_us: 250,
+            }
+        );
+        viewport.focus_time(0, 1_000, 2_000);
+        assert_eq!(
+            viewport.time_window(0, 1_000),
+            TimeWindow {
+                start_us: 750,
+                end_us: 1_000,
+            }
+        );
+        assert_eq!(viewport.time_zoom, 4.0);
+        viewport.focus_time(100, 100, 123);
+        assert_eq!(viewport.time_center, 0.5);
+    }
+
+    #[test]
+    fn marker_preview_reads_timeline_at_marker_time() {
+        let mut data = Workbench::new(NonZeroUsize::new(16).unwrap());
+        ingest(&mut data, "rpm", 10, 1_000.0);
+        ingest(&mut data, "rpm", 30, 1_300.0);
+        ingest(&mut data, "temp", 20, 25.0);
+        let selected = vec!["rpm".to_owned(), "temp".to_owned()];
+        let metas = vec![
+            SignalMeta {
+                unit: "rev/min".into(),
+                period_us: 5,
+            },
+            SignalMeta {
+                unit: "°C".into(),
+                period_us: 5,
+            },
+        ];
+        let markers = [
+            ChartMarker {
+                number: 1,
+                time_us: 20,
+            },
+            ChartMarker {
+                number: 2,
+                time_us: 30,
+            },
+        ];
+        let mut interaction = CurveInteraction {
+            cursors: [Some(10), Some(30)],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            interaction.jump_marker(&markers, MarkerDirection::Next, Some((0, 40))),
+            Some(markers[0])
+        );
+        let rows = build_hover_rows(
+            &data,
+            &selected,
+            &metas,
+            interaction.preview_marker.expect("预览标记").time_us,
+        );
+        assert_eq!(rows[0].sample, Some(sample(10, 1_000.0)));
+        assert!(rows[0].stale);
+        assert!(hover_value(&rows[0]).contains("缺测"));
+        assert_eq!(rows[1].sample, Some(sample(20, 25.0)));
+        assert!(!rows[1].stale);
+
+        assert_eq!(
+            interaction.jump_marker(&markers, MarkerDirection::Next, None),
+            Some(markers[1])
+        );
+        let rows = build_hover_rows(&data, &selected, &metas, markers[1].time_us);
+        assert_eq!(rows[0].sample, Some(sample(30, 1_300.0)));
+        assert!(!rows[0].stale);
+        assert_eq!(rows[1].sample, Some(sample(20, 25.0)));
+        assert!(rows[1].stale);
+        assert!(hover_value(&rows[1]).contains("缺测"));
+
+        data.set_preview_paused(true);
+        ingest(&mut data, "rpm", 40, 1_400.0);
+        let paused = build_hover_rows(&data, &selected, &metas, 45);
+        assert_eq!(paused[0].sample, Some(sample(30, 1_300.0)));
+        assert!(paused[0].stale);
+        data.set_preview_paused(false);
+        let resumed = build_hover_rows(&data, &selected, &metas, 45);
+        assert_eq!(resumed[0].sample, Some(sample(40, 1_400.0)));
+        assert_eq!(interaction.cursors, [Some(10), Some(30)]);
     }
 
     #[test]

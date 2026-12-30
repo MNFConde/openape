@@ -913,3 +913,354 @@ fn grouped_dual_channel_packages_are_portable() {
         assert_layout(&mut restored);
     }
 }
+
+#[test]
+fn exports_strip_nested_credentials_runtime_and_absolute_source_paths() {
+    let root = TempDir::new("sanitize");
+    let source = source_tree(root.path());
+    let layout = openape_desktop_source::project::Layout::capture(&sample_workbench());
+    let quote = |path: &Path| {
+        let text = path.to_string_lossy().replace('\\', "\\\\");
+        format!("\"{}\"", text.replace('"', "\\\""))
+    };
+    let config = format!(
+        r#"schema_version = 2
+channel = "vcan0"
+tx_id = 0x600
+rx_id = 0x601
+daq_event = 7
+address_extension = 2
+a2l = {}
+dbc = {}
+elf = {}
+replay = "/private/operator/run.asc"
+recording = "/private/operator/run.mf4"
+log_dir = "/private/operator/logs"
+toolchain = "/private/toolchain/bin"
+token = "top-secret-token-75"
+lease = "runtime-lease-75"
+script = "/private/operator/link.lua"
+draft = "draft-marker-75"
+value = 42
+
+[credentials]
+token = "nested-credential-marker-75"
+
+[runtime]
+lease = "nested-lease-marker-75"
+
+[adapter]
+source_id = "bench-75"
+timeout_ms = 500
+reconnect_attempts = 1
+reconnect_delay_ms = 10
+secret = "adapter-secret-marker-75"
+headers = {{ authorization = "Bearer header-secret-marker-75" }}
+
+[[adapter.fields]]
+id = "rpm"
+can_id = 0x100
+extended = false
+frame_len = 8
+start_bit = 0
+width = 16
+endian = "little"
+signed = false
+scale = 1.0
+offset = 0.0
+token = "field-secret-marker-75"
+"#,
+        quote(&source.join("inputs/ecu.a2l")),
+        quote(&source.join("inputs/car.dbc")),
+        quote(&source.join("inputs/ecu.elf")),
+    );
+    let markers = [
+        "top-secret-token-75",
+        "runtime-lease-75",
+        "nested-credential-marker-75",
+        "nested-lease-marker-75",
+        "draft-marker-75",
+        "adapter-secret-marker-75",
+        "header-secret-marker-75",
+        "field-secret-marker-75",
+        "/private/operator",
+        "/private/toolchain",
+        source.to_str().expect("源路径"),
+    ];
+
+    let full = prepare_export(&config, &layout, &source, ExportPurpose::FullMigration)
+        .expect("准备完整迁移");
+    for field in [
+        "credentials",
+        "runtime",
+        "recording",
+        "log_dir",
+        "toolchain",
+        "token",
+        "lease",
+        "script",
+        "draft",
+        "value",
+        "replay",
+        "adapter.secret",
+        "adapter.headers",
+        "adapter.fields.token",
+    ] {
+        assert!(
+            full.preview.dropped_fields.iter().any(|item| item == field),
+            "缺少被移除字段 {field}：{:?}",
+            full.preview.dropped_fields
+        );
+    }
+    for category in ["凭据", "运行时租约", "日志与录制", "在线工具链", "绝对路径"]
+    {
+        assert!(
+            full.preview.excluded.iter().any(|item| item == category),
+            "缺少排除类别 {category}"
+        );
+    }
+    for path in [
+        "dependencies/ecu.a2l",
+        "dependencies/car.dbc",
+        "dependencies/ecu.elf",
+    ] {
+        assert!(full.package.config.contains(path), "缺少包内引用 {path}");
+    }
+    assert!(full.package.config.contains("source_id = \"bench-75\""));
+    assert!(full.package.config.contains("timeout_ms = 500"));
+    assert_eq!(full.package.files.len(), 3);
+    let encoded = full.package.encode().expect("编码完整迁移包");
+    let preview_debug = format!("{:?}", full.preview);
+    for marker in markers {
+        assert!(
+            !full.package.config.contains(marker),
+            "完整迁移配置不应包含 {marker}"
+        );
+        assert!(
+            !preview_debug.contains(marker),
+            "完整迁移预览不应包含 {marker}"
+        );
+        assert!(
+            !encoded
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes()),
+            "完整迁移包字节不应包含 {marker}"
+        );
+    }
+
+    let missing_base = root.path().join("source-files-not-needed");
+    let signal = prepare_export(
+        &config,
+        &layout,
+        &missing_base,
+        ExportPurpose::SignalProfile,
+    )
+    .expect("仅信号导出不应读取工程目录或源文件");
+    assert!(signal.package.files.is_empty());
+    let table: toml::Table = toml::from_str(&signal.package.config).expect("解析信号配置");
+    assert_eq!(
+        table.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["schema_version", "signal_profile", "workbench"]
+    );
+    let workbench = table["workbench"].as_table().expect("workbench 表");
+    for key in ["active", "view", "chart_hidden"] {
+        assert!(
+            !workbench.contains_key(key),
+            "共享配置不应包含布局字段 {key}"
+        );
+    }
+    for forbidden in [
+        "vcan0",
+        "bench-75",
+        "timeout_ms",
+        "reconnect_attempts",
+        "adapter",
+        "active =",
+        "view =",
+        "chart_hidden",
+    ] {
+        assert!(
+            !signal.package.config.contains(forbidden),
+            "共享配置不应包含 {forbidden}"
+        );
+    }
+    let encoded = signal.package.encode().expect("编码共享包");
+    let preview_debug = format!("{:?}", signal.preview);
+    for marker in markers {
+        assert!(
+            !signal.package.config.contains(marker),
+            "共享配置不应包含 {marker}"
+        );
+        assert!(!preview_debug.contains(marker), "共享预览不应包含 {marker}");
+        assert!(
+            !encoded
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes()),
+            "共享包字节不应包含 {marker}"
+        );
+    }
+    assert_no_temporary_items(root.path());
+}
+
+#[test]
+fn signal_import_rejects_personal_layout_and_profile_fields_without_touching_empty_target() {
+    let root = TempDir::new("signal-personal");
+    let source = source_tree(root.path());
+    let layout = openape_desktop_source::project::Layout::capture(&sample_workbench());
+    let valid = prepare_export(
+        SOURCE_CONFIG,
+        &layout,
+        &source,
+        ExportPurpose::SignalProfile,
+    )
+    .expect("准备共享配置")
+    .package
+    .config;
+    let with_view = valid.replace("[workbench]\n", "[workbench]\nview = \"calibration\"\n");
+    let with_chart_hidden = valid.replace("[workbench]\n", "[workbench]\nchart_hidden = true\n");
+    let with_nested_token = valid.replace(
+        "[workbench]\n",
+        "token = \"nested-profile-marker\"\n\n[workbench]\n",
+    );
+    let with_runtime = format!("{valid}\n[runtime]\nlease = \"profile-runtime-marker\"\n");
+    let without_workbench = valid
+        .split_once("\n[workbench]")
+        .map(|(head, _)| head.to_owned())
+        .expect("共享配置含 workbench");
+    let future_schema = valid.replace("schema_version = 2", "schema_version = 3");
+    for (name, config, expected) in [
+        ("view", with_view, "workbench"),
+        ("chart-hidden", with_chart_hidden, "workbench"),
+        ("profile-token", with_nested_token, "signal_profile"),
+        ("runtime", with_runtime, "越界字段"),
+        ("no-workbench", without_workbench, "缺少 workbench"),
+        ("schema", future_schema, "高于"),
+    ] {
+        let package = PortableProject::new_for(ExportPurpose::SignalProfile, config, Vec::new())
+            .expect("构造待测包");
+        let path = root.path().join(format!("{name}.openape"));
+        package.export(&path).expect("导出待测包");
+        let target = root.path().join(format!("target-{name}"));
+        fs::create_dir(&target).expect("创建空目标");
+        let error = import_project(&path, &target).expect_err("越界共享配置必须拒绝");
+        assert!(
+            error.contains(expected),
+            "{name} 错误应包含 {expected}：{error}"
+        );
+        assert!(entry_names(&target).is_empty(), "{name} 不应写入目标");
+        assert_no_temporary_items(root.path());
+    }
+}
+
+#[test]
+fn import_rejects_unsafe_targets_and_damaged_packages_without_writing_empty_project() {
+    let root = TempDir::new("import-negatives");
+    let source = source_tree(root.path());
+    let layout = openape_desktop_source::project::Layout::capture(&sample_workbench());
+    let packages = [
+        (
+            "full",
+            prepare_export(
+                SOURCE_CONFIG,
+                &layout,
+                &source,
+                ExportPurpose::FullMigration,
+            )
+            .expect("准备完整迁移")
+            .package,
+        ),
+        (
+            "signal",
+            prepare_export(
+                SOURCE_CONFIG,
+                &layout,
+                &source,
+                ExportPurpose::SignalProfile,
+            )
+            .expect("准备共享配置")
+            .package,
+        ),
+    ];
+    for (label, package) in &packages {
+        let package_path = root.path().join(format!("{label}.openape"));
+        package.export(&package_path).expect("导出待导入包");
+
+        let occupied = root.path().join(format!("occupied-{label}"));
+        fs::create_dir_all(occupied.join("dependencies")).expect("创建非空目标");
+        fs::write(
+            occupied.join("project.toml"),
+            b"schema_version = 2\nkeep = true\n",
+        )
+        .expect("写入既有配置");
+        fs::write(occupied.join("dependencies/ecu.a2l"), b"KEEP").expect("写入既有依赖");
+        let occupied_names = entry_names(&occupied);
+        let error = import_project(&package_path, &occupied).expect_err("非空目标必须拒绝");
+        assert!(error.contains("非空"), "{label}: {error}");
+        assert_eq!(entry_names(&occupied), occupied_names);
+        assert_eq!(
+            fs::read(occupied.join("project.toml")).expect("复读既有配置"),
+            b"schema_version = 2\nkeep = true\n"
+        );
+        assert_eq!(
+            fs::read(occupied.join("dependencies/ecu.a2l")).expect("复读既有依赖"),
+            b"KEEP"
+        );
+
+        let nested = root.path().join(format!("nested-{label}"));
+        fs::create_dir_all(nested.join("empty-child")).expect("创建只含空子目录的目标");
+        let error = import_project(&package_path, &nested).expect_err("只有空子目录也不是空工程");
+        assert!(error.contains("非空"), "{label}: {error}");
+        assert_eq!(entry_names(&nested), ["empty-child"]);
+        assert!(entry_names(&nested.join("empty-child")).is_empty());
+
+        let file_target = root.path().join(format!("file-{label}"));
+        fs::write(&file_target, b"existing-file").expect("创建普通文件目标");
+        let error = import_project(&package_path, &file_target).expect_err("普通文件必须拒绝");
+        assert!(error.contains("真实目录"), "{label}: {error}");
+        assert_eq!(
+            fs::read(&file_target).expect("复读普通文件目标"),
+            b"existing-file"
+        );
+
+        let missing_parent = root
+            .path()
+            .join(format!("missing-{label}"))
+            .join("imported");
+        let error = import_project(&package_path, &missing_parent).expect_err("缺失父目录必须拒绝");
+        assert!(error.contains("父目录"), "{label}: {error}");
+        assert!(!missing_parent.exists());
+        assert!(!missing_parent.parent().expect("目标父路径").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real = root.path().join(format!("real-{label}"));
+            fs::create_dir(&real).expect("创建真实空目录");
+            let linked = root.path().join(format!("linked-{label}"));
+            symlink(&real, &linked).expect("创建符号链接目标");
+            let error = import_project(&package_path, &linked).expect_err("符号链接目标必须拒绝");
+            assert!(error.contains("真实目录"), "{label}: {error}");
+            assert!(
+                fs::symlink_metadata(&linked)
+                    .expect("读取符号链接")
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(entry_names(&real).is_empty());
+        }
+    }
+
+    let full_package = &packages[0].1;
+    let valid = root.path().join("damaged-source.openape");
+    full_package.export(&valid).expect("导出损坏样本源包");
+    let mut bytes = fs::read(&valid).expect("读取样本包");
+    bytes.pop().expect("包字节非空");
+    let damaged = root.path().join("damaged.openape");
+    fs::write(&damaged, bytes).expect("写入截断包");
+    let target = root.path().join("damaged-target");
+    fs::create_dir(&target).expect("创建空导入目标");
+    let error = import_project(&damaged, &target).expect_err("截断包必须拒绝");
+    assert!(error.contains("截断"), "{error}");
+    assert!(entry_names(&target).is_empty());
+    assert_no_temporary_items(root.path());
+}

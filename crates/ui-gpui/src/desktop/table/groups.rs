@@ -538,6 +538,14 @@ impl GroupManager {
 }
 
 pub(super) fn axis_conflict_warning(model: &WorkspaceModel, ids: &[String]) -> Option<String> {
+    axis_conflict_warning_for(&model.snapshot, &model.data, ids)
+}
+
+fn axis_conflict_warning_for(
+    snapshot: &openape_desktop_source::settings::Snapshot,
+    data: &openape_workbench::Workbench,
+    ids: &[String],
+) -> Option<String> {
     if ids.len() < 2 {
         return None;
     }
@@ -545,8 +553,7 @@ pub(super) fn axis_conflict_warning(model: &WorkspaceModel, ids: &[String]) -> O
     let mut missing_unit = false;
     let mut ranges = Vec::new();
     for id in ids {
-        let unit = model
-            .snapshot
+        let unit = snapshot
             .signals
             .get(id)
             .map(|details| details.unit.trim())
@@ -559,7 +566,7 @@ pub(super) fn axis_conflict_warning(model: &WorkspaceModel, ids: &[String]) -> O
         }) {
             distinct_units.push(unit);
         }
-        let range = model.data.curve(id).and_then(|history| {
+        let range = data.curve(id).and_then(|history| {
             let mut minimum = f64::INFINITY;
             let mut maximum = f64::NEG_INFINITY;
             let mut seen = false;
@@ -938,5 +945,58 @@ impl Render for GroupManager {
                     .child(notice),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::axis_conflict_warning_for;
+    use openape_desktop_source::settings::{Details, Snapshot};
+    use openape_workbench::{Event, Point as SamplePoint, Raw, Workbench};
+    use std::num::NonZeroUsize;
+
+    fn sample(time_us: u64, value: f64) -> SamplePoint {
+        SamplePoint {
+            time_us,
+            raw: Raw::Daq(value),
+            value,
+        }
+    }
+
+    fn snapshot_with_units(units: &[(&str, &str)]) -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        for (id, unit) in units {
+            snapshot.signals.insert(
+                (*id).to_owned(),
+                Details {
+                    unit: (*unit).to_owned(),
+                    ..Details::default()
+                },
+            );
+        }
+        snapshot
+    }
+
+    #[test]
+    fn group_axis_warning_reports_different_units_while_chart_hidden() {
+        let ids = vec!["A/voltage".to_owned(), "B/voltage".to_owned()];
+        let mut data = Workbench::new(NonZeroUsize::MIN);
+        data.restore_pages(vec![("电压".to_owned(), ids.clone())], 0)
+            .expect("工况");
+        data.apply(Event::Value(ids[0].clone(), sample(0, 1.0)));
+        data.apply(Event::Value(ids[1].clone(), sample(0, 1_000.0)));
+        assert!(data.set_chart_hidden(true));
+        assert!(data.chart_hidden());
+
+        let snapshot = snapshot_with_units(&[("A/voltage", "mV"), ("B/voltage", "MV")]);
+        let warning = axis_conflict_warning_for(&snapshot, &data, &ids).expect("应提示单位冲突");
+        assert!(warning.contains("单位冲突"), "{warning}");
+        assert!(warning.contains("mV / MV"), "{warning}");
+        assert!(warning.contains("物理值不换算"), "{warning}");
+        assert_eq!(data.curve(&ids[0]).expect("A 历史")[0].value, 1.0);
+        assert_eq!(data.curve(&ids[1]).expect("B 历史")[0].value, 1_000.0);
+
+        let compatible = snapshot_with_units(&[("A/voltage", "rpm"), ("B/voltage", "RPM")]);
+        assert_eq!(axis_conflict_warning_for(&compatible, &data, &ids), None);
     }
 }

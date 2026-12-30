@@ -3,6 +3,7 @@
 预期用例、夹具摘要与独立期望由同目录 diagnostics_manifest.json 冻结；
 本模块只读取、校验和执行清单，不从通过结果反推预期。
 """
+import contextlib
 import copy
 import hashlib
 import json
@@ -10,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -46,6 +48,16 @@ CASE_KEYS = {
 CASE_OPTIONAL = {"recovery"}
 FIXTURE_KEYS = {"path", "format", "sha256"}
 EXPECTATION_KEYS = {"verdict", "outcome"}
+TEST_SCOPE = "test-process"
+GUIDE_SCOPE = "package-guide"
+CLEANUP_RECEIPT_KEYS = {
+    "scope", "isolated_tmpdir", "entries_removed", "removed", "absent",
+    "process_exited", "exit_code", "case_id", "attachment_sha256",
+}
+TEST_RESULT_PATTERN = re.compile(
+    r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
+    r"(\d+) filtered out(?:; finished in (\d+(?:\.\d+)?)s)?"
+)
 
 
 def executable(platform, name):
@@ -481,6 +493,88 @@ def _guide_wait_ready(proc, address, label):
     raise ValueError(f"{label}未启动")
 
 
+def _count_entries(path):
+    path = Path(path)
+    if path.is_dir() and not path.is_symlink():
+        return sum(1 for _ in path.rglob("*"))
+    return 0 if not path.exists() and not path.is_symlink() else 1
+
+
+def _remove_isolated_dir(path, label):
+    path = Path(path)
+    residue = _count_entries(path)
+    try:
+        if path.is_symlink():
+            path.unlink()
+        elif path.exists():
+            shutil.rmtree(path)
+    except OSError as error:
+        raise ValueError(f"{label}清理失败: {error}") from error
+    require(not path.exists() and not path.is_symlink(),
+            f"{label}清理后仍有残留: {path.name}")
+    return residue
+
+
+@contextlib.contextmanager
+def _isolated_scratch(prefix, directory=None):
+    path = Path(tempfile.mkdtemp(prefix=prefix, dir=directory))
+    result = {"entries_removed": 0}
+    try:
+        yield str(path), result
+    finally:
+        result["entries_removed"] = _remove_isolated_dir(path, "隔离临时目录")
+
+
+def _stop_process(proc, label):
+    if proc.poll() is None:
+        proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired as error:
+        proc.kill()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired as kill_error:
+            raise ValueError(f"{label}无法终止") from kill_error
+        raise ValueError(f"{label}未在超时内退出，已强制终止") from error
+    require(proc.poll() is not None, f"{label}仍在运行")
+
+
+def cleanup_receipt(scope, entries_removed):
+    require(scope in (TEST_SCOPE, GUIDE_SCOPE), "清理回执范围无效")
+    require(type(entries_removed) is int and entries_removed >= 0, "清理条目计数无效")
+    return {
+        "scope": scope,
+        "isolated_tmpdir": True,
+        "entries_removed": entries_removed,
+        "removed": True,
+        "absent": True,
+        "process_exited": True,
+        "exit_code": 0 if scope == TEST_SCOPE else None,
+    }
+
+
+def validate_cleanup_receipt(case, receipt, expected_hash):
+    scope = GUIDE_SCOPE if case["target"] == GUIDE else TEST_SCOPE
+    _check_keys(receipt, CLEANUP_RECEIPT_KEYS, label="清理回执")
+    require(receipt["case_id"] == case["case_id"] and receipt["attachment_sha256"] == expected_hash,
+            "清理回执与用例或附件不匹配")
+    require(receipt["scope"] == scope, "清理回执范围不符")
+    require(receipt["isolated_tmpdir"] is True, "清理回执缺少隔离临时目录")
+    require(type(receipt["entries_removed"]) is int and receipt["entries_removed"] >= 0,
+            "清理回执条目计数无效")
+    require(receipt["removed"] is True and receipt["absent"] is True,
+            "清理回执未确认临时目录已移除")
+    require(receipt["process_exited"] is True, "清理回执未确认进程退出")
+    if scope == TEST_SCOPE:
+        require(type(receipt["exit_code"]) is int and receipt["exit_code"] == 0,
+                "清理回执退出码不符")
+    else:
+        # 指南由多个进程组成，daemon 由执行器显式终止，不虚构统一退出码。
+        require(receipt["exit_code"] is None, "指南清理回执不应有统一退出码")
+    return receipt
+
+
 def guide(package, platform, daemon):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -488,7 +582,8 @@ def guide(package, platform, daemon):
     addr = f"127.0.0.1:{address[1]}"
     cli = [package / executable(platform, "openape"), "--via-daemon=http://" + addr, "session"]
     commands = discover_guide(package, platform, addr)
-    with tempfile.TemporaryDirectory(dir=package.parent) as state:
+    with _isolated_scratch("openape-diag-guide-",
+                           directory=str(package.parent)) as (state, cleanup):
         proc = subprocess.Popen([daemon, "--listen", addr, "--state-dir", state],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -504,10 +599,10 @@ def guide(package, platform, daemon):
             require(len(again) == 2 and all(r["status"] == "ok" for r in again))
             require(again[0]["result"]["config_revision"] == 2 and again[1]["result"] == "exit")
         finally:
-            proc.terminate()
-            proc.wait(timeout=10)
-    guide_write_drill(package, platform, daemon)
-    return json.dumps(dict(report, reacquired=True, demo_restored=True), sort_keys=True).encode()
+            _stop_process(proc, "诊断服务")
+    drill_entries = guide_write_drill(package, platform, daemon)
+    payload = json.dumps(dict(report, reacquired=True, demo_restored=True), sort_keys=True).encode()
+    return payload, cleanup_receipt(GUIDE_SCOPE, cleanup["entries_removed"] + drill_entries)
 
 
 def guide_write_drill(package, platform, daemon):
@@ -549,7 +644,7 @@ def guide_write_drill(package, platform, daemon):
                 "指南演练写入响应不符")
         return data
 
-    with tempfile.TemporaryDirectory(prefix="openape-guide-drill-") as state:
+    with _isolated_scratch("openape-guide-drill-") as (state, cleanup):
         proc = subprocess.Popen([daemon, "--demo", "--listen", addr, "--state-dir", state],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         session = None
@@ -623,12 +718,11 @@ def guide_write_drill(package, platform, daemon):
                     require(type(stamp) is int and stamp > 0, "快照或审计时间无效")
         finally:
             try:
-                if session is not None and session.poll() is None:
-                    session.terminate()
-                    session.wait(timeout=10)
+                if session is not None:
+                    _stop_process(session, "指南演练 session")
             finally:
-                proc.terminate()
-                proc.wait(timeout=10)
+                _stop_process(proc, "指南演练 daemon")
+    return cleanup["entries_removed"]
 
 
 def recovery_evidence(case, log):
@@ -646,7 +740,7 @@ def recovery_evidence(case, log):
     return {"observed": measured}
 
 
-def test_log_ok(case, log):
+def test_log_observation(case, log):
     expected = case["expected"]
     lines = log.splitlines()
     require(lines.count("running 1 test") == 1, "缺少或重复测试运行头")
@@ -654,16 +748,44 @@ def test_log_ok(case, log):
     require(lines.count(f"test {expected} ... ok") == 1, "测试通过行缺失或重复")
     results = [line for line in lines if line.startswith("test result: ")]
     require(len(results) == 1, "测试结果行缺失或重复")
-    require(re.fullmatch(
-        r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
-        r"\d+ filtered out(?:; finished in \d+(?:\.\d+)?s)?",
-        results[0],
-    ), "测试存在跳过、失败或数量不符")
+    match = TEST_RESULT_PATTERN.fullmatch(results[0])
+    require(match is not None, "测试存在跳过、失败或数量不符")
     require(
         lines.index("running 1 test") < lines.index(f"test {expected} ... ok")
         < lines.index(results[0]),
         "测试输出顺序异常",
     )
+    finished = float(match.group(2)) if match.group(2) is not None else None
+    return {
+        "scope": TEST_SCOPE,
+        "test": expected,
+        "status": "ok",
+        "running": 1,
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0,
+        "measured": 0,
+        "filtered_out": int(match.group(1)),
+        "finished_s": finished,
+    }
+
+
+def test_log_ok(case, log):
+    test_log_observation(case, log)
+
+
+def observed_evidence(case, log):
+    if case["target"] == GUIDE:
+        summary = case["expectation"]["summary"]
+        require(log == json.dumps(summary, sort_keys=True), "随包指南摘要与预期不符")
+        try:
+            measured = json.loads(log)
+        except json.JSONDecodeError as error:
+            raise ValueError("随包指南输出不是合法 JSON") from error
+        return {**measured, "scope": GUIDE_SCOPE}
+    process = test_log_observation(case, log)
+    recovery = recovery_evidence(case, log)
+    return recovery["observed"] if recovery else process
 
 
 def run(root, platform, commit):
@@ -686,22 +808,33 @@ def run(root, platform, commit):
         target = row["target"]
         path = directory / row["attachment"]
         if target == GUIDE:
-            path.write_bytes(guide(package, platform, daemon))
+            payload, receipt = guide(package, platform, daemon)
+            path.write_bytes(payload)
         else:
             binary = root / ("tests-" + platform) / executable(platform, target)
             require(digest(binary) == row["input_sha256"], "测试夹具摘要与预期结果不匹配")
             # Windows 的 WSL 共享目录不支持系统文件锁。临时状态使用执行端本地卷。
-            with path.open("xb") as output, tempfile.TemporaryDirectory(prefix="openape-diag-") as scratch:
+            with _isolated_scratch("openape-diag-") as (scratch, cleanup):
                 display = ["--show-output"] if "recovery" in row else []
-                subprocess.run([binary, "--exact", row["expected"], "--color", "never", *display],
-                               env=dict(os.environ, TMPDIR=scratch, TMP=scratch, TEMP=scratch,
-                                        OPENAPE_TEST_DAEMON=str(daemon),
-                                        OPENAPE_TEST_WORKER=str(worker),
-                                        OPENAPE_TEST_SCRIPT_WORKER=str(worker),
-                                        OPENAPE_TEST_CLI=str(package / executable(platform, "openape"))),
-                               stdout=output, stderr=subprocess.STDOUT, timeout=180, check=True)
-        row.update(recovery_evidence(row, path.read_text(encoding="utf8")))
+                with path.open("xb") as output:
+                    try:
+                        result = subprocess.run(
+                            [binary, "--exact", row["expected"], "--color", "never", *display],
+                            env=dict(os.environ, TMPDIR=str(scratch), TMP=str(scratch),
+                                     TEMP=str(scratch),
+                                     OPENAPE_TEST_DAEMON=str(daemon),
+                                     OPENAPE_TEST_WORKER=str(worker),
+                                     OPENAPE_TEST_SCRIPT_WORKER=str(worker),
+                                     OPENAPE_TEST_CLI=str(package / executable(platform, "openape"))),
+                            stdout=output, stderr=subprocess.STDOUT, timeout=180, check=False)
+                    except subprocess.TimeoutExpired as error:
+                        raise ValueError(f"诊断用例超时: {row['expected']}") from error
+                require(result.returncode == 0,
+                        f"诊断用例失败: {row['expected']} 退出码 {result.returncode}")
+            receipt = cleanup_receipt(TEST_SCOPE, cleanup["entries_removed"])
+        row["observed"] = observed_evidence(row, path.read_text(encoding="utf8"))
         row.update(status="passed", elapsed=time.monotonic() - start, exit_code=0, sha256=digest(path))
+        row["cleanup_receipt"] = dict(receipt, case_id=row["case_id"], attachment_sha256=row["sha256"])
     require(digest(package / "SHA256SUMS") == manifest, "诊断期间候选包摘要发生变化")
     (directory / "results.json").write_text(json.dumps(cases, indent=2))
     return verify(root, platform, commit, manifest)
@@ -732,11 +865,12 @@ def verify(root, platform, commit, package_hash):
         require(type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0)
         expected_hash = digest(path)
         log = path.read_text(encoding="utf8")
-        observed = recovery_evidence(case, log)
-        require(row == dict(case, elapsed=elapsed, status="passed", exit_code=0, sha256=expected_hash,
-                            **observed))
-        if case["target"] == GUIDE:
-            require(log == json.dumps(case["expectation"]["summary"], sort_keys=True))
-        else:
-            test_log_ok(case, log)
+        observed = observed_evidence(case, log)
+        require("observed" in row, "诊断结果缺少 observed 实测")
+        require(row["observed"] == observed, f"诊断 observed 与实际输出不符: {case['case_id']}")
+        require("cleanup_receipt" in row, "诊断结果缺少独立清理回执")
+        receipt = validate_cleanup_receipt(case, row["cleanup_receipt"], expected_hash)
+        require(row == dict(case, elapsed=elapsed, status="passed", exit_code=0,
+                            sha256=expected_hash, observed=observed, cleanup_receipt=receipt),
+                f"诊断结果与预期不符: {case['case_id']}")
     return len(cases)

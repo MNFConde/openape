@@ -1897,6 +1897,104 @@
       ]
     },
     {
+      "id": "workbench.marker_preview",
+      "domain": "workbench",
+      "title": "标定标记预览定位",
+      "summary": "经人工批准，在当前图表定位指定编号与微秒时刻的已有标记并只读预览；不改变录制、采集或标定。",
+      "human": [
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/curve.rs",
+          "symbol": "CurvePanel::jump_marker",
+          "detail": "图表标记前后跳转与预览"
+        }
+      ],
+      "mcp": {
+        "status": "implemented",
+        "tool": "marker_preview",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "time_us": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "number",
+              "time_us"
+            ],
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN"
+          ]
+        }
+      },
+      "cli": [],
+      "cli_note": "仅桌面拥有当前图表与标记上下文。",
+      "contract": {
+        "input": "number 与 time_us 共同定位当前图表中已存在的唯一标记；两者均为非负整数，不接受额外参数。",
+        "result": "MCP text：人工确认后在当前图表定位该标记并只读预览，返回定位回执；不修改录制、采集、标定或设备。",
+        "errors": [
+          "MCP_ARGUMENT",
+          "MCP_DENIED",
+          "MCP_OFFLINE",
+          "MCP_EXPIRED",
+          "MCP_STOP",
+          "MCP_UNKNOWN"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "仅定位本机当前图表中已有标记，不改变录制、采集、标定或设备，不申请写权租约。"
+      },
+      "operation_events": {
+        "status": "partial",
+        "current": "桌面协作栏展示标记编号、时间与人工确认摘要，批准后只定位当前图表标记。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+      },
+      "diagnostics": [
+        "MCP_ARGUMENT",
+        "MCP_DENIED",
+        "MCP_OFFLINE",
+        "MCP_EXPIRED",
+        "MCP_STOP",
+        "MCP_UNKNOWN",
+        "找不到唯一标记或图表不可见"
+      ],
+      "examples": [
+        "openape mcp → tools/call marker_preview {\"number\":7,\"time_us\":123456}",
+        "在桌面图表核对编号与时间后批准，只读预览对应标记。"
+      ],
+      "tests": [
+        {
+          "path": "crates/ui-gpui/src/desktop/curve.rs",
+          "name": "marker_navigation_follows_time_order_and_preserves_cursors"
+        },
+        {
+          "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
+          "name": "marker_preview_requires_a_live_approval"
+        }
+      ]
+    },
+    {
       "id": "replay.report",
       "domain": "replay",
       "title": "回放报告",

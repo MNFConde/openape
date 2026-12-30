@@ -383,7 +383,8 @@ fn call_tool(request: &serde_json::Value) -> Result<String, ToolFailure> {
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
     match name {
-        "workbench_group"
+        "marker_preview"
+        | "workbench_group"
         | "project_publish"
         | "replay_report"
         | "session_status"

@@ -979,6 +979,7 @@ class RunTests(unittest.TestCase):
                 patch.object(diagnostics, "verify", return_value=1),
                 patch.object(diagnostics.subprocess, "run") as run,
             ):
+                run.side_effect = self.fake_run
                 self.assertEqual(diagnostics.run(root, "linux", "a" * 40), 1)
             env = run.call_args.kwargs["env"]
             self.assertEqual(env["OPENAPE_TEST_DAEMON"], str(package / "openaped"))
@@ -990,6 +991,61 @@ class RunTests(unittest.TestCase):
                 env["OPENAPE_TEST_SCRIPT_WORKER"],
                 str(package / "openape-script-worker"),
             )
+            self.assertFalse(Path(env["TMPDIR"]).exists())
+            rows = json.loads((root / "diagnostics-linux" / "results.json").read_text(encoding="utf8"))
+            self.assertEqual(rows[0]["observed"]["scope"], diagnostics.TEST_SCOPE)
+            self.assertEqual(rows[0]["observed"]["passed"], 1)
+            self.assertEqual(rows[0]["cleanup_receipt"], diagnostics.cleanup_receipt(
+                diagnostics.TEST_SCOPE, 0) | {"case_id": rows[0]["case_id"], "attachment_sha256": rows[0]["sha256"]})
+
+    @staticmethod
+    def fake_run(command, **kwargs):
+        kwargs["stdout"].write((
+            "running 1 test\n"
+            "test compile_failure_stays_local ... ok\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+            "0 filtered out; finished in 0.00s\n"
+        ).encode())
+        return SimpleNamespace(returncode=0)
+
+    def test_run_fails_cleanly_when_isolated_tmpdir_cannot_be_removed(self):
+        tmp = ROOT / "tmp"
+        tmp.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=tmp, prefix="diagnostics-run-test-") as folder:
+            root = Path(folder)
+            package = root / "linux"
+            package.mkdir()
+            (package / "SHA256SUMS").write_text("manifest", encoding="utf8")
+            (package / "COMMIT").write_text("a" * 40, encoding="utf8")
+            tests = root / "tests-linux"
+            tests.mkdir()
+            (tests / "isolation").write_bytes(b"test")
+            cases = [{
+                "schema_version": 1,
+                "case_id": "M9-03.07/isolation/compile_failure_stays_local/linux",
+                "target": "isolation",
+                "expected": "compile_failure_stays_local",
+                "attachment": "isolation-compile_failure_stays_local.log",
+                "input_sha256": hashlib.sha256(b"test").hexdigest(),
+                "fixtures": self.run_fixtures(),
+            }]
+            scratch = None
+
+            def locked_run(command, **kwargs):
+                nonlocal scratch
+                scratch = Path(kwargs["env"]["TMPDIR"])
+                return self.fake_run(command, **kwargs)
+
+            with (
+                patch.object(diagnostics, "plan", return_value=cases),
+                patch.object(diagnostics, "verify", return_value=1),
+                patch.object(diagnostics.subprocess, "run", side_effect=locked_run),
+                patch.object(diagnostics.shutil, "rmtree", side_effect=OSError("locked")),
+            ):
+                with self.assertRaisesRegex(ValueError, "清理失败"):
+                    diagnostics.run(root, "linux", "a" * 40)
+            self.assertIsNotNone(scratch)
+            self.addCleanup(shutil.rmtree, scratch, True)
 
     def test_run_rejects_stale_commit_or_mismatched_fixture_digest(self):
         tmp = ROOT / "tmp"
@@ -1160,13 +1216,16 @@ class GuideTests(unittest.TestCase):
                 return ("127.0.0.1", 43210)
 
         class FakeProcess:
+            stopped = False
+
             def poll(self):
-                return None
+                return 0 if self.stopped else None
 
             def terminate(self):
-                pass
+                self.stopped = True
 
             def wait(self, timeout=None):
+                self.stopped = True
                 return 0
 
         discovered = []
@@ -1196,10 +1255,12 @@ class GuideTests(unittest.TestCase):
             patch.object(diagnostics.subprocess, "Popen", return_value=FakeProcess()),
             patch.object(diagnostics.subprocess, "run", side_effect=fake_run),
         ):
-            payload = diagnostics.guide(self.package, "linux", "openaped")
+            drill.return_value = 0
+            payload, receipt = diagnostics.guide(self.package, "linux", "openaped")
 
         drill.assert_called_once_with(self.package, "linux", "openaped")
         self.assertEqual(json.loads(payload), diagnostics.SUMMARY)
+        self.assertEqual(receipt, diagnostics.cleanup_receipt(diagnostics.GUIDE_SCOPE, 0))
         self.assertEqual(discovered, [(self.package, "linux", "127.0.0.1:43210")])
         self.assertEqual(sessions, [self.commands, [self.commands[0], self.commands[-1]]])
 
@@ -1230,21 +1291,27 @@ class EvidenceTests(unittest.TestCase):
         for row in rows:
             path = self.directory / row["attachment"]
             if row["target"] == diagnostics.GUIDE:
-                path.write_bytes(json.dumps(diagnostics.SUMMARY, sort_keys=True).encode())
+                log = json.dumps(diagnostics.SUMMARY, sort_keys=True)
+                path.write_bytes(log.encode())
             else:
                 lines = ["running 1 test", f"test {row['expected']} ... ok"]
-                extra = {}
                 if row["expected"] in diagnostics.RECOVERY:
                     observed = diagnostics.RECOVERY[row["expected"]]
                     lines.append("OPENAPE_RECOVERY " + json.dumps(observed))
-                    extra["observed"] = observed
                 lines.append(
                     "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
                     "0 filtered out; finished in 0.00s"
                 )
-                path.write_text("\n".join(lines) + "\n", encoding="utf8")
-                row.update(**extra)
+                log = "\n".join(lines) + "\n"
+                path.write_text(log, encoding="utf8")
+            row["observed"] = diagnostics.observed_evidence(row, log)
+            row["cleanup_receipt"] = diagnostics.cleanup_receipt(
+                diagnostics.GUIDE_SCOPE if row["target"] == diagnostics.GUIDE
+                else diagnostics.TEST_SCOPE,
+                0,
+            )
             row.update(status="passed", elapsed=1, exit_code=0, sha256=self.sha256(path))
+            row["cleanup_receipt"].update(case_id=row["case_id"], attachment_sha256=row["sha256"])
             attachments[row["attachment"]] = path.read_bytes()
         self.results_text = json.dumps(rows)
         self.attachments = attachments
@@ -1288,6 +1355,155 @@ class EvidenceTests(unittest.TestCase):
 
     def test_accepts_complete_evidence(self):
         self.assertEqual(self.verify(), len(self.cases))
+        rows = self.rows()
+        self.assertTrue(all("observed" in row for row in rows))
+        self.assertTrue(all("cleanup_receipt" in row for row in rows))
+        for row in rows:
+            if row["expected"] in diagnostics.RECOVERY:
+                self.assertEqual(row["observed"], diagnostics.RECOVERY[row["expected"]])
+            elif row["target"] == diagnostics.GUIDE:
+                self.assertEqual(row["observed"]["scope"], diagnostics.GUIDE_SCOPE)
+            else:
+                self.assertEqual(row["observed"]["scope"], diagnostics.TEST_SCOPE)
+                self.assertEqual(row["observed"]["passed"], 1)
+                self.assertEqual(row["observed"]["failed"], 0)
+                self.assertEqual(row["observed"]["ignored"], 0)
+
+    def test_observed_tracks_actual_output_not_fixed_values(self):
+        self.restore()
+        rows = self.rows()
+        row = next(row for row in rows
+                   if row["expected"] not in diagnostics.RECOVERY
+                   and row["target"] != diagnostics.GUIDE)
+        path = self.directory / row["attachment"]
+        text = path.read_text(encoding="utf8").replace(
+            "0 filtered out; finished in 0.00s",
+            "7 filtered out; finished in 1.25s",
+        )
+        path.write_text(text, encoding="utf8")
+        row["observed"] = diagnostics.observed_evidence(row, text)
+        self.assertEqual(row["observed"]["filtered_out"], 7)
+        self.assertEqual(row["observed"]["finished_s"], 1.25)
+        row["sha256"] = self.sha256(path)
+        row["cleanup_receipt"]["attachment_sha256"] = row["sha256"]
+        self.write_results(rows)
+        self.assertEqual(self.verify(), len(self.cases))
+
+    def test_rejects_swapped_cleanup_receipts(self):
+        self.restore()
+        rows = self.rows()
+        rows[0]["cleanup_receipt"] = rows[1]["cleanup_receipt"]
+        self.write_results(rows)
+        with self.assertRaisesRegex(ValueError, "清理回执与用例或附件不匹配"):
+            self.verify()
+
+    def test_accepts_runner_removed_entry_count_in_cleanup_receipt(self):
+        self.restore()
+        rows = self.rows()
+        rows[0]["cleanup_receipt"]["entries_removed"] = 3
+        self.write_results(rows)
+        self.assertEqual(self.verify(), len(self.cases))
+
+    def test_rejects_missing_or_tampered_observed(self):
+        for label, select in (
+            ("test", lambda row: row["target"] != diagnostics.GUIDE
+             and row["expected"] not in diagnostics.RECOVERY),
+            ("recovery", lambda row: row["expected"] in diagnostics.RECOVERY),
+            ("guide", lambda row: row["target"] == diagnostics.GUIDE),
+        ):
+            with self.subTest(label=f"missing_{label}_observed"):
+                self.restore()
+                rows = self.rows()
+                row = next(row for row in rows if select(row))
+                del row["observed"]
+                self.write_results(rows)
+                with self.assertRaises(ValueError):
+                    self.verify()
+
+        for label, mutate in (
+            ("wrong_scope", lambda observed: observed.__setitem__("scope", "forged")),
+            ("wrong_filtered_out",
+             lambda observed: observed.__setitem__("filtered_out", observed["filtered_out"] + 1)),
+            ("wrong_passed", lambda observed: observed.__setitem__("passed", 2)),
+            ("extra_field", lambda observed: observed.__setitem__("forged", True)),
+            ("missing_field", lambda observed: observed.pop("finished_s")),
+        ):
+            with self.subTest(label=label):
+                self.restore()
+                rows = self.rows()
+                row = next(row for row in rows
+                           if row["expected"] not in diagnostics.RECOVERY
+                           and row["target"] != diagnostics.GUIDE)
+                mutate(row["observed"])
+                self.write_results(rows)
+                with self.assertRaises(ValueError):
+                    self.verify()
+
+        for label, select, mutate in (
+            ("forged_recovery", lambda row: row["expected"] in diagnostics.RECOVERY,
+             lambda observed: observed.__setitem__("restored", "forged")),
+            ("missing_recovery", lambda row: row["expected"] in diagnostics.RECOVERY,
+             lambda observed: observed.pop("before")),
+            ("forged_guide", lambda row: row["target"] == diagnostics.GUIDE,
+             lambda observed: observed.__setitem__("reacquired", False)),
+            ("missing_guide_scope", lambda row: row["target"] == diagnostics.GUIDE,
+             lambda observed: observed.pop("scope")),
+        ):
+            with self.subTest(label=label):
+                self.restore()
+                rows = self.rows()
+                row = next(row for row in rows if select(row))
+                mutate(row["observed"])
+                self.write_results(rows)
+                with self.assertRaises(ValueError):
+                    self.verify()
+
+    def test_rejects_missing_or_tampered_cleanup_receipts(self):
+        for label, select in (
+            ("test", lambda row: row["target"] != diagnostics.GUIDE),
+            ("guide", lambda row: row["target"] == diagnostics.GUIDE),
+        ):
+            with self.subTest(label=f"missing_{label}_receipt"):
+                self.restore()
+                rows = self.rows()
+                row = next(row for row in rows if select(row))
+                del row["cleanup_receipt"]
+                self.write_results(rows)
+                with self.assertRaises(ValueError):
+                    self.verify()
+
+        for label, mutate in (
+            ("false_isolated", lambda receipt: receipt.__setitem__("isolated_tmpdir", False)),
+            ("false_removed", lambda receipt: receipt.__setitem__("removed", False)),
+            ("false_absent", lambda receipt: receipt.__setitem__("absent", False)),
+            ("false_process_exited", lambda receipt: receipt.__setitem__("process_exited", False)),
+            ("negative_entries", lambda receipt: receipt.__setitem__("entries_removed", -1)),
+            ("bool_entries", lambda receipt: receipt.__setitem__("entries_removed", True)),
+            ("string_entries", lambda receipt: receipt.__setitem__("entries_removed", "0")),
+            ("nonzero_exit", lambda receipt: receipt.__setitem__("exit_code", 1)),
+            ("wrong_scope", lambda receipt: receipt.__setitem__(
+                "scope", diagnostics.GUIDE_SCOPE
+                if receipt["scope"] == diagnostics.TEST_SCOPE else diagnostics.TEST_SCOPE)),
+            ("missing_key", lambda receipt: receipt.pop("removed")),
+            ("extra_key", lambda receipt: receipt.__setitem__("forged", True)),
+        ):
+            with self.subTest(label=label):
+                self.restore()
+                rows = self.rows()
+                row = next(row for row in rows if row["target"] != diagnostics.GUIDE)
+                mutate(row["cleanup_receipt"])
+                self.write_results(rows)
+                with self.assertRaises(ValueError):
+                    self.verify()
+
+        with self.subTest(label="guide_wrong_scope"):
+            self.restore()
+            rows = self.rows()
+            row = next(row for row in rows if row["target"] == diagnostics.GUIDE)
+            row["cleanup_receipt"]["scope"] = diagnostics.TEST_SCOPE
+            self.write_results(rows)
+            with self.assertRaises(ValueError):
+                self.verify()
 
     def test_rejects_missing_plan_results_rows_and_attachments(self):
         for label in ("results_file", "plan_file", "attachment", "guide_attachment"):

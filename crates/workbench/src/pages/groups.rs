@@ -1271,4 +1271,68 @@ mod tests {
         assert!(w.redo_page_edit());
         assert!(w.page_group_revision() > after_undo);
     }
+
+    #[test]
+    fn hidden_chart_keeps_group_shared_axis_and_acquisition_counts() {
+        let mut w = Workbench::new(16.try_into().unwrap());
+        seed(&mut w, &["A/rpm", "B/rpm", "can:rpm"]);
+        w.restore_pages(
+            vec![
+                ("工况".into(), strings(&["A/rpm", "B/rpm", "can:rpm"])),
+                ("复用".into(), strings(&["A/rpm"])),
+            ],
+            0,
+        )
+        .unwrap();
+        assert!(w.create_page_group("动力"));
+        w.set_page_group_members("动力", &strings(&["A/rpm", "B/rpm"]))
+            .unwrap();
+        w.share_page_group("动力").unwrap();
+        let groups = w.page_groups();
+        let revision = w.page_group_revision();
+        assert!(w.set_chart_hidden(true));
+        let before = w.counts();
+        let before_a = w.curve("A/rpm").expect("A 历史").len();
+        let before_b = w.curve("B/rpm").expect("B 历史").len();
+
+        for (time, a, b) in [(10, 1.0, 2.0), (20, 3.0, 4.0)] {
+            w.apply(Event::Value(
+                "A/rpm".into(),
+                Point {
+                    time_us: time,
+                    raw: Raw::Daq(a),
+                    value: a,
+                },
+            ));
+            w.apply(Event::Value(
+                "B/rpm".into(),
+                Point {
+                    time_us: time,
+                    raw: Raw::Daq(b),
+                    value: b,
+                },
+            ));
+            w.apply(Event::DaqReceived);
+        }
+
+        assert!(w.chart_hidden());
+        assert_eq!(w.counts(), (before.0 + 2, before.1));
+        assert_eq!(w.curve("A/rpm").expect("A 历史").len(), before_a + 2);
+        assert_eq!(w.curve("B/rpm").expect("B 历史").len(), before_b + 2);
+        assert_eq!(w.shared_members(), ["A/rpm", "B/rpm"]);
+        assert_eq!(w.page_groups(), groups);
+        assert_eq!(w.page_group_revision(), revision);
+        assert_eq!(w.selected(), ["A/rpm", "B/rpm", "can:rpm"]);
+
+        assert!(w.set_chart_hidden(false));
+        assert_eq!(w.shared_members(), ["A/rpm", "B/rpm"]);
+        assert_eq!(w.page_group_revision(), revision);
+        assert_eq!(
+            w.curve("A/rpm")
+                .expect("A 历史")
+                .back()
+                .map(|point| point.time_us),
+            Some(20)
+        );
+    }
 }
