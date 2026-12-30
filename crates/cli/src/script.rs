@@ -5,8 +5,6 @@
 //! 打成终端可读或 `--json`，并让 MCP 客户端按工具名调用同一套实现——一份
 //! 实现、三个出口，不写第二份判定逻辑。
 
-use std::io::{BufRead, Write};
-
 use openape_diag::{
     Diagnostic, Domain, ExecutionState, Fault, FaultCode, RecoveryState, RetryCondition, Severity,
     Target,
@@ -16,6 +14,8 @@ use openape_script::{
     ABI_VERSION, BatchIn, Capability, Code, DtoIn, Limits, LoadOptions, RawFrameIn, ScriptError,
     ScriptHost, SignalIn, engine, vectors,
 };
+
+mod mcp;
 
 /// 校验一份脚本：编译、初始化、跑一拍合成输入，返回诊断文案。
 ///
@@ -131,67 +131,10 @@ pub fn samples() -> String {
 
 /// MCP（Model Context Protocol）服务端：标准输入输出，按行 JSON-RPC 2.0。
 ///
-/// 只实现工具发现与调用两件事：`initialize`、`tools/list`、`tools/call`、
-/// `ping`。工具与 CLI 走同一套实现——AI 侧拿到的是同一份诊断，不另造话术。
+/// 暴露工具、本机离线资源与常用流程提示。Resources 和 Prompts 只返回
+/// 编译进二进制的静态内容，不读取宿主路径或运行记录，也不触发工具、写权或设备操作。
 pub fn mcp_server() -> i32 {
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { return 1 };
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(request) = serde_json::from_str::<serde_json::Value>(line) else {
-            let _ = writeln!(
-                stdout,
-                "{}",
-                serde_json::json!({"jsonrpc": "2.0", "id": null,
-                    "error": {"code": -32700, "message": "解析 JSON 失败"}})
-            );
-            continue;
-        };
-        let id = request.get("id").cloned();
-        let method = request.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        // 通知（没有 id）不需要响应。
-        if id.is_none()
-            || id
-                .as_ref()
-                .is_some_and(|id| !id.is_string() && !id.is_number())
-        {
-            continue;
-        }
-        let response = match method {
-            "initialize" => serde_json::json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "openape", "version": env!("CARGO_PKG_VERSION")},
-            }),
-            "ping" => serde_json::json!({}),
-            "tools/list" => serde_json::json!({"tools": tool_list()}),
-            "tools/call" => match call_tool(&request) {
-                Ok(text) => serde_json::json!({
-                    "content": [{"type": "text", "text": text}],
-                    "isError": false,
-                }),
-                Err(failure) => failure.response(),
-            },
-            other => {
-                let _ = writeln!(
-                    stdout,
-                    "{}",
-                    serde_json::json!({"jsonrpc": "2.0", "id": id,
-                        "error": {"code": -32601, "message": format!("未知方法 {other}")}})
-                );
-                continue;
-            }
-        };
-        let envelope = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": response});
-        if writeln!(stdout, "{envelope}").is_err() || stdout.flush().is_err() {
-            return 0;
-        }
-    }
-    0
+    mcp::serve()
 }
 
 fn tool_list() -> Vec<serde_json::Value> {
@@ -393,6 +336,7 @@ fn call_tool(request: &serde_json::Value) -> Result<String, ToolFailure> {
         | "workbench_group"
         | "project_publish"
         | "replay_report"
+        | "operation_history"
         | "session_status"
         | "calibration_write"
         | "calibration_selection" => {

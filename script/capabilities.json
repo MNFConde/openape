@@ -2,6 +2,90 @@
   "schema_version": 1,
   "capabilities": [
     {
+      "id": "session.operation_history",
+      "domain": "session",
+      "title": "本次协作记录",
+      "summary": "桌面可翻页查看本次会话的协作记录，MCP 经单次确认后只能读取最近 32 条脱敏摘要。",
+      "human": [
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/assist.rs",
+          "symbol": "Workspace::assist_bar",
+          "detail": "协作记录可翻页查阅本次会话的审计序号与结果"
+        }
+      ],
+      "mcp": {
+        "status": "implemented",
+        "tool": "operation_history",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN"
+          ]
+        }
+      },
+      "cli": [],
+      "cli_note": "只经工作台人工批准的 MCP 本机协作通道读取。",
+      "contract": {
+        "input": "无参数，冻结审批前已经产生的事件。",
+        "result": "MCP text 内为 JSON，含 schema_version、last_seq、truncated 和按序排列的 events，仅含序号、时间、来源、任务、操作、动作及进度。",
+        "errors": [
+          "MCP_ARGUMENT",
+          "MCP_DENIED",
+          "MCP_OFFLINE",
+          "MCP_EXPIRED",
+          "MCP_STOP",
+          "MCP_UNKNOWN"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "单次人工批准，仅返回脱敏事件，不含用户输入或设备值。"
+      },
+      "operation_events": {
+        "status": "partial",
+        "current": "本机协作栏显示来源、进度、历史与审计。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+      },
+      "diagnostics": [
+        "MCP_ARGUMENT",
+        "MCP_DENIED",
+        "MCP_OFFLINE",
+        "MCP_EXPIRED",
+        "MCP_STOP",
+        "MCP_UNKNOWN"
+      ],
+      "examples": [
+        "桌面协作记录 → 更早记录 → 回到最新",
+        "openape mcp → tools/call operation_history {}"
+      ],
+      "tests": [
+        {
+          "path": "crates/desktop-source/src/assist.rs",
+          "name": "history_is_ordered_bounded_and_excludes_operator_text"
+        },
+        {
+          "path": "crates/ui-gpui/src/desktop/assist.rs",
+          "name": "history_page_stays_on_audit_sequence_during_new_observations"
+        }
+      ]
+    },
+    {
       "id": "session.status",
       "domain": "session",
       "title": "会话状态查询",

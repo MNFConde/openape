@@ -50,6 +50,8 @@ pub enum AssistedAction {
     ReplayReport {},
     /// 仅允许发布桌面当前已预览的工程包。
     ProjectPublish {},
+    /// 当前工作台会话最近一页协作审计摘要。
+    OperationHistory {},
     /// 当前写权和标定目录。
     SessionStatus {},
     /// 仅限一个有名的标量，提交前核对原值。

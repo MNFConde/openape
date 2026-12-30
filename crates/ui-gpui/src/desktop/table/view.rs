@@ -36,32 +36,15 @@ pub(super) enum Row {
     Signal(SignalRow),
 }
 
-#[derive(Clone, Default, PartialEq, Eq)]
-struct SnapshotKey {
-    summary_len: usize,
-    summary_ptr: usize,
-    signals: usize,
-    first: Option<(usize, usize, usize, usize, usize, usize)>,
-}
-
 #[derive(Default)]
 pub(super) struct ViewCache {
     valid: bool,
     page: usize,
     revision: u64,
     query: String,
-    total: usize,
-    head: Option<String>,
-    tail: Option<String>,
     unselected_collapsed: bool,
-    snapshot: SnapshotKey,
+    signature: ((u64, usize), u64),
     rows: Vec<Row>,
-}
-
-impl ViewCache {
-    pub(super) fn invalidate(&mut self) {
-        self.valid = false;
-    }
 }
 
 pub(super) fn visible_row_count(model: &WorkspaceModel, state: &SharedState) -> usize {
@@ -80,17 +63,23 @@ pub(super) fn visible_row(
 
 fn ensure(model: &WorkspaceModel, state: &SharedState) {
     let unselected_collapsed = state.borrow().unselected_collapsed;
+    let signature = model.signal_cache_key();
     let stale = {
         let state = state.borrow();
-        !key_matches(model, &state.view, unselected_collapsed)
+        !key_matches(model, &state.view, unselected_collapsed, signature)
     };
     if stale {
-        let cache = build_cache(model, unselected_collapsed);
+        let cache = build_cache(model, unselected_collapsed, signature);
         state.borrow_mut().view = cache;
     }
 }
 
-fn key_matches(model: &WorkspaceModel, cache: &ViewCache, unselected_collapsed: bool) -> bool {
+fn key_matches(
+    model: &WorkspaceModel,
+    cache: &ViewCache,
+    unselected_collapsed: bool,
+    signature: ((u64, usize), u64),
+) -> bool {
     if !cache.valid || cache.unselected_collapsed != unselected_collapsed {
         return false;
     }
@@ -101,26 +90,14 @@ fn key_matches(model: &WorkspaceModel, cache: &ViewCache, unselected_collapsed: 
     if cache.query != model.signal_filter().trim() {
         return false;
     }
-    let table = model.data.table();
-    let total = table.row_count();
-    if cache.total != total {
-        return false;
-    }
-    if cache.head.as_deref() != table.row(0).map(|(id, _)| id) {
-        return false;
-    }
-    if cache.tail.as_deref()
-        != total
-            .checked_sub(1)
-            .and_then(|index| table.row(index))
-            .map(|(id, _)| id)
-    {
-        return false;
-    }
-    cache.snapshot == snapshot_key(&model.snapshot)
+    cache.signature == signature
 }
 
-fn build_cache(model: &WorkspaceModel, unselected_collapsed: bool) -> ViewCache {
+fn build_cache(
+    model: &WorkspaceModel,
+    unselected_collapsed: bool,
+    signature: ((u64, usize), u64),
+) -> ViewCache {
     let page = model.data.active_page();
     let revision = model.data.page_group_revision();
     let query = model.signal_filter().trim().to_owned();
@@ -130,7 +107,6 @@ fn build_cache(model: &WorkspaceModel, unselected_collapsed: bool) -> ViewCache 
     let selected = model.data.selected().to_vec();
     let shared = model.data.shared_members().to_vec();
     let groups = model.data.page_groups();
-    let snapshot = snapshot_key(&model.snapshot);
     let sampled: HashMap<&str, usize> = (0..total)
         .filter_map(|index| table.row(index).map(|(id, _)| (id, index)))
         .collect();
@@ -263,14 +239,8 @@ fn build_cache(model: &WorkspaceModel, unselected_collapsed: bool) -> ViewCache 
         page,
         revision,
         query,
-        total,
-        head: table.row(0).map(|(id, _)| id.to_owned()),
-        tail: total
-            .checked_sub(1)
-            .and_then(|index| table.row(index))
-            .map(|(id, _)| id.to_owned()),
         unselected_collapsed,
-        snapshot,
+        signature,
         rows,
     }
 }
@@ -288,25 +258,6 @@ pub(super) fn group_heading(group: &GroupRow, filter_active: bool) -> String {
         heading.push_str(" · 已折叠");
     }
     heading
-}
-
-fn snapshot_key(snapshot: &Snapshot) -> SnapshotKey {
-    let first = snapshot.signals.iter().next().map(|(id, details)| {
-        (
-            id.as_ptr() as usize,
-            id.len(),
-            details.alias.as_ptr() as usize,
-            details.alias.len(),
-            details.unit.as_ptr() as usize,
-            details.unit.len(),
-        )
-    });
-    SnapshotKey {
-        summary_len: snapshot.summary.len(),
-        summary_ptr: snapshot.summary.as_ptr() as usize,
-        signals: snapshot.signals.len(),
-        first,
-    }
 }
 
 fn matches_signal(snapshot: &Snapshot, id: &str, query: &str) -> bool {

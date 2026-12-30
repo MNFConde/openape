@@ -11,6 +11,10 @@
 //! 重开从归档目录重新读取并复算：MF4 用独立读端重新解析，CDFX 差异按前后
 //! 文件重新计算，工程引用按包内依赖重新核对。缺件、篡改和未支持的轴引用
 //! 分别进入校验报告，不静默忽略。
+//!
+//! `ExperimentArchive::new` 保持回放轻量报告用途；完整可复现实验必须由
+//! [`ReproducibleExperimentInput`] 严格构建，清单类别明确区分为
+//! [`ArchiveKind::ReplayReport`] 与 [`ArchiveKind::ReproducibleExperiment`]。
 
 use crate::portable::{DependencyKind, PortableFile, PortableProject, dependency_config};
 use openape_format_mf4::Reader;
@@ -27,8 +31,12 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+mod complete;
+pub use complete::{ArchiveKind, ExperimentArtifact, ReproducibleExperimentInput};
+
 /// 当前试验归档格式版本。
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
+const LEGACY_SCHEMA_VERSION: u32 = 1;
 /// 归档清单文件名。
 pub const MANIFEST_FILE: &str = "manifest.json";
 /// 校验清单文件名。
@@ -516,6 +524,8 @@ pub struct VerificationIssue {
 pub struct Verification {
     /// 清单格式版本。
     pub schema_version: u32,
+    /// 清单声明的归档类别。
+    pub kind: ArchiveKind,
     /// 归档是否经过脱敏。
     pub redacted: bool,
     /// 从清单读取的试验信息。
@@ -548,9 +558,16 @@ impl Verification {
             && self.invalid.is_empty()
     }
 
-    /// 完整校验是否通过：完整性通过且没有未支持的轴引用。
+    /// 按清单声明类别是否完整：完整性通过且没有未支持的轴引用。
+    /// 轻量回放报告可通过本项，但不会因此成为可复现实验。
     pub fn ok(&self) -> bool {
         self.integrity_ok() && self.unsupported_axes.is_empty()
+    }
+
+    /// 是否通过可复现实验门禁：清单必须明确声明为可复现实验，
+    /// 并通过完整性、必选材料及轴引用校验。
+    pub fn reproducible_ok(&self) -> bool {
+        self.kind == ArchiveKind::ReproducibleExperiment && self.ok()
     }
 }
 
@@ -567,10 +584,13 @@ pub struct ExperimentArchive {
     pub redacted: bool,
     files: Vec<ArchiveFile>,
     cdfx: Option<CdfxPair>,
+    kind: ArchiveKind,
 }
 
 impl ExperimentArchive {
-    /// 新建归档并校验试验信息。
+    /// 新建回放轻量归档并校验试验信息。
+    ///
+    /// 需要可复现实验语义时使用 [`ExperimentArchive::from_reproducible`]。
     pub fn new(info: ExperimentInfo) -> BoxResult<Self> {
         info.validate()?;
         Ok(Self {
@@ -580,7 +600,13 @@ impl ExperimentArchive {
             redacted: false,
             files: Vec::new(),
             cdfx: None,
+            kind: ArchiveKind::ReplayReport,
         })
+    }
+
+    /// 当前归档类别。
+    pub fn kind(&self) -> ArchiveKind {
+        self.kind
     }
 
     /// 追加一条事件，要求时间不倒退。
@@ -765,6 +791,7 @@ impl ExperimentArchive {
             redacted: true,
             files,
             cdfx: self.cdfx.clone(),
+            kind: self.kind,
         })
     }
 
@@ -803,6 +830,7 @@ impl ExperimentArchive {
             recordings.sort_by(|left, right| left.path.cmp(&right.path));
             let manifest = Manifest {
                 schema_version: SCHEMA_VERSION,
+                kind: self.kind,
                 redacted: self.redacted,
                 info: self.info.clone(),
                 event_count: self.events.len() as u64,
@@ -990,6 +1018,7 @@ impl ExperimentArchive {
         }
         validate_path_set(&paths)?;
         self.validate_project()?;
+        complete::ensure_complete(self)?;
         Ok(())
     }
 
@@ -1098,6 +1127,8 @@ struct Payload<'a> {
 #[serde(deny_unknown_fields)]
 struct Manifest {
     schema_version: u32,
+    #[serde(default)]
+    kind: ArchiveKind,
     redacted: bool,
     info: ExperimentInfo,
     event_count: u64,
@@ -1663,28 +1694,6 @@ fn read_archive(dir: &Path) -> Result<(ExperimentArchive, Verification), String>
         .cloned()
         .collect();
 
-    tampered.sort_by(|left, right| left.path.cmp(&right.path));
-    invalid.sort_by(|left, right| {
-        left.path
-            .cmp(&right.path)
-            .then_with(|| left.detail.cmp(&right.detail))
-    });
-    invalid.dedup();
-
-    let verification = Verification {
-        schema_version: manifest.schema_version,
-        redacted: manifest.redacted,
-        info: manifest.info.clone(),
-        recordings,
-        events: events.len() as u64,
-        cdfx_changes,
-        missing: missing.into_iter().collect(),
-        tampered,
-        unexpected: unexpected.into_iter().collect(),
-        invalid,
-        unsupported_axes,
-    };
-
     let mut files = Vec::new();
     for entry in valid_entries.iter().copied() {
         if matches!(
@@ -1713,6 +1722,33 @@ fn read_archive(dir: &Path) -> Result<(ExperimentArchive, Verification), String>
         redacted: manifest.redacted,
         files,
         cdfx,
+        kind: manifest.kind,
+    };
+    for issue in complete::completeness_issues(&archive) {
+        push_invalid(&mut invalid, &issue.path, issue.detail);
+    }
+
+    tampered.sort_by(|left, right| left.path.cmp(&right.path));
+    invalid.sort_by(|left, right| {
+        left.path
+            .cmp(&right.path)
+            .then_with(|| left.detail.cmp(&right.detail))
+    });
+    invalid.dedup();
+
+    let verification = Verification {
+        schema_version: manifest.schema_version,
+        kind: archive.kind,
+        redacted: archive.redacted,
+        info: archive.info.clone(),
+        recordings,
+        events: archive.events.len() as u64,
+        cdfx_changes,
+        missing: missing.into_iter().collect(),
+        tampered,
+        unexpected: unexpected.into_iter().collect(),
+        invalid,
+        unsupported_axes,
     };
     Ok((archive, verification))
 }
@@ -1830,12 +1866,21 @@ fn parse_manifest(bytes: &[u8]) -> Result<Manifest, String> {
         .get("schema_version")
         .and_then(Value::as_u64)
         .ok_or_else(|| format!("{MANIFEST_FILE} 缺少有效的 schema_version"))?;
-    if version != u64::from(SCHEMA_VERSION) {
-        return Err(if version > u64::from(SCHEMA_VERSION) {
-            format!("试验归档版本 {version} 高于当前支持版本 {SCHEMA_VERSION}，请升级软件")
-        } else {
-            format!("不支持的试验归档版本 {version}；当前支持 {SCHEMA_VERSION}")
-        });
+    if version > u64::from(SCHEMA_VERSION) {
+        return Err(format!(
+            "试验归档版本 {version} 高于当前支持版本 {SCHEMA_VERSION}，请升级软件"
+        ));
+    }
+    if version != u64::from(LEGACY_SCHEMA_VERSION) && version != u64::from(SCHEMA_VERSION) {
+        return Err(format!(
+            "不支持的试验归档版本 {version}；当前支持 {LEGACY_SCHEMA_VERSION} 至 {SCHEMA_VERSION}"
+        ));
+    }
+    if version == u64::from(LEGACY_SCHEMA_VERSION) && object.contains_key("kind") {
+        return Err(format!("{MANIFEST_FILE} 版本 1 清单不能包含 kind"));
+    }
+    if version == u64::from(SCHEMA_VERSION) && !object.contains_key("kind") {
+        return Err(format!("{MANIFEST_FILE} 缺少有效的 kind"));
     }
     serde_json::from_value(value).map_err(|error| format!("{MANIFEST_FILE} 无效：{error}"))
 }
@@ -2966,6 +3011,46 @@ mod tests {
         archive
     }
 
+    fn sample_reproducible_input(
+        root: &Path,
+        with_axis_reference: bool,
+    ) -> ReproducibleExperimentInput {
+        let project = PortableProject::new(
+            "schema_version = 1\na2l = \"dependencies/ecu.a2l\"\n",
+            vec![PortableFile::new(
+                "dependencies/ecu.a2l",
+                DependencyKind::A2l,
+                b"ASAP2\n".to_vec(),
+            )],
+        )
+        .unwrap();
+        ReproducibleExperimentInput {
+            info: sample_info(),
+            recordings: vec![ExperimentArtifact::new("run.mf4", sample_mf4(root))],
+            events: vec![
+                ExperimentEvent::new(0, "start"),
+                ExperimentEvent::new(500_000, "stop"),
+            ],
+            cdfx_before: sample_cdfx("6500", false).into_bytes(),
+            cdfx_after: sample_cdfx("6600", with_axis_reference).into_bytes(),
+            project,
+            dependencies: vec![ExperimentArtifact::new(
+                "notes.dbc",
+                b"VERSION \"\"\n".to_vec(),
+            )],
+            scripts: vec![ExperimentArtifact::new(
+                "check.lua",
+                b"print(\"ok\")\n".to_vec(),
+            )],
+            audits: vec![ExperimentArtifact::new(
+                "write-audit.jsonl",
+                b"{\"ok\":true}\n".to_vec(),
+            )],
+            reports: vec![ExperimentArtifact::new("report.md", b"# Report\n".to_vec())],
+            axis_references: Vec::new(),
+        }
+    }
+
     fn read_sums(root: &Path) -> BTreeMap<String, String> {
         parse_checksums(&fs::read(root.join(CHECKSUM_FILE)).unwrap()).unwrap()
     }
@@ -3081,6 +3166,270 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[1].timestamp_us, 500_000);
         assert_eq!(rows[1].values, [1500.0, 21.5]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn builds_and_strictly_verifies_reproducible_experiment() {
+        let root = temp_dir("reproducible-roundtrip");
+        let archive = sample_reproducible_input(&root, false).build().unwrap();
+        assert_eq!(archive.kind(), ArchiveKind::ReproducibleExperiment);
+        let out = root.join("archive");
+        archive.export(&out).unwrap();
+
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(out.join(MANIFEST_FILE)).unwrap()).unwrap();
+        assert_eq!(manifest["schema_version"], json!(SCHEMA_VERSION));
+        assert_eq!(manifest["kind"], json!("reproducible_experiment"));
+
+        let report = ExperimentArchive::verify(&out).unwrap();
+        assert_eq!(report.schema_version, SCHEMA_VERSION);
+        assert_eq!(report.kind, ArchiveKind::ReproducibleExperiment);
+        assert!(report.ok(), "{report:?}");
+        assert!(report.reproducible_ok(), "{report:?}");
+        let strict = ExperimentArchive::verify_reproducible(&out).unwrap();
+        assert!(strict.reproducible_ok(), "{strict:?}");
+
+        let reopened = ExperimentArchive::open(&out).unwrap();
+        assert_eq!(reopened.kind(), ArchiveKind::ReproducibleExperiment);
+        assert_eq!(reopened.events.len(), 2);
+        assert!(reopened.file("project.toml").is_some());
+        assert!(reopened.file("dependencies/ecu.a2l").is_some());
+        assert!(reopened.file("scripts/check.lua").is_some());
+        assert!(reopened.file("audit/write-audit.jsonl").is_some());
+        assert!(reopened.file("report/report.md").is_some());
+
+        let redacted = archive.redacted(&Redaction::new()).unwrap();
+        assert_eq!(redacted.kind(), ArchiveKind::ReproducibleExperiment);
+        let redacted_out = root.join("redacted");
+        redacted.export(&redacted_out).unwrap();
+        assert!(
+            ExperimentArchive::verify_reproducible(&redacted_out)
+                .unwrap()
+                .reproducible_ok()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_incomplete_or_inconsistent_reproducible_inputs() {
+        let root = temp_dir("reproducible-input");
+        let base = sample_reproducible_input(&root, false);
+
+        let mut input = base.clone();
+        input.recordings.clear();
+        assert!(input.build().unwrap_err().contains("缺少 MF4 录制"));
+
+        let mut input = base.clone();
+        input.events.clear();
+        assert!(input.build().unwrap_err().contains("缺少时间轴事件"));
+
+        let mut input = base.clone();
+        input.cdfx_before.clear();
+        assert!(input.build().unwrap_err().contains("CDFX"));
+
+        let mut input = base.clone();
+        input.cdfx_before = b"<SW-AXIS-CONTS>".to_vec();
+        assert!(input.build().unwrap_err().contains("CDFX"));
+
+        let mut input = base.clone();
+        input.project = PortableProject::new("schema_version = 1\n", Vec::new()).unwrap();
+        input.dependencies.clear();
+        assert!(input.build().unwrap_err().contains("缺少工程依赖"));
+
+        let mut input = base.clone();
+        input.scripts.clear();
+        assert!(input.build().unwrap_err().contains("缺少脚本"));
+
+        let mut input = base.clone();
+        input.audits.clear();
+        assert!(input.build().unwrap_err().contains("缺少审计"));
+
+        let mut input = base.clone();
+        input.reports.clear();
+        assert!(input.build().unwrap_err().contains("缺少报告"));
+
+        let mut input = base.clone();
+        input.info.experiment_id.clear();
+        assert!(input.build().unwrap_err().contains("缺少试验编号"));
+
+        let mut input = base.clone();
+        input.info.started_at_unix_ms = 0;
+        assert!(input.build().unwrap_err().contains("缺少试验开始时间"));
+
+        let mut input = base.clone();
+        input.info.finished_at_unix_ms = 0;
+        assert!(input.build().unwrap_err().contains("缺少试验结束时间"));
+
+        let mut input = base.clone();
+        input.info.versions.clear();
+        assert!(input.build().unwrap_err().contains("缺少版本信息"));
+
+        let mut input = base.clone();
+        input.info.versions.insert("daemon".into(), " ".into());
+        assert!(input.build().unwrap_err().contains("版本信息存在空值"));
+
+        let mut input = base.clone();
+        input.recordings[0].name = "../run.mf4".into();
+        assert!(input.build().unwrap_err().contains("非法相对路径"));
+
+        let mut input = base.clone();
+        input.events.reverse();
+        assert!(input.build().unwrap_err().contains("事件时间倒退"));
+
+        let mut input = base.clone();
+        input.dependencies = vec![ExperimentArtifact::new(
+            "dependencies/ecu.a2l",
+            b"ASAP2\n".to_vec(),
+        )];
+        assert!(input.build().unwrap_err().contains("冲突或重复"));
+
+        let mut archive = base.build().unwrap();
+        archive.events.clear();
+        let out = root.join("incomplete-after-build");
+        assert!(archive.export(&out).unwrap_err().contains("缺少时间轴事件"));
+        assert!(!out.exists(), "导出失败不应留下目标目录");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn distinguishes_replay_report_from_reproducible_experiment() {
+        let root = temp_dir("archive-kind");
+        let mut replay = ExperimentArchive::new(sample_info()).unwrap();
+        replay.add_recording("run.mf4", sample_mf4(&root)).unwrap();
+        replay.add_event(ExperimentEvent::new(0, "start")).unwrap();
+        replay
+            .add_report("report.md", b"# Replay\n".to_vec())
+            .unwrap();
+
+        let replay_dir = root.join("replay");
+        replay.export(&replay_dir).unwrap();
+        let report = ExperimentArchive::verify(&replay_dir).unwrap();
+        assert_eq!(report.kind, ArchiveKind::ReplayReport);
+        assert!(report.ok(), "{report:?}");
+        assert!(!report.reproducible_ok());
+        let error = ExperimentArchive::verify_reproducible(&replay_dir).unwrap_err();
+        assert!(error.contains("不是可复现实验"), "{error}");
+
+        let spoofed = root.join("spoofed-reproducible");
+        replay.export(&spoofed).unwrap();
+        mutate_manifest(&spoofed, |manifest| {
+            manifest["kind"] = json!("reproducible_experiment");
+        });
+        let report = ExperimentArchive::verify(&spoofed).unwrap();
+        assert_eq!(report.kind, ArchiveKind::ReproducibleExperiment);
+        assert!(!report.ok(), "冒充可复现实验必须被拒绝：{report:?}");
+        assert!(!report.reproducible_ok());
+        assert!(report.invalid.iter().any(|issue| {
+            issue.path == MANIFEST_FILE && issue.detail.contains("缺少工程配置")
+        }));
+        assert!(report.invalid.iter().any(|issue| {
+            issue.path == MANIFEST_FILE && issue.detail.contains("缺少完整的前后 CDFX 与差异")
+        }));
+        assert!(ExperimentArchive::open(&spoofed).is_err());
+        assert!(ExperimentArchive::verify_reproducible(&spoofed).is_err());
+
+        let full_dir = root.join("downgraded-replay");
+        sample_reproducible_input(&root, false)
+            .build()
+            .unwrap()
+            .export(&full_dir)
+            .unwrap();
+        mutate_manifest(&full_dir, |manifest| {
+            manifest["kind"] = json!("replay_report");
+        });
+        let report = ExperimentArchive::verify(&full_dir).unwrap();
+        assert_eq!(report.kind, ArchiveKind::ReplayReport);
+        assert!(report.ok(), "{report:?}");
+        assert!(!report.reproducible_ok());
+        let error = ExperimentArchive::verify_reproducible(&full_dir).unwrap_err();
+        assert!(error.contains("不是可复现实验"), "{error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reads_legacy_v1_manifest_and_enforces_kind_field() {
+        let root = temp_dir("archive-version");
+        let archive = sample_archive(&root, false);
+
+        let legacy = root.join("legacy");
+        archive.export(&legacy).unwrap();
+        mutate_manifest(&legacy, |manifest| {
+            manifest["schema_version"] = json!(LEGACY_SCHEMA_VERSION);
+            manifest.as_object_mut().unwrap().remove("kind");
+        });
+        let report = ExperimentArchive::verify(&legacy).unwrap();
+        assert_eq!(report.schema_version, LEGACY_SCHEMA_VERSION);
+        assert_eq!(report.kind, ArchiveKind::ReplayReport);
+        assert!(report.ok(), "{report:?}");
+        assert!(!report.reproducible_ok());
+        assert!(ExperimentArchive::open(&legacy).is_ok());
+
+        mutate_manifest(&legacy, |manifest| {
+            manifest["kind"] = json!("replay_report");
+        });
+        let error = ExperimentArchive::verify(&legacy).unwrap_err();
+        assert!(error.contains("版本 1 清单不能包含 kind"), "{error}");
+
+        let missing_kind = root.join("missing-kind");
+        archive.export(&missing_kind).unwrap();
+        mutate_manifest(&missing_kind, |manifest| {
+            manifest.as_object_mut().unwrap().remove("kind");
+        });
+        let error = ExperimentArchive::verify(&missing_kind).unwrap_err();
+        assert!(error.contains("缺少有效的 kind"), "{error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn strict_verification_reports_missing_tampered_and_unsupported_axes() {
+        let root = temp_dir("reproducible-strict-negatives");
+
+        let unsupported_dir = root.join("unsupported");
+        sample_reproducible_input(&root, true)
+            .build()
+            .unwrap()
+            .export(&unsupported_dir)
+            .unwrap();
+        let report = ExperimentArchive::verify(&unsupported_dir).unwrap();
+        assert!(report.integrity_ok(), "{report:?}");
+        assert!(!report.ok());
+        assert!(!report.reproducible_ok());
+        assert!(!report.unsupported_axes.is_empty());
+        let error = ExperimentArchive::verify_reproducible(&unsupported_dir).unwrap_err();
+        assert!(error.contains("未支持轴引用"), "{error}");
+
+        let complete = sample_reproducible_input(&root, false).build().unwrap();
+        let missing_dir = root.join("missing");
+        complete.export(&missing_dir).unwrap();
+        fs::remove_file(missing_dir.join("report/report.md")).unwrap();
+        let report = ExperimentArchive::verify(&missing_dir).unwrap();
+        assert!(!report.ok());
+        assert!(report.missing.contains(&"report/report.md".to_owned()));
+        assert!(
+            report.invalid.iter().any(|issue| {
+                issue.path == MANIFEST_FILE && issue.detail.contains("缺少报告")
+            })
+        );
+        assert!(ExperimentArchive::verify_reproducible(&missing_dir).is_err());
+
+        let tampered_dir = root.join("tampered");
+        complete.export(&tampered_dir).unwrap();
+        fs::write(tampered_dir.join("audit/write-audit.jsonl"), b"changed").unwrap();
+        let report = ExperimentArchive::verify(&tampered_dir).unwrap();
+        assert!(!report.ok());
+        assert!(
+            report
+                .tampered
+                .iter()
+                .any(|issue| issue.path == "audit/write-audit.jsonl")
+        );
+        assert!(
+            report.invalid.iter().any(|issue| {
+                issue.path == MANIFEST_FILE && issue.detail.contains("缺少审计")
+            })
+        );
+        assert!(ExperimentArchive::verify_reproducible(&tampered_dir).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 

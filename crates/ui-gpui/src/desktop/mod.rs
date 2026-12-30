@@ -3,6 +3,7 @@ mod channels;
 mod curve;
 mod editor;
 mod grid;
+mod layout;
 mod markers;
 use markers::Marker;
 mod pagination;
@@ -107,6 +108,7 @@ struct WorkspaceModel {
     restart: tokio::sync::watch::Receiver<()>,
     catalog_ids: Vec<String>,
     snapshot: openape_desktop_source::settings::Snapshot,
+    catalog_revision: u64,
 }
 
 impl WorkspaceModel {
@@ -142,6 +144,7 @@ impl WorkspaceModel {
             restart,
             catalog_ids: Vec::new(),
             snapshot: Default::default(),
+            catalog_revision: 0,
             _stream: None,
         };
         cx.spawn(async move |this,cx| {
@@ -189,6 +192,10 @@ impl WorkspaceModel {
         self.data.show_page(target);
         cx.notify();
     }
+    fn signal_cache_key(&self) -> ((u64, usize), u64) {
+        (self.data.table_key(), self.catalog_revision)
+    }
+
     fn reset_stream(&mut self, channel: &channels::Channel) {
         if let Some((source, index)) = channel.identity() {
             self.recent_time[index] = None;
@@ -435,6 +442,7 @@ use openape_workbench::WorkspaceView;
 struct CalibrationPage {
     model: Entity<WorkspaceModel>,
     form: Entity<editor::Form>,
+    visibility: layout::Visibility,
     focus: FocusHandle,
 }
 
@@ -442,11 +450,13 @@ impl CalibrationPage {
     fn new(
         model: Entity<WorkspaceModel>,
         form: Entity<editor::Form>,
+        visibility: layout::Visibility,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             model,
             form,
+            visibility,
             focus: cx.focus_handle(),
         }
     }
@@ -455,6 +465,10 @@ impl CalibrationPage {
 impl BasePanel for CalibrationPage {
     fn panel_name(&self) -> &'static str {
         "CalibrationFormPage"
+    }
+
+    fn visible(&self, _: &App) -> bool {
+        !self.visibility.is_floating()
     }
 }
 
@@ -525,6 +539,7 @@ struct Workspace {
     selection: Entity<table::SelectionPanel>,
     curve: Entity<curve::CurvePanel>,
     calibration: Entity<CalibrationPage>,
+    layout: layout::Controller,
     view: WorkspaceView,
     second_settings: Option<Entity<settings::Settings>>,
     second_form: Option<Entity<editor::Form>>,
@@ -621,7 +636,15 @@ impl Workspace {
         });
         let selection_panel = cx.new(|cx| table::SelectionPanel::new(model.clone(), window, cx));
         let curve_panel = cx.new(|cx| curve::CurvePanel::new(model.clone(), cx));
-        let calibration_page = cx.new(|cx| CalibrationPage::new(model.clone(), form.clone(), cx));
+        let workspace_layout = layout::Controller::new();
+        let calibration_page = cx.new(|cx| {
+            CalibrationPage::new(
+                model.clone(),
+                form.clone(),
+                workspace_layout.visibility(),
+                cx,
+            )
+        });
 
         let (area, skin) = DockSkin::dock_area("openape-observation", Some(1), window, cx);
         skin.set_panel_style(PanelStyle::TabBar, cx);
@@ -645,6 +668,7 @@ impl Workspace {
             selection: selection_panel,
             curve: curve_panel,
             calibration: calibration_page,
+            layout: workspace_layout,
             view: WorkspaceView::Observation,
             second_settings,
             second_form,
@@ -666,36 +690,209 @@ impl Workspace {
         self.view = view;
         self.model.update(cx, |model, _| model.data.view = view);
         window.refresh();
+        self.apply_view_layout(view, window, cx);
+        cx.notify();
+    }
+
+    fn apply_view_layout(
+        &mut self,
+        view: WorkspaceView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let curve = self.curve.clone();
         let selection = self.selection.clone();
         let calibration = self.calibration.clone();
+        let dock_side = self.layout.dock_side();
         self.area.update(cx, |area, cx| match view {
             WorkspaceView::Observation => {
-                let center = DockLayout::tabs().panel_view(panel_handle(curve), cx);
-                let left = DockLayout::tabs().panel_view(panel_handle(selection), cx);
+                let center = DockLayout::tabs().panel_view(panel_handle(curve.clone()), cx);
+                let left = DockLayout::tabs().panel_view(panel_handle(selection.clone()), cx);
                 area.set_center(center, window, cx);
                 area.set_dock(DockPlacement::Left, left, window, cx);
                 area.set_dock_size(DockPlacement::Left, px(520.), window, cx);
                 area.remove_dock(DockPlacement::Right, window, cx);
+                area.remove_dock(DockPlacement::Bottom, window, cx);
             }
             WorkspaceView::Calibration => {
-                let center = DockLayout::tabs().panel_view(panel_handle(calibration), cx);
+                let center = DockLayout::tabs().panel_view(panel_handle(calibration.clone()), cx);
                 area.set_center(center, window, cx);
                 area.remove_dock(DockPlacement::Left, window, cx);
                 area.remove_dock(DockPlacement::Right, window, cx);
+                area.remove_dock(DockPlacement::Bottom, window, cx);
             }
             WorkspaceView::Mixed => {
-                let center = DockLayout::tabs().panel_view(panel_handle(curve), cx);
-                let left = DockLayout::tabs().panel_view(panel_handle(selection), cx);
-                let right = DockLayout::tabs().panel_view(panel_handle(calibration), cx);
+                let center = match dock_side {
+                    layout::DockSide::Left => DockLayout::h_split()
+                        .child(
+                            DockLayout::tabs().panel_view(panel_handle(calibration.clone()), cx),
+                            Some(px(400.)),
+                        )
+                        .child(
+                            DockLayout::tabs().panel_view(panel_handle(selection.clone()), cx),
+                            Some(px(360.)),
+                        )
+                        .child(
+                            DockLayout::tabs().panel_view(panel_handle(curve.clone()), cx),
+                            None,
+                        ),
+                    layout::DockSide::Right => DockLayout::h_split()
+                        .child(
+                            DockLayout::tabs().panel_view(panel_handle(selection.clone()), cx),
+                            Some(px(520.)),
+                        )
+                        .child(
+                            DockLayout::tabs().panel_view(panel_handle(curve.clone()), cx),
+                            None,
+                        )
+                        .child(
+                            DockLayout::tabs().panel_view(panel_handle(calibration.clone()), cx),
+                            Some(px(400.)),
+                        ),
+                    layout::DockSide::Bottom => DockLayout::h_split()
+                        .child(
+                            DockLayout::tabs().panel_view(panel_handle(selection.clone()), cx),
+                            Some(px(360.)),
+                        )
+                        .child(
+                            DockLayout::v_split()
+                                .child(
+                                    DockLayout::tabs().panel_view(panel_handle(curve.clone()), cx),
+                                    None,
+                                )
+                                .child(
+                                    DockLayout::tabs()
+                                        .panel_view(panel_handle(calibration.clone()), cx),
+                                    Some(px(280.)),
+                                ),
+                            None,
+                        ),
+                };
                 area.set_center(center, window, cx);
-                area.set_dock(DockPlacement::Left, left, window, cx);
-                area.set_dock_size(DockPlacement::Left, px(520.), window, cx);
-                area.set_dock(DockPlacement::Right, right, window, cx);
-                area.set_dock_size(DockPlacement::Right, px(400.), window, cx);
+                area.remove_dock(DockPlacement::Left, window, cx);
+                area.remove_dock(DockPlacement::Right, window, cx);
+                area.remove_dock(DockPlacement::Bottom, window, cx);
             }
         });
+    }
+
+    fn toggle_calibration_float(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layout.is_floating() {
+            self.restore_calibration(window, cx);
+            return;
+        }
+        self.layout.float(layout::extent(window.viewport_size()));
+        self.area.update(cx, |_, cx| cx.notify());
+        window.refresh();
         cx.notify();
+    }
+
+    fn restore_calibration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.layout.is_floating() {
+            return;
+        }
+        self.layout
+            .dock(None, layout::extent(window.viewport_size()));
+        if self.view == WorkspaceView::Observation {
+            self.set_view(WorkspaceView::Mixed, window, cx);
+        } else {
+            self.area.update(cx, |_, cx| cx.notify());
+        }
+        window.refresh();
+        cx.notify();
+    }
+
+    fn dock_calibration(
+        &mut self,
+        side: layout::DockSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.layout
+            .dock(Some(side), layout::extent(window.viewport_size()));
+        if self.view == WorkspaceView::Mixed {
+            self.apply_view_layout(WorkspaceView::Mixed, window, cx);
+        } else {
+            self.set_view(WorkspaceView::Mixed, window, cx);
+        }
+        window.refresh();
+        cx.notify();
+    }
+
+    fn floating_calibration(&self, rect: layout::FloatRect, cx: &Context<Self>) -> AnyElement {
+        use gpui::component::button::Button;
+        let theme = cx.theme();
+        v_flex()
+            .id("calibration-floating")
+            .absolute()
+            .left(px(rect.x))
+            .top(px(rect.y))
+            .w(px(rect.width))
+            .h(px(rect.height))
+            .occlude()
+            .overflow_hidden()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .child(
+                h_flex()
+                    .h(px(36.))
+                    .flex_none()
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .id("calibration-float-handle")
+                            .flex_1()
+                            .h_full()
+                            .items_center()
+                            .child("标定 · 拖动")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &gpui::MouseDownEvent, _, _| {
+                                    this.layout.begin_move(layout::pointer(event.position));
+                                }),
+                            )
+                            .on_drag(layout::MoveHandle, |_, _, _, cx| cx.new(|_| Empty)),
+                    )
+                    .child(
+                        Button::new("calibration-dock")
+                            .xsmall()
+                            .ghost()
+                            .label("停靠")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.restore_calibration(window, cx);
+                            })),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(self.calibration.clone()))
+            .child(
+                div()
+                    .id("calibration-float-resize")
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
+                    .size(px(18.))
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, _, _| {
+                            this.layout.begin_resize(layout::pointer(event.position));
+                        }),
+                    )
+                    .on_drag(layout::ResizeHandle, |_, _, _, cx| cx.new(|_| Empty))
+                    .child("↘"),
+            )
+            .into_any_element()
     }
 
     fn show_editor_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -710,7 +907,7 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui::component::button::Button;
         let data = &self.model.read(cx).data;
         let active = data.active_page();
@@ -750,6 +947,13 @@ impl Render for Workspace {
         };
         let takeover_allowed = !taking && access.allows(AccessScope::Takeover);
         let capture_allowed = playback || !recording_blocked;
+        let calibration_floating = self.layout.is_floating();
+        let floating_rect = if self.view == WorkspaceView::Calibration {
+            None
+        } else {
+            self.layout
+                .floating_rect(layout::extent(window.viewport_size()))
+        };
         let workspace_title = match self.view {
             WorkspaceView::Observation => "OpenAPE   /   观测工作台",
             WorkspaceView::Calibration => "OpenAPE   /   标定工作台",
@@ -759,7 +963,7 @@ impl Render for Workspace {
             self.calibration.clone().into_any_element()
         } else if chart_hidden {
             let below = match self.view {
-                WorkspaceView::Mixed => h_flex()
+                WorkspaceView::Mixed if !calibration_floating => h_flex()
                     .size_full()
                     .child(
                         div()
@@ -862,6 +1066,21 @@ impl Render for Workspace {
                                         this.set_view(WorkspaceView::Mixed, window, cx);
                                     })),
                             )
+                            .when(self.view != WorkspaceView::Calibration, |row| {
+                                row.child(
+                                    Button::new("calibration-float")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(if calibration_floating {
+                                            "停靠标定"
+                                        } else {
+                                            "浮动标定"
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_calibration_float(window, cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("view-chart")
                                     .xsmall()
@@ -1064,9 +1283,48 @@ impl Render for Workspace {
                 div()
                     .id("workspace-content")
                     .role(gpui::accesskit::Role::Group)
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(content),
+                    .on_drag_move::<layout::MoveHandle>(cx.listener(
+                        |this, event: &DragMoveEvent<layout::MoveHandle>, _, cx| {
+                            this.layout.drag_to(
+                                layout::pointer(event.event.position),
+                                layout::local_pointer(event.event.position, event.bounds),
+                                layout::extent(event.bounds.size),
+                            );
+                            cx.notify();
+                        },
+                    ))
+                    .on_drag_move::<layout::ResizeHandle>(cx.listener(
+                        |this, event: &DragMoveEvent<layout::ResizeHandle>, _, cx| {
+                            this.layout.drag_to(
+                                layout::pointer(event.event.position),
+                                layout::local_pointer(event.event.position, event.bounds),
+                                layout::extent(event.bounds.size),
+                            );
+                            cx.notify();
+                        },
+                    ))
+                    .on_drop::<layout::MoveHandle>(cx.listener(
+                        |this, _: &layout::MoveHandle, window, cx| {
+                            if let Some(side) = this.layout.finish_drag() {
+                                this.dock_calibration(side, window, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        },
+                    ))
+                    .on_drop::<layout::ResizeHandle>(cx.listener(
+                        |this, _: &layout::ResizeHandle, _, cx| {
+                            this.layout.finish_drag();
+                            cx.notify();
+                        },
+                    ))
+                    .child(content)
+                    .when_some(floating_rect, |root, rect| {
+                        root.child(self.floating_calibration(rect, cx))
+                    }),
             )
             .child(
                 h_flex()

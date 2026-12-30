@@ -583,6 +583,14 @@ fn daq_event(table: &toml::Table) -> Result<Option<u16>, String> {
 }
 
 fn sanitize_adapter(table: &mut toml::Table, dropped: &mut BTreeSet<String>) {
+    let invalid_adapter = table
+        .get("adapter")
+        .is_some_and(|value| value.as_table().is_none());
+    if invalid_adapter {
+        let _ = table.remove("adapter");
+        dropped.insert("adapter".to_owned());
+        return;
+    }
     let Some(adapter) = table.get_mut("adapter").and_then(toml::Value::as_table_mut) else {
         return;
     };
@@ -593,24 +601,38 @@ fn sanitize_adapter(table: &mut toml::Table, dropped: &mut BTreeSet<String>) {
             dropped.insert(format!("adapter.{key}"));
         }
     }
+    let invalid_fields = adapter
+        .get("fields")
+        .is_some_and(|value| value.as_array().is_none());
+    if invalid_fields {
+        let _ = adapter.remove("fields");
+        dropped.insert("adapter.fields".to_owned());
+        return;
+    }
     let Some(fields) = adapter
         .get_mut("fields")
         .and_then(toml::Value::as_array_mut)
     else {
         return;
     };
-    for field in fields {
-        let Some(field_table) = field.as_table_mut() else {
-            continue;
-        };
-        let keys: Vec<String> = field_table.keys().cloned().collect();
-        for key in keys {
-            if !ADAPTER_FIELD_KEYS.contains(&key.as_str()) {
-                let _ = field_table.remove(&key);
-                dropped.insert(format!("adapter.fields.{key}"));
+    let mut index = 0;
+    fields.retain_mut(|field| {
+        let keep = if let Some(field_table) = field.as_table_mut() {
+            let keys: Vec<String> = field_table.keys().cloned().collect();
+            for key in keys {
+                if !ADAPTER_FIELD_KEYS.contains(&key.as_str()) {
+                    let _ = field_table.remove(&key);
+                    dropped.insert(format!("adapter.fields.{key}"));
+                }
             }
-        }
-    }
+            true
+        } else {
+            dropped.insert(format!("adapter.fields[{index}]"));
+            false
+        };
+        index += 1;
+        keep
+    });
 }
 
 fn migration_package(
@@ -981,10 +1003,12 @@ fn bind_item(
                     detail: format!("期望类别 {}，本地类别 {}", item.kind, one.kind),
                 };
             }
-            if !item.signature.is_empty()
-                && !one.signature.is_empty()
-                && item.signature != one.signature
-            {
+            if !item.signature.is_empty() && item.signature != one.signature {
+                let local_signature = if one.signature.is_empty() {
+                    "缺失"
+                } else {
+                    one.signature.as_str()
+                };
                 return BindingEntry {
                     kind: item.kind.clone(),
                     reference: item.reference.clone(),
@@ -993,8 +1017,8 @@ fn bind_item(
                     status: BindingStatus::Incompatible,
                     local: Some(one.id.clone()),
                     detail: format!(
-                        "本地签名 {} 与配置签名 {} 不一致",
-                        one.signature, item.signature
+                        "本地签名 {local_signature} 与配置签名 {} 不一致",
+                        item.signature
                     ),
                 };
             }

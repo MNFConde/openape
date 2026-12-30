@@ -547,6 +547,7 @@ impl Workbench {
 
     /// 连接变化时清空旧代次数据，保留工况、引用与历史释放状态。
     pub fn reset_stream(&mut self) {
+        self.table_generation = self.table_generation.wrapping_add(1);
         self.index.clear();
         self.rows.clear();
         self.breaks.clear();

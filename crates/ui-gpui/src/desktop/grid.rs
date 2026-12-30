@@ -606,8 +606,12 @@ impl Sheet {
         self.selection.borrow().has_selection()
     }
 
-    fn preview_kind(&self) -> preview::PreviewKind {
-        preview::preview_kind(&self.shape)
+    fn preview_kind(&self) -> Option<preview::PreviewKind> {
+        if self.metadata.borrow().ascii() {
+            None
+        } else {
+            Some(preview::preview_kind(&self.shape))
+        }
     }
 
     fn preview_enabled(&self) -> bool {
@@ -615,7 +619,7 @@ impl Sheet {
     }
 
     fn set_preview_enabled(&self, enabled: bool) {
-        self.preview.set(enabled);
+        self.preview.set(enabled && !self.metadata.borrow().ascii());
     }
 }
 
@@ -1742,24 +1746,26 @@ impl Grid {
                     );
                 }
             }
-            let preview_button = Button::new(("grid-preview-toggle", sheet_index))
-                .xsmall()
-                .label(match sheet.preview_kind() {
-                    preview::PreviewKind::Curve => "曲线预览",
-                    preview::PreviewKind::Heatmap => "热力图预览",
-                })
-                .toggled(sheet.preview_enabled());
-            let preview_button = if sheet.preview_enabled() {
-                preview_button.primary()
-            } else {
-                preview_button.ghost()
-            };
-            let preview_data = self.data.clone();
-            heading = heading.child(preview_button.on_click(move |_, window, _| {
-                let sheet = &preview_data.sheets[sheet_index];
-                sheet.set_preview_enabled(!sheet.preview_enabled());
-                window.refresh();
-            }));
+            if let Some(kind) = sheet.preview_kind() {
+                let preview_button = Button::new(("grid-preview-toggle", sheet_index))
+                    .xsmall()
+                    .label(match kind {
+                        preview::PreviewKind::Curve => "曲线预览",
+                        preview::PreviewKind::Heatmap => "热力图预览",
+                    })
+                    .toggled(sheet.preview_enabled());
+                let preview_button = if sheet.preview_enabled() {
+                    preview_button.primary()
+                } else {
+                    preview_button.ghost()
+                };
+                let preview_data = self.data.clone();
+                heading = heading.child(preview_button.on_click(move |_, window, _| {
+                    let sheet = &preview_data.sheets[sheet_index];
+                    sheet.set_preview_enabled(!sheet.preview_enabled());
+                    window.refresh();
+                }));
+            }
             let all_data = self.data.clone();
             let all_selection = sheet.selection.clone();
             let all_cell = Cell::new(origin.row, origin.col);
@@ -2356,6 +2362,49 @@ mod tests {
                 .expect_err("乘积溢出")
                 .contains("溢出")
         );
+    }
+
+    #[test]
+    fn preview_toggle_matches_shape_and_skips_ascii_sheets() {
+        let curve = Sheet::new(
+            "curve",
+            &[4],
+            &[1.0, 2.0, 3.0, 4.0],
+            None,
+            CalibrationMetadata::default(),
+        )
+        .expect("Curve 表");
+        assert_eq!(
+            curve.preview_kind(),
+            Some(super::preview::PreviewKind::Curve)
+        );
+        curve.set_preview_enabled(true);
+        assert!(curve.preview_enabled());
+
+        let map = Sheet::new(
+            "map",
+            &[2, 2],
+            &[1.0, 2.0, 3.0, 4.0],
+            None,
+            CalibrationMetadata::default(),
+        )
+        .expect("Map 表");
+        assert_eq!(
+            map.preview_kind(),
+            Some(super::preview::PreviewKind::Heatmap)
+        );
+
+        let ascii = Sheet::new(
+            "label",
+            &[4],
+            &[65.0, 66.0, 67.0, 0.0],
+            None,
+            CalibrationMetadata::new(true, None, Some(0.0), Some(255.0)),
+        )
+        .expect("ASCII 表");
+        assert_eq!(ascii.preview_kind(), None);
+        ascii.set_preview_enabled(true);
+        assert!(!ascii.preview_enabled());
     }
 
     #[test]

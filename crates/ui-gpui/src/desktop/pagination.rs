@@ -13,20 +13,11 @@ use gpui::{
 use openape_desktop_source::settings::Snapshot;
 use openape_workbench::AccessScope;
 
-#[derive(Default, PartialEq, Eq)]
-struct SnapshotKey {
-    summary_len: usize,
-    summary_ptr: usize,
-    signals: usize,
-    first: Option<(usize, usize, usize, usize, usize, usize)>,
-}
-
 #[derive(Default)]
 pub(super) struct FilterCache {
     valid: bool,
-    total: usize,
     query: String,
-    snapshot: SnapshotKey,
+    key: ((u64, usize), u64),
     rows: Vec<usize>,
 }
 
@@ -448,9 +439,9 @@ pub(super) fn filtered_signal_ids(model: &WorkspaceModel) -> Vec<String> {
 fn refresh_filter_cache(model: &WorkspaceModel) {
     let total = model.data.table().row_count();
     let query = model.signal_filter().trim();
-    let snapshot = snapshot_key(&model.snapshot);
+    let key = model.signal_cache_key();
     let mut cache = model.filter_cache.borrow_mut();
-    if cache.valid && cache.total == total && cache.query == query && cache.snapshot == snapshot {
+    if cache.valid && cache.query == query && cache.key == key {
         return;
     }
     cache.rows.clear();
@@ -467,29 +458,9 @@ fn refresh_filter_cache(model: &WorkspaceModel) {
             }
         }
     }
-    cache.total = total;
     cache.query = query.to_owned();
-    cache.snapshot = snapshot;
+    cache.key = key;
     cache.valid = true;
-}
-
-fn snapshot_key(snapshot: &Snapshot) -> SnapshotKey {
-    let first = snapshot.signals.iter().next().map(|(id, details)| {
-        (
-            id.as_ptr() as usize,
-            id.len(),
-            details.alias.as_ptr() as usize,
-            details.alias.len(),
-            details.unit.as_ptr() as usize,
-            details.unit.len(),
-        )
-    });
-    SnapshotKey {
-        summary_len: snapshot.summary.len(),
-        summary_ptr: snapshot.summary.as_ptr() as usize,
-        signals: snapshot.signals.len(),
-        first,
-    }
 }
 
 fn matches_signal(snapshot: &Snapshot, id: &str, query: &str) -> bool {

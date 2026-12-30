@@ -1223,7 +1223,7 @@ try {
         Click-UiaLabel $uiRecord $restarted.Record $script:win '允许一次请求'
         Click-UiaLabel $uiRecord $restarted.Record $script:win '人工接管'
         [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '允许一次请求')
-        foreach ($case in @("reject","disconnect","emergency","status","group","selection","invalid-marker","write","marker")){
+        foreach ($case in @("reject","disconnect","emergency","status","group","selection","invalid-marker","write","marker","history")){
             if ($case -eq 'write') {
                 Click-UiaLabel $uiRecord $restarted.Record $script:win 'xcp:obs_rpm'
                 Start-Sleep -Milliseconds 500
@@ -1231,6 +1231,7 @@ try {
             }
             if ($case -eq 'selection') {
                 Click-UiaLabel $uiRecord $restarted.Record $script:win '标定页'
+                [void](FrameColors $script:win "$prefix.assist-calibration.png")
                 Click-UiaLabel $uiRecord $restarted.Record $script:win 'cal_kp'
                 Click-UiaLabel $uiRecord $restarted.Record $script:win '保存本页选量'
                 Click-UiaLabel $uiRecord $restarted.Record $script:win '清空选量'
@@ -1245,6 +1246,7 @@ try {
             if ($case -eq 'selection') { $params=@{name='calibration_selection';arguments=@{channel='A'}} }
             if ($case -eq 'marker') { $params=@{name='marker_preview';arguments=@{number=1;time_us=$readbackUs}} }
             if ($case -eq 'invalid-marker') { $params=@{name='marker_preview';arguments=@{number=99;time_us=123456}} }
+            if ($case -eq 'history') { $params=@{name='operation_history';arguments=@{}} }
             if ($case -eq 'status') { $params=@{name='session_status';arguments=@{}} }
             $req=@{jsonrpc='2.0';id=1;method='tools/call';params=$params}|ConvertTo-Json -Depth 6 -Compress
             [IO.File]::WriteAllText("$prefix.$case.in",$req+[Environment]::NewLine,$script:utf8)
@@ -1285,8 +1287,21 @@ try {
             if ($case -eq 'marker') {
                 if ($row.result.content[0].text -cne "已定位标记 #1 · $readbackUs µs") { throw 'Marker receipt mismatch' }
                 [void](FrameColors $script:win "$prefix.marker.png")
+                Click-UiaLabel $uiRecord $restarted.Record $script:win '协作记录'
+                Click-UiaLabel $uiRecord $restarted.Record $script:win '更早记录'
+                [void](FrameColors $script:win "$prefix.history.png")
+                Click-UiaLabel $uiRecord $restarted.Record $script:win '回到最新'
+                Click-UiaLabel $uiRecord $restarted.Record $script:win '收起记录'
             }
-            if ($case -notin @('write','marker')){if (Test-Path $auditPath) { throw "unexpected audit $case" }}
+            if ($case -eq 'history') {
+                $page = $row.result.content[0].text | ConvertFrom-Json
+                if ($page.events.Count -lt 1 -or $page.events.Count -gt 32 -or $page.events[-1].seq -ne $page.last_seq) { throw 'Invalid history snapshot' }
+                if ($row.result.content[0].text -match 'cal_kp|expected|before|after|write-audit') { throw 'Leaked write data' }
+                for ($i = 1; $i -lt $page.events.Count; $i++) {
+                    if ($page.events[$i].seq -ne ($page.events[$i-1].seq + 1)) { throw 'History sequence gap' }
+                }
+            }
+            if ($case -notin @('write','marker','history')){if (Test-Path $auditPath) { throw "unexpected audit $case" }}
             if ($case -eq 'selection') {
                 if ($row.result.content[0].text -notmatch 'cal_kp') { throw 'Missing selected symbol in receipt' }
                 [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '✓  cal_kp')
@@ -1301,6 +1316,13 @@ try {
             }
             Log -Level PASS -Message "MCP $case"
         }
+        Click-UiaLabel $uiRecord $restarted.Record $script:win '浮动标定'
+        [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '停靠')
+        [void](FrameColors $script:win "$prefix.float.png")
+        Click-UiaLabel $uiRecord $restarted.Record $script:win '停靠'
+        [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '浮动标定')
+        [void](FrameColors $script:win "$prefix.docked.png")
+        Log -Level PASS -Message 'Floating and docking calibration'
         $entries = @(Get-Content -Encoding UTF8 $auditPath | ForEach-Object { $_ | ConvertFrom-Json })
         if ($entries.Count -ne 1 -or $entries[0].actor -notlike 'ai:mcp@*' -or
             $entries[0].symbol -ne 'cal_kp' -or $entries[0].before -ne '0000c03f' -or

@@ -88,12 +88,27 @@ impl Intent {
             } => format!("工况 {page:?} · {operation} · 组 {group:?} · {members:?}"),
             AssistedAction::ProjectPublish {} => "发布已预览的工程包".into(),
             AssistedAction::ReplayReport {} => "导出当前回放的原始 MF4 和多格式报告到本机".into(),
+            AssistedAction::OperationHistory {} => {
+                "共享本次会话最近 32 条协作事件摘要（不含参数、路径或设备值）".into()
+            }
             AssistedAction::SessionStatus {} => "主通道 · 查询写权和标定目录".into(),
             AssistedAction::CalibrationWrite {
                 symbol,
                 expected,
                 value,
             } => format!("主通道 · {symbol}  {expected} → {value}"),
+        }
+    }
+
+    /// 从已校验的写请求中提取稳定对象与差异，不从界面文案反推符号。
+    pub fn scalar_change(&self) -> Option<(&str, f64, f64)> {
+        match &self.action {
+            AssistedAction::CalibrationWrite {
+                symbol,
+                expected,
+                value,
+            } => Some((symbol, *expected, *value)),
+            _ => None,
         }
     }
 
@@ -120,6 +135,7 @@ impl Intent {
             AssistedAction::WorkbenchGroup { .. } => "workbench.group",
             AssistedAction::ProjectPublish {} => "project.publish",
             AssistedAction::ReplayReport {} => "replay.report",
+            AssistedAction::OperationHistory {} => "session.operation_history",
             AssistedAction::SessionStatus {} => "session.status",
             AssistedAction::CalibrationWrite { .. } => "calibration.scalar_write",
         }
@@ -328,6 +344,24 @@ impl Intent {
         self.reply(result).await
     }
 
+    /// 在人工批准后回复审批前冻结的脱敏摘要。不连接设备。
+    pub async fn share_history(
+        self,
+        history: HistorySnapshot,
+        mut stop: oneshot::Receiver<()>,
+    ) -> Result<String, String> {
+        let result = self.connected(&mut stop).and_then(|()| {
+            if matches!(self.action, AssistedAction::OperationHistory {}) {
+                Ok(history.0)
+            } else {
+                Err("MCP_ARGUMENT: 非协作记录请求".into())
+            }
+        });
+        self.reply(result)
+            .await
+            .map(|_| "已共享本次批准的协作记录摘要".to_owned())
+    }
+
     /// 明确拒绝，不连接 daemon。
     pub async fn reject(self) -> Result<String, String> {
         self.reply(Err("MCP_DENIED: 人工拒绝或授权超时".into()))
@@ -407,7 +441,10 @@ impl Intent {
     async fn execute(&self, port: u16, stop: &mut oneshot::Receiver<()>) -> Result<String, String> {
         if matches!(
             self.capability(),
-            "workbench.group" | "calibration.selection" | "workbench.marker_preview"
+            "workbench.group"
+                | "calibration.selection"
+                | "workbench.marker_preview"
+                | "session.operation_history"
         ) || self.is_report()
             || matches!(self.action, AssistedAction::ProjectPublish {})
         {
@@ -463,9 +500,90 @@ impl Intent {
     }
 }
 
+/// 仅包含数值与固定枚举，不向 MCP 传递工作台中的自由文本和用户数据。
+pub struct HistorySnapshot(String);
+
+impl HistorySnapshot {
+    /// 固定审批前的水位，不能将审批期间新产生的事件附加到已批准范围。
+    pub fn capture(safety: &openape_workbench::takeover::Safety) -> Self {
+        use openape_workbench::takeover::{AuditAction, Source};
+        use serde_json::json;
+        let audit = safety.audit();
+        let start = audit.len().saturating_sub(32);
+        let events = audit[start..].iter().map(|entry| {
+            let action = match entry.action {
+                AuditAction::Connected => "connected",
+                AuditAction::Disconnected => "disconnected",
+                AuditAction::Resynced => "resynced",
+                AuditAction::EventGap => "event_gap",
+                AuditAction::Observed => "observed",
+                AuditAction::IntentShown => "intent_shown",
+                AuditAction::Amended => "amended",
+                AuditAction::Confirmed => "confirmed",
+                AuditAction::Denied => "denied",
+                AuditAction::ConfirmationInvalidated => "confirmation_invalidated",
+                AuditAction::Promoted => "promoted",
+                AuditAction::StepStarted => "step_started",
+                AuditAction::StepFinished => "step_finished",
+                AuditAction::Paused => "paused",
+                AuditAction::Resumed => "resumed",
+                AuditAction::Cancelled => "cancelled",
+                AuditAction::StopRequested => "stop_requested",
+                AuditAction::EmergencyStopped => "emergency_stopped",
+                AuditAction::Stopped => "stopped",
+                AuditAction::RollbackStarted => "rollback_started",
+                AuditAction::RollbackFinished => "rollback_finished",
+                AuditAction::Reconciled => "reconciled",
+                AuditAction::UnknownResult => "unknown_result",
+                AuditAction::TakenOver => "taken_over",
+                AuditAction::AiAuthorized => "ai_authorized",
+            };
+            let source = match entry.actor.source {
+                Source::Ai => "ai", Source::Human => "human", Source::Script => "script", Source::System => "system",
+            };
+            json!({
+                "seq": entry.seq, "at_ms": entry.at_ms, "source": source, "action": action,
+                "task": entry.task.map(|id| id.get()), "operation": entry.operation.map(|id| id.get()),
+                "progress": entry.progress.as_ref().map(|p| json!({"completed":p.completed, "total":p.total,"cancelled":p.cancelled})),
+            })
+        }).collect::<Vec<_>>();
+        Self(json!({"schema_version":1,"truncated":start>0,"last_seq":audit.last().map(|e| e.seq),"events":events}).to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_is_ordered_bounded_and_excludes_operator_text() {
+        let mut safety = openape_workbench::takeover::Safety::new();
+        for at in 0..20 {
+            safety.connect(at * 2);
+            safety.disconnect(at * 2 + 1);
+        }
+        let snapshot = HistorySnapshot::capture(&safety);
+        let last = safety.audit().last().expect("审计").seq;
+        safety.connect(99);
+        let json: serde_json::Value = serde_json::from_str(&snapshot.0).expect("摘要");
+        let events = json["events"].as_array().expect("事件");
+        assert_eq!(events.len(), 32);
+        assert_eq!(json["truncated"], true);
+        assert_eq!(json["last_seq"], last);
+        for (i, event) in events.iter().enumerate() {
+            assert_eq!(event["seq"], last - 31 + i as u64);
+            for key in [
+                "detail",
+                "summary",
+                "diagnostic",
+                "targets",
+                "result",
+                "name",
+            ] {
+                assert!(event.get(key).is_none());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn pending_peer_detects_half_close_and_extra_bytes() -> std::io::Result<()> {
         for extra in [false, true] {

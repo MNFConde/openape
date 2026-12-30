@@ -22,7 +22,6 @@ pub(super) struct SelectionPanel {
     model: Entity<WorkspaceModel>,
     table: Entity<TableState<MeasurementTable>>,
     groups: Entity<groups::GroupManager>,
-    state: SharedState,
     _model_observer: Subscription,
 }
 
@@ -49,18 +48,12 @@ impl SelectionPanel {
         });
         let groups =
             cx.new(|cx| groups::GroupManager::new(model.clone(), state.clone(), window, cx));
-        let model_observer = cx.observe(&model, |this, _, cx| {
-            if this.model.read(cx).data.table().row_count() == 0 {
-                this.state.borrow_mut().view.invalidate();
-            }
-            cx.notify();
-        });
+        let model_observer = cx.observe(&model, |_, _, cx| cx.notify());
 
         Self {
             model,
             table,
             groups,
-            state,
             _model_observer: model_observer,
         }
     }

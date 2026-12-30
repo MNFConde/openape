@@ -6,8 +6,9 @@ use openape_desktop_source::{
     editor::{Action, Editor},
     portable::{DependencyKind, PortableProject},
     project::{
-        ExportPurpose, Layout, PreparedExport, Project, export_project, import_project,
-        prepare_export,
+        BindingStatus, ExportPurpose, Layout, LocalCatalog, LocalChannel, LocalObject,
+        PreparedExport, Project, bind_signal_profile, export_project, import_project,
+        parse_signal_profile, prepare_export,
     },
     subscribe,
 };
@@ -198,6 +199,68 @@ fn sample_workbench() -> Workbench {
         .expect("设置转速组");
     assert!(model.set_page_group_collapsed("转速", true));
     model
+}
+
+fn binding_workbench() -> Workbench {
+    let mut model = Workbench::new(NonZeroUsize::MIN);
+    model
+        .restore_pages_with_shared_and_calibrations(
+            vec![
+                (
+                    "设备一".to_owned(),
+                    vec![
+                        "A/xcp:obs_rpm".to_owned(),
+                        "B/xcp:obs_rpm".to_owned(),
+                        "default/can:00000100:EngineSpeed".to_owned(),
+                    ],
+                ),
+                (
+                    "设备二".to_owned(),
+                    vec!["B/xcp:obs_rpm".to_owned(), "A/xcp:obs_rpm".to_owned()],
+                ),
+            ],
+            vec![
+                vec!["A/xcp:obs_rpm".to_owned(), "B/xcp:obs_rpm".to_owned()],
+                vec!["A/xcp:obs_rpm".to_owned()],
+            ],
+            vec![vec!["cal_kp".to_owned()], vec!["cal_kp".to_owned()]],
+            vec![vec!["cal_mode".to_owned()], Vec::new()],
+            1,
+        )
+        .expect("建立跨设备重绑布局");
+    assert!(model.show_page(0));
+    assert!(model.create_page_group("双通道"));
+    model
+        .set_page_group_members(
+            "双通道",
+            &["A/xcp:obs_rpm".to_owned(), "B/xcp:obs_rpm".to_owned()],
+        )
+        .expect("设置双通道组");
+    assert!(model.set_page_group_collapsed("双通道", true));
+    model
+}
+
+fn local_object(id: &str, name: &str, kind: &str, signature: &str) -> LocalObject {
+    LocalObject {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        kind: kind.to_owned(),
+        signature: signature.to_owned(),
+    }
+}
+
+fn local_channel(
+    id: &str,
+    label: &str,
+    objects: Vec<LocalObject>,
+    events: Vec<u16>,
+) -> LocalChannel {
+    LocalChannel {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        objects,
+        events,
+    }
 }
 
 fn entry_names(dir: &Path) -> Vec<String> {
@@ -783,6 +846,561 @@ async fn exercise_replay(project_dir: &Path, project: &Project) {
     assert_eq!(snapshot.dropped_frames_total, 0);
     drop(events);
     running.stop().await;
+}
+
+#[test]
+fn migration_export_drops_malformed_adapter_values_before_packaging() {
+    let temp = TempDir::new("p10-11-adapter-privacy");
+    let layout = Layout::capture(&sample_workbench());
+    let cases = [
+        (
+            "adapter-scalar",
+            "schema_version = 2\nadapter = \"adapter-secret-11\"\n".to_owned(),
+            "adapter-secret-11",
+            "adapter",
+        ),
+        (
+            "fields-scalar",
+            "schema_version = 2\n[adapter]\nsource_id = \"kept-source\"\nfields = \"fields-secret-11\"\n"
+                .to_owned(),
+            "fields-secret-11",
+            "adapter.fields",
+        ),
+        (
+            "fields-item",
+            "schema_version = 2\n[adapter]\nsource_id = \"kept-source\"\nfields = [\"field-secret-11\"]\n"
+                .to_owned(),
+            "field-secret-11",
+            "adapter.fields[0]",
+        ),
+    ];
+    for (name, config, marker, expected_drop) in cases {
+        let prepared = prepare_export(&config, &layout, temp.path(), ExportPurpose::FullMigration)
+            .unwrap_or_else(|error| panic!("{name} 不应导出失败：{error}"));
+        assert!(
+            prepared
+                .preview
+                .dropped_fields
+                .iter()
+                .any(|field| field == expected_drop),
+            "{name} 缺少移除记录 {expected_drop}：{:?}",
+            prepared.preview.dropped_fields
+        );
+        assert!(!prepared.package.config.contains(marker), "{name}");
+        assert!(
+            !format!("{:?}", prepared.preview).contains(marker),
+            "{name}"
+        );
+        let encoded = prepared
+            .package
+            .encode()
+            .unwrap_or_else(|error| panic!("{name} 编码失败：{error}"));
+        assert!(
+            !encoded
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes()),
+            "{name} 包字节泄漏 {marker}"
+        );
+        let table: toml::Table = toml::from_str(&prepared.package.config)
+            .unwrap_or_else(|error| panic!("{name}：{error}"));
+        match name {
+            "adapter-scalar" => assert!(table.get("adapter").is_none(), "{name}"),
+            "fields-scalar" => {
+                let adapter = table["adapter"].as_table().expect("adapter 表");
+                assert!(!adapter.contains_key("fields"), "{name}");
+                assert_eq!(adapter["source_id"].as_str(), Some("kept-source"), "{name}");
+            }
+            "fields-item" => {
+                let adapter = table["adapter"].as_table().expect("adapter 表");
+                assert!(
+                    adapter["fields"]
+                        .as_array()
+                        .expect("fields 数组")
+                        .is_empty(),
+                    "{name}"
+                );
+                assert_eq!(adapter["source_id"].as_str(), Some("kept-source"), "{name}");
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert_no_temporary_items(temp.path());
+}
+
+#[test]
+fn export_and_import_failures_preserve_existing_files_and_targets() {
+    let temp = TempDir::new("p10-11-preserve");
+    let root = temp.path();
+    let model = sample_workbench();
+    let layout = Layout::capture(&model);
+    let existing = root.join("existing.openape");
+    fs::write(&existing, b"previous-package").expect("写入既有导出包");
+
+    let broken_full = "schema_version = 2\na2l = \"missing.a2l\"\n";
+    assert!(
+        export_project(
+            broken_full,
+            &layout,
+            root,
+            ExportPurpose::FullMigration,
+            &existing
+        )
+        .is_err()
+    );
+    assert_eq!(
+        fs::read(&existing).expect("复读既有包"),
+        b"previous-package"
+    );
+
+    let broken_signal = "schema_version = 2\ndaq_event = 70000\n";
+    assert!(
+        export_project(
+            broken_signal,
+            &layout,
+            root,
+            ExportPurpose::SignalProfile,
+            &existing
+        )
+        .is_err()
+    );
+    assert_eq!(
+        fs::read(&existing).expect("复读既有包"),
+        b"previous-package"
+    );
+    assert_no_temporary_items(root);
+
+    let blocked = root.join("existing-directory");
+    fs::create_dir(&blocked).expect("创建目标目录");
+    fs::write(blocked.join("keep.txt"), b"keep").expect("写入目录哨兵");
+    let blocked_before = snapshot_dir(&blocked);
+    assert!(
+        export_project(
+            "schema_version = 2\n",
+            &layout,
+            root,
+            ExportPurpose::FullMigration,
+            &blocked
+        )
+        .is_err()
+    );
+    assert_eq!(snapshot_dir(&blocked), blocked_before);
+    assert_no_temporary_items(root);
+
+    let full_package = prepare_export(
+        "schema_version = 2\nchannel = \"vcan0\"\n",
+        &layout,
+        root,
+        ExportPurpose::FullMigration,
+    )
+    .expect("准备完整迁移失败保留样本")
+    .package;
+    let signal_package = prepare_export(
+        "schema_version = 2\ndaq_event = 0\n",
+        &layout,
+        root,
+        ExportPurpose::SignalProfile,
+    )
+    .expect("准备共享配置失败保留样本")
+    .package;
+    let full_path = root.join("full.oape");
+    let signal_path = root.join("signal.oape");
+    full_package.export(&full_path).expect("导出完整迁移样本");
+    signal_package
+        .export(&signal_path)
+        .expect("导出共享配置样本");
+
+    let occupied = root.join("occupied");
+    fs::create_dir_all(occupied.join("nested/empty")).expect("创建非空目标目录");
+    fs::create_dir(occupied.join("empty-dir")).expect("创建空子目录");
+    fs::write(occupied.join("keep.txt"), b"keep").expect("写入目标哨兵");
+    fs::write(occupied.join("nested/data.bin"), [0_u8, 1, 2, 255]).expect("写入嵌套哨兵");
+    let occupied_before = snapshot_dir(&occupied);
+    for package in [&full_path, &signal_path] {
+        let error = import_project(package, &occupied).expect_err("非空目标必须拒绝");
+        assert!(error.contains("非空"), "{error}");
+        assert_eq!(snapshot_dir(&occupied), occupied_before);
+        assert_no_temporary_items(root);
+    }
+
+    let mut damaged_bytes = fs::read(&full_path).expect("读取完整迁移样包");
+    damaged_bytes.pop().expect("样包非空");
+    let damaged = root.join("damaged.oape");
+    fs::write(&damaged, damaged_bytes).expect("写入截断样包");
+    assert!(import_project(&damaged, &occupied).is_err());
+    assert_eq!(snapshot_dir(&occupied), occupied_before);
+    assert_no_temporary_items(root);
+}
+
+#[test]
+fn signal_profile_export_and_cross_device_rebind_keep_stable_identities() {
+    let temp = TempDir::new("p10-11-rebind");
+    let root = temp.path();
+    let model = binding_workbench();
+    let layout = Layout::capture(&model);
+    let config = r#"schema_version = 2
+daq_event = 7
+channel = "vcan0"
+token = "signal-export-secret"
+replay = "/private/operator/replay.asc"
+script = "/private/operator/link.lua"
+draft = "private-draft"
+value = 99
+
+[adapter]
+source_id = "private-device"
+"#;
+    let prepared = prepare_export(config, &layout, root, ExportPurpose::SignalProfile)
+        .expect("准备仅信号配置");
+    assert_eq!(prepared.preview.purpose, ExportPurpose::SignalProfile);
+    assert_eq!(prepared.preview.channels, ["A", "B", "default"]);
+    assert_eq!(prepared.preview.events, [7]);
+    assert_eq!(prepared.preview.active_page, 0);
+    assert!(prepared.package.files.is_empty());
+    for field in [
+        "channel", "token", "replay", "script", "draft", "value", "adapter",
+    ] {
+        assert!(
+            prepared
+                .preview
+                .dropped_fields
+                .iter()
+                .any(|item| item == field),
+            "缺少被移除字段 {field}：{:?}",
+            prepared.preview.dropped_fields
+        );
+    }
+    let table: toml::Table = toml::from_str(&prepared.package.config).expect("解析仅信号配置");
+    assert_eq!(table.len(), 3);
+    assert!(table.contains_key("schema_version"));
+    assert!(table.contains_key("signal_profile"));
+    assert!(table.contains_key("workbench"));
+    let workbench = table["workbench"].as_table().expect("workbench 表");
+    for key in ["active", "view", "chart_hidden"] {
+        assert!(!workbench.contains_key(key), "共享配置泄漏布局字段 {key}");
+    }
+    for marker in [
+        "vcan0",
+        "signal-export-secret",
+        "private-device",
+        "/private/operator",
+        "private-draft",
+    ] {
+        assert!(!prepared.package.config.contains(marker), "{marker}");
+        assert!(
+            !format!("{:?}", prepared.preview).contains(marker),
+            "{marker}"
+        );
+    }
+
+    let package_path = root.join("signals.oape");
+    let preview = export_project(
+        config,
+        &layout,
+        root,
+        ExportPurpose::SignalProfile,
+        &package_path,
+    )
+    .expect("导出共享包");
+    assert_eq!(preview, prepared.preview);
+    let encoded = fs::read(&package_path).expect("读回共享包");
+    for marker in [
+        "vcan0",
+        "signal-export-secret",
+        "private-device",
+        "/private/operator",
+        "private-draft",
+    ] {
+        assert!(
+            !encoded
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes()),
+            "共享包字节泄漏 {marker}"
+        );
+    }
+
+    let imported_dir = root.join("device-b");
+    fs::create_dir(&imported_dir).expect("创建设备 B 导入目录");
+    let imported = import_project(&package_path, &imported_dir).expect("导入共享包");
+    assert_eq!(imported.purpose, ExportPurpose::SignalProfile);
+    assert_eq!(imported.format_version, 1);
+    assert_eq!(imported.package, prepared.package);
+    let signal = imported.signal.clone().expect("共享信号视图");
+    assert_eq!(signal.channels, ["A", "B", "default"]);
+    assert_eq!(signal.events, [7]);
+    assert!(
+        signal
+            .items
+            .iter()
+            .any(|item| item.channel == "default" && item.object == "can:00000100:EngineSpeed")
+    );
+    let mut restored = Workbench::new(NonZeroUsize::MIN);
+    imported
+        .layout
+        .clone()
+        .restore(&mut restored)
+        .expect("恢复共享布局");
+    assert_eq!(
+        restored.page_names().collect::<Vec<_>>(),
+        ["设备一", "设备二"]
+    );
+    assert_eq!(restored.active_page(), 0);
+    assert_eq!(restored.view, Default::default());
+    assert!(!restored.chart_hidden());
+    assert_eq!(page_shared(&restored), page_shared(&model));
+    assert_eq!(page_calibrations(&restored), page_calibrations(&model));
+    assert_eq!(restored.all_page_groups(), model.all_page_groups());
+
+    let local = LocalCatalog {
+        channels: vec![
+            local_channel(
+                "B",
+                "工位二",
+                vec![
+                    local_object("xcp:local_decoy", "xcp:obs_rpm", "observation", ""),
+                    local_object("xcp:obs_rpm", "转速", "xcp_observation", "u16"),
+                    local_object("cal_mode", "模式", "cal", ""),
+                ],
+                vec![7],
+            ),
+            local_channel(
+                "A",
+                "工位一",
+                vec![
+                    local_object("xcp:obs_rpm", "转速 A", "observation", "u16"),
+                    local_object("cal_kp", "Kp", "calibration", "u32"),
+                ],
+                vec![7],
+            ),
+            local_channel(
+                "default",
+                "默认通道",
+                vec![local_object(
+                    "can:00000100:EngineSpeed",
+                    "发动机转速",
+                    "can_signal",
+                    "",
+                )],
+                vec![7],
+            ),
+        ],
+    };
+    let signal_before = imported.signal.clone();
+    let local_before = local.clone();
+    let files_before = snapshot_dir(&imported_dir);
+    let report = imported.bind(&local).expect("跨设备绑定共享配置");
+    assert!(
+        report.is_complete(),
+        "{:?}",
+        report.issues().collect::<Vec<_>>()
+    );
+    assert_eq!(imported.signal, signal_before);
+    assert_eq!(local, local_before);
+    assert_eq!(snapshot_dir(&imported_dir), files_before);
+    for (kind, channel, object) in [
+        ("observation", "A", "xcp:obs_rpm"),
+        ("observation", "B", "xcp:obs_rpm"),
+        ("can", "default", "can:00000100:EngineSpeed"),
+        ("calibration", "A", "cal_kp"),
+        ("calibration", "B", "cal_mode"),
+    ] {
+        let entry = report
+            .entries
+            .iter()
+            .find(|entry| entry.kind == kind && entry.channel == channel && entry.object == object)
+            .unwrap_or_else(|| panic!("缺少绑定项 {kind}/{channel}/{object}"));
+        assert_eq!(
+            entry.status,
+            BindingStatus::Bound,
+            "{kind}/{channel}/{object}"
+        );
+        assert_eq!(entry.local.as_deref(), Some(object));
+    }
+    let event = report
+        .entries
+        .iter()
+        .find(|entry| entry.kind == "event" && entry.object == "7")
+        .expect("事件绑定项");
+    assert_eq!(event.status, BindingStatus::Bound);
+    assert_eq!(event.local.as_deref(), Some("A,B,default"));
+    assert_no_temporary_items(root);
+}
+
+#[test]
+fn cross_device_rebind_reports_missing_ambiguous_and_incompatible_items() {
+    let temp = TempDir::new("p10-11-rebind-neg");
+    let layout = Layout::capture(&binding_workbench());
+    let prepared = prepare_export(
+        "schema_version = 2\ndaq_event = 7\n",
+        &layout,
+        temp.path(),
+        ExportPurpose::SignalProfile,
+    )
+    .expect("准备重绑配置");
+    let profile = parse_signal_profile(&prepared.package.config).expect("解析重绑配置");
+
+    let missing = LocalCatalog {
+        channels: vec![local_channel(
+            "A",
+            "A",
+            vec![
+                local_object("xcp:other_rpm", "xcp:obs_rpm", "observation", ""),
+                local_object("cal_kp", "Kp", "calibration", ""),
+            ],
+            vec![7],
+        )],
+    };
+    let report = bind_signal_profile(&profile, &missing);
+    assert!(!report.is_complete());
+    assert!(report.entries.iter().any(|entry| entry.kind == "channel"
+        && entry.channel == "B"
+        && entry.status == BindingStatus::Missing));
+    let same_name = report
+        .entries
+        .iter()
+        .find(|entry| {
+            entry.kind == "observation" && entry.channel == "A" && entry.object == "xcp:obs_rpm"
+        })
+        .expect("同名对象条目");
+    assert_eq!(same_name.status, BindingStatus::Missing);
+    assert!(same_name.detail.contains("同名"), "{}", same_name.detail);
+    assert!(
+        same_name.detail.contains("禁止按显示名绑定"),
+        "{}",
+        same_name.detail
+    );
+
+    let ambiguous = LocalCatalog {
+        channels: vec![
+            local_channel(
+                "A",
+                "A",
+                vec![
+                    local_object("xcp:obs_rpm", "rpm", "observation", ""),
+                    local_object("cal_kp", "Kp", "calibration", ""),
+                ],
+                vec![7],
+            ),
+            local_channel(
+                "B",
+                "B",
+                vec![
+                    local_object("xcp:obs_rpm", "rpm", "observation", ""),
+                    local_object("xcp:obs_rpm", "rpm copy", "observation", ""),
+                    local_object("cal_mode", "mode", "calibration", ""),
+                ],
+                vec![7],
+            ),
+            local_channel(
+                "default",
+                "默认一",
+                vec![local_object(
+                    "can:00000100:EngineSpeed",
+                    "engine",
+                    "can",
+                    "",
+                )],
+                vec![7],
+            ),
+            local_channel("default", "默认二", Vec::new(), vec![7]),
+        ],
+    };
+    let report = bind_signal_profile(&profile, &ambiguous);
+    assert!(!report.is_complete());
+    assert!(report.entries.iter().any(|entry| entry.kind == "channel"
+        && entry.channel == "default"
+        && entry.status == BindingStatus::Ambiguous));
+    assert!(
+        report
+            .entries
+            .iter()
+            .any(|entry| entry.kind == "observation"
+                && entry.channel == "B"
+                && entry.object == "xcp:obs_rpm"
+                && entry.status == BindingStatus::Ambiguous)
+    );
+
+    let mut signed_profile = profile.clone();
+    signed_profile
+        .items
+        .iter_mut()
+        .find(|item| item.channel == "B" && item.object == "xcp:obs_rpm")
+        .expect("B 转速项")
+        .signature = "u32".to_owned();
+    signed_profile
+        .items
+        .iter_mut()
+        .find(|item| item.channel == "B" && item.object == "cal_mode")
+        .expect("B 标定项")
+        .signature = "u32".to_owned();
+    let incompatible = LocalCatalog {
+        channels: vec![
+            local_channel(
+                "A",
+                "A",
+                vec![
+                    local_object("xcp:obs_rpm", "rpm", "calibration", "u32"),
+                    local_object("cal_kp", "Kp", "calibration", ""),
+                ],
+                Vec::new(),
+            ),
+            local_channel(
+                "B",
+                "B",
+                vec![
+                    local_object("xcp:obs_rpm", "rpm", "observation", ""),
+                    local_object("cal_mode", "mode", "calibration", "u16"),
+                ],
+                vec![7],
+            ),
+            local_channel(
+                "default",
+                "default",
+                vec![local_object(
+                    "can:00000100:EngineSpeed",
+                    "engine",
+                    "calibration",
+                    "",
+                )],
+                vec![7],
+            ),
+        ],
+    };
+    let report = bind_signal_profile(&signed_profile, &incompatible);
+    assert!(!report.is_complete());
+    let entry = |kind: &str, channel: &str, object: &str| {
+        report
+            .entries
+            .iter()
+            .find(|entry| entry.kind == kind && entry.channel == channel && entry.object == object)
+            .unwrap_or_else(|| panic!("缺少不兼容项 {kind}/{channel}/{object}"))
+    };
+    let a_obs = entry("observation", "A", "xcp:obs_rpm");
+    assert_eq!(a_obs.status, BindingStatus::Incompatible);
+    assert!(a_obs.detail.contains("类别"), "{}", a_obs.detail);
+    let b_obs = entry("observation", "B", "xcp:obs_rpm");
+    assert_eq!(b_obs.status, BindingStatus::Incompatible);
+    assert!(
+        b_obs.detail.contains("签名") && b_obs.detail.contains("缺失"),
+        "{}",
+        b_obs.detail
+    );
+    let b_cal = entry("calibration", "B", "cal_mode");
+    assert_eq!(b_cal.status, BindingStatus::Incompatible);
+    assert!(
+        b_cal.detail.contains("u16") && b_cal.detail.contains("u32"),
+        "{}",
+        b_cal.detail
+    );
+    let default_can = entry("can", "default", "can:00000100:EngineSpeed");
+    assert_eq!(default_can.status, BindingStatus::Incompatible);
+    assert!(
+        default_can.detail.contains("类别"),
+        "{}",
+        default_can.detail
+    );
+    assert!(report.entries.iter().any(|entry| entry.kind == "event"
+        && entry.object == "7"
+        && entry.status == BindingStatus::Incompatible));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

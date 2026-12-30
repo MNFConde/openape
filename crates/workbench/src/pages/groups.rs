@@ -1335,4 +1335,97 @@ mod tests {
             Some(20)
         );
     }
+
+    #[test]
+    fn hidden_chart_allows_batch_group_sorting_and_keeps_pages_isolated() {
+        let mut w = Workbench::new(16.try_into().unwrap());
+        seed(
+            &mut w,
+            &["A/xcp:rpm", "B/xcp:rpm", "can:0x100:rpm", "can:0x200:rpm"],
+        );
+        w.restore_pages(
+            vec![
+                (
+                    "观测".into(),
+                    strings(&["B/xcp:rpm", "can:0x100:rpm", "A/xcp:rpm"]),
+                ),
+                ("对照".into(), strings(&["A/xcp:rpm", "can:0x200:rpm"])),
+            ],
+            0,
+        )
+        .unwrap();
+        assert!(w.create_page_group("z_b"));
+        w.set_page_group_members("z_b", &strings(&["B/xcp:rpm", "can:0x100:rpm"]))
+            .unwrap();
+        assert!(w.create_page_group("a_a"));
+        w.set_page_group_members("a_a", &strings(&["A/xcp:rpm"]))
+            .unwrap();
+        assert!(w.show_page(1));
+        assert!(w.create_page_group("other"));
+        w.set_page_group_members("other", &strings(&["can:0x200:rpm"]))
+            .unwrap();
+        assert!(w.show_page(0));
+        assert!(w.set_chart_hidden(true));
+
+        assert!(w.sort_page_groups(false));
+        assert_eq!(w.selected(), ["A/xcp:rpm", "B/xcp:rpm", "can:0x100:rpm"]);
+        assert!(w.sort_page_group_members("z_b", true));
+        assert_eq!(w.selected(), ["A/xcp:rpm", "can:0x100:rpm", "B/xcp:rpm"]);
+        w.share_page_group("z_b").unwrap();
+        assert_eq!(w.shared_members(), ["can:0x100:rpm", "B/xcp:rpm"]);
+        w.split_page_group("z_b").unwrap();
+        assert!(w.shared_members().is_empty());
+        assert!(w.set_page_group_collapsed("a_a", true));
+
+        let before = w.counts();
+        for id in ["A/xcp:rpm", "B/xcp:rpm", "can:0x100:rpm", "can:0x200:rpm"] {
+            w.apply(Event::Value(
+                id.into(),
+                Point {
+                    time_us: 10,
+                    raw: Raw::Can(10),
+                    value: 10.0,
+                },
+            ));
+        }
+        w.apply(Event::DaqReceived);
+        assert!(w.chart_hidden());
+        assert_eq!(w.counts(), (before.0 + 1, before.1));
+        assert_eq!(w.table().row_count(), 4);
+        assert_eq!(
+            w.curve("A/xcp:rpm")
+                .and_then(|history| history.back())
+                .map(|point| point.time_us),
+            Some(10)
+        );
+        assert_eq!(
+            w.curve("B/xcp:rpm")
+                .and_then(|history| history.back())
+                .map(|point| point.time_us),
+            Some(10)
+        );
+
+        assert!(w.show_page(1));
+        assert_eq!(
+            w.page_groups(),
+            vec![
+                ("other".into(), strings(&["can:0x200:rpm"]), false),
+                ("".into(), strings(&["A/xcp:rpm"]), false)
+            ]
+        );
+        assert!(w.show_page(0));
+        assert_eq!(
+            w.page_groups(),
+            vec![
+                ("a_a".into(), strings(&["A/xcp:rpm"]), true),
+                (
+                    "z_b".into(),
+                    strings(&["can:0x100:rpm", "B/xcp:rpm"]),
+                    false
+                ),
+                ("".into(), Vec::<String>::new(), false)
+            ]
+        );
+        assert!(w.shared_members().is_empty());
+    }
 }

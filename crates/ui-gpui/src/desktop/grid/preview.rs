@@ -1,6 +1,6 @@
 //! Curve 与 Map 的可选只读预览，直接读取网格当前暂存值，不参与写入。
 
-use super::Sheet;
+use super::{Sheet, parse_cell};
 use crate::desktop::format_number;
 use gpui::{
     component::{
@@ -10,6 +10,7 @@ use gpui::{
     },
     *,
 };
+use openape_desktop_source::editor::CalibrationMetadata;
 use openape_workbench::selection::{Cell, CellRect, Selection};
 use std::collections::BTreeMap;
 
@@ -29,11 +30,11 @@ const HEAT_LIGHT: [u32; 5] = [0x2563EB, 0x0891B2, 0x16A34A, 0xD97706, 0xDC2626];
 pub(super) enum PreviewKind {
     /// 一维 Curve 曲线。
     Curve,
-    /// 二维或多维 Map 热力图。
+    /// 二维或多维 Map 按网格行优先布局的热力图。
     Heatmap,
 }
 
-/// 按完整维度选择曲线或热力图预览。
+/// 按完整维度选择曲线或热力图预览；ASCII 表在网格入口禁用预览。
 pub(super) fn preview_kind(shape: &[u32]) -> PreviewKind {
     if shape.len() >= 2 {
         PreviewKind::Heatmap
@@ -104,7 +105,7 @@ struct HeatmapScene {
     samples: Vec<PreviewCell>,
     min: f64,
     max: f64,
-    invalid: usize,
+    invalid_samples: usize,
     selected: SelectedRegion,
     active: Option<Cell>,
 }
@@ -158,8 +159,8 @@ pub(super) fn render(
                 unit,
                 curve.selected.count()
             );
-            if curve.invalid > 0 {
-                title.push_str(&format!(" · 非法 {} 格", curve.invalid));
+            if let Some(label) = invalid_label(curve.invalid, false) {
+                title.push_str(&format!(" · {label}"));
             }
             let legend = h_flex()
                 .items_center()
@@ -187,14 +188,15 @@ pub(super) fn render(
                 unit,
                 heat.selected.count()
             );
-            if heat.sample_rows != heat.rows || heat.sample_cols != heat.cols {
+            let sampled = heat.sample_rows != heat.rows || heat.sample_cols != heat.cols;
+            if sampled {
                 title.push_str(&format!(
                     " · 采样 {}×{}",
                     heat.sample_rows, heat.sample_cols
                 ));
             }
-            if heat.invalid > 0 {
-                title.push_str(&format!(" · 非法 {} 格", heat.invalid));
+            if let Some(label) = invalid_label(heat.invalid_samples, sampled) {
+                title.push_str(&format!(" · {label}"));
             }
             let mut bar = h_flex().gap_0().rounded(px(2.)).overflow_hidden();
             for step in 0..=4 {
@@ -250,6 +252,9 @@ pub(super) fn render(
                         .truncate()
                         .text_xs()
                         .text_color(theme.muted_foreground)
+                        .id(("grid-preview-title", sheet_index))
+                        .role(gpui::accesskit::Role::Label)
+                        .aria_value(title.clone())
                         .child(title),
                 )
                 .child(legend),
@@ -267,6 +272,14 @@ fn unit_label(sheet: &Sheet) -> String {
     }
 }
 
+fn invalid_label(invalid: usize, sampled: bool) -> Option<String> {
+    match (invalid, sampled) {
+        (0, _) => None,
+        (count, true) => Some(format!("采样非法 {count} 格")),
+        (count, false) => Some(format!("非法 {count} 格")),
+    }
+}
+
 fn build_scene(sheet: &Sheet, active: Option<Cell>, cx: &App) -> Scene {
     match preview_kind(&sheet.shape) {
         PreviewKind::Curve => build_curve(sheet, active, cx),
@@ -276,12 +289,25 @@ fn build_scene(sheet: &Sheet, active: Option<Cell>, cx: &App) -> Scene {
 
 fn build_curve(sheet: &Sheet, active: Option<Cell>, cx: &App) -> Scene {
     let width = sheet.width;
-    let mut values = Vec::with_capacity(width);
+    let values = (0..width)
+        .map(|index| read_cell(sheet, index, cx))
+        .collect();
+    let selected = SelectedRegion::from_selection(&sheet.selection.borrow().selection);
+    let active = active
+        .filter(|cell| cell.row == 0 && cell.col < width)
+        .map(|cell| cell.col);
+    Scene::Curve(curve_scene(values, selected, active))
+}
+
+fn curve_scene(
+    values: Vec<PreviewCell>,
+    selected: SelectedRegion,
+    active: Option<usize>,
+) -> CurveScene {
     let mut min = f64::INFINITY;
     let mut max = f64::NEG_INFINITY;
     let mut invalid = 0usize;
-    for index in 0..width {
-        let cell = read_cell(sheet, index, cx);
+    for cell in &values {
         if cell.invalid {
             invalid += 1;
         }
@@ -289,49 +315,78 @@ fn build_curve(sheet: &Sheet, active: Option<Cell>, cx: &App) -> Scene {
             min = min.min(value);
             max = max.max(value);
         }
-        values.push(cell);
     }
     let (min, max) = if min.is_finite() && max.is_finite() {
         (min, max)
     } else {
         (0.0, 0.0)
     };
-    let selected = SelectedRegion::from_selection(&sheet.selection.borrow().selection);
-    let active = active
-        .filter(|cell| cell.row == 0 && cell.col < width)
-        .map(|cell| cell.col);
-    Scene::Curve(CurveScene {
+    CurveScene {
         values,
         min,
         max,
         invalid,
         selected,
         active,
-    })
+    }
 }
 
 fn build_heatmap(sheet: &Sheet, active: Option<Cell>, cx: &App) -> Scene {
+    // 网格以最后一维为列、其余维度乘积为行；热力图沿用同一行优先布局。
     let rows = sheet.rows;
     let cols = sheet.width;
     let sample_rows = rows.clamp(1, MAX_HEATMAP_ROWS);
     let sample_cols = cols.clamp(1, MAX_HEATMAP_COLS);
     let mut samples = Vec::with_capacity(sample_rows * sample_cols);
+    for sample_row in 0..sample_rows {
+        let row = sample_position(rows, sample_rows, sample_row);
+        for sample_col in 0..sample_cols {
+            let col = sample_position(cols, sample_cols, sample_col);
+            let cell = read_cell(sheet, row * cols + col, cx);
+            samples.push(cell);
+        }
+    }
+    let selected = SelectedRegion::from_selection(&sheet.selection.borrow().selection);
+    let active = active.filter(|cell| cell.row < rows && cell.col < cols);
+    Scene::Heatmap(heatmap_scene(
+        rows,
+        cols,
+        sample_rows,
+        sample_cols,
+        samples,
+        selected,
+        active,
+    ))
+}
+
+fn sample_position(total: usize, samples: usize, sample: usize) -> usize {
+    // 非聚合降采样均匀覆盖首尾行列，避免大表末端数据永远不可见。
+    if total <= 1 || samples <= 1 {
+        return total.saturating_sub(1) / 2;
+    }
+    let last = total - 1;
+    sample.min(samples - 1).saturating_mul(last) / (samples - 1)
+}
+
+fn heatmap_scene(
+    rows: usize,
+    cols: usize,
+    sample_rows: usize,
+    sample_cols: usize,
+    samples: Vec<PreviewCell>,
+    selected: SelectedRegion,
+    active: Option<Cell>,
+) -> HeatmapScene {
     let mut min = f64::INFINITY;
     let mut max = f64::NEG_INFINITY;
-    let mut invalid = 0usize;
-    for sample_row in 0..sample_rows {
-        let row = sample_row * rows / sample_rows;
-        for sample_col in 0..sample_cols {
-            let col = sample_col * cols / sample_cols;
-            let cell = read_cell(sheet, row * cols + col, cx);
-            if cell.invalid {
-                invalid += 1;
-            }
-            if let Some(value) = cell.value {
-                min = min.min(value);
-                max = max.max(value);
-            }
-            samples.push(cell);
+    let mut invalid_samples = 0usize;
+    for cell in &samples {
+        if cell.invalid {
+            invalid_samples += 1;
+        }
+        if let Some(value) = cell.value {
+            min = min.min(value);
+            max = max.max(value);
         }
     }
     let (min, max) = if min.is_finite() && max.is_finite() {
@@ -339,9 +394,7 @@ fn build_heatmap(sheet: &Sheet, active: Option<Cell>, cx: &App) -> Scene {
     } else {
         (0.0, 0.0)
     };
-    let selected = SelectedRegion::from_selection(&sheet.selection.borrow().selection);
-    let active = active.filter(|cell| cell.row < rows && cell.col < cols);
-    Scene::Heatmap(HeatmapScene {
+    HeatmapScene {
         rows,
         cols,
         sample_rows,
@@ -349,21 +402,28 @@ fn build_heatmap(sheet: &Sheet, active: Option<Cell>, cx: &App) -> Scene {
         samples,
         min,
         max,
-        invalid,
+        invalid_samples,
         selected,
         active,
-    })
+    }
 }
 
 fn read_cell(sheet: &Sheet, index: usize, cx: &App) -> PreviewCell {
     let raw = sheet.value(index, cx);
-    let value = raw
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite());
-    let invalid = value.is_none() || sheet.cell_error(&raw).is_some();
-    PreviewCell { value, invalid }
+    preview_cell(&raw, &sheet.metadata.borrow())
+}
+
+fn preview_cell(raw: &str, metadata: &CalibrationMetadata) -> PreviewCell {
+    match parse_cell(metadata, raw) {
+        Ok(value) => PreviewCell {
+            value: Some(value),
+            invalid: false,
+        },
+        Err(_) => PreviewCell {
+            value: None,
+            invalid: true,
+        },
+    }
 }
 
 fn scene_canvas(scene: Scene, colors: PreviewColors) -> AnyElement {
@@ -842,10 +902,12 @@ fn paint_heatmap(
 #[cfg(test)]
 mod tests {
     use super::{
-        PreviewKind, SelectedRegion, curve_band, curve_domain, curve_selected_runs, heat_cell_rect,
-        heat_color, heat_selected_runs, merge_cols, normalize, preview_kind,
+        PreviewCell, PreviewKind, SelectedRegion, curve_band, curve_domain, curve_scene,
+        curve_selected_runs, heat_cell_rect, heat_color, heat_selected_runs, heatmap_scene,
+        invalid_label, merge_cols, normalize, preview_cell, preview_kind, sample_position,
     };
     use gpui::{Bounds, point, px, size};
+    use openape_desktop_source::editor::CalibrationMetadata;
     use openape_workbench::selection::{Cell, Selection};
 
     fn select(a: (usize, usize), b: (usize, usize), rows: usize, cols: usize) -> Selection {
@@ -862,6 +924,128 @@ mod tests {
         assert_eq!(preview_kind(&[16]), PreviewKind::Curve);
         assert_eq!(preview_kind(&[2, 3]), PreviewKind::Heatmap);
         assert_eq!(preview_kind(&[2, 3, 4]), PreviewKind::Heatmap);
+    }
+
+    #[test]
+    fn preview_cells_reject_invalid_range_and_non_finite_values() {
+        let ranged = CalibrationMetadata::new(false, None, Some(-1.0), Some(10.0));
+        assert_eq!(
+            preview_cell(" 5 ", &ranged),
+            PreviewCell {
+                value: Some(5.0),
+                invalid: false
+            }
+        );
+        assert_eq!(
+            preview_cell("11", &ranged),
+            PreviewCell {
+                value: None,
+                invalid: true
+            }
+        );
+        assert_eq!(
+            preview_cell("NaN", &ranged),
+            PreviewCell {
+                value: None,
+                invalid: true
+            }
+        );
+
+        let ascii = CalibrationMetadata::new(true, None, Some(0.0), Some(255.0));
+        assert_eq!(preview_cell("65", &ascii).value, Some(65.0));
+        assert_eq!(
+            preview_cell("1", &ascii),
+            PreviewCell {
+                value: None,
+                invalid: true
+            }
+        );
+    }
+
+    #[test]
+    fn curve_scene_uses_only_valid_values_for_domain_and_counts() {
+        let scene = curve_scene(
+            vec![
+                PreviewCell {
+                    value: Some(2.0),
+                    invalid: false,
+                },
+                PreviewCell {
+                    value: None,
+                    invalid: true,
+                },
+                PreviewCell {
+                    value: Some(-4.0),
+                    invalid: false,
+                },
+                PreviewCell {
+                    value: Some(1.0),
+                    invalid: false,
+                },
+            ],
+            SelectedRegion::Empty,
+            Some(2),
+        );
+        assert_eq!(scene.min, -4.0);
+        assert_eq!(scene.max, 2.0);
+        assert_eq!(scene.invalid, 1);
+        assert_eq!(scene.values.len(), 4);
+        assert_eq!(scene.active, Some(2));
+    }
+
+    #[test]
+    fn heatmap_scene_tracks_sampled_invalids_and_domain() {
+        let scene = heatmap_scene(
+            8,
+            6,
+            2,
+            2,
+            vec![
+                PreviewCell {
+                    value: Some(1.0),
+                    invalid: false,
+                },
+                PreviewCell {
+                    value: None,
+                    invalid: true,
+                },
+                PreviewCell {
+                    value: Some(5.0),
+                    invalid: false,
+                },
+                PreviewCell {
+                    value: None,
+                    invalid: true,
+                },
+            ],
+            SelectedRegion::Empty,
+            Some(Cell::new(7, 5)),
+        );
+        assert_eq!(scene.rows, 8);
+        assert_eq!(scene.cols, 6);
+        assert_eq!(scene.sample_rows, 2);
+        assert_eq!(scene.sample_cols, 2);
+        assert_eq!(scene.min, 1.0);
+        assert_eq!(scene.max, 5.0);
+        assert_eq!(scene.invalid_samples, 2);
+        assert_eq!(scene.active, Some(Cell::new(7, 5)));
+    }
+
+    #[test]
+    fn heatmap_sampling_includes_first_and_last_indices() {
+        assert_eq!(
+            [0, 1, 2].map(|sample| sample_position(5, 3, sample)),
+            [0, 2, 4]
+        );
+        assert_eq!(sample_position(100, 64, 63), 99);
+        assert_eq!(sample_position(1, 1, 0), 0);
+    }
+
+    #[test]
+    fn invalid_labels_distinguish_downsampled_counts() {
+        assert_eq!(invalid_label(0, true), None);
+        assert_eq!(invalid_label(3, false), Some("非法 3 格".to_owned()));
+        assert_eq!(invalid_label(3, true), Some("采样非法 3 格".to_owned()));
     }
 
     #[test]

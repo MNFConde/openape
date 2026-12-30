@@ -73,6 +73,7 @@ pub struct Workbench {
     daq: u64,
     rejected: u64,
     capacity: NonZeroUsize,
+    table_generation: u64,
     index: HashMap<String, usize>,
     rows: Vec<(String, VecDeque<Point>)>,
     breaks: HashMap<String, Vec<usize>>,
@@ -147,6 +148,7 @@ impl Workbench {
             daq: 0,
             rejected: 0,
             capacity,
+            table_generation: 0,
             index: HashMap::new(),
             rows: Vec::new(),
             breaks: HashMap::new(),
@@ -312,6 +314,12 @@ impl Workbench {
         self.sync_signal_refs();
     }
 
+    /// 表格结构的缓存键。追加只改变行数，重置可能替换同一行号的对象。
+    /// 仅在同一 Workbench 实例内比较，数值刷新不令行映射失效。
+    pub fn table_key(&self) -> (u64, usize) {
+        (self.table_generation, self.visible_rows().len())
+    }
+
     /// 表格只访问可见行。
     pub fn table(&self) -> Table<'_> {
         Table(self.visible_rows())
@@ -381,6 +389,7 @@ impl Workbench {
         if !matches!(prefix, "A/" | "B/") {
             return;
         }
+        self.table_generation = self.table_generation.wrapping_add(1);
         Self::retain_source(&mut self.index, &mut self.rows, prefix);
         self.breaks.retain(|id, _| !id.starts_with(prefix));
         self.pending_breaks.retain(|id| !id.starts_with(prefix));
@@ -583,6 +592,29 @@ mod tests {
         assert_eq!(w.table().row(1), Some(("b", point(3))));
         assert_eq!(w.curve("a").unwrap(), &[point(1), point(2)]);
         assert_eq!(w.curve("b").unwrap(), &[point(3)]);
+    }
+
+    #[test]
+    fn table_key_tracks_visible_structure_without_scanning_samples() {
+        let mut w = Workbench::new(NonZeroUsize::MIN);
+        w.apply(Event::Value("A/a".into(), point(1)));
+        let key = w.table_key();
+        w.apply(Event::Value("A/a".into(), point(2)));
+        assert_eq!(key, w.table_key());
+        w.set_preview_paused(true);
+        w.apply(Event::Value("B/b".into(), point(2)));
+        assert_eq!(key, w.table_key());
+        w.set_preview_paused(false);
+        let both = w.table_key();
+        assert_ne!(both, key);
+        w.reset_source("A/");
+        w.apply(Event::Value("A/c".into(), point(3)));
+        assert_ne!(both, w.table_key());
+        let reset = w.table_key();
+        w.reset_stream();
+        w.apply(Event::Value("A/a".into(), point(1)));
+        w.apply(Event::Value("B/b".into(), point(1)));
+        assert_ne!(reset, w.table_key());
     }
 
     #[test]

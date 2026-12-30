@@ -424,7 +424,7 @@ impl GroupManager {
             Ok(()) => {
                 let warning = {
                     let model = self.model.read(cx);
-                    axis_conflict_warning(model, ids)
+                    share_axis_conflict_warning(&model.snapshot, &model.data, ids)
                 };
                 let mut message = if ids.is_empty() {
                     format!("{prefix}：没有可共轴的已选信号")
@@ -537,8 +537,15 @@ impl GroupManager {
     }
 }
 
-pub(super) fn axis_conflict_warning(model: &WorkspaceModel, ids: &[String]) -> Option<String> {
-    axis_conflict_warning_for(&model.snapshot, &model.data, ids)
+fn share_axis_conflict_warning(
+    snapshot: &openape_desktop_source::settings::Snapshot,
+    data: &openape_workbench::Workbench,
+    shared_targets: &[String],
+) -> Option<String> {
+    if shared_targets.is_empty() {
+        return None;
+    }
+    axis_conflict_warning_for(snapshot, data, data.shared_members())
 }
 
 fn axis_conflict_warning_for(
@@ -950,7 +957,7 @@ impl Render for GroupManager {
 
 #[cfg(test)]
 mod tests {
-    use super::axis_conflict_warning_for;
+    use super::{axis_conflict_warning_for, share_axis_conflict_warning};
     use openape_desktop_source::settings::{Details, Snapshot};
     use openape_workbench::{Event, Point as SamplePoint, Raw, Workbench};
     use std::num::NonZeroUsize;
@@ -998,5 +1005,31 @@ mod tests {
 
         let compatible = snapshot_with_units(&[("A/voltage", "rpm"), ("B/voltage", "RPM")]);
         assert_eq!(axis_conflict_warning_for(&compatible, &data, &ids), None);
+    }
+
+    #[test]
+    fn group_share_warning_includes_existing_shared_axis_members() {
+        let ids = vec!["A/voltage".to_owned(), "B/voltage".to_owned()];
+        let mut data = Workbench::new(NonZeroUsize::new(2).expect("需保留两个采样点"));
+        data.restore_pages(vec![("电压".to_owned(), ids.clone())], 0)
+            .expect("工况");
+        data.apply(Event::Value(ids[0].clone(), sample(0, 1.0)));
+        data.apply(Event::Value(ids[1].clone(), sample(0, 1_000.0)));
+        data.share_signals(&ids[..1]).expect("先共轴一路");
+
+        let snapshot = snapshot_with_units(&[("A/voltage", "mV"), ("B/voltage", "MV")]);
+        data.share_signals(&ids[1..]).expect("单信号组并入共轴");
+        let warning = share_axis_conflict_warning(&snapshot, &data, &ids[1..])
+            .expect("既有共轴成员与新成员也应提示单位冲突");
+        assert!(warning.contains("单位冲突"), "{warning}");
+        assert!(warning.contains("mV / MV"), "{warning}");
+        assert_eq!(share_axis_conflict_warning(&snapshot, &data, &[]), None);
+
+        data.apply(Event::Value(ids[0].clone(), sample(10, 0.0)));
+        data.apply(Event::Value(ids[1].clone(), sample(10, 3_000.0)));
+        let compatible = snapshot_with_units(&[("A/voltage", "rpm"), ("B/voltage", "RPM")]);
+        let warning = share_axis_conflict_warning(&compatible, &data, &ids[1..])
+            .expect("既有共轴成员与新成员也应提示量程冲突");
+        assert!(warning.contains("量程差异超过 1000×"), "{warning}");
     }
 }

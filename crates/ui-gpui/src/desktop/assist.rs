@@ -1,6 +1,6 @@
 //! 默认关闭。每次开放只接收一个请求，确认按钮绑定这一条请求的序号。
 use super::*;
-use openape_desktop_source::assist::Intent;
+use openape_desktop_source::assist::{HistorySnapshot, Intent};
 use openape_workbench::identity::{DataKey, Generation, Kind};
 use openape_workbench::takeover::{
     self, Actor, Binding, Link, OperationClass, OperationId, Parameter, Phase, Reconcile, Safety,
@@ -65,18 +65,22 @@ fn assist_intent(
     capability: &str,
     report: bool,
     summary: String,
-    parameters: Vec<Parameter>,
+    mut parameters: Vec<Parameter>,
+    change: Option<(&str, f64, f64)>,
 ) -> takeover::Intent {
     let write = capability == "calibration.scalar_write";
-    let targets = if write {
+    let targets = if let Some((symbol, expected, value)) = change {
+        parameters.push(Parameter::new("symbol", symbol));
+        parameters.push(Parameter::new("expected", expected.to_string()));
+        parameters.push(Parameter::new("value", value.to_string()));
         let key = DataKey {
             project: "desktop".into(),
             source: "mcp".into(),
             channel: "primary".into(),
             kind: Kind::Calibration,
-            object: summary.clone(),
+            object: symbol.into(),
         };
-        vec![Target::write(key, "未确认", summary.clone())]
+        vec![Target::write(key, expected.to_string(), value.to_string())]
     } else {
         Vec::new()
     };
@@ -88,6 +92,8 @@ fn assist_intent(
         vec![Step::new("人工确认后定位当前图表标记", StepKind::Local)]
     } else if capability == "workbench.group" {
         vec![Step::new("人工确认后调整当前工况视图", StepKind::Local)]
+    } else if capability == "session.operation_history" {
+        vec![Step::new("人工确认后共享协作摘要", StepKind::Local)]
     } else if report {
         vec![Step::new("人工确认后导出文件", StepKind::Local)]
     } else {
@@ -131,6 +137,9 @@ fn unknown_result(error: &str) -> bool {
 
 #[derive(Default)]
 pub(super) struct Panel {
+    history_snapshot: Option<HistorySnapshot>,
+    history_open: bool,
+    history_cursor: Option<u64>,
     marker_context: Option<(Vec<PathBuf>, String)>,
     generation: u64,
     waiting: Option<tokio::task::AbortHandle>,
@@ -157,30 +166,30 @@ impl Panel {
         self.safety.sync_local(at_ms).map_err(|e| e.to_string())
     }
 
-    fn history(&self) -> String {
-        let all: Vec<_> = self.safety.operations().collect();
-        let operations = all.len();
-        let audit = self.safety.audit().len();
-        if operations == 0 && audit == 0 {
-            return String::new();
-        }
-        let recent = all[operations.saturating_sub(2)..]
-            .iter()
-            .map(|operation| {
-                format!(
-                    "#{} {} {}",
-                    operation.id().get(),
-                    operation.intent().capability,
-                    phase_label(operation.phase())
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" · ");
-        if recent.is_empty() {
-            format!("审计 {audit} 条")
-        } else {
-            format!("历史 {operations} 条 · 审计 {audit} · {recent}")
-        }
+    fn activity(&self) -> String {
+        let Some(op) = self.safety.current().or_else(|| self.safety.last()) else {
+            return format!("本机协作 #{}", self.generation);
+        };
+        let intent = op.intent();
+        let progress = op.progress();
+        format!(
+            "{} · {} · #{} {} {}/{}",
+            intent.actor.name,
+            intent.channel,
+            op.id().get(),
+            phase_label(op.phase()),
+            progress.completed,
+            progress.total
+        )
+    }
+
+    // 以审计序号锁定当前页，新事件不推走正在核查的记录。
+    fn history_page(&self) -> &[takeover::AuditEntry] {
+        let entries = self.safety.audit();
+        let end = self.history_cursor.map_or(entries.len(), |seq| {
+            entries.partition_point(|entry| entry.seq <= seq)
+        });
+        &entries[end.saturating_sub(8)..end]
     }
 }
 
@@ -198,6 +207,7 @@ impl Workspace {
         if panel.waiting.is_some() || panel.pending.is_some() || panel.stop.is_some() {
             return;
         }
+        panel.history_snapshot = None;
         panel.marker_context = None;
         panel.report = None;
         panel.export = None;
@@ -273,6 +283,9 @@ impl Workspace {
                     Ok(Ok(intent)) => {
                         let summary = intent.summary();
                         let capability = intent.capability();
+                        if capability == "session.operation_history" {
+                            panel.history_snapshot = Some(HistorySnapshot::capture(&panel.safety));
+                        }
                         let report = intent.is_report();
                         let mut parameters = Vec::new();
                         let mut approval = None;
@@ -393,6 +406,7 @@ impl Workspace {
                                 report || capability == "project.publish",
                                 label.clone(),
                                 parameters,
+                                intent.scalar_change(),
                             ),
                             now_ms(),
                         ) {
@@ -566,7 +580,9 @@ impl Workspace {
         });
         cx.notify();
         let context = panel.marker_context.take();
-        let job = if accept && intent.marker_preview().is_some() {
+        let job = if let Some(snapshot) = panel.history_snapshot.take().filter(|_| accept) {
+            tokio::spawn(intent.share_history(snapshot, rx))
+        } else if accept && intent.marker_preview().is_some() {
             let (tx, ready) = oneshot::channel::<(u64, u64, oneshot::Sender<Result<(), String>>)>();
             let mut restart = self.model.read(cx).restart.clone();
             restart.borrow_and_update();
@@ -710,11 +726,7 @@ impl Workspace {
         use gpui::component::button::Button;
         let panel = &self.assist;
         let id = panel.generation;
-        let mut row = h_flex()
-            .w_full()
-            .gap_2()
-            .px_4()
-            .child(format!("AI · 本机 #{id}"));
+        let mut row = h_flex().w_full().gap_2().px_4().child(panel.activity());
         if panel.pending.is_some() {
             row = row
                 .child(
@@ -833,13 +845,98 @@ impl Workspace {
                 status = format!("{reason} · {status}");
             }
         }
-        let history = panel.history();
-        let row = row.child(div().flex_1().child(status));
-        if history.is_empty() {
-            row
-        } else {
-            row.child(div().child(history))
+        let mut row = row.child(
+            div()
+                .id("assist-status")
+                .flex_1()
+                .min_w_0()
+                .max_h(px(72.))
+                .overflow_y_scroll()
+                .child(status),
+        );
+        if !panel.safety.audit().is_empty() {
+            row = row.child(
+                Button::new("assist-history")
+                    .label(if panel.history_open {
+                        "收起记录"
+                    } else {
+                        "协作记录"
+                    })
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.assist.history_open = !view.assist.history_open;
+                        view.assist.history_cursor = None;
+                        cx.notify();
+                    })),
+            );
         }
+        let mut bar = v_flex().w_full().child(row);
+        if !panel.history_open {
+            return bar;
+        }
+        let page = panel.history_page();
+        let mut controls = h_flex()
+            .gap_2()
+            .px_4()
+            .child("本次会话 · 按序号倒序 · 时间为 Unix 毫秒");
+        if let Some(first) = page.first()
+            && panel
+                .safety
+                .audit()
+                .first()
+                .is_some_and(|entry| entry.seq < first.seq)
+        {
+            let older = first.seq.saturating_sub(1);
+            controls = controls.child(
+                Button::new("assist-older")
+                    .xsmall()
+                    .label("更早记录")
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.assist.history_cursor = Some(older);
+                        cx.notify();
+                    })),
+            );
+        }
+        if panel.history_cursor.is_some() {
+            controls = controls.child(
+                Button::new("assist-latest")
+                    .xsmall()
+                    .label("回到最新")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.assist.history_cursor = None;
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut list = v_flex()
+            .id("assist-log")
+            .w_full()
+            .max_h(px(168.))
+            .px_4()
+            .overflow_y_scroll();
+        for entry in page.iter().rev() {
+            let task = entry
+                .task
+                .map_or_else(|| "会话".into(), |task| format!("任务 #{}", task.get()));
+            let line = [
+                entry.actor.name.as_str(),
+                &entry.channel,
+                &entry.capability,
+                &entry.summary,
+                &entry.detail,
+                entry.result.as_deref().unwrap_or_default(),
+                entry.diagnostic.as_deref().unwrap_or_default(),
+            ]
+            .into_iter()
+            .filter(|field| !field.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+            list = list.child(div().flex_none().child(format!(
+                "#{} · {} · {task} · {line}",
+                entry.seq, entry.at_ms
+            )));
+        }
+        bar = bar.child(controls).child(list);
+        bar
     }
 }
 
@@ -862,6 +959,40 @@ mod tests {
             progress: None,
             kind: ObservedKind::Intent,
         }
+    }
+
+    #[test]
+    fn approval_identity_and_values_are_independent_of_display_text() {
+        let intent = assist_intent(
+            7,
+            "calibration.scalar_write",
+            false,
+            "任意展示文案".into(),
+            Vec::new(),
+            Some(("cal_kp", 1.5, 2.5)),
+        );
+        let target = &intent.targets[0];
+        assert_eq!(target.key.object, "cal_kp");
+        assert_eq!(target.before.as_deref(), Some("1.5"));
+        assert_eq!(target.after.as_deref(), Some("2.5"));
+    }
+
+    #[test]
+    fn history_page_stays_on_audit_sequence_during_new_observations() {
+        let mut panel = Panel::default();
+        panel.sync(10).expect("连接");
+        for seq in 1..=12 {
+            assert_eq!(panel.safety.observe(observed(seq)), Delivery::Accepted);
+        }
+        assert_eq!(panel.history_page().len(), 8);
+        panel.history_cursor = Some(panel.history_page()[0].seq - 1);
+        let snapshot = panel.history_page().to_vec();
+        assert!(!snapshot.is_empty());
+        assert_eq!(panel.safety.observe(observed(13)), Delivery::Accepted);
+        assert_eq!(panel.history_page(), snapshot);
+        panel.history_cursor = None;
+        assert_eq!(panel.history_page().last(), panel.safety.audit().last());
+        assert!(!panel.safety.ai_authorized());
     }
 
     #[test]
@@ -917,6 +1048,7 @@ mod tests {
                     false,
                     "cal_kp 1.5 → 2.5".into(),
                     Vec::new(),
+                    Some(("cal_kp", 1.5, 2.5)),
                 ),
                 12,
             )

@@ -40,7 +40,10 @@ impl WorkspaceModel {
     ) {
         self.catalog_ids = snapshot.signals.keys().cloned().collect();
         match &self.channel {
-            Channel::Single => self.snapshot = snapshot,
+            Channel::Single => {
+                self.snapshot = snapshot;
+                self.catalog_revision = self.catalog_revision.wrapping_add(1);
+            }
             Channel::Primary => self.replace_details("A/", snapshot),
             Channel::Secondary(target) => {
                 let _ = target.update(cx, |model, cx| {
@@ -56,6 +59,7 @@ impl WorkspaceModel {
         prefix: &str,
         snapshot: openape_desktop_source::settings::Snapshot,
     ) {
+        self.catalog_revision = self.catalog_revision.wrapping_add(1);
         self.snapshot
             .signals
             .retain(|id, _| !id.starts_with(prefix));
@@ -142,6 +146,7 @@ impl WorkspaceModel {
                             } else {
                                 model.finish_recording(cx);
                                 model.snapshot = Default::default();
+                                model.catalog_revision = model.catalog_revision.wrapping_add(1);
                             }
                             model.catalog_ids.clear();
                             model.reset_stream(&channel);
