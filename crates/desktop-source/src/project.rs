@@ -310,11 +310,69 @@ pub struct ImportedProject {
 }
 
 impl ImportedProject {
-    /// 按稳定 ID 解析本地定义与通道；只生成报告，不触发任何设备写入。
+    fn binding_profile(&self) -> Result<SignalProfile, String> {
+        if let Some(signal) = &self.signal {
+            return Ok(signal.clone());
+        }
+        let table = toml::from_str::<toml::Table>(&self.package.config)
+            .map_err(|error| format!("工程配置 TOML 无效：{error}"))?;
+        Ok(SignalProfile {
+            format_version: SIGNAL_PROFILE_FORMAT_VERSION,
+            channels: derive_channels(&self.layout),
+            events: daq_event(&table)?.into_iter().collect(),
+            pages: page_summaries(&self.layout),
+            items: derive_profile_items(&self.layout),
+        })
+    }
+
+    /// 按稳定 ID 生成两种导入用途的绑定报告；不修改工程或设备。
+    pub fn binding_report(&self, local: &LocalCatalog) -> Result<BindingReport, String> {
+        let profile = self.binding_profile()?;
+        Ok(bind_signal_profile(&profile, local))
+    }
+
+    /// 按稳定 ID 解析仅信号配置的本地定义与通道；不触发任何设备写入。
     pub fn bind(&self, local: &LocalCatalog) -> Result<BindingReport, String> {
         let profile = self.signal.as_ref().ok_or("完整迁移包不包含共享信号配置")?;
         Ok(bind_signal_profile(profile, local))
     }
+
+    /// 仅计算显式重映射后的布局、配置与绑定报告，不写磁盘或设备。
+    pub fn remap(
+        &self,
+        local: &LocalCatalog,
+        remap: &DeviceRemap,
+    ) -> Result<RemappedProject, String> {
+        let profile = self.binding_profile()?;
+        let (targets, items) = resolve_device_remap(&profile, local, remap)?;
+        let layout = remap_layout(&self.layout, &targets)?;
+        let report = bind_signal_profile(
+            &SignalProfile {
+                format_version: profile.format_version,
+                channels: derive_channels(&layout),
+                events: profile.events,
+                pages: page_summaries(&layout),
+                items,
+            },
+            local,
+        );
+        Ok(RemappedProject {
+            config: remapped_package_config(&self.package, &layout)?,
+            layout,
+            report,
+        })
+    }
+}
+
+/// 校验通过、尚未写盘或写设备的重映射结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemappedProject {
+    /// 引用已改写为本地通道与对象 ID 的布局。
+    pub layout: Layout,
+    /// 对重映射后布局逐项生成的本地绑定报告。
+    pub report: BindingReport,
+    /// 与布局一致、仍保持原导出用途的配置文本。
+    pub config: String,
 }
 
 /// 本机可绑定目录，由接收方显式提供通道、稳定定义与可用事件。
@@ -391,11 +449,36 @@ pub struct BindingEntry {
     pub detail: String,
 }
 
+impl BindingStatus {
+    /// 面向人工界面与诊断文本的稳定中文标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bound => "已绑定",
+            Self::Missing => "缺失",
+            Self::Ambiguous => "歧义",
+            Self::Incompatible => "不兼容",
+        }
+    }
+}
+
 /// 仅信号配置的只读绑定报告。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BindingReport {
     /// 通道、对象与事件逐项绑定结果。
     pub entries: Vec<BindingEntry>,
+}
+
+/// 绑定报告按状态汇总的数量。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingSummary {
+    /// 已按稳定 ID 绑定。
+    pub bound: usize,
+    /// 本地缺少通道、对象或事件。
+    pub missing: usize,
+    /// 本地存在多个候选定义。
+    pub ambiguous: usize,
+    /// 类别、签名或事件支持不兼容。
+    pub incompatible: usize,
 }
 
 impl BindingReport {
@@ -411,6 +494,97 @@ impl BindingReport {
         self.entries
             .iter()
             .filter(|entry| entry.status != BindingStatus::Bound)
+    }
+
+    /// 按状态汇总当前报告。
+    pub fn summary(&self) -> BindingSummary {
+        let mut summary = BindingSummary::default();
+        for entry in &self.entries {
+            match entry.status {
+                BindingStatus::Bound => summary.bound += 1,
+                BindingStatus::Missing => summary.missing += 1,
+                BindingStatus::Ambiguous => summary.ambiguous += 1,
+                BindingStatus::Incompatible => summary.incompatible += 1,
+            }
+        }
+        summary
+    }
+
+    /// 生成不包含路径和原始值的稳定展示文本，供人工界面与诊断共用。
+    pub fn display_lines(&self) -> Vec<String> {
+        let summary = self.summary();
+        let mut lines = Vec::with_capacity(self.entries.len() + 1);
+        lines.push(format!(
+            "绑定结果：已绑定 {} · 缺失 {} · 歧义 {} · 不兼容 {}",
+            summary.bound, summary.missing, summary.ambiguous, summary.incompatible
+        ));
+        for entry in &self.entries {
+            let local = entry
+                .local
+                .as_deref()
+                .map(|value| format!(" → {value}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "{} · {} {}{} · {}",
+                entry.status.label(),
+                entry.kind,
+                entry.reference,
+                local,
+                entry.detail
+            ));
+        }
+        lines
+    }
+}
+
+/// 一条显式逻辑通道映射。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelRemap {
+    /// 导入工程中的逻辑通道。
+    pub from: String,
+    /// 本机目标逻辑通道。
+    pub to: String,
+}
+
+/// 一条显式对象映射；源与目标均按稳定 ID 精确匹配。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectRemap {
+    /// 源逻辑通道。
+    pub from_channel: String,
+    /// 源对象 ID。
+    pub from_object: String,
+    /// 本地目标逻辑通道。
+    pub to_channel: String,
+    /// 本地目标对象 ID。
+    pub to_object: String,
+}
+
+/// 导入后由用户显式提供的设备重映射；未填写的引用保持原样并继续报告。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceRemap {
+    /// 逻辑通道级映射。
+    #[serde(default)]
+    pub channels: Vec<ChannelRemap>,
+    /// 对象级映射；同一对象的映射优先于通道级映射。
+    #[serde(default)]
+    pub objects: Vec<ObjectRemap>,
+}
+
+impl DeviceRemap {
+    /// 是否未填写任何映射。
+    pub fn is_empty(&self) -> bool {
+        self.channels.is_empty() && self.objects.is_empty()
+    }
+
+    /// 解析两段文本。每行一个 `源=目标`，同段可用 `;` 分隔多项，空行与 `#` 注释忽略。
+    pub fn parse(channels: &str, objects: &str) -> Result<Self, String> {
+        Ok(Self {
+            channels: parse_channel_remaps(channels)?,
+            objects: parse_object_remaps(objects)?,
+        })
     }
 }
 
@@ -552,18 +726,23 @@ fn derive_profile_items(layout: &Layout) -> Vec<SignalProfileItem> {
     items
 }
 
+fn validate_channel_name(channel: &str) -> Result<(), String> {
+    if channel.is_empty()
+        || channel.len() > 64
+        || channel.trim() != channel
+        || channel
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '/')
+    {
+        return Err(format!("逻辑通道名无效：{channel:?}"));
+    }
+    Ok(())
+}
+
 fn validate_channels(channels: &[String]) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for channel in channels {
-        if channel.is_empty()
-            || channel.len() > 64
-            || channel.trim() != channel
-            || channel
-                .chars()
-                .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '/')
-        {
-            return Err(format!("逻辑通道名无效：{channel:?}"));
-        }
+        validate_channel_name(channel)?;
         if !seen.insert(channel.as_str()) {
             return Err(format!("逻辑通道重复：{channel}"));
         }
@@ -884,21 +1063,25 @@ fn parse_profile_layout(config: &str) -> Result<(SignalProfile, Layout), String>
     ))
 }
 
-/// 读取便携包并导入到不存在或空的工程目录；失败保持目标不变并清理临时目录。
-pub fn import_project(package: &Path, empty_project: &Path) -> Result<ImportedProject, String> {
-    let contents = PortableProject::read(package)?;
-    let (layout, signal) = match contents.purpose {
+fn parse_project_package(
+    contents: &PortableProject,
+) -> Result<(Layout, Option<SignalProfile>), String> {
+    match contents.purpose {
         ExportPurpose::FullMigration => {
             let layout = Layout::parse(&contents.config)?;
-            super::portable::dependency_config(&contents, None)?;
-            (layout, None)
+            super::portable::dependency_config(contents, None)?;
+            Ok((layout, None))
         }
         ExportPurpose::SignalProfile => {
             let (signal, layout) = parse_profile_layout(&contents.config)?;
-            (layout, Some(signal))
+            Ok((layout, Some(signal)))
         }
-    };
-    contents.materialize(empty_project)?;
+    }
+}
+
+fn read_project(package: &Path) -> Result<ImportedProject, String> {
+    let contents = PortableProject::read(package)?;
+    let (layout, signal) = parse_project_package(&contents)?;
     Ok(ImportedProject {
         purpose: contents.purpose,
         format_version: contents.purpose_version,
@@ -906,6 +1089,40 @@ pub fn import_project(package: &Path, empty_project: &Path) -> Result<ImportedPr
         layout,
         signal,
     })
+}
+
+/// 读取便携包并导入到不存在或空的工程目录；失败保持目标不变并清理临时目录。
+pub fn import_project(package: &Path, empty_project: &Path) -> Result<ImportedProject, String> {
+    let imported = read_project(package)?;
+    imported.package.materialize(empty_project)?;
+    Ok(imported)
+}
+
+/// 先按显式设备映射改写布局与配置，再原子导入空工程；任一步失败均不写目标。
+pub fn import_project_remapped(
+    package: &Path,
+    empty_project: &Path,
+    local: &LocalCatalog,
+    remap: &DeviceRemap,
+) -> Result<ImportedProject, String> {
+    if remap.is_empty() {
+        return import_project(package, empty_project);
+    }
+    let mut imported = read_project(package)?;
+    let remapped = imported.remap(local, remap)?;
+    if !remapped.report.is_complete() {
+        return Err(format!(
+            "重映射后仍有未绑定项，未写入工程：{}",
+            remapped.report.display_lines().join(" · ")
+        ));
+    }
+    imported.package.config = remapped.config;
+    imported.package.validate()?;
+    let (layout, signal) = parse_project_package(&imported.package)?;
+    imported.layout = layout;
+    imported.signal = signal;
+    imported.package.materialize(empty_project)?;
+    Ok(imported)
 }
 
 /// 校验布局和包内依赖后才发布文件，保留相对引用以便目录移动后重新打开。
@@ -1207,6 +1424,428 @@ pub fn bind_signal_profile(profile: &SignalProfile, local: &LocalCatalog) -> Bin
         entries.push(bind_event(*event, profile, local, &channels));
     }
     BindingReport { entries }
+}
+
+fn mapping_pairs(input: &str, label: &str) -> Result<Vec<(String, String)>, String> {
+    let mut entries = Vec::new();
+    for (index, line) in input.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        for item in line.split(';') {
+            let item = item.trim();
+            if item.is_empty() || item.starts_with('#') {
+                continue;
+            }
+            let (from, to) = item
+                .split_once('=')
+                .ok_or_else(|| format!("{label}第 {} 行缺少 =", index + 1))?;
+            if to.contains('=') {
+                return Err(format!("{label}第 {} 行存在多个 =", index + 1));
+            }
+            let from = from.trim();
+            let to = to.trim();
+            if from.is_empty() || to.is_empty() {
+                return Err(format!("{label}第 {} 行缺少源或目标", index + 1));
+            }
+            entries.push((from.to_owned(), to.to_owned()));
+        }
+    }
+    Ok(entries)
+}
+
+fn parse_channel_remaps(input: &str) -> Result<Vec<ChannelRemap>, String> {
+    let mut seen = BTreeSet::new();
+    let mut remaps = Vec::new();
+    for (from, to) in mapping_pairs(input, "通道映射")? {
+        validate_channel_name(&from)?;
+        validate_channel_name(&to)?;
+        if !seen.insert(from.clone()) {
+            return Err(format!("通道映射重复源：{from}"));
+        }
+        remaps.push(ChannelRemap { from, to });
+    }
+    Ok(remaps)
+}
+
+fn validate_object_name(object: &str) -> Result<(), String> {
+    if object.is_empty()
+        || object.trim() != object
+        || object.chars().any(|ch| ch.is_control() || ch == '/')
+    {
+        return Err(format!("对象 ID 无效：{object:?}"));
+    }
+    Ok(())
+}
+
+fn parse_remap_reference(reference: &str) -> Result<(String, String), String> {
+    if let Some((channel, object)) = reference.split_once('/') {
+        if object.contains('/') {
+            return Err(format!("对象引用含多余分隔符：{reference}"));
+        }
+        validate_channel_name(channel)?;
+        validate_object_name(object)?;
+        Ok((channel.to_owned(), object.to_owned()))
+    } else {
+        validate_object_name(reference)?;
+        Ok((DEFAULT_LOGICAL_CHANNEL.to_owned(), reference.to_owned()))
+    }
+}
+
+fn format_reference(channel: &str, object: &str) -> String {
+    if channel == DEFAULT_LOGICAL_CHANNEL {
+        object.to_owned()
+    } else {
+        format!("{channel}/{object}")
+    }
+}
+
+fn parse_object_remaps(input: &str) -> Result<Vec<ObjectRemap>, String> {
+    let mut seen = BTreeSet::new();
+    let mut remaps = Vec::new();
+    for (from, to) in mapping_pairs(input, "对象映射")? {
+        let (from_channel, from_object) = parse_remap_reference(&from)?;
+        let (to_channel, to_object) = parse_remap_reference(&to)?;
+        let source = (from_channel.clone(), from_object.clone());
+        if !seen.insert(source) {
+            return Err(format!("对象映射重复源：{from}"));
+        }
+        remaps.push(ObjectRemap {
+            from_channel,
+            from_object,
+            to_channel,
+            to_object,
+        });
+    }
+    Ok(remaps)
+}
+
+fn unique_local_channel<'a>(
+    local: &'a LocalCatalog,
+    id: &str,
+    context: &str,
+) -> Result<&'a LocalChannel, String> {
+    let mut matches = local.channels.iter().filter(|channel| channel.id == id);
+    let Some(channel) = matches.next() else {
+        return Err(format!("{context}：本地缺少逻辑通道 {id}"));
+    };
+    if matches.next().is_some() {
+        return Err(format!("{context}：本地逻辑通道 {id} 定义不唯一"));
+    }
+    Ok(channel)
+}
+
+fn validate_object_target(
+    item: &SignalProfileItem,
+    local: &LocalCatalog,
+    channel_id: &str,
+    object_id: &str,
+) -> Result<(), String> {
+    let channel = unique_local_channel(local, channel_id, &format!("对象 {}", item.reference))?;
+    let mut matches = channel
+        .objects
+        .iter()
+        .filter(|object| object.id == object_id);
+    let Some(object) = matches.next() else {
+        let same_name = channel
+            .objects
+            .iter()
+            .find(|object| !object.name.is_empty() && object.name == object_id);
+        return Err(match same_name {
+            Some(other) => format!(
+                "本地缺少对象 {object_id}；存在同名定义 {}，禁止按显示名绑定",
+                other.id
+            ),
+            None => format!("本地通道 {channel_id} 缺少对象 {object_id}"),
+        });
+    };
+    if matches.next().is_some() {
+        return Err(format!(
+            "本地通道 {channel_id} 的对象 ID {object_id} 定义不唯一"
+        ));
+    }
+    if !kind_compatible(&item.kind, &object.kind) {
+        return Err(format!(
+            "对象 {} 期望类别 {}，本地类别 {}",
+            item.reference, item.kind, object.kind
+        ));
+    }
+    if !item.signature.is_empty() && item.signature != object.signature {
+        let local_signature = if object.signature.is_empty() {
+            "缺失"
+        } else {
+            object.signature.as_str()
+        };
+        return Err(format!(
+            "对象 {} 本地签名 {local_signature} 与配置签名 {} 不一致",
+            item.reference, item.signature
+        ));
+    }
+    Ok(())
+}
+
+type DeviceTargets = BTreeMap<(String, String), (String, String)>;
+
+fn resolve_device_remap(
+    profile: &SignalProfile,
+    local: &LocalCatalog,
+    remap: &DeviceRemap,
+) -> Result<(DeviceTargets, Vec<SignalProfileItem>), String> {
+    let profile_channels: BTreeSet<&str> = profile.channels.iter().map(String::as_str).collect();
+    let mut channel_targets = BTreeMap::new();
+    for mapping in &remap.channels {
+        validate_channel_name(&mapping.from)?;
+        validate_channel_name(&mapping.to)?;
+        if !profile_channels.contains(mapping.from.as_str()) {
+            return Err(format!(
+                "通道映射引用了工程中不存在的通道：{}",
+                mapping.from
+            ));
+        }
+        unique_local_channel(local, &mapping.to, &format!("通道 {}", mapping.from))?;
+        if channel_targets
+            .insert(mapping.from.clone(), mapping.to.clone())
+            .is_some()
+        {
+            return Err(format!("通道映射重复源：{}", mapping.from));
+        }
+    }
+    let mut effective_channels = BTreeMap::new();
+    for source in &profile.channels {
+        let target = channel_targets
+            .get(source)
+            .cloned()
+            .unwrap_or_else(|| source.clone());
+        if let Some(previous) = effective_channels.insert(target.clone(), source.clone()) {
+            return Err(format!(
+                "通道重映射会将 {previous} 与 {source} 合并到 {target}"
+            ));
+        }
+    }
+
+    let items_by_source: BTreeMap<(String, String), &SignalProfileItem> = profile
+        .items
+        .iter()
+        .map(|item| ((item.channel.clone(), item.object.clone()), item))
+        .collect();
+    let mut explicit_objects = BTreeMap::new();
+    for mapping in &remap.objects {
+        validate_channel_name(&mapping.from_channel)?;
+        validate_channel_name(&mapping.to_channel)?;
+        validate_object_name(&mapping.from_object)?;
+        validate_object_name(&mapping.to_object)?;
+        let source = (mapping.from_channel.clone(), mapping.from_object.clone());
+        let Some(item) = items_by_source.get(&source) else {
+            return Err(format!(
+                "对象映射引用了工程中不存在的对象：{}",
+                format_reference(&mapping.from_channel, &mapping.from_object)
+            ));
+        };
+        validate_object_target(item, local, &mapping.to_channel, &mapping.to_object)?;
+        if explicit_objects
+            .insert(
+                source,
+                (mapping.to_channel.clone(), mapping.to_object.clone()),
+            )
+            .is_some()
+        {
+            return Err(format!(
+                "对象映射重复源：{}",
+                format_reference(&mapping.from_channel, &mapping.from_object)
+            ));
+        }
+    }
+
+    let mut targets = BTreeMap::new();
+    let mut target_sources = BTreeMap::new();
+    for item in &profile.items {
+        let source = (item.channel.clone(), item.object.clone());
+        let target = if let Some(target) = explicit_objects.get(&source) {
+            target.clone()
+        } else if let Some(channel) = channel_targets.get(&item.channel) {
+            (channel.clone(), item.object.clone())
+        } else {
+            source.clone()
+        };
+        if let Some(previous) = target_sources.insert(target.clone(), source.clone())
+            && previous != source
+        {
+            return Err(format!(
+                "重映射会将 {} 与 {} 合并到 {}",
+                format_reference(&previous.0, &previous.1),
+                format_reference(&source.0, &source.1),
+                format_reference(&target.0, &target.1)
+            ));
+        }
+        targets.insert(source, target);
+    }
+
+    let mut items = Vec::with_capacity(profile.items.len());
+    for item in &profile.items {
+        let source = (item.channel.clone(), item.object.clone());
+        let (channel, object) = targets
+            .get(&source)
+            .ok_or_else(|| format!("对象 {} 缺少重映射结果", item.reference))?;
+        items.push(SignalProfileItem {
+            reference: format_reference(channel, object),
+            channel: channel.clone(),
+            object: object.clone(),
+            kind: item.kind.clone(),
+            signature: item.signature.clone(),
+        });
+    }
+    Ok((targets, items))
+}
+
+fn remap_layout(
+    layout: &Layout,
+    targets: &BTreeMap<(String, String), (String, String)>,
+) -> Result<Layout, String> {
+    let map_reference = |reference: &str| -> Result<String, String> {
+        let (channel, object) = split_reference(reference);
+        let source = (channel, object);
+        let target = targets
+            .get(&source)
+            .ok_or_else(|| format!("布局引用不在对象清单中：{reference}"))?;
+        if target == &source {
+            Ok(reference.to_owned())
+        } else {
+            Ok(format_reference(&target.0, &target.1))
+        }
+    };
+
+    let mut pages = Vec::with_capacity(layout.pages.len());
+    for (name, signals) in &layout.pages {
+        let mapped = signals
+            .iter()
+            .map(|reference| map_reference(reference))
+            .collect::<Result<Vec<_>, _>>()?;
+        pages.push((name.clone(), mapped));
+    }
+    let shared = layout
+        .shared
+        .iter()
+        .map(|members| {
+            members
+                .iter()
+                .map(|reference| map_reference(reference))
+                .collect::<Result<Vec<_>, String>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let groups: Vec<Vec<Group>> = layout
+        .groups
+        .iter()
+        .map(|page| {
+            page.iter()
+                .map(|(name, members, collapsed)| {
+                    let mapped = members
+                        .iter()
+                        .map(|reference| map_reference(reference))
+                        .collect::<Result<Vec<_>, String>>()?;
+                    Ok((name.clone(), mapped, *collapsed))
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if layout.calibrations_a.len() > layout.pages.len()
+        || layout.calibrations_b.len() > layout.pages.len()
+    {
+        return Err("标定选量页数与工况页不一致".into());
+    }
+    let mut calibrations_a = vec![Vec::new(); layout.pages.len()];
+    let mut calibrations_b = vec![Vec::new(); layout.pages.len()];
+    for (index, symbols) in layout.calibrations_a.iter().enumerate() {
+        for symbol in symbols {
+            let source = ("A".to_owned(), symbol.clone());
+            let (channel, object) = targets
+                .get(&source)
+                .ok_or_else(|| format!("标定 A 引用缺少重映射结果：{symbol}"))?;
+            match channel.as_str() {
+                "A" => calibrations_a[index].push(object.clone()),
+                "B" => calibrations_b[index].push(object.clone()),
+                target => {
+                    return Err(format!(
+                        "标定 A/{symbol} 只能重映射到本地通道 A 或 B，不能映射到 {target}"
+                    ));
+                }
+            }
+        }
+    }
+    for (index, symbols) in layout.calibrations_b.iter().enumerate() {
+        for symbol in symbols {
+            let source = ("B".to_owned(), symbol.clone());
+            let (channel, object) = targets
+                .get(&source)
+                .ok_or_else(|| format!("标定 B 引用缺少重映射结果：{symbol}"))?;
+            match channel.as_str() {
+                "A" => calibrations_a[index].push(object.clone()),
+                "B" => calibrations_b[index].push(object.clone()),
+                target => {
+                    return Err(format!(
+                        "标定 B/{symbol} 只能重映射到本地通道 A 或 B，不能映射到 {target}"
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut remapped = layout.clone();
+    remapped.pages = pages;
+    remapped.shared = shared;
+    remapped.groups = groups;
+    remapped.calibrations_a = calibrations_a;
+    remapped.calibrations_b = calibrations_b;
+    remapped.validate()?;
+    Ok(remapped)
+}
+
+fn remapped_package_config(package: &PortableProject, layout: &Layout) -> Result<String, String> {
+    let mut table = toml::from_str::<toml::Table>(&package.config)
+        .map_err(|error| format!("工程配置 TOML 无效：{error}"))?;
+    match package.purpose {
+        ExportPurpose::FullMigration => {
+            table.insert(
+                WORKBENCH_SECTION.into(),
+                toml::Value::try_from(layout)
+                    .map_err(|error| format!("工作台布局序列化失败：{error}"))?,
+            );
+        }
+        ExportPurpose::SignalProfile => {
+            let meta_value = table
+                .remove(SIGNAL_PROFILE_SECTION)
+                .ok_or("仅信号配置缺少 signal_profile 表")?;
+            let mut meta: SignalProfileTable = meta_value
+                .try_into()
+                .map_err(|error: toml::de::Error| format!("signal_profile 无效：{error}"))?;
+            meta.channels = derive_channels(layout);
+            let mut workbench_value = toml::Value::try_from(layout)
+                .map_err(|error| format!("工作台布局序列化失败：{error}"))?;
+            let workbench = workbench_value
+                .as_table_mut()
+                .ok_or("工作台布局不是 TOML 表")?;
+            for key in ["active", "chart_hidden", "view"] {
+                workbench.remove(key);
+            }
+            table.insert(
+                SIGNAL_PROFILE_SECTION.into(),
+                toml::Value::try_from(&meta)
+                    .map_err(|error| format!("signal_profile 序列化失败：{error}"))?,
+            );
+            table.insert(WORKBENCH_SECTION.into(), workbench_value);
+        }
+    }
+    let config = toml::to_string(&table).map_err(|error| format!("工程配置序列化失败：{error}"))?;
+    match package.purpose {
+        ExportPurpose::FullMigration => {
+            Layout::parse(&config)?;
+        }
+        ExportPurpose::SignalProfile => {
+            parse_profile_layout(&config)?;
+        }
+    }
+    Ok(config)
 }
 
 /// 已提取的工程，显式打开时构造侧车参数。

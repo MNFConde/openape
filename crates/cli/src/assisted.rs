@@ -7,13 +7,14 @@ use std::{
     time::Duration,
 };
 
-pub(crate) fn tools() -> [Value; 25] {
+pub(crate) fn tools() -> [Value; 26] {
     [
         json!({"name":"marker_preview","description":"请求人工确认，在当前图表定位指定编号和微秒时刻的标记。仅调整视图。","inputSchema":{"type":"object","properties":{"number":{"type":"integer","minimum":0},"time_us":{"type":"integer","minimum":0}},"required":["number","time_us"],"additionalProperties":false}}),
         json!({"name":"workbench_group","description":"人工批准后操作当前页分组。assign 覆盖该组成员，其他操作 members 须为空。图表显隐 group 须为空。","inputSchema":{"type": "object", "properties": {"page": {"type": "string", "minLength": 1, "maxLength": 64}, "operation": {"type": "string", "enum": ["create", "remove", "collapse", "expand", "share", "split", "assign", "sort", "hide_chart", "show_chart"]}, "group": {"type": "string", "maxLength": 64}, "members": {"type": "array", "items": {"type": "string"}, "maxItems": 32, "uniqueItems": true}}, "required": ["page", "operation", "group", "members"], "additionalProperties": false}}),
         json!({"name":"experiment_publish","description":"请求发布桌面已预览的试验归档。仅本机选择材料和目标，逐次审批，复核后返回摘要。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"project_publish","description":"请求桌面发布已预览的工程包。用途、清单、路径均由人工指定和确认。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"replay_report","description":"请求人工确认，将桌面当前回放的 MF4、统计图及可配对的样本密度、等高线、曲面和录制对比图保存在本机。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"replay_analysis","description":"经人工批准只读汇总桌面当前回放的离线分析结果，返回有界脱敏 JSON；不导出文件、不访问设备。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"session_channels_list","description":"逐次人工批准后查询主通道通道列表，只返回有界脱敏 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"session_report","description":"逐次人工批准后查询主通道会话参数，只返回有界脱敏 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"calibration_audit_list","description":"逐次人工批准后查询主通道写入审计摘要，只返回有界脱敏 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),

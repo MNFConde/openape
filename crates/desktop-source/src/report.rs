@@ -58,6 +58,76 @@ struct ReportDocument {
     events: Vec<(u64, u64, String)>,
 }
 
+struct PreparedReport {
+    archive: ExperimentArchive,
+    report: ReportDocument,
+    batch: String,
+}
+
+impl ReportDocument {
+    fn analysis_json(&self) -> Result<String, String> {
+        let mut chart_kinds = BTreeMap::<&'static str, usize>::new();
+        for chart in &self.charts {
+            *chart_kinds.entry(chart_kind(&chart.chart)).or_default() += 1;
+        }
+        let tracks = self
+            .tracks
+            .iter()
+            .map(|track| {
+                serde_json::json!({
+                    "key": &track.key,
+                    "samples": track.summary.samples,
+                    "valid": track.summary.valid,
+                    "missing": track.summary.missing,
+                    "gaps": track.gaps,
+                    "first_time_us": track.summary.first_time_us,
+                    "last_time_us": track.summary.last_time_us,
+                })
+            })
+            .collect::<Vec<_>>();
+        let value = serde_json::json!({
+            "schema_version": 1,
+            "kind": "replay_analysis",
+            "read_only": true,
+            "recordings": self.source_count,
+            "samples": {
+                "total": self.total_samples,
+                "valid": self.total_valid,
+                "missing": self.total_missing,
+            },
+            "tracks": tracks,
+            "charts": {
+                "total": self.charts.len(),
+                "kinds": chart_kinds,
+            },
+            "events": {
+                "total": self.events.len(),
+            },
+            "limits": {
+                "recordings": MAX_REPORT_RECORDINGS,
+                "bytes": MAX_REPORT_BYTES,
+                "samples": MAX_REPORT_SAMPLES,
+                "charts": MAX_REPORT_CHARTS,
+            },
+        });
+        serde_json::to_string(&value).map_err(|error| error.to_string())
+    }
+}
+
+fn chart_kind(chart: &Chart) -> &'static str {
+    match chart {
+        Chart::Overlay(_) => "overlay",
+        Chart::Scatter(_) => "scatter",
+        Chart::Histogram(_) => "histogram",
+        Chart::BoxPlot(_) => "box_plot",
+        Chart::Heatmap(_) => "heatmap",
+        Chart::Contours { .. } => "contours",
+        Chart::Surface { .. } => "surface",
+        Chart::Coverage(_) => "coverage",
+        Chart::Comparison(_) => "comparison",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct EventIdentity {
     name: String,
@@ -179,8 +249,8 @@ pub fn replay_markers(paths: &[PathBuf]) -> Result<Vec<(u64, u64, String)>, Stri
     Ok(result)
 }
 
-/// 从用户已打开的 MF4 生成自包含离线报告。仅在校验通过后返回路径。
-pub fn export_replay(paths: &[PathBuf], root: &Path) -> Result<PathBuf, String> {
+/// 从用户已打开的 MF4 构建离线报告模型，不写文件。
+fn prepare_replay(paths: &[PathBuf]) -> Result<PreparedReport, String> {
     if paths.is_empty() {
         return Err("请先打开一段 MF4 回放".into());
     }
@@ -437,7 +507,7 @@ pub fn export_replay(paths: &[PathBuf], root: &Path) -> Result<PathBuf, String> 
 
     let total_valid = tracks.iter().map(|track| track.summary.valid).sum();
     let total_missing = tracks.iter().map(|track| track.summary.missing).sum();
-    let mut report = ReportDocument {
+    let report = ReportDocument {
         title: "回放离线分析报告".to_owned(),
         subtitle: "离线回放".to_owned(),
         batch: batch.clone(),
@@ -452,6 +522,25 @@ pub fn export_replay(paths: &[PathBuf], root: &Path) -> Result<PathBuf, String> 
         charts,
         events: markers,
     };
+    Ok(PreparedReport {
+        archive,
+        report,
+        batch,
+    })
+}
+
+/// 只读返回与导出共用的离线分析脱敏摘要，不创建文件或目录。
+pub fn replay_analysis(paths: &[PathBuf]) -> Result<String, String> {
+    prepare_replay(paths)?.report.analysis_json()
+}
+
+/// 从用户已打开的 MF4 生成自包含离线报告。仅在校验通过后返回路径。
+pub fn export_replay(paths: &[PathBuf], root: &Path) -> Result<PathBuf, String> {
+    let PreparedReport {
+        mut archive,
+        mut report,
+        batch,
+    } = prepare_replay(paths)?;
     archive.add_report("report.html", html::render(&report).into_bytes())?;
     archive.add_report("report.png", png::render_report(&report))?;
     archive.add_report("report.pdf", pdf::render_report(&report))?;
@@ -849,6 +938,69 @@ mod tests {
         assert!(summary_csv.contains(",3,3,original_time\n"));
         std::fs::write(dir.join("report/track-001-time.svg"), "edited")?;
         assert!(!ExperimentArchive::verify(&dir)?.ok());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn replay_analysis_is_bounded_read_only_and_omits_paths_text_and_units()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "openape-analysis-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        std::fs::create_dir(&root)?;
+        let first = save_window_with_events(
+            &root,
+            "xcp:secret-channel",
+            &[(0, 1000.), (1_000_000, 2000.)],
+            "secret-unit",
+            &[Event::marker(250, "7").with_comment("private-comment")],
+        )?;
+        let second = save_window_with_events(
+            &root,
+            "xcp:secret-channel",
+            &[(0, 10.), (1_000_000, 20.)],
+            "secret-unit",
+            &[Event::marker(250, "7").with_comment("private-comment")],
+        )?;
+        let before = std::fs::read_dir(&root)?.count();
+        assert!(replay_analysis(&[]).is_err());
+        let text = replay_analysis(&[first.path.clone(), second.path])?;
+        assert_eq!(std::fs::read_dir(&root)?.count(), before);
+        let value: serde_json::Value = serde_json::from_str(&text)?;
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["kind"], "replay_analysis");
+        assert_eq!(value["read_only"], true);
+        assert_eq!(value["recordings"], 2);
+        assert_eq!(value["samples"]["total"], 4);
+        assert_eq!(value["samples"]["valid"], 4);
+        assert_eq!(value["samples"]["missing"], 0);
+        let tracks = value["tracks"].as_array().ok_or("tracks")?;
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0]["key"], "track-001");
+        assert_eq!(tracks[1]["key"], "track-002");
+        assert_eq!(value["events"]["total"], 1);
+        assert!(value["charts"]["total"].as_u64().is_some_and(|n| n >= 8));
+        for kind in ["overlay", "histogram", "comparison"] {
+            assert!(
+                value["charts"]["kinds"][kind]
+                    .as_u64()
+                    .is_some_and(|n| n > 0),
+                "缺少图表类型 {kind}: {text}"
+            );
+        }
+        let root_text = root.to_string_lossy().into_owned();
+        for hidden in [
+            root_text.as_str(),
+            "window.mf4",
+            "xcp:secret-channel",
+            "secret-unit",
+            "private-comment",
+        ] {
+            assert!(!text.contains(hidden), "摘要泄露 {hidden}: {text}");
+        }
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

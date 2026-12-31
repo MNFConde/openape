@@ -4,8 +4,9 @@
 use openape_desktop_source::{
     portable::{ExportPurpose, PortableFile, PortableProject},
     project::{
-        BindingStatus, LocalCatalog, LocalChannel, LocalObject, Project, export_project,
-        import_project, parse_signal_profile, prepare_export, preview_export,
+        BindingStatus, DeviceRemap, LocalCatalog, LocalChannel, LocalObject, Project,
+        export_project, import_project, import_project_remapped, parse_signal_profile,
+        prepare_export, preview_export,
     },
 };
 use openape_workbench::Workbench;
@@ -1350,6 +1351,257 @@ fn import_rejects_unsafe_targets_and_damaged_packages_without_writing_empty_proj
     fs::create_dir(&target).expect("创建空导入目标");
     let error = import_project(&damaged, &target).expect_err("截断包必须拒绝");
     assert!(error.contains("截断"), "{error}");
+    assert!(entry_names(&target).is_empty());
+    assert_no_temporary_items(root.path());
+}
+
+fn remap_object(id: &str, kind: &str) -> LocalObject {
+    LocalObject {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        kind: kind.to_owned(),
+        signature: String::new(),
+    }
+}
+
+fn remap_device_catalog() -> LocalCatalog {
+    let channel = |id: &str, label: &str, objects: Vec<LocalObject>| LocalChannel {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        objects,
+        events: vec![7],
+    };
+    LocalCatalog {
+        channels: vec![
+            channel("A", "主标定", vec![remap_object("cal_kp", "calibration")]),
+            channel("B", "副标定", vec![remap_object("cal_mode", "calibration")]),
+            channel(
+                "本地采集",
+                "模拟 ECU",
+                vec![remap_object("xcp:local_rpm", "observation")],
+            ),
+            channel(
+                "本地CAN",
+                "本机 CAN",
+                vec![remap_object("can:local_frame", "can")],
+            ),
+        ],
+    }
+}
+
+fn remap_source_layout() -> openape_desktop_source::project::Layout {
+    let mut workbench = Workbench::new(NonZeroUsize::MIN);
+    workbench
+        .restore_pages_with_shared_and_calibrations(
+            vec![(
+                "迁移".to_owned(),
+                vec![
+                    "旧通道/xcp:obs_rpm".to_owned(),
+                    "default/can:0x100:rpm".to_owned(),
+                ],
+            )],
+            vec![vec!["旧通道/xcp:obs_rpm".to_owned()]],
+            vec![vec!["cal_kp".to_owned()]],
+            vec![vec!["cal_mode".to_owned()]],
+            0,
+        )
+        .expect("建立待重映射布局");
+    assert!(workbench.create_page_group("动力"));
+    workbench
+        .set_page_group_members(
+            "动力",
+            &[
+                "旧通道/xcp:obs_rpm".to_owned(),
+                "default/can:0x100:rpm".to_owned(),
+            ],
+        )
+        .expect("设置重映射分组");
+    assert!(workbench.set_page_group_collapsed("动力", true));
+    openape_desktop_source::project::Layout::capture(&workbench)
+}
+
+#[test]
+fn device_remap_text_rejects_duplicates_and_malformed_lines() {
+    let parsed = DeviceRemap::parse(
+        "旧通道=本地采集\n# 忽略注释",
+        "旧通道/xcp:obs_rpm=本地采集/xcp:local_rpm\ncan:local=本地CAN/can:local_frame",
+    )
+    .expect("解析重映射文本");
+    assert_eq!(parsed.channels[0].from, "旧通道");
+    assert_eq!(parsed.channels[0].to, "本地采集");
+    assert_eq!(parsed.objects[1].from_channel, "default");
+    assert_eq!(parsed.objects[1].from_object, "can:local");
+
+    for (channels, objects) in [
+        ("旧通道=本地采集\n旧通道=另一通道", ""),
+        ("", "旧通道/xcp:rpm=A/xcp:rpm\n旧通道/xcp:rpm=B/xcp:rpm"),
+    ] {
+        let error = DeviceRemap::parse(channels, objects).expect_err("重复映射必须拒绝");
+        assert!(error.contains("重复源"), "{error}");
+    }
+    assert!(DeviceRemap::parse("缺少等号", "").is_err());
+    assert!(DeviceRemap::parse("A=B=C", "").is_err());
+}
+
+#[test]
+fn remapped_import_applies_device_bindings_and_exposes_display_report() {
+    let root = TempDir::new("device-remap");
+    let source = source_tree(root.path());
+    let layout = remap_source_layout();
+    let local = remap_device_catalog();
+    let remap = DeviceRemap::parse(
+        "旧通道 = 本地采集\ndefault = 本地CAN",
+        "旧通道/xcp:obs_rpm = 本地采集/xcp:local_rpm\ndefault/can:0x100:rpm = 本地CAN/can:local_frame",
+    )
+    .expect("解析设备重映射");
+
+    for (purpose, label) in [
+        (ExportPurpose::FullMigration, "full"),
+        (ExportPurpose::SignalProfile, "signal"),
+    ] {
+        let package_path = root.path().join(format!("{label}.openape"));
+        export_project(SOURCE_CONFIG, &layout, &source, purpose, &package_path)
+            .expect("导出待重映射工程");
+
+        let plain_dir = root.path().join(format!("plain-{label}"));
+        fs::create_dir(&plain_dir).expect("创建未重映射导入目录");
+        let plain = import_project(&package_path, &plain_dir).expect("未重映射导入");
+        let before = plain.binding_report(&local).expect("生成重映射前报告");
+        assert!(!before.is_complete());
+        let before_lines = before.display_lines();
+        assert!(before_lines[0].contains("缺失"), "{before_lines:?}");
+
+        let channels_only = DeviceRemap::parse("旧通道=本地采集\ndefault=本地CAN", "").unwrap();
+        let rejected = root.path().join(format!("unresolved-{label}"));
+        let error = import_project_remapped(&package_path, &rejected, &local, &channels_only)
+            .expect_err("通道存在但目标对象未绑定时禁止写盘");
+        assert!(error.contains("仍有未绑定项"), "{error}");
+        assert!(!rejected.exists());
+        let expected = plain.remap(&local, &remap).expect("纯重映射预检");
+        assert!(
+            expected.report.is_complete(),
+            "{:?}",
+            expected.report.issues().collect::<Vec<_>>()
+        );
+
+        let target = root.path().join(format!("mapped-{label}"));
+        fs::create_dir(&target).expect("创建重映射导入目录");
+        let imported = import_project_remapped(&package_path, &target, &local, &remap)
+            .expect("原子导入重映射工程");
+        assert_eq!(imported.layout, expected.layout);
+        assert_eq!(imported.package.config, expected.config);
+
+        let mut workbench = Workbench::new(NonZeroUsize::MIN);
+        imported
+            .layout
+            .clone()
+            .restore(&mut workbench)
+            .expect("恢复重映射布局");
+        assert_eq!(
+            workbench.selected(),
+            ["本地采集/xcp:local_rpm", "本地CAN/can:local_frame"]
+        );
+        assert_eq!(workbench.shared_members(), ["本地采集/xcp:local_rpm"]);
+        assert_eq!(workbench.page_calibrations("A"), ["cal_kp"]);
+        assert_eq!(workbench.page_calibrations("B"), ["cal_mode"]);
+        assert_eq!(
+            workbench.page_group_of("本地采集/xcp:local_rpm"),
+            Some("动力")
+        );
+        assert_eq!(
+            workbench.page_group_of("本地CAN/can:local_frame"),
+            Some("动力")
+        );
+        assert_eq!(workbench.page_group_collapsed("动力"), Some(true));
+
+        let report = imported.binding_report(&local).expect("生成本地绑定报告");
+        assert!(
+            report.is_complete(),
+            "{:?}",
+            report.issues().collect::<Vec<_>>()
+        );
+        let lines = report.display_lines();
+        assert!(lines[0].starts_with("绑定结果：已绑定 "), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("本地采集")));
+        assert!(!lines.join("\n").contains(source.to_str().expect("源路径")));
+
+        let table: toml::Table = toml::from_str(&imported.package.config).expect("解析导入配置");
+        let workbench = table["workbench"].as_table().expect("workbench 表");
+        assert!(workbench.contains_key("groups"));
+        match purpose {
+            ExportPurpose::FullMigration => {
+                assert_eq!(
+                    fs::read(target.join("dependencies/ecu.a2l")).expect("读取重映射依赖"),
+                    A2L_BYTES
+                );
+                assert!(workbench.contains_key("active"));
+            }
+            ExportPurpose::SignalProfile => {
+                assert!(!workbench.contains_key("active"));
+                assert!(!workbench.contains_key("view"));
+                assert!(!workbench.contains_key("chart_hidden"));
+                assert_eq!(entry_names(&target), ["project.toml"]);
+                let channels = table["signal_profile"]["channels"]
+                    .as_array()
+                    .expect("signal_profile.channels");
+                assert!(
+                    channels
+                        .iter()
+                        .any(|channel| channel.as_str() == Some("本地采集"))
+                );
+                assert!(
+                    channels
+                        .iter()
+                        .any(|channel| channel.as_str() == Some("本地CAN"))
+                );
+            }
+        }
+    }
+    assert_no_temporary_items(root.path());
+}
+
+#[test]
+fn remapped_import_rejects_missing_and_same_name_targets_without_writing() {
+    let root = TempDir::new("device-remap-fail");
+    let source = source_tree(root.path());
+    let layout = remap_source_layout();
+    let package_path = root.path().join("full.openape");
+    export_project(
+        SOURCE_CONFIG,
+        &layout,
+        &source,
+        ExportPurpose::FullMigration,
+        &package_path,
+    )
+    .expect("导出失败样例包");
+
+    let target = root.path().join("missing-target");
+    fs::create_dir(&target).expect("创建空目标");
+    let missing = DeviceRemap::parse("旧通道=本地不存在", "").expect("解析缺失目标映射");
+    let error = import_project_remapped(&package_path, &target, &remap_device_catalog(), &missing)
+        .expect_err("本地缺少通道必须拒绝");
+    assert!(error.contains("本地缺少逻辑通道"), "{error}");
+    assert!(entry_names(&target).is_empty());
+    assert_no_temporary_items(root.path());
+
+    let decoy = LocalCatalog {
+        channels: vec![LocalChannel {
+            id: "旧通道".to_owned(),
+            label: "同名诱饵".to_owned(),
+            objects: vec![LocalObject {
+                id: "xcp:other".to_owned(),
+                name: "xcp:local_rpm".to_owned(),
+                kind: "observation".to_owned(),
+                signature: String::new(),
+            }],
+            events: vec![7],
+        }],
+    };
+    let same_name = DeviceRemap::parse("", "旧通道/xcp:obs_rpm=旧通道/xcp:local_rpm")
+        .expect("解析同名目标映射");
+    let error = import_project_remapped(&package_path, &target, &decoy, &same_name)
+        .expect_err("存在同名定义也不得自动绑定");
+    assert!(error.contains("禁止按显示名绑定"), "{error}");
     assert!(entry_names(&target).is_empty());
     assert_no_temporary_items(root.path());
 }

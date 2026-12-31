@@ -105,6 +105,7 @@ struct WorkspaceModel {
     recording: Option<Recorder>,
     saving: bool,
     reporting: bool,
+    analyzing: bool,
     notice: String,
     port: u16,
     _stream: Option<Task<()>>,
@@ -143,6 +144,7 @@ impl WorkspaceModel {
             recording: None,
             saving: false,
             reporting: false,
+            analyzing: false,
             notice: String::new(),
             restart,
             catalog_ids: Vec::new(),
@@ -330,6 +332,32 @@ impl WorkspaceModel {
                 model.notice = match result {
                     Ok(path) => format!("报告已核验 · {}", path.display()),
                     Err(e) => format!("导出失败 · {e}"),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn preview_replay_analysis(&mut self, cx: &mut Context<Self>) {
+        if self.analyzing {
+            return;
+        }
+        let Some(tracks) = &self.playback else { return };
+        let paths: Vec<_> = tracks.iter().map(|track| track.path.clone()).collect();
+        self.analyzing = true;
+        self.notice = "正在读取当前回放的离线分析摘要…".into();
+        cx.notify();
+        let task = tokio::task::spawn_blocking(move || {
+            openape_desktop_source::report::replay_analysis(&paths)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = this.update(cx, |model, cx| {
+                model.analyzing = false;
+                model.notice = match result {
+                    Ok(summary) => format!("离线分析摘要 · {summary}"),
+                    Err(_) => "分析摘要不可用，请在桌面核对当前回放文件".into(),
                 };
                 cx.notify();
             });
@@ -1616,6 +1644,18 @@ impl Render for Workspace {
                     .child(div().flex_1().truncate().child(status))
                     .when(self.model.read(cx).playback.is_some(), |row| {
                         row.child(
+                            Button::new("analysis-replay")
+                                .label(if self.model.read(cx).analyzing {
+                                    "正在分析…"
+                                } else {
+                                    "查看分析摘要"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.model
+                                        .update(cx, |model, cx| model.preview_replay_analysis(cx))
+                                })),
+                        )
+                        .child(
                             Button::new("report-replay")
                                 .label(if self.model.read(cx).reporting {
                                     "正在导出…"

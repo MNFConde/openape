@@ -487,22 +487,7 @@ async fn script_command(action: &ScriptAction) -> Result<String, Fault> {
             let source = std::fs::read_to_string(path).map_err(|error| {
                 openape_cli::script::unreadable(&path.display().to_string(), &error.to_string())
             })?;
-            let mut report = format!(
-                "{{\"capabilities\":{},\"limits\":{},\"engine\":\"{}\"",
-                openape_cli::script::capabilities(),
-                openape_cli::script::limits_json(),
-                openape_script::engine::lua::VERSION
-            );
-            match openape_cli::script::check(&source) {
-                Ok(message) => report.push_str(&format!(
-                    ",\"ok\":true,\"detail\":{}}}",
-                    json_text(&message)
-                )),
-                Err(error) => {
-                    report.push_str(&format!(",\"ok\":false,\"error\":{}}}", error.to_json()))
-                }
-            }
-            Ok(report)
+            Ok(openape_cli::script::probe(&source))
         }
     }
 }

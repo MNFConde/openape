@@ -116,6 +116,9 @@ impl Intent {
             AssistedAction::ExperimentPublish {} => "发布已预览的试验归档".into(),
             AssistedAction::ProjectPublish {} => "发布已预览的工程包".into(),
             AssistedAction::ReplayReport {} => "导出当前回放的原始 MF4 和多格式报告到本机".into(),
+            AssistedAction::ReplayAnalysis {} => {
+                "只读汇总当前回放的离线分析结果（不导出文件）".into()
+            }
             AssistedAction::OperationHistory {
                 follow_seconds: Some(n),
             } => format!("持续共享协作摘要 {n} 秒 · 最近 32 条及后续事件 · 可随时停止"),
@@ -188,6 +191,7 @@ impl Intent {
             AssistedAction::ExperimentPublish {} => "experiment.publish",
             AssistedAction::ProjectPublish {} => "project.publish",
             AssistedAction::ReplayReport {} => "replay.report",
+            AssistedAction::ReplayAnalysis {} => "replay.analysis",
             AssistedAction::OperationHistory { .. } => "session.operation_history",
             AssistedAction::WorkbenchPages { .. } => "workbench.pages",
             AssistedAction::WorkbenchSelection { .. } => "workbench.selection",
@@ -471,6 +475,11 @@ impl Intent {
         matches!(self.action, AssistedAction::ReplayReport {})
     }
 
+    /// 只读汇总当前回放，不创建报告文件。
+    pub fn is_analysis(&self) -> bool {
+        matches!(self.action, AssistedAction::ReplayAnalysis {})
+    }
+
     /// 人工确认后归档，MCP 回执不泄露本机绝对路径。
     pub async fn export_report(
         self,
@@ -491,6 +500,31 @@ impl Intent {
                 "已核验回放报告 · {}",
                 dir.file_name().unwrap_or_default().to_string_lossy()
             ))
+        }
+        .await;
+        self.reply(result).await
+    }
+
+    /// 只读汇总当前回放。错误不回传路径或文件内容。
+    pub async fn share_analysis(
+        self,
+        paths: Vec<std::path::PathBuf>,
+        mut stop: oneshot::Receiver<()>,
+    ) -> Result<String, String> {
+        let result = async {
+            if !self.is_analysis() {
+                return Err("MCP_ARGUMENT: 意图不匹配".into());
+            }
+            self.connected(&mut stop)?;
+            let summary =
+                tokio::task::spawn_blocking(move || crate::report::replay_analysis(&paths))
+                    .await
+                    .map_err(|_| "MCP_UNKNOWN: 分析线程异常，结果未确认".to_owned())?
+                    .map_err(|_| {
+                        "MCP_READ_FAILED: 当前回放无法生成分析摘要，请在桌面核对".to_owned()
+                    })?;
+            self.connected(&mut stop)?;
+            Ok(summary)
         }
         .await;
         self.reply(result).await
@@ -706,6 +740,7 @@ impl Intent {
                 | "session.operation_history"
         ) || self.is_view()
             || self.is_report()
+            || self.is_analysis()
             || matches!(
                 self.action,
                 AssistedAction::ProjectPublish {} | AssistedAction::ExperimentPublish {}

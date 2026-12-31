@@ -95,6 +95,8 @@ fn assist_intent(
         vec![Step::new("人工确认后调整当前工况视图", StepKind::Local)]
     } else if capability == "session.operation_history" {
         vec![Step::new("人工确认后共享协作摘要", StepKind::Local)]
+    } else if capability == "replay.analysis" {
+        vec![Step::new("人工确认后读取离线分析摘要", StepKind::Local)]
     } else if report {
         vec![Step::new("人工确认后导出文件", StepKind::Local)]
     } else {
@@ -160,6 +162,7 @@ pub(super) struct Panel {
     experiment: Option<(u64, String, PathBuf)>,
     export: Option<(openape_desktop_source::project::ExportPreview, PathBuf)>,
     report: Option<(Vec<PathBuf>, PathBuf)>,
+    analysis: Option<Vec<PathBuf>>,
 }
 
 impl Panel {
@@ -345,6 +348,7 @@ impl Workspace {
         panel.view_snapshot = None;
         panel.marker_context = None;
         panel.report = None;
+        panel.analysis = None;
         panel.export = None;
         panel.selection = None;
         panel.layout = None;
@@ -390,6 +394,7 @@ impl Workspace {
                 panel.selection = None;
                 panel.export = None;
                 panel.report = None;
+                panel.analysis = None;
                 if let Some(stop) = panel.stop.as_mut() {
                     if let Some(tx) = stop.take() {
                         let _ = tx.send(());
@@ -422,8 +427,10 @@ impl Workspace {
                             panel.history_snapshot = Some(HistorySnapshot::capture(&panel.safety));
                         }
                         let report = intent.is_report();
+                        let analysis = intent.is_analysis();
                         let mut parameters = Vec::new();
                         let mut approval = None;
+                        let mut analysis_approval = None;
                         let mut label = summary.clone();
                         let mut failure = None;
                         if let Some(channel) = intent.selection_channel() {
@@ -551,6 +558,25 @@ impl Workspace {
                                 Err(error) => failure = Some(format!("无法导出报告 · {error}")),
                             }
                         }
+                        if analysis {
+                            let paths: Vec<PathBuf> = view
+                                .model
+                                .read(cx)
+                                .playback
+                                .as_deref()
+                                .unwrap_or_default()
+                                .iter()
+                                .map(|track| track.path.clone())
+                                .collect();
+                            if paths.is_empty() {
+                                failure = Some("请先打开 MF4 回放再申请离线分析".into());
+                            } else {
+                                label = format!("{summary} · 分析 {} 段回放", paths.len());
+                                parameters
+                                    .push(Parameter::new("file_count", paths.len().to_string()));
+                                analysis_approval = Some(paths);
+                            }
+                        }
                         if let Some(error) = failure {
                             panel.label = error;
                             tokio::spawn(async move {
@@ -583,6 +609,7 @@ impl Workspace {
                             panel.label = label;
                             panel.pending = Some(intent);
                             panel.report = approval;
+                            panel.analysis = analysis_approval;
                         }
                     }
                     Ok(Err(e)) => panel.label = e,
@@ -611,6 +638,7 @@ impl Workspace {
                         panel.selection = None;
                         panel.layout = None;
                         panel.report = None;
+                        panel.analysis = None;
                         panel.export = None;
                         panel.marker_context = None;
                         panel.generation += 1;
@@ -650,6 +678,7 @@ impl Workspace {
             return;
         };
         let report = panel.report.take();
+        let analysis = panel.analysis.take();
         let _ = panel.safety.resume(&human(), now_ms());
         let now = now_ms();
         let operation = OperationId::new(id);
@@ -660,6 +689,7 @@ impl Workspace {
                 .is_some_and(|watch| matches!(watch.has_changed(), Ok(false)));
         let mut failure = None;
         let mut report_execution = None;
+        let mut analysis_execution = None;
         let mut publish = None;
         let mut experiment = None;
         if accept && intent.capability() == "experiment.publish" {
@@ -726,6 +756,31 @@ impl Workspace {
                 }
             }
         }
+        if accept && intent.is_analysis() {
+            match analysis {
+                Some(paths) => {
+                    let current: Vec<PathBuf> = self
+                        .model
+                        .read(cx)
+                        .playback
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|track| track.path.clone())
+                        .collect();
+                    if current != paths {
+                        failure = Some("分析回放列表已变化，请重新确认".into());
+                        accept = false;
+                    } else {
+                        analysis_execution = Some(paths);
+                    }
+                }
+                None => {
+                    failure = Some("缺少分析审批文件列表".into());
+                    accept = false;
+                }
+            }
+        }
         if accept {
             if let Err(error) = panel.safety.confirm(&human(), operation, now) {
                 failure = Some(format!("无法确认 · {error}"));
@@ -748,6 +803,9 @@ impl Workspace {
                 match &report_execution {
                     Some((paths, _)) => {
                         format!("执行中 · {summary} · 导出 {} 个文件", paths.len())
+                    }
+                    None if analysis_execution.is_some() => {
+                        format!("执行中 · {summary} · 读取离线分析摘要")
                     }
                     None => format!("执行中 · {summary}"),
                 }
@@ -912,9 +970,12 @@ impl Workspace {
                     if let Some((prepared, path)) = publish {
                         return intent.publish(prepared, path, rx).await;
                     }
-                    match report_execution {
-                        Some((paths, root)) => intent.export_report(paths, root, rx).await,
-                        None => intent.approve(port, rx).await,
+                    if let Some((paths, root)) = report_execution {
+                        intent.export_report(paths, root, rx).await
+                    } else if let Some(paths) = analysis_execution {
+                        intent.share_analysis(paths, rx).await
+                    } else {
+                        intent.approve(port, rx).await
                     }
                 } else {
                     intent.reject().await
@@ -1086,6 +1147,7 @@ impl Workspace {
                             panel.selection = None;
                             panel.layout = None;
                             panel.report = None;
+                            panel.analysis = None;
                             panel.export = None;
                             panel.restart = None;
                             panel.label = if let Some(stop) = panel.stop.as_mut() {
@@ -1207,7 +1269,9 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{Actor, Link, OperationId, Panel, TaskId, assist_intent, human};
-    use openape_workbench::takeover::{Block, Delivery, ObservedEvent, ObservedKind};
+    use openape_workbench::takeover::{
+        Block, Delivery, ObservedEvent, ObservedKind, OperationClass, StepKind,
+    };
 
     fn observed(seq: u64) -> ObservedEvent {
         ObservedEvent {
@@ -1239,6 +1303,23 @@ mod tests {
         assert_eq!(target.key.object, "cal_kp");
         assert_eq!(target.before.as_deref(), Some("1.5"));
         assert_eq!(target.after.as_deref(), Some("2.5"));
+    }
+
+    #[test]
+    fn analysis_intent_is_local_and_gated() {
+        let intent = assist_intent(
+            9,
+            "replay.analysis",
+            false,
+            "读取当前回放的离线分析摘要".into(),
+            Vec::new(),
+            None,
+        );
+        assert_eq!(intent.class, OperationClass::Gated);
+        assert!(intent.targets.is_empty());
+        assert_eq!(intent.steps.len(), 1);
+        assert_eq!(intent.steps[0].kind, StepKind::Local);
+        assert!(intent.steps[0].label.contains("离线分析"));
     }
 
     #[test]

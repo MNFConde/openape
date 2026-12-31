@@ -17,6 +17,8 @@ use openape_script::{
 
 mod mcp;
 
+const MAX_LOCAL_PROBE_SOURCE_CHARS: usize = 262_144;
+
 /// 校验一份脚本：编译、初始化、跑一拍合成输入，返回诊断文案。
 ///
 /// `Err` 里的 [`ScriptError`] 已经带全四个字段，调用方直接显示或转故障。
@@ -53,6 +55,24 @@ pub fn check(source: &str) -> Result<String, ScriptError> {
             "校验拍没有产出结果",
         )),
     }
+}
+
+/// 本机 dry-run 探测：能力、限额、引擎与一次沙箱校验。
+///
+/// CLI 从文件读取后调用本函数；MCP 只接收有界源码并调用同一实现，结果不带
+/// 宿主路径、部署动作或设备访问。
+pub fn probe(source: &str) -> String {
+    let mut report = format!(
+        "{{\"capabilities\":{},\"limits\":{},\"engine\":\"{}\"",
+        capabilities(),
+        limits_json(),
+        engine::lua::VERSION
+    );
+    match check(source) {
+        Ok(message) => report.push_str(&format!(",\"ok\":true,\"detail\":{}}}", escape(&message))),
+        Err(error) => report.push_str(&format!(",\"ok\":false,\"error\":{}}}", error.to_json())),
+    }
+    report
 }
 
 /// 合成一拍：一帧、一条 DTO、两个逻辑信号。字段取值与向量同源。
@@ -170,6 +190,23 @@ fn tool_list() -> Vec<serde_json::Value> {
                     "path": {"type": "string", "description": "或给出脚本文件路径"}
                 }
             },
+        }),
+        serde_json::json!({
+            "name": "script_probe",
+            "description": "只读探测 Lua 脚本：复用能力、限额、引擎和离线沙箱校验；只接收有界源码，不接受路径、不部署、不访问设备",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "minLength": 1, "maxLength": 262144}
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            },
+        }),
+        serde_json::json!({
+            "name": "diagnostics_doctor",
+            "description": "执行默认无硬件本机自检：只枚举本机适配器并给出固定跳过项，不打开通道、不读取描述文件、不连接 daemon 或 ECU",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
         }),
         serde_json::json!({
             "name": "adapter_vector_cases",
@@ -373,6 +410,7 @@ fn call_tool(request: &serde_json::Value) -> Result<String, ToolFailure> {
         | "experiment_publish"
         | "project_publish"
         | "replay_report"
+        | "replay_analysis"
         | "session_channels_list"
         | "session_report"
         | "calibration_audit_list"
@@ -402,6 +440,21 @@ fn call_tool(request: &serde_json::Value) -> Result<String, ToolFailure> {
         )
         .map_err(ToolFailure::from_assisted),
         "script_capabilities" => Ok(capabilities()),
+        "script_probe" => {
+            let source = probe_source_argument(&arguments)?;
+            Ok(probe(&source))
+        }
+        "diagnostics_doctor" => {
+            if !arguments
+                .as_object()
+                .is_some_and(|object| object.is_empty())
+            {
+                return Err(ToolFailure::from_text(
+                    "MCP_ARGUMENT: diagnostics_doctor 不接受参数".to_owned(),
+                ));
+            }
+            Ok(doctor_snapshot())
+        }
         "script_samples" => Ok(samples()),
         "adapter_vector_cases" => Ok(vector_cases_json()),
         "script_verify" => {
@@ -437,6 +490,66 @@ fn script_source(arguments: &serde_json::Value) -> Result<String, ToolFailure> {
         ToolFailure::from_text(format!("MCP_ARGUMENT: 无法读取脚本文件 {path}：{e}"))
             .with_target(Target::file(path))
     })
+}
+
+fn probe_source_argument(arguments: &serde_json::Value) -> Result<String, ToolFailure> {
+    let Some(object) = arguments.as_object() else {
+        return Err(ToolFailure::from_text(
+            "MCP_ARGUMENT: script_probe 参数必须是对象".to_owned(),
+        ));
+    };
+    if object.len() != 1 {
+        return Err(ToolFailure::from_text(
+            "MCP_ARGUMENT: script_probe 只接受 source".to_owned(),
+        ));
+    }
+    let Some(source) = object.get("source").and_then(|value| value.as_str()) else {
+        return Err(ToolFailure::from_text(
+            "MCP_ARGUMENT: script_probe 缺少 source 字符串".to_owned(),
+        ));
+    };
+    if source.is_empty()
+        || source.len() > MAX_LOCAL_PROBE_SOURCE_CHARS
+        || source.chars().count() > MAX_LOCAL_PROBE_SOURCE_CHARS
+    {
+        return Err(ToolFailure::from_text(
+            "MCP_ARGUMENT: script_probe 源码为空或超过固定上限".to_owned(),
+        ));
+    }
+    Ok(source.to_owned())
+}
+
+fn doctor_snapshot() -> String {
+    let checks = crate::commands::doctor_local()
+        .into_iter()
+        .map(|check| {
+            serde_json::json!({
+                "name": check.name,
+                "outcome": check.outcome,
+                "detail": doctor_public_detail(check.name, check.outcome),
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "schema_version": 1,
+        "kind": "diagnostics_doctor",
+        "read_only": true,
+        "checks": checks,
+    })
+    .to_string()
+}
+
+fn doctor_public_detail(name: &str, outcome: &str) -> &'static str {
+    match (name, outcome) {
+        ("channels", "pass") => "本机适配器枚举完成",
+        ("channels", "skip") => "本机适配器不支持自动枚举",
+        ("channels", "fail") => "本机适配器枚举失败",
+        ("channel", "skip") => "未指定通道",
+        ("xcp", "skip") => "默认不连接 ECU",
+        ("source", "skip") => "未指定描述文件",
+        ("daemon", "skip") => "未指定 daemon",
+        _ => "未完成",
+    }
 }
 
 /// 向量核对（一行 JSON）。
@@ -698,5 +811,50 @@ mod tests {
         assert_eq!(response["mcp_code"], "MCP_ARGUMENT");
         assert_eq!(response["target"]["kind"], "file");
         assert_eq!(response["target"]["id"], "demo.lua");
+    }
+
+    #[test]
+    fn script_probe_keeps_check_diagnostics_without_host_paths() {
+        let ok: serde_json::Value =
+            serde_json::from_str(&probe(vectors::VECTOR_SCRIPT)).expect("probe JSON");
+        assert_eq!(ok["ok"], true);
+        assert!(ok["capabilities"].is_object());
+        assert!(ok["limits"].is_object());
+        assert!(ok["engine"].as_str().is_some_and(|value| !value.is_empty()));
+        assert!(ok["detail"].is_string());
+
+        let bad: serde_json::Value =
+            serde_json::from_str(&probe("local x = ")).expect("probe error JSON");
+        assert_eq!(bad["ok"], false);
+        assert_eq!(bad["error"]["phase"], "compile");
+        assert!(bad["error"]["code"].is_string());
+        assert!(!bad.to_string().contains("/tmp/"));
+    }
+
+    #[test]
+    fn local_probe_arguments_reject_paths_without_echo() {
+        let error = probe_source_argument(&serde_json::json!({
+            "path": "/tmp/private-script.lua"
+        }))
+        .expect_err("path 必须拒绝");
+        assert!(error.text.starts_with("MCP_ARGUMENT"));
+        assert!(!error.text.contains("private-script"));
+        assert!(!error.text.contains("/tmp"));
+
+        let doctor: serde_json::Value =
+            serde_json::from_str(&doctor_snapshot()).expect("doctor JSON");
+        assert_eq!(doctor["schema_version"], 1);
+        assert_eq!(doctor["kind"], "diagnostics_doctor");
+        assert_eq!(doctor["read_only"], true);
+        let checks = doctor["checks"].as_array().expect("checks");
+        assert_eq!(checks.len(), 5);
+        for check in checks {
+            let name = check["name"].as_str().expect("name");
+            let outcome = check["outcome"].as_str().expect("outcome");
+            let detail = check["detail"].as_str().expect("detail");
+            assert_eq!(doctor_public_detail(name, outcome), detail);
+            assert!(!detail.contains('/'));
+            assert!(!detail.contains("://"));
+        }
     }
 }

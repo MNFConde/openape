@@ -50,8 +50,12 @@ pub struct Details {
 pub struct Snapshot {
     /// 操作回执及当前配置。
     pub summary: String,
-    /// 按信号 ID 索引。
+    /// 按观测量 ID 索引。
     pub signals: HashMap<String, Details>,
+    /// 按标定量 ID 索引，用于导入后的本地绑定与展示。
+    pub characteristics: HashMap<String, Details>,
+    /// 当前配置默认 DAQ 事件；越界或读取失败时为空。
+    pub event: Option<u16>,
 }
 
 /// 读取失败独立呈现，避免让用户误以为前面的控制请求需要重发。
@@ -119,6 +123,7 @@ async fn run(
     let connection = match config.get_config(empty).await {
         Ok(response) => {
             let c = response.into_inner();
+            snapshot.event = u16::try_from(c.daq_event).ok();
             format!(
                 "{} {} {} · 默认事件 {} · 地址扩展 {}",
                 c.backend, c.channel, c.xcp_udp, c.daq_event, c.address_extension
@@ -126,7 +131,10 @@ async fn run(
         }
         Err(e) => format!("无法读取配置：{}", e.message()),
     };
-    let project = match CatalogClient::new(channel).list_measurements(empty).await {
+    let project = match CatalogClient::new(channel.clone())
+        .list_measurements(empty)
+        .await
+    {
         Ok(response) => {
             for v in response.into_inner().items {
                 snapshot.signals.insert(
@@ -144,6 +152,23 @@ async fn run(
         }
         Err(e) => format!("无法读取工程：{}", e.message()),
     };
+    if let Ok(response) = CatalogClient::new(channel)
+        .list_characteristics(p::Empty {})
+        .await
+    {
+        for v in response.into_inner().items {
+            snapshot.characteristics.insert(
+                v.id,
+                Details {
+                    alias: v.alias,
+                    unit: v.unit,
+                    meaning: v.meaning,
+                    period_us: v.default_period_us,
+                    labels: v.values.into_iter().map(|l| (l.raw, l.label)).collect(),
+                },
+            );
+        }
+    }
     snapshot.summary = format!("{result}  {connection}  ·  {project}");
     Ok(snapshot)
 }

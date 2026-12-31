@@ -44,6 +44,8 @@ fn assisted_tools_validate_before_sending_and_ignore_notifications() {
         assert!(start.elapsed() < Duration::from_secs(10), "未收到请求");
         std::thread::sleep(Duration::from_millis(10));
     };
+    // Windows 会让接入的连接继承监听器的非阻塞状态。
+    socket.set_nonblocking(false).expect("限时阻塞读写");
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("限时");
@@ -72,9 +74,17 @@ fn assisted_tools_validate_before_sending_and_ignore_notifications() {
         .collect();
     assert_eq!(rows.len(), 6);
     let tools = rows[0]["result"]["tools"].as_array().expect("工具列表");
-    for name in ["session_status", "calibration_write"] {
+    for name in ["session_status", "calibration_write", "replay_analysis"] {
         assert_eq!(tools.iter().filter(|t| t["name"] == name).count(), 1);
     }
+    let analysis = tools
+        .iter()
+        .find(|t| t["name"] == "replay_analysis")
+        .expect("replay_analysis");
+    assert_eq!(
+        analysis["inputSchema"],
+        json!({"type":"object","properties":{},"additionalProperties":false})
+    );
     let session = tools
         .iter()
         .find(|t| t["name"] == "session_status")

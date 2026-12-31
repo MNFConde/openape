@@ -335,6 +335,56 @@ async fn approved_files_use_local_targets_and_hide_paths() -> Result<(), Box<dyn
 }
 
 #[tokio::test]
+async fn approved_analysis_is_read_only_and_hides_paths() -> Result<(), Box<dyn std::error::Error>>
+{
+    use openape_desktop_source::recording::save_window;
+    use tokio::io::AsyncReadExt;
+    let root = std::env::temp_dir().join(format!(
+        "openape-analysis-request-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root)?;
+    let track = save_window(&root, "xcp:secret-channel", &[(0, 1.), (1000, 2.)])?;
+    let before = std::fs::read_dir(&root)?.count();
+
+    let (intent, mut client) = file_or_device_request(p::AssistedAction::ReplayAnalysis {}).await;
+    let (_tx, rx) = oneshot::channel();
+    let text = intent.share_analysis(vec![track.path], rx).await?;
+    let value: serde_json::Value = serde_json::from_str(&text)?;
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["read_only"], true);
+    assert_eq!(value["recordings"], 1);
+    assert!(!text.contains("secret-channel"));
+    assert!(!text.contains("openape-analysis-request"));
+    let mut wire = String::new();
+    client.read_to_string(&mut wire).await?;
+    assert_eq!(
+        serde_json::from_str::<Result<String, String>>(&wire)?,
+        Ok(text)
+    );
+    assert_eq!(std::fs::read_dir(&root)?.count(), before);
+
+    let (intent, mut client) = file_or_device_request(p::AssistedAction::ReplayAnalysis {}).await;
+    let (_tx, rx) = oneshot::channel();
+    let error = intent
+        .share_analysis(vec![root.join("private-analysis.mf4")], rx)
+        .await
+        .expect_err("缺失录制必须拒绝");
+    assert!(error.starts_with("MCP_READ_FAILED"), "{error}");
+    assert!(!error.contains("private-analysis"));
+    let mut wire = String::new();
+    client.read_to_string(&mut wire).await?;
+    assert!(wire.contains("MCP_READ_FAILED"));
+    assert!(!wire.contains("private-analysis"));
+    assert_eq!(std::fs::read_dir(&root)?.count(), before);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn group_approval_is_bound_to_page_and_members() {
     let mut data = Workbench::new(NonZeroUsize::MIN);
     data.restore_pages(

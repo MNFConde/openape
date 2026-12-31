@@ -447,11 +447,69 @@ pub struct DoctorOptions<'a> {
     pub connect: bool,
 }
 
+fn channels_check() -> DoctorCheck {
+    let channels = list_channels();
+    if !default_backend().supports_enumeration() {
+        DoctorCheck {
+            name: "channels",
+            outcome: "skip",
+            detail: "后端不支持自动枚举，请用 --channel 显式指定通道".to_owned(),
+        }
+    } else if channels.is_empty() {
+        DoctorCheck {
+            name: "channels",
+            outcome: "pass",
+            detail: "0 条（本机没有可见 CAN 通道；vcan 用 ip link 建）".to_owned(),
+        }
+    } else {
+        DoctorCheck {
+            name: "channels",
+            outcome: "pass",
+            detail: format!("{} 条：{}", channels.len(), channels.join("、")),
+        }
+    }
+}
+
+/// 默认无硬件自检。CLI 无参数 doctor 与 MCP 共用同一组检查和跳过口径。
+pub fn doctor_local() -> Vec<DoctorCheck> {
+    vec![
+        channels_check(),
+        DoctorCheck {
+            name: "channel",
+            outcome: "skip",
+            detail: "没给 --channel".to_owned(),
+        },
+        DoctorCheck {
+            name: "xcp",
+            outcome: "skip",
+            detail: "默认不碰 ECU，要建链加 --connect".to_owned(),
+        },
+        DoctorCheck {
+            name: "source",
+            outcome: "skip",
+            detail: "没给 --elf / --a2l".to_owned(),
+        },
+        DoctorCheck {
+            name: "daemon",
+            outcome: "skip",
+            detail: "没给 --daemon".to_owned(),
+        },
+    ]
+}
+
 /// doctor（M5-16）：一次跑完各故障类别的判定，收集全部结论而不是遇错
 /// 即停。判定本体全部复用 probe 系的函数（通道枚举、通道探测、建链、
 /// 描述文件装载、daemon 连通各一份实现），doctor 只收集与汇总——判定
 /// 条件写两份就会漂移，probe 过的 doctor 也必须过。
 pub async fn doctor(options: DoctorOptions<'_>) -> Vec<DoctorCheck> {
+    if options.channel.is_none()
+        && options.elf.is_none()
+        && options.a2l.is_none()
+        && options.daemon.is_none()
+        && !options.connect
+    {
+        return doctor_local();
+    }
     let mut checks = Vec::new();
     let pass = |name: &'static str, detail: String| DoctorCheck {
         name,
@@ -472,23 +530,7 @@ pub async fn doctor(options: DoctorOptions<'_>) -> Vec<DoctorCheck> {
     }
 
     // 1. 通道枚举。
-    let channels = list_channels();
-    checks.push(if !default_backend().supports_enumeration() {
-        skip(
-            "channels",
-            "后端不支持自动枚举，请用 --channel 显式指定通道",
-        )
-    } else if channels.is_empty() {
-        pass(
-            "channels",
-            "0 条（本机没有可见 CAN 通道；vcan 用 ip link 建）".to_owned(),
-        )
-    } else {
-        pass(
-            "channels",
-            format!("{} 条：{}", channels.len(), channels.join("、")),
-        )
-    });
+    checks.push(channels_check());
 
     // 2. 通道探测（给了 --channel 才查）。
     checks.push(match options.channel {

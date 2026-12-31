@@ -60,12 +60,22 @@ impl WorkspaceModel {
         snapshot: openape_desktop_source::settings::Snapshot,
     ) {
         self.catalog_revision = self.catalog_revision.wrapping_add(1);
+        self.snapshot.event = snapshot.event;
         self.snapshot
             .signals
+            .retain(|id, _| !id.starts_with(prefix));
+        self.snapshot
+            .characteristics
             .retain(|id, _| !id.starts_with(prefix));
         self.snapshot.signals.extend(
             snapshot
                 .signals
+                .into_iter()
+                .map(|(id, details)| (format!("{prefix}{id}"), details)),
+        );
+        self.snapshot.characteristics.extend(
+            snapshot
+                .characteristics
                 .into_iter()
                 .map(|(id, details)| (format!("{prefix}{id}"), details)),
         );

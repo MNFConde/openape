@@ -105,6 +105,8 @@ pub enum AssistedAction {
     },
     /// 仅导出人工已打开的回放。
     ReplayReport {},
+    /// 只读汇总桌面当前回放的离线分析结果。
+    ReplayAnalysis {},
     /// 仅允许发布桌面当前已预览的工程包。
     ProjectPublish {},
     /// 仅发布桌面冻结的离线试验归档，不接受远程路径。

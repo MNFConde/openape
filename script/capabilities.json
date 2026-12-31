@@ -2699,19 +2699,20 @@
       "human": [
         {"kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "doctor", "detail": "openape doctor"}
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "尚无 MCP 工具；诊断工具归 P10.14。"},
+      "mcp": {"status": "implemented", "tool": "diagnostics_doctor", "contract": {"input_schema": {"type": "object", "properties": {}, "additionalProperties": false}, "result_type": "text", "scalar_only": false, "errors": ["MCP_ARGUMENT"]}},
       "cli": [
         {"command": "openape doctor", "kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "doctor", "detail": "自检（默认只查不碰 ECU）"},
         {"command": "openape doctor --connect ...", "kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "doctor", "detail": "真建链检查"}
       ],
-      "contract": {"input": "可选 channel/elf/a2l/daemon/connect。", "result": "DoctorCheck 列表与故障说明；--json 结构化。", "errors": ["FaultCode 4xxx", "缺少参数跳过对应类别", "链故障"]},
-      "permissions": {"interaction_lease": false, "write_lease": false, "human_confirmation": false, "notes": "默认只读；--connect 会建链但不写标定。"},
+      "contract": {"input": "人工 CLI：可选 channel/elf/a2l/daemon/connect；MCP：无参数，仅默认无硬件自检。", "result": "DoctorCheck 列表与故障说明；--json 结构化；MCP 只返回固定名称、状态与脱敏说明。", "errors": ["FaultCode 4xxx", "缺少参数跳过对应类别", "链故障"]},
+      "permissions": {"interaction_lease": false, "write_lease": false, "human_confirmation": false, "notes": "默认只读；--connect 会建链但不写标定。MCP 不接收路径、通道或 daemon，只枚举适配器并输出固定脱敏说明。"},
       "operation_events": {"status": "gap", "current": "无统一操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "诊断运行事件按 P10.05b 接入。"},
       "diagnostics": ["DoctorCheck 结果", "FaultCode 分段", "JSON 与文本一致"],
-      "examples": ["openape doctor --json", "openape doctor --daemon --channel can0"],
+      "examples": ["openape doctor --json", "openape doctor --daemon --channel can0", "openape mcp → tools/call diagnostics_doctor {}"],
       "tests": [
         {"path": "crates/cli/tests/demo_diagnostics.rs", "name": "doctor_reports_independent_failures_without_contacting_hardware"},
-        {"path": "crates/cli/tests/demo_diagnostics.rs", "name": "demo_diagnostics_and_memory_read_agree_on_the_active_channel"}
+        {"path": "crates/cli/tests/demo_diagnostics.rs", "name": "demo_diagnostics_and_memory_read_agree_on_the_active_channel"},
+        {"path": "crates/cli/tests/mcp_probe.rs", "name": "local_probe_tools_are_strict_and_read_only"}
       ]
     },
     {
@@ -3080,18 +3081,21 @@
       "human": [
         {"kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "script_command", "detail": "openape script probe"}
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "脚本 CLI 已有 probe，但尚无对应 MCP 工具；登记至 P10.14。"},
+      "mcp": {"status": "implemented", "tool": "script_probe", "contract": {"input_schema": {"type": "object", "properties": {"source": {"type": "string", "minLength": 1, "maxLength": 262144}}, "required": ["source"], "additionalProperties": false}, "result_type": "text", "scalar_only": false, "errors": ["MCP_ARGUMENT"]}},
       "cli": [
         {"command": "openape script probe <file>", "kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "script_command", "detail": "能力+限额+校验结论"}
       ],
-      "contract": {"input": "脚本文件路径。", "result": "JSON：capabilities、limits、engine 与校验结论。", "errors": ["脚本诊断四字段", "读文件失败"]},
-      "permissions": {"interaction_lease": false, "write_lease": false, "human_confirmation": false, "notes": "本地只读探测。"},
+      "contract": {"input": "人工 CLI：脚本文件路径；MCP：有界脚本源码，不接受路径。", "result": "JSON：capabilities、limits、engine 与沙箱校验结论；失败仍返回四字段诊断。", "errors": ["脚本诊断四字段", "读文件失败", "MCP_ARGUMENT"]},
+      "permissions": {"interaction_lease": false, "write_lease": false, "human_confirmation": false, "notes": "本地只读探测；MCP 仅收有界源码，在沙箱内编译并跑一拍合成输入，不部署、不连接设备。"},
       "operation_events": {"status": "gap", "current": "本地探测，无设备操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "工具入口与事件按 P10.05b/P10.14 补齐。"},
       "diagnostics": ["capabilities", "limits", "校验结论"],
-      "examples": ["openape script probe fixtures/script-tasks/adapter-reference.lua"],
+      "examples": ["openape script probe fixtures/script-tasks/adapter-reference.lua", "openape mcp → tools/call script_probe {\"source\":\"<完整 Lua 源码>\"}"],
       "tests": [
         {"path": "crates/script/tests/vectors.rs", "name": "real_script_has_no_divergences"},
-        {"path": "crates/script/tests/lifecycle.rs", "name": "deadline_drops_late_results_without_committing"}
+        {"path": "crates/script/tests/lifecycle.rs", "name": "deadline_drops_late_results_without_committing"},
+        {"path": "crates/cli/src/script.rs", "name": "script_probe_keeps_check_diagnostics_without_host_paths"},
+        {"path": "crates/cli/src/script.rs", "name": "local_probe_arguments_reject_paths_without_echo"},
+        {"path": "crates/cli/tests/mcp_probe.rs", "name": "local_probe_tools_are_strict_and_read_only"}
       ]
     },
     {
@@ -3364,6 +3368,110 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "marker_preview_requires_a_live_approval"
+        }
+      ]
+    },
+    {
+      "id": "replay.analysis",
+      "domain": "replay",
+      "title": "回放离线分析摘要",
+      "summary": "桌面与 MCP 共用当前回放的分析模型，只读返回有界脱敏 JSON，不创建报告文件。",
+      "human": [
+        {
+          "kind": "desktop-source",
+          "entry": "crates/desktop-source/src/report.rs",
+          "symbol": "replay_analysis",
+          "detail": "与导出共用回放分析模型并生成只读脱敏摘要"
+        },
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/mod.rs",
+          "symbol": "WorkspaceModel::preview_replay_analysis",
+          "detail": "回放状态栏查看离线分析摘要"
+        }
+      ],
+      "mcp": {
+        "status": "implemented",
+        "tool": "replay_analysis",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN",
+            "MCP_READ_FAILED"
+          ]
+        }
+      },
+      "cli": [],
+      "cli_note": "仅桌面拥有当前回放上下文。",
+      "contract": {
+        "input": "无参数，仅当前桌面回放的 MF4 文件；不接受调用方路径。",
+        "result": "MCP text 内为版本化 JSON：schema_version、kind、read_only、recordings、samples、按稳定 track-NNN 索引的 tracks、charts 类型计数、events 总数和固定限额；不含路径、通道名、单位或事件自由文本。",
+        "errors": [
+          "无已打开回放或非普通 MF4",
+          "超过 20 段、64 MiB、100 万样本或 128 图表上限",
+          "录制文件已改变或分析失败",
+          "MCP_ARGUMENT",
+          "MCP_DENIED",
+          "MCP_OFFLINE",
+          "MCP_EXPIRED",
+          "MCP_STOP",
+          "MCP_UNKNOWN",
+          "MCP_READ_FAILED"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "只读当前桌面回放，不接受调用方路径，不创建文件，不访问 ECU。"
+      },
+      "operation_events": {
+        "status": "partial",
+        "current": "桌面协作栏显示摘要读取意图、人工确认与只读回执。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+      },
+      "diagnostics": [
+        "MCP_ARGUMENT",
+        "MCP_DENIED",
+        "MCP_OFFLINE",
+        "MCP_EXPIRED",
+        "MCP_STOP",
+        "MCP_UNKNOWN",
+        "MCP_READ_FAILED"
+      ],
+      "examples": [
+        "打开回放后点击“查看分析摘要”，核对只读 JSON 与导出报告使用同一分析结果",
+        "调用 replay_analysis 并在桌面核对后批准，返回不含路径和自由文本的脱敏摘要"
+      ],
+      "tests": [
+        {
+          "path": "crates/desktop-source/src/report.rs",
+          "name": "replay_analysis_is_bounded_read_only_and_omits_paths_text_and_units"
+        },
+        {
+          "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
+          "name": "approved_analysis_is_read_only_and_hides_paths"
+        },
+        {
+          "path": "crates/ui-gpui/src/desktop/assist.rs",
+          "name": "analysis_intent_is_local_and_gated"
+        },
+        {
+          "path": "crates/cli/tests/assisted.rs",
+          "name": "assisted_tools_validate_before_sending_and_ignore_notifications"
         }
       ]
     },

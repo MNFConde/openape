@@ -8,9 +8,11 @@ use gpui::component::{
 use location::locate_config_issue;
 use openape_desktop_source::{
     project::{
-        ExportPreview, ExportPurpose, Layout, PreparedExport, import_project, prepare_export,
+        BindingReport, DEFAULT_LOGICAL_CHANNEL, DeviceRemap, ExportPreview, ExportPurpose,
+        ImportedProject, Layout, LocalCatalog, LocalChannel, LocalObject, PreparedExport,
+        import_project, import_project_remapped, prepare_export,
     },
-    settings::{Action, EventDirectory, execute},
+    settings::{Action, EventDirectory, Snapshot as ProjectSnapshot, execute},
 };
 use openape_workbench::AccessScope;
 use std::path::PathBuf;
@@ -64,6 +66,9 @@ pub(super) struct Settings {
     package: Entity<InputState>,
     folder: Entity<InputState>,
     import_folder: Entity<InputState>,
+    remap_channels: Entity<InputState>,
+    remap_objects: Entity<InputState>,
+    binding_report: Option<BindingReport>,
     page_name: Entity<InputState>,
     directory: EventDirectory,
     list: usize,
@@ -105,6 +110,16 @@ impl Settings {
             import_folder: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("不存在或为空的导入目标绝对路径")
             }),
+            remap_channels: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("通道映射，源=本地；多项用 ; 分隔，例如 A=local-a; B=local-b")
+            }),
+            remap_objects: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(
+                    "对象映射，源/对象=本地/对象；多项用 ; 分隔，例如 A/xcp:rpm=B/xcp:local_rpm",
+                )
+            }),
+            binding_report: None,
             page_name: cx.new(|cx| InputState::new(window, cx).placeholder("当前工况的新名称")),
             directory: Default::default(),
             list: 0,
@@ -455,10 +470,38 @@ impl Settings {
             cx.notify();
             return;
         }
+        let remap = match DeviceRemap::parse(
+            &self.remap_channels.read(cx).value(),
+            &self.remap_objects.read(cx).value(),
+        ) {
+            Ok(remap) => remap,
+            Err(error) => {
+                self.message = format!("重映射输入无效，尚未导入：{error}");
+                cx.notify();
+                return;
+            }
+        };
+        let local = self.local_catalog(cx);
         self.pending = Pending::Import;
-        self.message = "正在完整校验便携包与空目录条件…".into();
+        self.binding_report = None;
+        self.message = if remap.is_empty() {
+            "正在完整校验便携包与空目录条件…".into()
+        } else {
+            "正在校验显式设备重映射、便携包与空目录条件；通过后才写入…".into()
+        };
         cx.notify();
-        let task = tokio::task::spawn_blocking(move || import_project(&file, &dir));
+        let local_for_task = local.clone();
+        let task = tokio::task::spawn_blocking(
+            move || -> Result<(ImportedProject, Result<BindingReport, String>), String> {
+                let imported = if remap.is_empty() {
+                    import_project(&file, &dir)?
+                } else {
+                    import_project_remapped(&file, &dir, &local_for_task, &remap)?
+                };
+                let report = imported.binding_report(&local_for_task);
+                Ok((imported, report))
+            },
+        );
         cx.spawn(async move |this, cx| {
             let result = task
                 .await
@@ -467,10 +510,10 @@ impl Settings {
             let _ = this.update(cx, |panel, cx| {
                 panel.pending = Pending::None;
                 panel.message = match result {
-                    Ok(imported) => {
+                    Ok((imported, report)) => {
                         let detail = match imported.signal.as_ref() {
                             Some(signal) => format!(
-                                "{} v{}（{} 页、{} 项白名单对象；接收方仍须显式绑定本地定义与通道）",
+                                "{} v{}（{} 页、{} 项白名单对象）",
                                 imported.purpose.label(),
                                 imported.format_version,
                                 signal.pages.len(),
@@ -482,16 +525,51 @@ impl Settings {
                                 imported.format_version
                             ),
                         };
+                        let binding = match report {
+                            Ok(report) => {
+                                let summary = report.summary();
+                                panel.binding_report = Some(report);
+                                format!(
+                                    "本地绑定：已绑定 {} · 缺失 {} · 歧义 {} · 不兼容 {}",
+                                    summary.bound,
+                                    summary.missing,
+                                    summary.ambiguous,
+                                    summary.incompatible
+                                )
+                            }
+                            Err(error) => {
+                                panel.binding_report = None;
+                                format!("本地绑定报告生成失败：{error}")
+                            }
+                        };
                         format!(
-                            "已导入{detail}到空目录；当前会话、工程与配置草稿均未替换，确认来源后可在新窗口打开"
+                            "已导入{detail}到空目录；{binding}；当前会话、工程与配置草稿均未替换，确认来源后可在新窗口打开"
                         )
                     }
-                    Err(error) => format!("导入失败，目标工程与当前会话均未替换：{error}"),
+                    Err(error) => {
+                        panel.binding_report = None;
+                        format!("导入失败，目标工程与当前会话均未替换：{error}")
+                    }
                 };
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn local_catalog(&self, cx: &App) -> LocalCatalog {
+        let model = self.model.read(cx);
+        match &model.channel {
+            channels::Channel::Single => local_catalog_from_snapshots(&model.snapshot, None, true),
+            channels::Channel::Primary => {
+                let Some(secondary) = model.secondary.as_ref() else {
+                    return local_catalog_from_snapshots(&model.snapshot, None, false);
+                };
+                let secondary = secondary.read(cx);
+                local_catalog_from_snapshots(&model.snapshot, Some(&secondary.snapshot), false)
+            }
+            channels::Channel::Secondary(_) => LocalCatalog::default(),
+        }
     }
 
     fn transfer(&mut self, export: bool, cx: &mut Context<Self>) {
@@ -620,6 +698,40 @@ impl Settings {
             .into_any_element()
     }
 
+    fn binding_report_section(&self, cx: &App) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let Some(report) = self.binding_report.as_ref() else {
+            return div()
+                .text_xs()
+                .text_color(muted)
+                .child("导入后在此逐项展示本地通道、对象与事件绑定；缺失、歧义和不兼容不会按同名猜测，也不会自动写入设备。")
+                .into_any_element();
+        };
+        let lines = report.display_lines();
+        v_flex()
+            .gap_1()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded_md()
+            .px_2()
+            .py_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("本地绑定报告 · 仅校验与展示，不自动写入设备"),
+            )
+            .child(
+                v_flex()
+                    .id("project-binding-report")
+                    .max_h(px(180.))
+                    .overflow_y_scroll()
+                    .gap_1()
+                    .children(lines.into_iter().map(|line| div().text_xs().child(line))),
+            )
+            .into_any_element()
+    }
+
     fn project_controls(&self, cx: &mut Context<Self>) -> AnyElement {
         let busy = self.busy();
         let muted = cx.theme().muted_foreground;
@@ -700,16 +812,35 @@ impl Settings {
             .child(
                 h_flex()
                     .gap_2()
+                    .child(div().w(px(96.)).child("通道重映射"))
+                    .child(div().flex_1().child(Input::new(&self.remap_channels).disabled(busy))),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().w(px(96.)).child("对象重映射"))
+                    .child(div().flex_1().child(Input::new(&self.remap_objects).disabled(busy))),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("重映射仅用于导入布局与共享配置：按稳定 ID 显式映射，多项用 ; 分隔；未填写的引用保持原样并在下方报告，禁止按显示名猜绑。"),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
                     .child(div().w(px(96.)).child("导入目标"))
                     .child(div().flex_1().child(Input::new(&self.import_folder).disabled(busy)))
                     .child(
                         Button::new("unpack")
-                            .label("导入到空目录")
+                            .label("校验并导入到空目录")
                             .disabled(busy)
                             .loading(self.pending == Pending::Import)
                             .on_click(cx.listener(|this, _, _, cx| this.transfer(false, cx))),
                     ),
             )
+            .child(self.binding_report_section(cx))
             .child(
                 h_flex()
                     .gap_2()
@@ -1148,6 +1279,112 @@ impl Render for Settings {
     }
 }
 
+fn local_catalog_from_snapshots(
+    primary: &ProjectSnapshot,
+    secondary: Option<&ProjectSnapshot>,
+    single: bool,
+) -> LocalCatalog {
+    if single {
+        let measurements = snapshot_objects(primary, "", true, false);
+        let characteristics = snapshot_objects(primary, "", false, true);
+        let mut channel_a = measurements.clone();
+        channel_a.extend(characteristics);
+        channel_a.sort_by(|left, right| {
+            left.id
+                .cmp(&right.id)
+                .then_with(|| left.kind.cmp(&right.kind))
+        });
+        let events = primary.event.into_iter().collect::<Vec<_>>();
+        return LocalCatalog {
+            channels: vec![
+                LocalChannel {
+                    id: "A".to_owned(),
+                    label: "单通道 A".to_owned(),
+                    objects: channel_a,
+                    events: events.clone(),
+                },
+                LocalChannel {
+                    id: DEFAULT_LOGICAL_CHANNEL.to_owned(),
+                    label: "默认单通道".to_owned(),
+                    objects: measurements,
+                    events,
+                },
+            ],
+        };
+    }
+
+    let mut channels = vec![LocalChannel {
+        id: "A".to_owned(),
+        label: "本机主通道".to_owned(),
+        objects: snapshot_objects(primary, "A/", true, true),
+        events: primary.event.into_iter().collect(),
+    }];
+    if let Some(secondary) = secondary {
+        channels.push(LocalChannel {
+            id: "B".to_owned(),
+            label: "本机副通道".to_owned(),
+            objects: snapshot_objects(secondary, "B/", true, true),
+            events: secondary.event.into_iter().collect(),
+        });
+    }
+    LocalCatalog { channels }
+}
+
+fn snapshot_objects(
+    snapshot: &ProjectSnapshot,
+    prefix: &str,
+    measurements: bool,
+    characteristics: bool,
+) -> Vec<LocalObject> {
+    let mut objects = Vec::new();
+    if measurements {
+        for (id, details) in &snapshot.signals {
+            let Some(id) = id.strip_prefix(prefix).filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            objects.push(LocalObject {
+                id: id.to_owned(),
+                name: if details.alias.trim().is_empty() {
+                    id.to_owned()
+                } else {
+                    details.alias.clone()
+                },
+                kind: if id.starts_with("can:") {
+                    "can".to_owned()
+                } else if id.starts_with("xcp:") {
+                    "observation".to_owned()
+                } else {
+                    "signal".to_owned()
+                },
+                signature: String::new(),
+            });
+        }
+    }
+    if characteristics {
+        for (id, details) in &snapshot.characteristics {
+            let Some(id) = id.strip_prefix(prefix).filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            objects.push(LocalObject {
+                id: id.to_owned(),
+                name: if details.alias.trim().is_empty() {
+                    id.to_owned()
+                } else {
+                    details.alias.clone()
+                },
+                kind: "calibration".to_owned(),
+                signature: String::new(),
+            });
+        }
+    }
+    objects.sort_by(|left, right| {
+        left.id
+            .cmp(&right.id)
+            .then_with(|| left.kind.cmp(&right.kind))
+    });
+    objects
+}
+
 fn join_or_none(items: &[String]) -> String {
     if items.is_empty() {
         "无".to_owned()
@@ -1284,8 +1521,8 @@ fn top_level_dependency_keys(config: &str) -> Vec<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccessScope, action_scope};
-    use openape_desktop_source::settings::Action;
+    use super::{AccessScope, action_scope, local_catalog_from_snapshots};
+    use openape_desktop_source::settings::{Action, Details, Snapshot};
     use openape_workbench::Access;
 
     #[test]
@@ -1313,5 +1550,120 @@ mod tests {
             }
         }
         assert!(Access::Free.allows(AccessScope::Device));
+    }
+
+    fn sample_details(alias: &str) -> Details {
+        Details {
+            alias: alias.to_owned(),
+            ..Details::default()
+        }
+    }
+
+    #[test]
+    fn local_catalog_separates_dual_channels_and_keeps_calibrations() {
+        let mut primary = Snapshot {
+            event: Some(7),
+            ..Default::default()
+        };
+        primary
+            .signals
+            .insert("A/xcp:obs_rpm".to_owned(), sample_details("RPM A"));
+        primary
+            .characteristics
+            .insert("A/cal_kp".to_owned(), sample_details("Kp A"));
+        let mut secondary = Snapshot {
+            event: Some(8),
+            ..Default::default()
+        };
+        secondary
+            .signals
+            .insert("B/xcp:obs_rpm".to_owned(), sample_details("RPM B"));
+        secondary
+            .characteristics
+            .insert("B/cal_mode".to_owned(), sample_details("Mode B"));
+
+        let catalog = local_catalog_from_snapshots(&primary, Some(&secondary), false);
+        let ids = catalog
+            .channels
+            .iter()
+            .map(|channel| channel.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["A", "B"]);
+        let channel_a = catalog
+            .channels
+            .iter()
+            .find(|channel| channel.id == "A")
+            .expect("A 通道");
+        assert_eq!(channel_a.events, [7]);
+        assert!(
+            channel_a
+                .objects
+                .iter()
+                .any(|object| { object.id == "xcp:obs_rpm" && object.kind == "observation" })
+        );
+        assert!(
+            channel_a
+                .objects
+                .iter()
+                .any(|object| { object.id == "cal_kp" && object.kind == "calibration" })
+        );
+        let channel_b = catalog
+            .channels
+            .iter()
+            .find(|channel| channel.id == "B")
+            .expect("B 通道");
+        assert_eq!(channel_b.events, [8]);
+        assert!(
+            channel_b
+                .objects
+                .iter()
+                .any(|object| { object.id == "cal_mode" && object.kind == "calibration" })
+        );
+    }
+
+    #[test]
+    fn single_catalog_exposes_default_measurements_and_a_calibrations() {
+        let mut snapshot = Snapshot {
+            event: Some(3),
+            ..Default::default()
+        };
+        snapshot
+            .signals
+            .insert("can:frame".to_owned(), sample_details("Frame"));
+        snapshot
+            .characteristics
+            .insert("cal_kp".to_owned(), sample_details("Kp"));
+
+        let catalog = local_catalog_from_snapshots(&snapshot, None, true);
+        let ids = catalog
+            .channels
+            .iter()
+            .map(|channel| channel.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["A", "default"]);
+        let default = catalog
+            .channels
+            .iter()
+            .find(|channel| channel.id == "default")
+            .expect("默认通道");
+        assert_eq!(default.events, [3]);
+        assert!(
+            default
+                .objects
+                .iter()
+                .any(|object| { object.id == "can:frame" && object.kind == "can" })
+        );
+        assert!(!default.objects.iter().any(|object| object.id == "cal_kp"));
+        let channel_a = catalog
+            .channels
+            .iter()
+            .find(|channel| channel.id == "A")
+            .expect("A 通道");
+        assert!(
+            channel_a
+                .objects
+                .iter()
+                .any(|object| object.id == "cal_kp" && object.kind == "calibration")
+        );
     }
 }

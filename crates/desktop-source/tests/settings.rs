@@ -253,6 +253,8 @@ fn assert_snapshot(snapshot: &Snapshot, result: &str) {
         format!("{result}  udp demo 127.0.0.1:5555 · 默认事件 7 · 地址扩展 2  ·  工程观测量 2")
     );
     assert_eq!(snapshot.signals.len(), 2);
+    assert_eq!(snapshot.characteristics.len(), 2);
+    assert_eq!(snapshot.event, Some(7));
 
     let flags = snapshot.signals.get("xcp:obs_flags").expect("标志位");
     assert_eq!(flags.alias, "Flags");
@@ -317,21 +319,27 @@ async fn every_action_uses_the_expected_loopback_rpc_and_returns_project_details
         vec![
             "get_config",
             "list_measurements",
+            "list_characteristics",
             "load_project",
             "get_config",
             "list_measurements",
+            "list_characteristics",
             "connect",
             "get_config",
             "list_measurements",
+            "list_characteristics",
             "disconnect",
             "get_config",
             "list_measurements",
+            "list_characteristics",
             "set_config:schema_version = 1\n",
             "get_config",
             "list_measurements",
+            "list_characteristics",
             "set_capture:3:5:xcp:obs_flags,xcp:obs_rpm",
             "get_config",
             "list_measurements",
+            "list_characteristics",
         ]
     );
 }
@@ -463,9 +471,11 @@ async fn read_failures_are_reported_in_the_summary_without_failing_the_action() 
         "  无法读取配置：config unavailable  ·  无法读取工程：catalog unavailable"
     );
     assert!(snapshot.signals.is_empty());
+    assert_eq!(snapshot.characteristics.len(), 2);
+    assert_eq!(snapshot.event, None);
     assert_eq!(
         harness.mock.calls(),
-        vec!["get_config", "list_measurements"]
+        vec!["get_config", "list_measurements", "list_characteristics"]
     );
 }
 
