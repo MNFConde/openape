@@ -197,7 +197,10 @@ impl Form {
         self.report = "处理中，请等待回执…".into();
         cx.notify();
         let task = tokio::spawn(async move {
-            let result = editor.run(action).await;
+            let result = editor
+                .run_detailed(action)
+                .await
+                .map_err(|error| error.into_report());
             (editor, result)
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -375,7 +378,10 @@ impl Form {
         if text.trim().is_empty() {
             return;
         }
-        let count = match editor.stage(&text) {
+        let count = match editor
+            .stage_detailed(&text)
+            .map_err(|error| error.into_report())
+        {
             Ok(n) => n,
             Err(error) => {
                 self.confirmation = None;
@@ -394,7 +400,10 @@ impl Form {
         if self.confirmation.as_ref() == Some(&text) {
             self.run(Action::Commit(text), window, cx);
         } else {
-            match editor.preview(&text) {
+            match editor
+                .preview_detailed(&text)
+                .map_err(|error| error.into_report())
+            {
                 Ok(changes) => {
                     self.report = match &self.grid {
                         Some(grid) => format!(

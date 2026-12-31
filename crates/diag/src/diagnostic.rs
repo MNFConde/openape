@@ -823,6 +823,18 @@ impl Diagnostic {
         self.details.get(key).map(String::as_str)
     }
 
+    /// 生成用于跨进程传输的副本，只保留白名单中的附加详情。
+    ///
+    /// 稳定语义字段保持原样。调用方仍须保证消息、对象、原因和修复建议本身
+    /// 可以公开；本方法只过滤容易混入内部上下文或凭据的 `details` 键。
+    pub fn wire_view(&self, allowed_detail_keys: &[&str]) -> Self {
+        let mut projected = self.clone();
+        projected
+            .details
+            .retain(|key, _| allowed_detail_keys.contains(&key.as_str()));
+        projected
+    }
+
     /// 当前是否允许自动重试。
     ///
     /// 只有“立即重试”条件、结果已知且无未确认恢复时才放行；结果未知、

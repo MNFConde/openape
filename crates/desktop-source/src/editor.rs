@@ -1,6 +1,9 @@
 //! 桌面标定编辑客户端。界面只提交符号文本，协议类型与写权元数据在此终止。
 
-use openape_diag::Diagnostic;
+mod failure;
+pub use failure::EditorError;
+
+use openape_diag::ExecutionState;
 use openape_proto::{
     self as p, calibration_client::CalibrationClient,
     calibration_view_client::CalibrationViewClient, catalog_client::CatalogClient,
@@ -21,8 +24,6 @@ const ASCII_HEADER: &str = "x-openape-ascii";
 const RAW_HEX_HEADER: &str = "x-openape-raw-hex";
 const MIN_HEADER: &str = "x-openape-min";
 const MAX_HEADER: &str = "x-openape-max";
-const REASON_HEADER: &str = "x-openape-reason";
-const LEASE_EXPIRED_REASON: &str = "lease_expired";
 const ACTOR_NAME: &str = "desktop";
 const MCP_ACTOR_KIND: &str = "ai";
 const MCP_ACTOR_NAME: &str = "mcp";
@@ -299,6 +300,11 @@ impl Editor {
     ///
     /// 暂存按符号首次进入的顺序排列；重复符号原位更新。输入中恢复为原始值的符号会撤销暂存。
     pub fn stage(&mut self, input: &str) -> Result<usize, String> {
+        self.stage_detailed(input).map_err(EditorError::into_text)
+    }
+
+    /// 与 [`Self::stage`] 相同，同时返回本机量程预检生成的共享诊断。
+    pub fn stage_detailed(&mut self, input: &str) -> Result<usize, EditorError> {
         let edits = parse_edits(input, &self.drafts, &self.metadata)?;
         let mut projected = self.staged.len();
         for edit in &edits {
@@ -313,7 +319,7 @@ impl Editor {
             }
         }
         if projected > MAX_BATCH_ITEMS {
-            return Err(format!("一次最多暂存 {MAX_BATCH_ITEMS} 项"));
+            return Err(format!("一次最多暂存 {MAX_BATCH_ITEMS} 项").into());
         }
         for edit in edits {
             if let Some(index) = self
@@ -362,31 +368,51 @@ impl Editor {
 
     /// 在本机生成确认清单，不发送请求。未改动的整项不进入批次；超长时给出逐项差分摘要。
     pub fn preview(&self, input: &str) -> Result<String, String> {
+        self.preview_detailed(input).map_err(EditorError::into_text)
+    }
+
+    /// 与 [`Self::preview`] 相同，同时返回本机量程预检生成的共享诊断。
+    pub fn preview_detailed(&self, input: &str) -> Result<String, EditorError> {
         let values = parse_commit(input, &self.drafts, &self.metadata)?;
         Ok(render_preview(&values, &self.drafts))
     }
 
     /// 执行一个动作；动作、RPC 与连接均受限时，不自动重试。
     pub async fn run(&mut self, action: Action) -> Result<String, String> {
+        self.run_detailed(action)
+            .await
+            .map_err(EditorError::into_text)
+    }
+
+    /// 与 [`Self::run`] 相同，保留可跨入口传输的共享诊断。
+    ///
+    /// 批次已经发出后若在时限内没有回执，会标记为结果未知并作废旧草稿；写批
+    /// 尚未发出的提交前超时不会作废草稿，也不会误报为结果未知。
+    pub async fn run_detailed(&mut self, action: Action) -> Result<String, EditorError> {
         let commit = matches!(&action, Action::Commit(_));
         self.pending_correlation = None;
         match tokio::time::timeout(ACTION_TIMEOUT, self.execute(action)).await {
             Ok(result) => result,
-            Err(_) if commit => {
-                self.clear_edits();
-                let reference = self
-                    .pending_correlation
-                    .take()
-                    .unwrap_or_else(|| "未发出批次".into());
-                Err(format!(
-                    "写入结果未知：旧草稿已作废；禁止直接重试，请重新读取并核对设备状态与审计。核查码：{reference}"
-                ))
-            }
-            Err(_) => Err("daemon 操作超时，请核对状态后再决定是否重试".to_owned()),
+            Err(_) if commit => Err(self.take_timeout_error()),
+            Err(_) => Err(failure::operation_timeout_error()),
         }
     }
 
-    async fn execute(&mut self, action: Action) -> Result<String, String> {
+    /// 在外部取消 [`Self::run_detailed`] 或写批详细接口后，消费本次提交状态并生成超时错误。
+    ///
+    /// 若核查码已经生成，表示写批请求可能已发出：清除旧草稿、标为结果未知并禁止
+    /// 自动重试。否则只保留草稿并返回明确的提交前超时。
+    pub fn take_timeout_error(&mut self) -> EditorError {
+        match self.pending_correlation.take() {
+            Some(reference) => {
+                self.clear_edits();
+                failure::unknown_write_error(&reference)
+            }
+            None => failure::before_send_timeout_error(),
+        }
+    }
+
+    async fn execute(&mut self, action: Action) -> Result<String, EditorError> {
         match action {
             Action::Inspect => self.inspect().await,
             Action::Acquire => self.acquire().await,
@@ -396,24 +422,24 @@ impl Editor {
         }
     }
 
-    async fn inspect(&mut self) -> Result<String, String> {
+    async fn inspect(&mut self) -> Result<String, EditorError> {
         let channel = self.channel().await?;
         let mut lease = WriteLeaseClient::new(channel.clone());
         let holder = lease
             .get_holder(Request::new(p::Empty {}))
             .await
-            .map_err(|error| status_error(&error))?
+            .map_err(classify_status)?
             .into_inner();
         let mut catalog = CatalogClient::new(channel);
         let items = catalog
             .list_characteristics(Request::new(p::Empty {}))
             .await
-            .map_err(|error| status_error(&error))?
+            .map_err(classify_status)?
             .into_inner();
         Ok(render_inspect(&holder, &items))
     }
 
-    async fn acquire(&mut self) -> Result<String, String> {
+    async fn acquire(&mut self) -> Result<String, EditorError> {
         let channel = self.channel().await?;
         let grant = self.request_lease(&channel).await?;
         Ok(match grant.holder {
@@ -422,7 +448,7 @@ impl Editor {
         })
     }
 
-    async fn request_lease(&mut self, channel: &Channel) -> Result<p::LeaseGrant, String> {
+    async fn request_lease(&mut self, channel: &Channel) -> Result<p::LeaseGrant, EditorError> {
         let mut client = WriteLeaseClient::new(channel.clone());
         let grant = client
             .acquire(Request::new(p::ActorRequest {
@@ -430,29 +456,29 @@ impl Editor {
                 name: self.actor_name.to_owned(),
             }))
             .await
-            .map_err(|error| status_error(&error))?
+            .map_err(classify_status)?
             .into_inner();
         if grant.token.is_empty() {
-            return Err("daemon 返回了空写权令牌".to_owned());
+            return Err("daemon 返回了空写权令牌".into());
         }
         self.token = Some(grant.token.clone());
         Ok(grant)
     }
 
-    async fn release(&mut self) -> Result<String, String> {
+    async fn release(&mut self) -> Result<String, EditorError> {
         let token = self.require_lease()?;
         let channel = self.channel().await?;
         let mut client = WriteLeaseClient::new(channel);
         client
             .release(signed(p::Empty {}, &token)?)
             .await
-            .map_err(|error| status_error(&error))?;
+            .map_err(classify_status)?;
         self.token = None;
         self.clear_edits();
         Ok("已释放写权".to_owned())
     }
 
-    async fn read(&mut self, input: String) -> Result<String, String> {
+    async fn read(&mut self, input: String) -> Result<String, EditorError> {
         let token = self.require_lease()?;
         let symbols = parse_symbols(&input)?;
         if symbols.len() > MAX_BATCH_ITEMS {
@@ -460,10 +486,14 @@ impl Editor {
         }
         let channel = self.channel().await?;
         match self.read_responses(&channel, &symbols, &token).await {
-            Ok(responses) => self.apply_read(responses),
-            Err(RpcError::LeaseExpired(detail)) => Err(format!(
-                "写权已过期，未读取；本地草稿已保留，请重新申请写权后再读取。{detail}"
-            )),
+            Ok(responses) => Ok(self.apply_read(responses)?),
+            Err(RpcError::LeaseExpired(error)) => {
+                let (detail, diagnostic) = error.into_parts();
+                Err(EditorError::new(
+                    format!("写权已过期，未读取；本地草稿已保留，请重新申请写权后再读取。{detail}"),
+                    diagnostic,
+                ))
+            }
             Err(RpcError::Other(error)) => Err(error),
         }
     }
@@ -483,17 +513,17 @@ impl Editor {
                 },
                 token,
             )
-            .map_err(RpcError::Other)?;
+            .map_err(RpcError::other)?;
             let response = client.read_values(request).await.map_err(classify_status)?;
             let metadata = response_metadata(&response);
             let response = response.into_inner();
             if response.symbol != *symbol {
-                return Err(RpcError::Other(format!(
+                return Err(RpcError::other(format!(
                     "读取响应符号 {:?} 与请求 {symbol:?} 不一致",
                     response.symbol
                 )));
             }
-            validate_calibration_values(&response).map_err(RpcError::Other)?;
+            validate_calibration_values(&response).map_err(RpcError::other)?;
             responses.push((response, metadata));
         }
         Ok(responses)
@@ -550,15 +580,16 @@ impl Editor {
         Ok(lines.join("\n"))
     }
 
-    async fn commit(&mut self, input: String) -> Result<String, String> {
-        self.commit_checked(input, std::future::ready(Ok(()))).await
+    async fn commit(&mut self, input: String) -> Result<String, EditorError> {
+        self.commit_checked_detailed(input, std::future::ready(Ok(())))
+            .await
     }
 
-    pub(crate) async fn commit_checked(
+    pub(crate) async fn commit_checked_detailed(
         &mut self,
         input: String,
         before_send: impl std::future::Future<Output = Result<(), String>>,
-    ) -> Result<String, String> {
+    ) -> Result<String, EditorError> {
         self.require_lease()?;
         let values = parse_commit(&input, &self.drafts, &self.metadata)?;
         self.validate_staged_commit(&values)?;
@@ -580,23 +611,54 @@ impl Editor {
         // 最后一个异步预检结束后再确认授权。在途写入必须等待回执。
         before_send.await?;
         self.pending_correlation = Some(reference.clone());
-        match CalibrationClient::new(channel).write_batch(batch).await {
+        let outcome = CalibrationClient::new(channel).write_batch(batch).await;
+        // 正常返回或正常 RPC 错误都说明本 future 未被取消；外部超时取消时该赋值
+        // 不会执行，待调用方用 `take_timeout_error` 保留结果未知边界。
+        self.pending_correlation = None;
+        match outcome {
             Ok(result) => {
                 let (metadata, result, _) = result.into_parts();
                 self.notify_commit(&metadata, &result, &values);
                 self.clear_edits();
                 render_commit(result, &metadata, &values)
             }
-            Err(status) if is_lease_expired(&status) => Err(format!(
-                "写权已过期，批次未写入；本地草稿已保留，请重新申请写权并核对后重试：{}",
-                status_error(&status)
-            )),
             Err(status) => {
-                // 批次一旦发出，结果可能未知或已部分写入，不能再复用这批旧草稿。
+                let (lease_expired, error) = parse_status(&status);
+                if lease_expired {
+                    let (detail, diagnostic) = error.into_parts();
+                    return Err(EditorError::new(
+                        format!(
+                            "写权已过期，批次未写入；本地草稿已保留，请重新申请写权并核对后重试：{detail}"
+                        ),
+                        diagnostic,
+                    ));
+                }
+                if error
+                    .diagnostic()
+                    .is_some_and(|diagnostic| diagnostic.execution() == ExecutionState::Rejected)
+                {
+                    let (detail, diagnostic) = error.into_parts();
+                    return Err(EditorError::new(
+                        format!(
+                            "批量写入被拒绝，本地草稿已保留；请按共享诊断修正后重新提交。{detail}"
+                        ),
+                        diagnostic,
+                    ));
+                }
+                // 写批可能已执行或部分执行，旧草稿不得复用。若服务端没有提供可判定
+                // 状态的结构化诊断，就按结果未知收敛，而不是从 RPC 文本猜测。
                 self.clear_edits();
-                Err(format!(
-                    "批量写入结果未知，禁止直接重试；请重新读取并核对设备状态与审计。核查码：{reference}。{}",
-                    status_error(&status)
+                let (detail, diagnostic) = error.into_parts();
+                let diagnostic =
+                    diagnostic.unwrap_or_else(|| failure::unknown_write_diagnostic(&reference));
+                let prefix = if diagnostic.execution() == ExecutionState::Unknown {
+                    "批量写入结果未知，禁止直接重试；请重新读取并核对设备状态与审计"
+                } else {
+                    "批量写入未确认成功，禁止直接重试；请重新读取并核对设备状态与审计"
+                };
+                Err(EditorError::new(
+                    format!("{prefix}。核查码：{reference}。{detail}"),
+                    Some(diagnostic),
                 ))
             }
         }
@@ -606,22 +668,18 @@ impl Editor {
         &mut self,
         channel: &Channel,
         values: &[p::CalibrationValues],
-    ) -> Result<(Vec<p::WriteRequest>, String), String> {
+    ) -> Result<(Vec<p::WriteRequest>, String), EditorError> {
         let token = self.require_lease()?;
         match self.verify_commit_baseline(channel, values, &token).await {
             Ok(()) => {}
-            Err(RpcError::LeaseExpired(detail)) => {
-                return Err(format!(
-                    "写权已过期，已阻止写入；本地草稿已保留，请重新申请写权并重新读取核对后再提交。{detail}"
-                ));
+            Err(RpcError::LeaseExpired(error)) => {
+                return Err(blocked_lease_error(error));
             }
             Err(RpcError::Other(error)) => return Err(error),
         }
         match self.prepare_writes(channel, values, &token).await {
             Ok(writes) => Ok((writes, token)),
-            Err(RpcError::LeaseExpired(detail)) => Err(format!(
-                "写权已过期，已阻止写入；本地草稿已保留，请重新申请写权并重新读取核对后再提交。{detail}"
-            )),
+            Err(RpcError::LeaseExpired(error)) => Err(blocked_lease_error(error)),
             Err(RpcError::Other(error)) => Err(error),
         }
     }
@@ -641,31 +699,31 @@ impl Editor {
                 },
                 token,
             )
-            .map_err(RpcError::Other)?;
+            .map_err(RpcError::other)?;
             let response = client.read_values(request).await.map_err(classify_status)?;
             let metadata = response_metadata(&response);
             let current = response.into_inner();
             if current.symbol != symbol {
-                return Err(RpcError::Other(format!(
+                return Err(RpcError::other(format!(
                     "提交前重读响应符号 {:?} 与请求 {symbol:?} 不一致，已阻止写入",
                     current.symbol
                 )));
             }
             validate_calibration_values(&current)
-                .map_err(|error| RpcError::Other(format!("提交前重读失败，已阻止写入：{error}")))?;
+                .map_err(|error| RpcError::other(format!("提交前重读失败，已阻止写入：{error}")))?;
             let Some(baseline) = self.drafts.get(&symbol) else {
-                return Err(RpcError::Other(format!(
+                return Err(RpcError::other(format!(
                     "缺少 {symbol} 的读取基线，已阻止写入；请重新读取后再提交"
                 )));
             };
             if current.shape != baseline.shape || current.values != baseline.values {
-                return Err(RpcError::Other(format!(
+                return Err(RpcError::other(format!(
                     "{symbol} 的设备值已在本地编辑期间被外部修改，存在冲突，已阻止覆盖；请重新读取并核对后再提交"
                 )));
             }
             let baseline_metadata = self.metadata.get(&symbol).cloned().unwrap_or_default();
             if metadata != baseline_metadata {
-                return Err(RpcError::Other(format!(
+                return Err(RpcError::other(format!(
                     "{symbol} 的定义或元数据已在本地编辑期间改变，存在冲突，已阻止覆盖；请重新读取并核对后再提交"
                 )));
             }
@@ -683,14 +741,14 @@ impl Editor {
         let mut writes = Vec::with_capacity(values.len());
         for value in values {
             let symbol = value.symbol.clone();
-            let request = signed(value.clone(), token).map_err(RpcError::Other)?;
+            let request = signed(value.clone(), token).map_err(RpcError::other)?;
             let write = view
                 .prepare(request)
                 .await
                 .map_err(classify_status)?
                 .into_inner();
             if write.symbol != symbol {
-                return Err(RpcError::Other("预检返回了其它符号，取消提交".into()));
+                return Err(RpcError::other("预检返回了其它符号，取消提交"));
             }
             writes.push(write);
         }
@@ -771,15 +829,17 @@ impl Editor {
             .ok_or_else(|| "尚未持有写权，请先申请".to_owned())
     }
 
-    async fn channel(&self) -> Result<Channel, String> {
+    async fn channel(&self) -> Result<Channel, EditorError> {
         let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{}", self.port))
-            .map_err(|error| format!("本机端口无效: {error}"))?
+            .map_err(|error| EditorError::plain(format!("本机端口无效: {error}")))?
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(ACTION_TIMEOUT);
-        endpoint
-            .connect()
-            .await
-            .map_err(|error| format!("无法连接本机 daemon 127.0.0.1:{}：{error}", self.port))
+        endpoint.connect().await.map_err(|error| {
+            EditorError::plain(format!(
+                "无法连接本机 daemon 127.0.0.1:{}：{error}",
+                self.port
+            ))
+        })
     }
 }
 
@@ -793,47 +853,48 @@ fn signed<T>(message: T, token: &str) -> Result<Request<T>, String> {
 }
 
 enum RpcError {
-    LeaseExpired(String),
-    Other(String),
+    LeaseExpired(EditorError),
+    Other(EditorError),
+}
+
+impl RpcError {
+    fn other(error: impl Into<EditorError>) -> Self {
+        Self::Other(error.into())
+    }
+}
+
+impl From<RpcError> for EditorError {
+    fn from(error: RpcError) -> Self {
+        match error {
+            RpcError::LeaseExpired(error) | RpcError::Other(error) => error,
+        }
+    }
+}
+
+fn parse_status(status: &tonic::Status) -> (bool, EditorError) {
+    let diagnostic = failure::decode_status_diagnostic(status);
+    let lease_expired = failure::is_lease_expired(status, diagnostic.as_ref());
+    let error = EditorError::from_status(status, diagnostic, lease_expired);
+    (lease_expired, error)
 }
 
 fn classify_status(status: tonic::Status) -> RpcError {
-    if is_lease_expired(&status) {
-        RpcError::LeaseExpired(status_error(&status))
+    let (lease_expired, error) = parse_status(&status);
+    if lease_expired {
+        RpcError::LeaseExpired(error)
     } else {
-        RpcError::Other(status_error(&status))
+        RpcError::Other(error)
     }
 }
 
-fn status_error(status: &tonic::Status) -> String {
-    let Some(diagnostic) = status_diagnostic(status) else {
-        return status.to_string();
-    };
-    let rendered = diagnostic.to_string();
-    let original = status.to_string();
-    if !diagnostic.message().is_empty() && original.contains(diagnostic.message()) {
-        rendered
-    } else {
-        format!("{original}；{rendered}")
-    }
-}
-
-fn status_diagnostic(status: &tonic::Status) -> Option<Diagnostic> {
-    let metadata = status.metadata();
-    let payload = metadata
-        .get_bin("x-openape-diagnostic-bin")
-        .and_then(|v| v.to_bytes().ok());
-    openape_diag::decode_diagnostic(status.message(), payload.as_deref(), |key| {
-        metadata.get(key)?.to_str().ok()
-    })
-}
-
-fn is_lease_expired(status: &tonic::Status) -> bool {
-    status
-        .metadata()
-        .get(REASON_HEADER)
-        .and_then(|value| value.to_str().ok())
-        == Some(LEASE_EXPIRED_REASON)
+fn blocked_lease_error(error: EditorError) -> EditorError {
+    let (detail, diagnostic) = error.into_parts();
+    EditorError::new(
+        format!(
+            "写权已过期，已阻止写入；本地草稿已保留，请重新申请写权并重新读取核对后再提交。{detail}"
+        ),
+        diagnostic,
+    )
 }
 
 fn readback_us(metadata: &tonic::metadata::MetadataMap) -> Option<u64> {
@@ -933,7 +994,7 @@ fn parse_edits(
     input: &str,
     drafts: &HashMap<String, p::CalibrationValues>,
     metadata: &HashMap<String, CalibrationMetadata>,
-) -> Result<Vec<ParsedEdit>, String> {
+) -> Result<Vec<ParsedEdit>, EditorError> {
     let mut seen = HashSet::new();
     let mut edits = Vec::new();
     for (index, line) in input.lines().enumerate() {
@@ -946,14 +1007,14 @@ fn parse_edits(
             .split_once('=')
             .ok_or_else(|| format!("第 {number} 行缺少 =，无法确定符号与数值"))?;
         if rhs.contains('=') {
-            return Err(format!("第 {number} 行存在多个 =，无法确定数值"));
+            return Err(format!("第 {number} 行存在多个 =，无法确定数值").into());
         }
         let symbol = raw_symbol.trim();
         if symbol.is_empty() || symbol.chars().any(char::is_whitespace) {
-            return Err(format!("第 {number} 行的符号有歧义"));
+            return Err(format!("第 {number} 行的符号有歧义").into());
         }
         if !seen.insert(symbol.to_owned()) {
-            return Err(format!("提交内容重复符号: {symbol}"));
+            return Err(format!("提交内容重复符号: {symbol}").into());
         }
         let original = drafts
             .get(symbol)
@@ -975,7 +1036,8 @@ fn parse_edits(
                 "{symbol} 需要 {} 个值，实际给了 {} 个",
                 original.values.len(),
                 edited.len()
-            ));
+            )
+            .into());
         }
         let changed = edited != original.values;
         if changed && let Some(meta) = metadata.get(symbol) {
@@ -998,16 +1060,16 @@ fn parse_commit(
     input: &str,
     drafts: &HashMap<String, p::CalibrationValues>,
     metadata: &HashMap<String, CalibrationMetadata>,
-) -> Result<Vec<p::CalibrationValues>, String> {
+) -> Result<Vec<p::CalibrationValues>, EditorError> {
     let values = parse_edits(input, drafts, metadata)?
         .into_iter()
         .filter_map(|edit| edit.changed.then_some(edit.values))
         .collect::<Vec<_>>();
     if values.is_empty() {
-        return Err("没有已修改的标定值".to_owned());
+        return Err("没有已修改的标定值".into());
     }
     if values.len() > MAX_BATCH_ITEMS {
-        return Err(format!("一次最多提交 {MAX_BATCH_ITEMS} 项"));
+        return Err(format!("一次最多提交 {MAX_BATCH_ITEMS} 项").into());
     }
     Ok(values)
 }
@@ -1016,7 +1078,7 @@ fn validate_metadata_values(
     symbol: &str,
     values: &[f64],
     metadata: &CalibrationMetadata,
-) -> Result<(), String> {
+) -> Result<(), EditorError> {
     if metadata.ascii() {
         ascii_bytes_from_values(values).map_err(|error| format!("{symbol} {error}"))?;
     }
@@ -1024,10 +1086,10 @@ fn validate_metadata_values(
     let range = metadata.range_label();
     for (index, &value) in values.iter().enumerate() {
         if min.is_some_and(|min| value < min) || max.is_some_and(|max| value > max) {
-            return Err(format!(
-                "{symbol} 第 {} 个值 {value} 超出量程 {range}",
-                index + 1
-            ));
+            let message = format!("{symbol} 第 {} 个值 {value} 超出量程 {range}", index + 1);
+            let diagnostic =
+                failure::local_range_diagnostic(symbol, index, value, min, max, &range);
+            return Err(EditorError::from_diagnostic(message, diagnostic));
         }
     }
     Ok(())
@@ -1191,8 +1253,19 @@ fn render_commit(
     result: p::BatchWriteResult,
     metadata: &tonic::metadata::MetadataMap,
     values: &[p::CalibrationValues],
-) -> Result<String, String> {
+) -> Result<String, EditorError> {
     let committed = result.committed;
+    let diagnostic = if committed {
+        None
+    } else {
+        failure::decode_metadata_diagnostic(metadata, "批量写入失败，回滚状态需核对").or_else(
+            || {
+                (!result.unrestored.is_empty()).then(|| {
+                    failure::rollback_failure_diagnostic(metadata, values, &result.unrestored)
+                })
+            },
+        )
+    };
     let mut lines = vec![if committed {
         "批量提交成功".to_owned()
     } else {
@@ -1211,16 +1284,24 @@ fn render_commit(
     {
         lines.push(format!("回读时间: {time_us} µs"));
     }
-    let failure = if result.failure.trim().is_empty() {
-        if committed { "无" } else { "未说明" }
+    let failure = if committed {
+        "无"
+    } else if let Some(diagnostic) = &diagnostic {
+        diagnostic.message()
+    } else if result.failure.trim().is_empty() {
+        "未说明"
     } else {
-        result.failure.as_str()
+        "旧服务端未提供脱敏失败说明"
     };
     lines.push(format!("失败: {failure}"));
-    let unrestored = if result.unrestored.is_empty() {
+    let unrestored = if committed || result.unrestored.is_empty() {
         "无".to_owned()
     } else {
-        result.unrestored.join(", ")
+        diagnostic
+            .as_ref()
+            .and_then(|diagnostic| diagnostic.detail("unrestored"))
+            .unwrap_or("未报告可公开的未恢复项")
+            .to_owned()
     };
     lines.push(format!("未恢复: {unrestored}"));
     if let Some(raw) = metadata.get_bin(p::RECOVERY_HEADER) {
@@ -1268,12 +1349,17 @@ fn render_commit(
         ));
     }
     let text = lines.join("\n");
-    if committed { Ok(text) } else { Err(text) }
+    if committed {
+        Ok(text)
+    } else {
+        Err(EditorError::new(text, diagnostic))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openape_diag::Diagnostic;
 
     #[test]
     fn malformed_recovery_never_claims_a_restore() {
@@ -1291,10 +1377,10 @@ mod tests {
                 p::RECOVERY_HEADER,
                 tonic::metadata::MetadataValue::from_bytes(raw),
             );
-            let message =
+            let error =
                 render_commit(Default::default(), &metadata, &items).expect_err("无效恢复明细");
-            assert!(message.contains("恢复明细无效"));
-            assert!(!message.lines().any(|line| line.starts_with("恢复: ")));
+            assert!(error.text().contains("恢复明细无效"));
+            assert!(!error.text().lines().any(|line| line.starts_with("恢复: ")));
         }
     }
 
@@ -1309,9 +1395,191 @@ mod tests {
                 written: vec![Default::default(); count],
                 ..Default::default()
             };
-            let text = render_commit(result, &metadata, &items).unwrap_or_else(|e| e);
+            let text =
+                render_commit(result, &metadata, &items).unwrap_or_else(EditorError::into_text);
             assert_eq!(text.contains("回读时间: 123456 µs"), visible);
         }
+    }
+
+    #[test]
+    fn local_range_detailed_error_keeps_legacy_text_and_shared_diagnostic() {
+        let mut editor = Editor::new(0);
+        editor
+            .drafts
+            .insert("gain".to_owned(), values("gain", vec![1.0]));
+        editor.metadata.insert(
+            "gain".to_owned(),
+            CalibrationMetadata::new(false, None, Some(-40.0), Some(125.0)),
+        );
+        let error = editor
+            .stage_detailed("gain = 126")
+            .expect_err("超量程必须拒绝");
+        assert_eq!(error.text(), "gain 第 1 个值 126 超出量程 [-40, 125]");
+        let diagnostic = error.diagnostic().expect("本地越界应有共享诊断");
+        assert_eq!(diagnostic.code().get(), 4015);
+        assert_eq!(diagnostic.execution(), ExecutionState::Rejected);
+        assert_eq!(
+            diagnostic.recovery(),
+            openape_diag::RecoveryState::NotRequired
+        );
+        assert_eq!(diagnostic.retry().kind(), "after_condition");
+        assert_eq!(
+            diagnostic.target().map(openape_diag::Target::id),
+            Some("gain")
+        );
+        assert_eq!(
+            diagnostic.target().and_then(openape_diag::Target::field),
+            Some("values[0]")
+        );
+        assert_eq!(
+            diagnostic.expected().map(ToString::to_string).as_deref(),
+            Some("-40..=125")
+        );
+        assert_eq!(
+            diagnostic.actual().map(ToString::to_string).as_deref(),
+            Some("126")
+        );
+    }
+
+    #[test]
+    fn status_decoder_preserves_full_shared_range_diagnostic() {
+        let expected = Diagnostic::out_of_range(
+            failure::SESSION_RANGE_CODE,
+            openape_diag::Severity::Error,
+            "写入值超出量程",
+            openape_diag::Target::variable("gain").with_field("values[0]"),
+            openape_diag::DiagnosticValue::range(-40.0, 125.0),
+            openape_diag::DiagnosticValue::Number(126.0),
+        );
+        let mut status =
+            tonic::Status::failed_precondition(format!("[4015] {}", expected.message()));
+        let encoded = openape_diag::encode_diagnostic(&expected);
+        for (key, value) in encoded.headers() {
+            status
+                .metadata_mut()
+                .insert(key, MetadataValue::try_from(value).expect("诊断摘要头"));
+        }
+        if let Some(payload) = encoded.payload() {
+            status.metadata_mut().insert_bin(
+                openape_diag::DIAGNOSTIC_PAYLOAD_HEADER,
+                MetadataValue::from_bytes(payload),
+            );
+        }
+        let (lease_expired, error) = parse_status(&status);
+        assert!(!lease_expired);
+        assert_eq!(error.diagnostic(), Some(&expected));
+    }
+
+    #[test]
+    fn commit_response_preserves_shared_rollback_diagnostic_without_reparsing_text() {
+        let expected = Diagnostic::rollback_failed(
+            failure::SESSION_RESTORE_CODE,
+            openape_diag::Severity::Error,
+            "批量写入失败，回滚未完成",
+            Some(openape_diag::Target::session("tx-7")),
+            ["gain", "limit"],
+            std::iter::empty::<openape_diag::Cause>(),
+        )
+        .with_detail(openape_diag::DetailLevel::Summary, "batch_no", || {
+            "tx-7".to_owned()
+        });
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        let encoded = openape_diag::encode_diagnostic(&expected);
+        for (key, value) in encoded.headers() {
+            metadata.insert(key, MetadataValue::try_from(value).expect("诊断摘要头"));
+        }
+        if let Some(payload) = encoded.payload() {
+            metadata.insert_bin(
+                openape_diag::DIAGNOSTIC_PAYLOAD_HEADER,
+                MetadataValue::from_bytes(payload),
+            );
+        }
+        let result = p::BatchWriteResult {
+            committed: false,
+            failure: "读取 /home/private/snapshot 失败".to_owned(),
+            unrestored: vec!["gain @ 0x1000: token=private-token".to_owned()],
+            ..Default::default()
+        };
+        let error = render_commit(result, &metadata, &[values("gain", vec![1.0])])
+            .expect_err("失败批次应返回错误");
+        assert!(error.text().contains("审计:"));
+        assert!(error.text().contains("失败: 批量写入失败，回滚未完成"));
+        assert!(error.text().contains("未恢复: gain, limit"));
+        assert!(!error.text().contains("/home/private"));
+        assert!(!error.text().contains("private-token"));
+        assert_eq!(error.diagnostic(), Some(&expected));
+    }
+
+    #[test]
+    fn rollback_fallback_requires_unrestored_evidence_and_filters_private_text() {
+        let items = [values("gain", vec![1.0]), values("limit", vec![2.0])];
+        let clean = render_commit(
+            p::BatchWriteResult {
+                committed: false,
+                failure: "普通失败".to_owned(),
+                ..Default::default()
+            },
+            &tonic::metadata::MetadataMap::new(),
+            &items,
+        )
+        .expect_err("失败批次应返回错误");
+        assert!(clean.diagnostic().is_none(), "无未恢复证据不得伪称回滚失败");
+        assert!(clean.text().contains("失败: 旧服务端未提供脱敏失败说明"));
+        assert!(!clean.text().contains("普通失败"));
+
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        metadata.insert(p::TRANSACTION_HEADER, MetadataValue::from_static("tx-8"));
+        let error = render_commit(
+            p::BatchWriteResult {
+                committed: false,
+                failure: "读取 /home/private/snapshot 失败".to_owned(),
+                unrestored: vec![
+                    "gain @ 0x1000: /home/private/snapshot denied".to_owned(),
+                    "limit: token=private-token".to_owned(),
+                    "/home/private/arbitrary".to_owned(),
+                ],
+                ..Default::default()
+            },
+            &metadata,
+            &items,
+        )
+        .expect_err("回滚失败应返回错误");
+        let diagnostic = error.diagnostic().expect("有未恢复证据应补共享诊断");
+        assert_eq!(diagnostic.code().get(), 4013);
+        assert_eq!(diagnostic.execution(), ExecutionState::Partial);
+        assert_eq!(diagnostic.recovery(), openape_diag::RecoveryState::Failed);
+        assert_eq!(diagnostic.retry().kind(), "manual");
+        assert_eq!(
+            diagnostic.detail("unrestored"),
+            Some("gain, limit, 未报告可公开的未恢复项")
+        );
+        let rendered = diagnostic.to_string();
+        assert!(!rendered.contains("/home/private"));
+        assert!(!rendered.contains("private-token"));
+        let report = error.clone().into_report();
+        assert!(report.contains("未恢复: gain, limit, 未报告可公开的未恢复项"));
+        assert!(!report.contains("/home/private"));
+        assert!(!report.contains("private-token"));
+    }
+
+    #[test]
+    fn timeout_boundary_distinguishes_sent_batch_from_pre_send_cancellation() {
+        let mut sent = staged_editor();
+        sent.pending_correlation = Some("abc-7".to_owned());
+        let error = sent.take_timeout_error();
+        assert_eq!(sent.draft("a"), None, "结果未知必须作废旧草稿");
+        let diagnostic = error.diagnostic().expect("已发出超时应携带共享诊断");
+        assert_eq!(diagnostic.code().get(), 2001);
+        assert_eq!(diagnostic.execution(), ExecutionState::Unknown);
+        assert_eq!(diagnostic.recovery(), openape_diag::RecoveryState::Unknown);
+        assert_eq!(diagnostic.retry().kind(), "after_verification");
+        assert!(!diagnostic.auto_retry_allowed());
+
+        let mut unsent = staged_editor();
+        let error = unsent.take_timeout_error();
+        assert_eq!(unsent.staged_text(), "a = 5 6\nb = 7 8");
+        assert!(error.text().contains("批次未发出"));
+        assert!(error.diagnostic().is_none());
     }
 
     fn values(symbol: &str, values: Vec<f64>) -> p::CalibrationValues {
@@ -1344,7 +1612,7 @@ mod tests {
                 .commit(input.to_owned())
                 .await
                 .expect_err("与暂存批次不一致的提交应被拒绝");
-            assert!(error.contains("暂存批次不一致"), "{error}");
+            assert!(error.text().contains("暂存批次不一致"), "{error}");
             assert_eq!(editor.staged_text(), "a = 5 6\nb = 7 8");
             assert_eq!(editor.draft("a").expect("基线保留").1, [1.0, 2.0]);
         }

@@ -42,12 +42,22 @@ pub(crate) fn error(e: LeaseError) -> Status {
         LeaseErrorCode::EntropyUnavailable | LeaseErrorCode::Held => "lease",
         _ => "token",
     };
-    let diagnostic = Diagnostic::new(fault.code(), fault.severity(), fault.message())
-        .with_target(Target::session("lease").with_field(field))
-        .with_actual(e.code().as_str())
-        .with_execution(ExecutionState::Rejected)
-        .with_suggestion(fault.hint().unwrap_or(e.next_action().as_str()))
-        .with_retry(RetryCondition::after_condition(e.next_action().as_str()));
+    let diagnostic = if e.code() == LeaseErrorCode::Expired {
+        Diagnostic::lease_expired(
+            fault.code(),
+            fault.severity(),
+            fault.message(),
+            Target::session("lease").with_field("token"),
+            e.code().as_str(),
+        )
+    } else {
+        Diagnostic::new(fault.code(), fault.severity(), fault.message())
+            .with_target(Target::session("lease").with_field(field))
+            .with_actual(e.code().as_str())
+            .with_execution(ExecutionState::Rejected)
+            .with_suggestion(fault.hint().unwrap_or(e.next_action().as_str()))
+            .with_retry(RetryCondition::after_condition(e.next_action().as_str()))
+    };
     crate::service::attach_diagnostic_metadata(&mut status, &diagnostic, true);
     status
 }
@@ -175,5 +185,47 @@ impl p::write_lease_server::WriteLease for OpenApeService {
             LeaseState::Free => p::LeaseHolder::default(),
             LeaseState::Held(view) => holder(&view),
         }))
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use openape_diag::{Diagnostic, ExecutionState};
+
+    use super::*;
+
+    fn status_diagnostic(status: &Status) -> Diagnostic {
+        let metadata = status.metadata();
+        let payload = metadata
+            .get_bin(openape_diag::DIAGNOSTIC_PAYLOAD_HEADER)
+            .and_then(|value| value.to_bytes().ok());
+        openape_diag::decode_diagnostic(status.message(), payload.as_deref(), |key| {
+            metadata.get(key)?.to_str().ok()
+        })
+        .expect("租约诊断应可严格解码")
+    }
+
+    #[test]
+    fn malformed_token_is_rejected_without_claiming_lease_expiry() {
+        let lease_error = LeaseToken::parse_wire("bad").expect_err("非法令牌应被拒绝");
+        assert_eq!(lease_error.code(), LeaseErrorCode::MalformedToken);
+        let status = error(lease_error);
+        assert_eq!(status.code(), Code::PermissionDenied);
+        assert_eq!(
+            status
+                .metadata()
+                .get("x-openape-reason")
+                .and_then(|value| value.to_str().ok()),
+            Some("lease_malformed_token")
+        );
+        let diagnostic = status_diagnostic(&status);
+        assert_eq!(diagnostic.code().get(), 4023);
+        assert_eq!(diagnostic.execution(), ExecutionState::Rejected);
+        assert_eq!(
+            diagnostic.actual().map(ToString::to_string).as_deref(),
+            Some("lease_malformed_token")
+        );
+        assert_eq!(diagnostic.retry().kind(), "after_condition");
+        assert!(!diagnostic.auto_retry_allowed());
     }
 }

@@ -588,10 +588,10 @@
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
-          "sha256": "3bdf25f5a277cd2e1bcbd0fe9880093be8cce5d5eecb528dfa1c0af974be31ea"
+          "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
         }
       ],
-      "fixture_sha256": "d1cdc66e0129a8b937c86586d0a750a8197d35b55f961533100b34018c95fd2d",
+      "fixture_sha256": "8f0c03a151ba972a6aade2cded3b2ec4cbf4ac59d134592504f4071d8e8eb29f",
       "injection": "SimScenario 在第 1、3 次 DOWNLOAD 注入 PartialWrite(accepted=1, AccessDenied)",
       "expectation": {
         "verdict": "passed",
@@ -626,10 +626,10 @@
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
-          "sha256": "3bdf25f5a277cd2e1bcbd0fe9880093be8cce5d5eecb528dfa1c0af974be31ea"
+          "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
         }
       ],
-      "fixture_sha256": "d1cdc66e0129a8b937c86586d0a750a8197d35b55f961533100b34018c95fd2d",
+      "fixture_sha256": "8f0c03a151ba972a6aade2cded3b2ec4cbf4ac59d134592504f4071d8e8eb29f",
       "injection": "在模拟 ECU 首次 Download 暂停批写后发起人工接管，再释放下发屏障",
       "expectation": {
         "verdict": "passed",
@@ -710,10 +710,10 @@
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
-          "sha256": "3bdf25f5a277cd2e1bcbd0fe9880093be8cce5d5eecb528dfa1c0af974be31ea"
+          "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
         }
       ],
-      "fixture_sha256": "d1cdc66e0129a8b937c86586d0a750a8197d35b55f961533100b34018c95fd2d",
+      "fixture_sha256": "8f0c03a151ba972a6aade2cded3b2ec4cbf4ac59d134592504f4071d8e8eb29f",
       "injection": "回环 UDP SimEcu + gRPC；同 request_id=7 重复提交相同批写后提交同号异参批写",
       "expectation": {
         "verdict": "passed",
@@ -781,10 +781,10 @@
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
-          "sha256": "3bdf25f5a277cd2e1bcbd0fe9880093be8cce5d5eecb528dfa1c0af974be31ea"
+          "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
         }
       ],
-      "fixture_sha256": "d1cdc66e0129a8b937c86586d0a750a8197d35b55f961533100b34018c95fd2d",
+      "fixture_sha256": "8f0c03a151ba972a6aade2cded3b2ec4cbf4ac59d134592504f4071d8e8eb29f",
       "injection": "回环 UDP SimEcu 初始 0x1000=1234；受控写 abcd 后写回 1234，再断开重连",
       "expectation": {
         "verdict": "passed",
@@ -956,10 +956,10 @@
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
-          "sha256": "3bdf25f5a277cd2e1bcbd0fe9880093be8cce5d5eecb528dfa1c0af974be31ea"
+          "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
         }
       ],
-      "fixture_sha256": "d1cdc66e0129a8b937c86586d0a750a8197d35b55f961533100b34018c95fd2d",
+      "fixture_sha256": "8f0c03a151ba972a6aade2cded3b2ec4cbf4ac59d134592504f4071d8e8eb29f",
       "injection": "受保护 SimEcu 双页内存 + 两个租约客户端；无令牌/竞争/人工接管/越界批次/受保护页/切页批量写",
       "expectation": {
         "verdict": "passed",
@@ -994,10 +994,10 @@
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
-          "sha256": "3bdf25f5a277cd2e1bcbd0fe9880093be8cce5d5eecb528dfa1c0af974be31ea"
+          "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
         }
       ],
-      "fixture_sha256": "d1cdc66e0129a8b937c86586d0a750a8197d35b55f961533100b34018c95fd2d",
+      "fixture_sha256": "8f0c03a151ba972a6aade2cded3b2ec4cbf4ac59d134592504f4071d8e8eb29f",
       "injection": "SimScenario 对第 2 次 DOWNLOAD 注入 PartialWrite(accepted=1, AccessDenied)",
       "expectation": {
         "verdict": "passed",
@@ -2372,7 +2372,7 @@
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
-          "sha256": "3bdf25f5a277cd2e1bcbd0fe9880093be8cce5d5eecb528dfa1c0af974be31ea"
+          "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
         }
       ],
       "injection": "8192 字节 Map 第 17 次下载仅接受首字节",
@@ -2386,7 +2386,7 @@
       "cleanup": [
         "停止测试进程与本地服务，清理隔离状态目录"
       ],
-      "fixture_sha256": "d1cdc66e0129a8b937c86586d0a750a8197d35b55f961533100b34018c95fd2d"
+      "fixture_sha256": "8f0c03a151ba972a6aade2cded3b2ec4cbf4ac59d134592504f4071d8e8eb29f"
     },
     {
       "scope": "M9-software",
@@ -3069,10 +3069,10 @@
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
-          "sha256": "3bdf25f5a277cd2e1bcbd0fe9880093be8cce5d5eecb528dfa1c0af974be31ea"
+          "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
         }
       ],
-      "fixture_sha256": "e7db21c0afefcec0a59bbdcc35e4472e5f5ad915a94bd5ffb67e45177a501268",
+      "fixture_sha256": "7f81585a0fcd2c3aef0977d3c88e8e6cb71f81f79211e491d1644bf9b753ba3e",
       "injection": "回环 UDP SimEcu + gRPC；24 项混合批写在第 2 个分块 DOWNLOAD 注入 1 次 DropResponse",
       "expectation": {
         "verdict": "passed",
@@ -3112,10 +3112,10 @@
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
-          "sha256": "3bdf25f5a277cd2e1bcbd0fe9880093be8cce5d5eecb528dfa1c0af974be31ea"
+          "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
         }
       ],
-      "fixture_sha256": "e7db21c0afefcec0a59bbdcc35e4472e5f5ad915a94bd5ffb67e45177a501268",
+      "fixture_sha256": "7f81585a0fcd2c3aef0977d3c88e8e6cb71f81f79211e491d1644bf9b753ba3e",
       "injection": "回环 UDP SimEcu + gRPC；24 项混合批写在第 2 个分块 DOWNLOAD 注入 3 次连续 DropResponse（1 次写入响应加 2 次回滚响应丢失）",
       "expectation": {
         "verdict": "passed",
@@ -4149,10 +4149,10 @@
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
-          "sha256": "3bdf25f5a277cd2e1bcbd0fe9880093be8cce5d5eecb528dfa1c0af974be31ea"
+          "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
         }
       ],
-      "fixture_sha256": "d1cdc66e0129a8b937c86586d0a750a8197d35b55f961533100b34018c95fd2d",
+      "fixture_sha256": "8f0c03a151ba972a6aade2cded3b2ec4cbf4ac59d134592504f4071d8e8eb29f",
       "injection": "批写第二项失败，核对逆序恢复与审计",
       "expectation": {
         "verdict": "passed",
@@ -4185,10 +4185,10 @@
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
-          "sha256": "3bdf25f5a277cd2e1bcbd0fe9880093be8cce5d5eecb528dfa1c0af974be31ea"
+          "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
         }
       ],
-      "fixture_sha256": "d1cdc66e0129a8b937c86586d0a750a8197d35b55f961533100b34018c95fd2d",
+      "fixture_sha256": "8f0c03a151ba972a6aade2cded3b2ec4cbf4ac59d134592504f4071d8e8eb29f",
       "injection": "注入批次结果账本落盘失败后再次人工接管",
       "expectation": {
         "verdict": "passed",

@@ -626,3 +626,33 @@ async fn marker_preview_requires_a_live_approval() {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }
+
+#[tokio::test]
+async fn assisted_range_failure_keeps_typed_fields_and_zero_writes() {
+    use tokio::io::AsyncReadExt as _;
+    let daemon = DemoHarness::start("assisted-range").await;
+    let (intent, mut client) = write_request("cal_kp", 1.5, 2.0e10).await;
+    let (_stop, rx) = oneshot::channel();
+    let local = intent.approve(daemon.port, rx).await.expect_err("越界拒绝");
+    let mut bytes = Vec::new();
+    client.read_to_end(&mut bytes).await.unwrap();
+    assert!(audits(daemon.port).await.is_empty());
+    daemon.stop().await;
+    let wire: Result<String, Box<openape_diag::Diagnostic>> =
+        serde_json::from_slice(&bytes).unwrap_or_else(|error| panic!("{error}: {local}"));
+    let diagnostic = wire.unwrap_err();
+    assert_eq!(diagnostic.code().get(), 4015);
+    assert_eq!(diagnostic.target().unwrap().id(), "cal_kp");
+    assert_eq!(diagnostic.target().unwrap().field(), Some("values[0]"));
+    assert!(diagnostic.expected().is_some());
+    assert_eq!(
+        diagnostic.actual(),
+        Some(&openape_diag::DiagnosticValue::Number(2.0e10))
+    );
+    assert_eq!(
+        diagnostic.execution(),
+        openape_diag::ExecutionState::Rejected
+    );
+    assert!(!diagnostic.auto_retry_allowed());
+    assert!(local.contains("超出量程"));
+}

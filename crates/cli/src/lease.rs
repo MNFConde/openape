@@ -11,7 +11,7 @@ use openape_diag::{
 };
 use openape_proto::write_lease_client::WriteLeaseClient;
 use openape_proto::{ActorRequest, Empty};
-use tonic::metadata::MetadataValue;
+use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::Channel;
 use tonic::{Request, Status};
 
@@ -91,14 +91,40 @@ pub(crate) fn with_lease_metadata<T>(message: T, token: &str) -> Result<Request<
 
 /// 将 daemon 的结构化错误元数据保留到 CLI 的 [`Fault`]。
 pub(crate) fn status_fault(status: Status) -> Fault {
-    let diagnostic = status_diagnostic(&status);
-    let reason = metadata_text(&status, REASON_HEADER);
-    let action = metadata_text(&status, ACTION_HEADER);
+    let metadata = status.metadata();
+    let diagnostic = metadata_diagnostic(metadata, status.message());
+    let reason = metadata_text(metadata, REASON_HEADER);
+    let action = metadata_text(metadata, ACTION_HEADER);
+    fault_from_metadata(diagnostic, status.to_string(), reason, action)
+}
+
+/// 将成功响应元数据里的共享诊断转换成 CLI 故障。
+///
+/// daemon 的批量回滚失败走成功 gRPC 响应，不能经过 [`status_fault`]。
+/// 没有诊断元数据时不伪造结构化状态，让调用方按旧响应语义处理。
+pub(crate) fn response_fault(metadata: &MetadataMap, fallback_message: &str) -> Option<Fault> {
+    let diagnostic = metadata_diagnostic(metadata, fallback_message)?;
+    let reason = metadata_text(metadata, REASON_HEADER);
+    let action = metadata_text(metadata, ACTION_HEADER);
+    Some(fault_from_metadata(
+        Some(diagnostic),
+        fallback_message.to_owned(),
+        reason,
+        action,
+    ))
+}
+
+fn fault_from_metadata(
+    diagnostic: Option<Diagnostic>,
+    fallback_message: String,
+    reason: Option<String>,
+    action: Option<String>,
+) -> Fault {
     let mut message = diagnostic
         .as_ref()
         .map(|diagnostic| diagnostic.message().to_owned())
         .filter(|message| !message.is_empty())
-        .unwrap_or_else(|| status.to_string());
+        .unwrap_or(fallback_message);
     if reason.is_some() || action.is_some() {
         let mut fields = Vec::new();
         if let Some(reason) = reason.as_deref() {
@@ -128,12 +154,11 @@ pub(crate) fn status_fault(status: Status) -> Fault {
     fault
 }
 
-fn status_diagnostic(status: &tonic::Status) -> Option<Diagnostic> {
-    let metadata = status.metadata();
+fn metadata_diagnostic(metadata: &MetadataMap, message: &str) -> Option<Diagnostic> {
     let payload = metadata
-        .get_bin("x-openape-diagnostic-bin")
-        .and_then(|v| v.to_bytes().ok());
-    openape_diag::decode_diagnostic(status.message(), payload.as_deref(), |key| {
+        .get_bin(openape_diag::DIAGNOSTIC_PAYLOAD_HEADER)
+        .and_then(|value| value.to_bytes().ok());
+    openape_diag::decode_diagnostic(message, payload.as_deref(), |key| {
         metadata.get(key)?.to_str().ok()
     })
 }
@@ -161,6 +186,7 @@ fn attach_diagnostic_fields(mut fault: Fault, diagnostic: &Diagnostic) -> Fault 
             "expected" => Some("expected"),
             "actual" => Some("actual"),
             "batch_no" => Some("batch_no"),
+            "unrestored" => Some("unrestored"),
             "backend" => Some("backend"),
             "capture" => Some("capture"),
             "daq_list" => Some("daq_list"),
@@ -299,9 +325,8 @@ fn parse_source_location(text: &str) -> Option<openape_diag::SourceLocation> {
     Some(openape_diag::SourceLocation::new(line, column, 0))
 }
 
-fn metadata_text(status: &Status, key: &'static str) -> Option<String> {
-    status
-        .metadata()
+fn metadata_text(metadata: &MetadataMap, key: &str) -> Option<String> {
+    metadata
         .get(key)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned)

@@ -1,5 +1,6 @@
 //! 桌面本机协作。一次监听只处理一个意图，授权不跨请求复用。
 use crate::editor::{Action, Editor};
+use openape_diag::{Diagnostic, ExecutionState, RecoveryState};
 use openape_proto::AssistedAction;
 use std::{net::Ipv4Addr, time::Duration};
 use tokio::{
@@ -512,8 +513,9 @@ impl Intent {
                 .await
                 .map(|_| format!("已完成 · {summary}"));
         }
-        let result = self.execute(port, &mut stop).await;
-        self.reply(result).await
+        let mut diagnostic = None;
+        let result = self.execute(port, &mut stop, &mut diagnostic).await;
+        self.reply_with_diagnostic(result, diagnostic).await
     }
 
     /// 在人工批准后回复审批前冻结的脱敏摘要。不连接设备。
@@ -541,6 +543,14 @@ impl Intent {
     }
 
     async fn reply(self, result: Result<String, String>) -> Result<String, String> {
+        self.reply_with_diagnostic(result, None).await
+    }
+
+    async fn reply_with_diagnostic(
+        self,
+        mut result: Result<String, String>,
+        diagnostic: Option<Diagnostic>,
+    ) -> Result<String, String> {
         // 文件系统错误可能带有绝对路径，详细信息只留给本机操作者。
         let wire = match &result {
             Err(error)
@@ -557,7 +567,26 @@ impl Intent {
             }
             other => other.as_ref().map_err(String::as_str),
         };
-        let mut data = serde_json::to_vec(&wire).map_err(|e| e.to_string())?;
+        let mut data = if let (Err(_), Some(diagnostic), Some((symbol, _, _))) =
+            (&wire, diagnostic, self.scalar_change())
+        {
+            let unsafe_to_retry = matches!(
+                diagnostic.execution(),
+                ExecutionState::Unknown | ExecutionState::Partial
+            ) || !matches!(
+                diagnostic.recovery(),
+                RecoveryState::NotRequired | RecoveryState::Completed
+            );
+            if unsafe_to_retry && let Err(message) = &mut result {
+                *message = format!("MCP_UNKNOWN: {message}");
+            }
+            // 桌面保留核查码，协作端只获取本次批准的标量和可公开的诊断字段。
+            let public = diagnostic.for_assisted_scalar(symbol);
+            serde_json::to_vec(&Result::<(), _>::Err(public))
+        } else {
+            serde_json::to_vec(&wire)
+        }
+        .map_err(|e| e.to_string())?;
         data.push(b'\n');
         let mut socket = TcpStream::from_std(self.socket)
             .map_err(|_| format!("MCP_DISCONNECTED: 回执未送达，请核对 {result:?}"))?;
@@ -613,7 +642,12 @@ impl Intent {
         self.connected(stop)
     }
 
-    async fn execute(&self, port: u16, stop: &mut oneshot::Receiver<()>) -> Result<String, String> {
+    async fn execute(
+        &self,
+        port: u16,
+        stop: &mut oneshot::Receiver<()>,
+        diagnostic: &mut Option<Diagnostic>,
+    ) -> Result<String, String> {
         if matches!(
             self.capability(),
             "workbench.group"
@@ -645,10 +679,21 @@ impl Intent {
         else {
             return editor.run(Action::Inspect).await;
         };
-        editor.run(Action::Acquire).await?;
+        let mut capture = |error: crate::editor::EditorError| {
+            let (text, detail) = error.into_parts();
+            *diagnostic = detail;
+            text
+        };
+        editor
+            .run_detailed(Action::Acquire)
+            .await
+            .map_err(&mut capture)?;
         let result = async {
             self.connected(stop)?;
-            editor.run(Action::Read(symbol.clone())).await?;
+            editor
+                .run_detailed(Action::Read(symbol.clone()))
+                .await
+                .map_err(&mut capture)?;
             let (shape, values) = editor.draft(symbol).ok_or("缺少标量")?;
             if !shape.is_empty() || values.len() != 1 {
                 return Err(format!(
@@ -662,17 +707,32 @@ impl Intent {
                 ));
             }
             let input = format!("{symbol}={value}");
-            editor.preview(&input)?;
+            editor.preview_detailed(&input).map_err(&mut capture)?;
             self.connected(stop)?;
             timeout(
                 Duration::from_secs(10),
-                editor.commit_checked(input, self.confirm_peer(stop)),
+                editor.commit_checked_detailed(input, self.confirm_peer(stop)),
             )
             .await
-            .map_err(|_| "MCP_UNKNOWN: 超时，请核对设备和审计，禁止直接重试")?
+            .unwrap_or_else(|_| Err(editor.take_timeout_error()))
+            .map_err(&mut capture)
         }
         .await;
         if let Err(e) = editor.run(Action::Release).await {
+            let primary = diagnostic.take().unwrap_or_else(|| {
+                Diagnostic::new(
+                    openape_diag::FaultCode::from_const(openape_diag::Domain::Session, 53),
+                    openape_diag::Severity::Error,
+                    "释放写权未确认",
+                )
+                .with_execution(if result.is_ok() {
+                    ExecutionState::Succeeded
+                } else {
+                    ExecutionState::Unknown
+                })
+                .with_recovery(RecoveryState::Unknown)
+            });
+            *diagnostic = Some(primary.with_unconfirmed_release());
             return Err(format!("释放写权失败 {e}，请核对操作结果 {result:?}"));
         }
         result

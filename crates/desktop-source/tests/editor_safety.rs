@@ -26,6 +26,7 @@ struct State {
     metadata: HashMap<String, CalibrationMetadata>,
     read_fail_on: Option<String>,
     write_fail: bool,
+    batch_rejected: bool,
     lease_expired: bool,
     calls: Vec<String>,
     prepares: Vec<String>,
@@ -181,6 +182,9 @@ impl Calibration for Mock {
             return Err(lease_expired_status());
         }
         state.batches.push(batch);
+        if state.batch_rejected {
+            return Err(preflight_rejected_status());
+        }
         if state.write_fail {
             return Err(Status::unavailable(format!("response lost {reference}")));
         }
@@ -277,6 +281,33 @@ fn lease_expired_status() -> Status {
         "x-openape-reason",
         MetadataValue::from_static("lease_expired"),
     );
+    status
+}
+
+fn preflight_rejected_status() -> Status {
+    let diagnostic = openape_diag::Diagnostic::new(
+        openape_diag::FaultCode::from_const(openape_diag::Domain::Session, 33),
+        openape_diag::Severity::Error,
+        "批次须包含 1 至 256 项",
+    )
+    .with_execution(openape_diag::ExecutionState::Rejected)
+    .with_recovery(openape_diag::RecoveryState::NotRequired)
+    .with_retry(openape_diag::RetryCondition::after_condition(
+        "修正批次请求后重新提交",
+    ));
+    let mut status = Status::invalid_argument(diagnostic.message());
+    let encoded = openape_diag::encode_diagnostic(&diagnostic);
+    for (key, value) in encoded.headers() {
+        status
+            .metadata_mut()
+            .insert(key, MetadataValue::try_from(value).expect("诊断摘要头"));
+    }
+    if let Some(payload) = encoded.payload() {
+        status.metadata_mut().insert_bin(
+            openape_diag::DIAGNOSTIC_PAYLOAD_HEADER,
+            MetadataValue::from_bytes(payload),
+        );
+    }
     status
 }
 
@@ -512,6 +543,32 @@ async fn unknown_write_result_clears_drafts_and_prevents_direct_retry() {
     let observed = harness.mock.snapshot();
     assert_eq!(observed.calls.len(), calls);
     assert_eq!(observed.batches.len(), 1);
+}
+
+#[tokio::test]
+async fn structured_preflight_rejection_preserves_drafts_without_unknown_result() {
+    let mut state = base_state();
+    state.batch_rejected = true;
+    let harness = start(state).await;
+    let mut editor = acquired(&harness).await;
+    call(&mut editor, Action::Read("old".to_owned()))
+        .await
+        .expect("读取应成功");
+    assert_eq!(editor.stage("old = 5 6").expect("暂存应成功"), 1);
+
+    let error = call(&mut editor, Action::Commit("old = 5 6".to_owned()))
+        .await
+        .expect_err("写前拒绝应返回错误");
+    assert!(error.contains("批量写入被拒绝"), "{error}");
+    assert!(error.contains("本地草稿已保留"), "{error}");
+    assert!(error.contains("[4033]"), "{error}");
+    assert!(error.contains("批次须包含 1 至 256 项"), "{error}");
+    assert!(!error.contains("结果未知"), "{error}");
+
+    assert_eq!(editor.draft("old").expect("拒绝应保留基线").1, [1.0, 2.0]);
+    assert_eq!(editor.staged_text(), "old = 5 6");
+    assert_eq!(editor.staged_values("old"), Some(&[5.0, 6.0][..]));
+    assert_eq!(harness.mock.snapshot().batches.len(), 1);
 }
 
 #[tokio::test]

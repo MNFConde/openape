@@ -180,24 +180,55 @@ async fn interaction_methods_reject_expired_token_and_admit_new_session() {
         error.metadata().get("x-openape-reason").expect("原因"),
         "lease_expired"
     );
-    let bytes = error
-        .metadata()
+    let metadata = error.metadata();
+    assert_eq!(
+        metadata
+            .get("x-openape-code")
+            .and_then(|value| value.to_str().ok()),
+        Some("4021")
+    );
+    assert_eq!(
+        metadata
+            .get("x-openape-execution")
+            .and_then(|value| value.to_str().ok()),
+        Some("rejected")
+    );
+    assert_eq!(
+        metadata
+            .get("x-openape-recovery")
+            .and_then(|value| value.to_str().ok()),
+        Some("not_required")
+    );
+    assert_eq!(
+        metadata
+            .get("x-openape-retry")
+            .and_then(|value| value.to_str().ok()),
+        Some("after_condition")
+    );
+    let payload = metadata
         .get_bin("x-openape-diagnostic-bin")
-        .expect("租约诊断")
-        .to_bytes()
-        .expect("二进制元数据");
-    let diagnostic: openape_diag::Diagnostic = serde_json::from_slice(&bytes).expect("解码");
+        .and_then(|value| value.to_bytes().ok());
+    let bytes = payload.as_deref().expect("租约诊断");
+    let diagnostic = openape_diag::decode_diagnostic(error.message(), Some(bytes), |key| {
+        metadata.get(key)?.to_str().ok()
+    })
+    .expect("严格解码租约诊断");
     assert_eq!(diagnostic.code().to_string(), "4021");
     assert_eq!(
         diagnostic.execution(),
         openape_diag::ExecutionState::Rejected
     );
     assert_eq!(
+        diagnostic.recovery(),
+        openape_diag::RecoveryState::NotRequired
+    );
+    assert_eq!(diagnostic.retry().kind(), "after_condition");
+    assert_eq!(
         diagnostic.target().and_then(|target| target.field()),
         Some("token")
     );
     assert!(!diagnostic.auto_retry_allowed());
-    assert!(!String::from_utf8_lossy(&bytes).contains(&old_wire));
+    assert!(!String::from_utf8_lossy(bytes).contains(&old_wire));
     let mut release = Request::new(p::Empty {});
     release
         .metadata_mut()
@@ -434,7 +465,10 @@ async fn heartbeat_and_release_race_leaves_no_holder_or_deadlock() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_same_id_requests_share_one_device_call_and_reject_changed_body() {
-    let state = Arc::new(InteractionState::default());
+    let dir = temp_dir("same-id-replay-audit");
+    let mut initial = InteractionState::default();
+    initial.bind(&dir);
+    let state = Arc::new(initial);
     let actor = Actor::cli("caller").expect("署名");
     let token = interaction_token(state.as_ref(), actor).await;
     let calls = Arc::new(AtomicUsize::new(0));
@@ -487,7 +521,23 @@ async fn concurrent_same_id_requests_share_one_device_call_and_reject_changed_bo
         })
     };
     second_ready.notified().await;
-    for _ in 0..16 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let logged = std::fs::read_to_string(dir.join("interaction.jsonl"))
+            .ok()
+            .is_some_and(|text| {
+                text.lines().any(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).is_ok_and(|row| {
+                        row["action"] == "replay_hit"
+                            && row["request_id"].as_u64() == Some(9)
+                            && row["in_flight"].as_bool() == Some(true)
+                    })
+                })
+            });
+        if logged {
+            break;
+        }
+        assert!(Instant::now() < deadline, "等待在途重放审计超时");
         tokio::task::yield_now().await;
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1, "同号同参在途不得重复调用");
@@ -525,6 +575,77 @@ async fn concurrent_same_id_requests_share_one_device_call_and_reject_changed_bo
         .expect_err("同号异参");
     assert_eq!(error.code(), Code::AlreadyExists);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let replay_calls = calls.clone();
+    let replay = state
+        .once(
+            "read_memory",
+            numbered(small_request(), &token, 9),
+            move |_| async move {
+                replay_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(p::ReadResponse {
+                    data_hex: "ffff".into(),
+                    ..Default::default()
+                }))
+            },
+        )
+        .await
+        .expect("已完成回执应命中")
+        .into_inner();
+    assert_eq!(replay.data_hex, "aabb");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let expected_actor = state
+        .book
+        .lock()
+        .await
+        .authorize(&token, Instant::now())
+        .expect("当前交互会话")
+        .audit_label();
+    let audit = std::fs::read_to_string(dir.join("interaction.jsonl")).expect("交互审计");
+    let rows = audit
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("审计行"))
+        .collect::<Vec<_>>();
+    let replay_rows = rows
+        .iter()
+        .filter(|row| row["action"] == "replay_hit")
+        .collect::<Vec<_>>();
+    assert_eq!(replay_rows.len(), 2, "在途合并与已完成命中均应审计");
+    for row in replay_rows {
+        assert_eq!(row["actor"].as_str(), Some(expected_actor.as_str()));
+        assert_eq!(row["method"].as_str(), Some("read_memory"));
+        assert_eq!(row["request_id"].as_u64(), Some(9));
+    }
+    assert!(
+        rows.iter().any(|row| {
+            row["action"] == "replay_hit" && row["in_flight"].as_bool() == Some(true)
+        })
+    );
+    assert!(
+        rows.iter().any(|row| {
+            row["action"] == "replay_hit" && row["in_flight"].as_bool() == Some(false)
+        })
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["action"] == "accepted"
+                && row["method"] == "read_memory"
+                && row["request_id"].as_u64() == Some(9))
+            .count(),
+        1,
+        "重放不得重复记录首次接纳"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["action"] == "rpc_ok"
+                && row["method"] == "read_memory"
+                && row["request_id"].as_u64() == Some(9))
+            .count(),
+        1,
+        "重放不得重复记录首次完成"
+    );
+    std::fs::remove_dir_all(dir).expect("清理");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -649,6 +770,117 @@ async fn evicted_receipt_retry_never_calls_device_again() {
         .into_inner();
     assert_eq!(replay.data_hex, "00");
     assert_eq!(calls.load(Ordering::SeqCst), 257);
+}
+
+#[tokio::test]
+async fn interaction_sessions_do_not_reuse_receipts_or_high_watermarks() {
+    let state = InteractionState::default();
+    let actor = Actor::cli("same").expect("署名");
+    let token = interaction_token(&state, actor.clone()).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let calls_first = calls.clone();
+    let first = state
+        .once(
+            "read_memory",
+            numbered(small_request(), &token, 1),
+            move |_| async move {
+                calls_first.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(p::ReadResponse {
+                    data_hex: "aa".into(),
+                    ..Default::default()
+                }))
+            },
+        )
+        .await
+        .expect("第一会话首次请求")
+        .into_inner();
+    assert_eq!(first.data_hex, "aa");
+
+    let calls_replay = calls.clone();
+    let replay = state
+        .once(
+            "read_memory",
+            numbered(small_request(), &token, 1),
+            move |_| async move {
+                calls_replay.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(p::ReadResponse {
+                    data_hex: "ff".into(),
+                    ..Default::default()
+                }))
+            },
+        )
+        .await
+        .expect("同一会话重放")
+        .into_inner();
+    assert_eq!(replay.data_hex, "aa", "同一会话不得重发");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let next_token = {
+        let mut book = state.book.lock().await;
+        book.release(&token, Instant::now()).expect("释放第一会话");
+        let grant = book
+            .acquire(actor.clone(), Instant::now())
+            .expect("第二会话");
+        grant.token().clone()
+    };
+    let calls_second = calls.clone();
+    let second = state
+        .once(
+            "read_memory",
+            numbered(small_request(), &next_token, 1),
+            move |_| async move {
+                calls_second.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(p::ReadResponse {
+                    data_hex: "bb".into(),
+                    ..Default::default()
+                }))
+            },
+        )
+        .await
+        .expect("新会话同号同参应重新准入")
+        .into_inner();
+    assert_eq!(second.data_hex, "bb", "新会话不得继承旧回执");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let third_token = {
+        let mut book = state.book.lock().await;
+        book.release(&next_token, Instant::now())
+            .expect("释放第二会话");
+        let grant = book.acquire(actor, Instant::now()).expect("第三会话");
+        grant.token().clone()
+    };
+    let calls_third = calls.clone();
+    let third = state
+        .once(
+            "read_memory",
+            numbered(
+                p::ReadRequest {
+                    address: "0x1000".into(),
+                    len: 4,
+                },
+                &third_token,
+                1,
+            ),
+            move |_| async move {
+                calls_third.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(p::ReadResponse {
+                    data_hex: "cc".into(),
+                    ..Default::default()
+                }))
+            },
+        )
+        .await
+        .expect("新会话同号异参应重新准入")
+        .into_inner();
+    assert_eq!(third.data_hex, "cc", "新会话不得继承旧高水位或摘要");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    state
+        .book
+        .lock()
+        .await
+        .release(&third_token, Instant::now())
+        .expect("释放第三会话");
 }
 
 #[tokio::test]

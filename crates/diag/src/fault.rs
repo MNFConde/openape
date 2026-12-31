@@ -156,6 +156,18 @@ pub enum Severity {
     Fatal,
 }
 
+impl Severity {
+    /// 供日志、协议与 JSON 使用的稳定标签。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Error => "error",
+            Self::Fatal => "fatal",
+        }
+    }
+}
+
 /// 一条故障。字段全部只读，构造走 builder，避免半成品状态。
 #[derive(Debug, Clone, Serialize)]
 pub struct Fault {

@@ -462,6 +462,9 @@ fn check_range(target: &Variable, value: &[u8]) -> Result<RangeVerdict, Fault> {
                 max = range.max()
             ))
             .with_context("symbol", target.symbol().to_string())
+            .with_context("field", format!("values[{index}]"))
+            .with_context("expected", format!("{}..={}", range.min(), range.max()))
+            .with_context("actual", physical.to_string())
             .with_context("physical", physical.to_string()));
         }
         first.get_or_insert(physical);
@@ -934,6 +937,9 @@ mod tests {
             err.code(),
             FaultCode::from_const(Domain::Session, seq::RANGE)
         );
+        assert_eq!(err.context("field"), Some("values[0]"));
+        assert_eq!(err.context("expected"), Some("0..=100"));
+        assert_eq!(err.context("actual"), Some("200"));
         let message = err.to_string();
         assert!(message.contains("200"), "{message}");
         assert!(message.contains("0..=100"), "{message}");

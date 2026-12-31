@@ -71,7 +71,7 @@ impl PendingWrite {
                 let snapshot = item
                     .snapshot
                     .as_ref()
-                    .map(|path| format!("；写前快照 {}", path.display()))
+                    .map(|_| "；写前快照已保留")
                     .unwrap_or_default();
                 Fault::new(
                     code,
@@ -400,4 +400,34 @@ fn tx_fault(message: impl Into<String>) -> Fault {
 fn io_fault(path: &Path, err: &std::io::Error) -> Fault {
     tx_fault(format!("写事务账本 {} 读写失败：{err}", path.display()))
         .with_hint("确认状态目录可写、磁盘未满")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_fault_omits_snapshot_path() {
+        let pending = PendingWrite {
+            tx_id: "tx-7".to_owned(),
+            actor: "operator".to_owned(),
+            unrestored: vec![UnrestoredItem {
+                symbol: "gain".to_owned(),
+                address: 0x1000,
+                len: 4,
+                reason: "写入进行中，结果未知".to_owned(),
+                snapshot: Some(PathBuf::from("/home/private/snapshot.mf4")),
+            }],
+        };
+        let faults = pending.faults();
+        assert_eq!(faults.len(), 1);
+        assert!(faults[0].message().contains("写前快照已保留"));
+        assert!(!faults[0].message().contains("/home/private"));
+        assert!(
+            !faults[0]
+                .hint()
+                .unwrap_or_default()
+                .contains("/home/private")
+        );
+    }
 }

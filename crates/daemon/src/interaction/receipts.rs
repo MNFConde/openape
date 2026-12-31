@@ -8,6 +8,49 @@ use tokio::sync::watch;
 const CAPACITY: usize = 256;
 const BUDGET: usize = 1024 * 1024;
 const BASE: usize = 128;
+// 仅缓存诊断与重试头。请求凭据、扩展对象和底层错误源不得进入回执。
+fn cached_failure(error: &Status) -> Status {
+    use openape_diag as diag;
+    let mut cached = Status::new(error.code(), error.message());
+    for key in [
+        diag::DIAGNOSTIC_CODE_HEADER,
+        diag::DIAGNOSTIC_SEVERITY_HEADER,
+        diag::DIAGNOSTIC_EXECUTION_HEADER,
+        diag::DIAGNOSTIC_RECOVERY_HEADER,
+        diag::DIAGNOSTIC_RETRY_HEADER,
+        diag::DIAGNOSTIC_DETAIL_LEVEL_HEADER,
+        "x-openape-reason",
+        "x-openape-action",
+    ] {
+        if let Some(value) = error.metadata().get(key) {
+            cached.metadata_mut().insert(key, value.clone());
+        }
+    }
+    if let Some(payload) = error.metadata().get_bin(diag::DIAGNOSTIC_PAYLOAD_HEADER) {
+        cached
+            .metadata_mut()
+            .insert_bin(diag::DIAGNOSTIC_PAYLOAD_HEADER, payload.clone());
+    }
+    cached
+}
+
+fn error_size(error: &Status) -> usize {
+    use tonic::metadata::KeyAndValueRef;
+    error.message().len()
+        + error
+            .metadata()
+            .iter()
+            .map(|item| match item {
+                KeyAndValueRef::Ascii(key, value) => {
+                    key.as_str().len() + value.as_encoded_bytes().len()
+                }
+                KeyAndValueRef::Binary(key, value) => {
+                    key.as_str().len() + value.as_encoded_bytes().len()
+                }
+            })
+            .sum::<usize>()
+}
+
 type Outcome = Result<Vec<u8>, Status>;
 #[derive(Debug)]
 struct Entry {
@@ -15,18 +58,43 @@ struct Entry {
     bytes: usize,
     reply: watch::Sender<Option<Outcome>>,
 }
+/// 已由交互令牌验证的会话与审计主体，作为回执缓存隔离键。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Scope {
+    session: String,
+    actor: String,
+}
+
+impl Scope {
+    /// 创建回执缓存隔离键。
+    pub(super) fn new(session: impl Into<String>, actor: impl Into<String>) -> Self {
+        Self {
+            session: session.into(),
+            actor: actor.into(),
+        }
+    }
+}
+
 #[derive(Default, Debug)]
-pub(super) struct Receipts {
+struct SessionReceipts {
     highest: Option<u64>,
     entries: BTreeMap<u64, Entry>,
     used: usize,
 }
+
+#[derive(Default, Debug)]
+pub(super) struct Receipts {
+    sessions: BTreeMap<Scope, SessionReceipts>,
+}
 enum Ticket {
     Run,
-    Follow(watch::Receiver<Option<Outcome>>),
+    Follow {
+        reply: watch::Receiver<Option<Outcome>>,
+        in_flight: bool,
+    },
 }
 
-impl Receipts {
+impl SessionReceipts {
     fn reserve(&mut self, bytes: usize, adding: bool) -> Result<(), Status> {
         while self.used + bytes > BUDGET || (adding && self.entries.len() >= CAPACITY) {
             let Some(id) = self
@@ -45,12 +113,17 @@ impl Receipts {
         }
         Ok(())
     }
+
     fn start(&mut self, id: u64, digest: [u8; 32]) -> Result<Ticket, Status> {
         if let Some(entry) = self.entries.get(&id) {
             if entry.digest != digest {
                 return Err(Status::already_exists("同一请求编号的参数不同"));
             }
-            return Ok(Ticket::Follow(entry.reply.subscribe()));
+            let in_flight = entry.reply.borrow().is_none();
+            return Ok(Ticket::Follow {
+                reply: entry.reply.subscribe(),
+                in_flight,
+            });
         }
         if self.highest.is_some_and(|last| id <= last) {
             return Err(Status::out_of_range("旧回执已淘汰，请查询审计并读回"));
@@ -68,10 +141,11 @@ impl Receipts {
         );
         Ok(Ticket::Run)
     }
+
     fn finish(&mut self, id: u64, value: Outcome) {
         let bytes = match &value {
             Ok(data) => data.len(),
-            Err(err) => err.message().len(),
+            Err(err) => error_size(err),
         };
         let (size, stored) = if bytes > BUDGET - BASE || self.reserve(bytes, false).is_err() {
             (
@@ -87,6 +161,21 @@ impl Receipts {
             self.used += size;
             entry.bytes += size;
             entry.reply.send_replace(Some(stored));
+        }
+    }
+}
+
+impl Receipts {
+    fn start(&mut self, scope: &Scope, id: u64, digest: [u8; 32]) -> Result<Ticket, Status> {
+        self.sessions
+            .entry(scope.clone())
+            .or_default()
+            .start(id, digest)
+    }
+
+    fn finish(&mut self, scope: &Scope, id: u64, value: Outcome) {
+        if let Some(session) = self.sessions.get_mut(scope) {
+            session.finish(id, value);
         }
     }
 }
@@ -117,7 +206,7 @@ impl InteractionState {
             .get(HEADER)
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| Status::permission_denied("带编号的操作必须持有交互权"))?;
-        let actor = self
+        let view = self
             .book
             .lock()
             .await
@@ -125,17 +214,27 @@ impl InteractionState {
                 &LeaseToken::parse_wire(token).map_err(error)?,
                 Instant::now(),
             )
-            .map_err(error)?
-            .audit_label();
+            .map_err(error)?;
+        let actor = view.audit_label();
+        let scope = Scope::new(view.owner().session_id().to_wire(), actor.clone());
         let digest = Sha256::new()
+            .chain_update(scope.session.as_bytes())
+            .chain_update([0])
+            .chain_update(scope.actor.as_bytes())
+            .chain_update([0])
             .chain_update(method.as_bytes())
             .chain_update([0])
             .chain_update(req.get_ref().encode_to_vec())
             .finalize()
             .into();
-        let ticket = self.receipts.lock().await.start(id, digest)?;
-        if let Ticket::Follow(mut rx) = ticket {
-            let outcome = rx
+        let ticket = self.receipts.lock().await.start(&scope, id, digest)?;
+        if let Ticket::Follow {
+            mut reply,
+            in_flight,
+        } = ticket
+        {
+            self.record_replay(&actor, method, id, in_flight)?;
+            let outcome = reply
                 .wait_for(Option::is_some)
                 .await
                 .map_err(|_| Status::aborted("会话已结束"))?
@@ -163,8 +262,8 @@ impl InteractionState {
         let stored = result
             .as_ref()
             .map(|r| r.get_ref().encode_to_vec())
-            .map_err(|e| Status::new(e.code(), e.message()));
-        self.receipts.lock().await.finish(id, stored);
+            .map_err(cached_failure);
+        self.receipts.lock().await.finish(&scope, id, stored);
         tracing::info!(%actor,method,id,ok=result.is_ok(),"交互请求收尾");
         result
     }
@@ -173,18 +272,57 @@ impl InteractionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_failure_keeps_public_diagnosis_and_budgets_binary_metadata() {
+        let mut failure = Status::invalid_argument("拒绝");
+        failure
+            .metadata_mut()
+            .insert("x-openape-code", "4033".parse().unwrap());
+        failure
+            .metadata_mut()
+            .insert("x-openape-lease", "private".parse().unwrap());
+        failure.metadata_mut().insert_bin(
+            openape_diag::DIAGNOSTIC_PAYLOAD_HEADER,
+            tonic::metadata::MetadataValue::from_bytes(b"public"),
+        );
+        let cached = cached_failure(&failure);
+        assert_eq!(cached.metadata().get("x-openape-code").unwrap(), "4033");
+        assert!(cached.metadata().get("x-openape-lease").is_none());
+        assert!(
+            cached
+                .metadata()
+                .get_bin(openape_diag::DIAGNOSTIC_PAYLOAD_HEADER)
+                .is_some()
+        );
+        assert!(error_size(&cached) > cached.message().len() + 10);
+    }
+
+    fn test_scope(name: &str) -> Scope {
+        Scope::new(name, format!("cli:tester@{name}"))
+    }
+
     #[tokio::test]
     async fn concurrent_duplicates_share_a_receipt_and_eviction_never_replays() {
         let mut receipts = Receipts::default();
-        assert!(matches!(receipts.start(1, [1; 32]), Ok(Ticket::Run)));
-        let Ok(Ticket::Follow(mut follower)) = receipts.start(1, [1; 32]) else {
+        let scope = test_scope("concurrent");
+        assert!(matches!(
+            receipts.start(&scope, 1, [1; 32]),
+            Ok(Ticket::Run)
+        ));
+        let Ok(Ticket::Follow {
+            mut reply,
+            in_flight,
+        }) = receipts.start(&scope, 1, [1; 32])
+        else {
             panic!("应合并")
         };
-        assert!(receipts.start(1, [2; 32]).is_err());
-        receipts.finish(1, Ok(vec![7]));
-        follower.changed().await.expect("收到回执");
+        assert!(in_flight);
+        assert!(receipts.start(&scope, 1, [2; 32]).is_err());
+        receipts.finish(&scope, 1, Ok(vec![7]));
+        reply.changed().await.expect("收到回执");
         assert_eq!(
-            follower
+            reply
                 .borrow()
                 .as_ref()
                 .expect("已完成")
@@ -193,67 +331,119 @@ mod tests {
             &[7]
         );
         for id in 2..=257 {
-            receipts.start(id, [0; 32]).expect("准入");
+            receipts.start(&scope, id, [0; 32]).expect("准入");
         }
-        assert!(receipts.start(1, [1; 32]).is_err());
-        assert!(receipts.start(258, [0; 32]).is_err());
-        receipts.finish(2, Ok(vec![0; BUDGET + 1]));
-        assert!(receipts.start(258, [0; 32]).is_ok());
-        assert!(receipts.used <= BUDGET);
+        assert!(receipts.start(&scope, 1, [1; 32]).is_err());
+        assert!(receipts.start(&scope, 258, [0; 32]).is_err());
+        receipts.finish(&scope, 2, Ok(vec![0; BUDGET + 1]));
+        assert!(receipts.start(&scope, 258, [0; 32]).is_ok());
+        assert!(receipts.sessions.get(&scope).expect("会话").used <= BUDGET);
+    }
+
+    #[test]
+    fn session_scopes_isolate_receipts_watermarks_and_digests() {
+        let mut receipts = Receipts::default();
+        let first = test_scope("first");
+        let second = test_scope("second");
+        let third = test_scope("third");
+        assert!(matches!(
+            receipts.start(&first, 1, [1; 32]),
+            Ok(Ticket::Run)
+        ));
+        receipts.finish(&first, 1, Ok(vec![1]));
+        let Ok(Ticket::Follow { in_flight, .. }) = receipts.start(&first, 1, [1; 32]) else {
+            panic!("同会话应命中回执")
+        };
+        assert!(!in_flight, "已完成回执重放不应标记为在途合并");
+        assert!(receipts.start(&first, 1, [2; 32]).is_err());
+
+        assert!(matches!(
+            receipts.start(&second, 1, [1; 32]),
+            Ok(Ticket::Run)
+        ));
+        receipts.finish(&second, 1, Ok(vec![2]));
+        assert!(
+            matches!(receipts.start(&third, 1, [9; 32]), Ok(Ticket::Run)),
+            "新会话不得继承旧会话的高水位或摘要"
+        );
     }
 
     #[test]
     fn capacity_counts_in_flight_and_evicts_oldest_completed_first() {
         let mut receipts = Receipts::default();
+        let scope = test_scope("capacity");
         for id in 1..=CAPACITY as u64 {
-            assert!(matches!(receipts.start(id, [1; 32]), Ok(Ticket::Run)));
+            assert!(matches!(
+                receipts.start(&scope, id, [1; 32]),
+                Ok(Ticket::Run)
+            ));
         }
-        assert_eq!(receipts.entries.len(), CAPACITY);
-        assert_eq!(receipts.used, CAPACITY * BASE);
+        {
+            let session = receipts.sessions.get(&scope).expect("会话");
+            assert_eq!(session.entries.len(), CAPACITY);
+            assert_eq!(session.used, CAPACITY * BASE);
+        }
 
         let full = receipts
-            .start(CAPACITY as u64 + 1, [1; 32])
+            .start(&scope, CAPACITY as u64 + 1, [1; 32])
             .err()
             .expect("在途请求占满容量时不可淘汰");
         assert_eq!(full.code(), tonic::Code::ResourceExhausted);
 
-        receipts.finish(1, Ok(vec![9]));
+        receipts.finish(&scope, 1, Ok(vec![9]));
         assert!(matches!(
-            receipts.start(CAPACITY as u64 + 1, [1; 32]),
+            receipts.start(&scope, CAPACITY as u64 + 1, [1; 32]),
             Ok(Ticket::Run)
         ));
-        assert!(!receipts.entries.contains_key(&1));
-        assert_eq!(receipts.entries.len(), CAPACITY);
+        {
+            let session = receipts.sessions.get(&scope).expect("会话");
+            assert!(!session.entries.contains_key(&1));
+            assert_eq!(session.entries.len(), CAPACITY);
+        }
 
         let evicted = receipts
-            .start(1, [1; 32])
+            .start(&scope, 1, [1; 32])
             .err()
             .expect("已淘汰编号不得重跑");
         assert_eq!(evicted.code(), tonic::Code::OutOfRange);
-        assert_eq!(receipts.entries.len(), CAPACITY);
+        assert_eq!(
+            receipts.sessions.get(&scope).expect("会话").entries.len(),
+            CAPACITY
+        );
 
         for id in 2..=CAPACITY as u64 + 1 {
-            receipts.finish(id, Ok(vec![0]));
+            receipts.finish(&scope, id, Ok(vec![0]));
         }
         assert!(matches!(
-            receipts.start(CAPACITY as u64 + 2, [1; 32]),
+            receipts.start(&scope, CAPACITY as u64 + 2, [1; 32]),
             Ok(Ticket::Run)
         ));
-        assert!(!receipts.entries.contains_key(&2));
-        assert!(receipts.entries.contains_key(&(CAPACITY as u64 + 2)));
-        assert_eq!(receipts.entries.len(), CAPACITY);
-        assert!(receipts.used <= BUDGET);
+        let session = receipts.sessions.get(&scope).expect("会话");
+        assert!(!session.entries.contains_key(&2));
+        assert!(session.entries.contains_key(&(CAPACITY as u64 + 2)));
+        assert_eq!(session.entries.len(), CAPACITY);
+        assert!(session.used <= BUDGET);
     }
 
     #[test]
     fn byte_budget_evicts_completed_entries_and_quarantines_oversized_replies() {
         let mut receipts = Receipts::default();
+        let scope = test_scope("budget");
         let max_reply = BUDGET - BASE;
-        assert!(matches!(receipts.start(1, [1; 32]), Ok(Ticket::Run)));
-        receipts.finish(1, Ok(vec![0; max_reply]));
-        assert_eq!(receipts.used, BUDGET);
+        assert!(matches!(
+            receipts.start(&scope, 1, [1; 32]),
+            Ok(Ticket::Run)
+        ));
+        receipts.finish(&scope, 1, Ok(vec![0; max_reply]));
+        assert_eq!(receipts.sessions.get(&scope).expect("会话").used, BUDGET);
         {
-            let entry = receipts.entries.get(&1).expect("保留回执");
+            let entry = receipts
+                .sessions
+                .get(&scope)
+                .expect("会话")
+                .entries
+                .get(&1)
+                .expect("保留回执");
             let stored = entry.reply.borrow();
             assert_eq!(
                 stored
@@ -266,17 +456,28 @@ mod tests {
             );
         }
 
-        assert!(matches!(receipts.start(2, [2; 32]), Ok(Ticket::Run)));
-        assert!(!receipts.entries.contains_key(&1));
-        assert_eq!(receipts.used, BASE);
-        receipts.finish(2, Ok(vec![1; 64]));
-        assert_eq!(receipts.used, BASE + 64);
+        assert!(matches!(
+            receipts.start(&scope, 2, [2; 32]),
+            Ok(Ticket::Run)
+        ));
+        {
+            let session = receipts.sessions.get(&scope).expect("会话");
+            assert!(!session.entries.contains_key(&1));
+            assert_eq!(session.used, BASE);
+        }
+        receipts.finish(&scope, 2, Ok(vec![1; 64]));
+        assert_eq!(receipts.sessions.get(&scope).expect("会话").used, BASE + 64);
 
         let mut oversized = Receipts::default();
-        assert!(matches!(oversized.start(1, [1; 32]), Ok(Ticket::Run)));
-        oversized.finish(1, Ok(vec![0; max_reply + 1]));
+        let oversized_scope = test_scope("oversized");
+        assert!(matches!(
+            oversized.start(&oversized_scope, 1, [1; 32]),
+            Ok(Ticket::Run)
+        ));
+        oversized.finish(&oversized_scope, 1, Ok(vec![0; max_reply + 1]));
         {
-            let entry = oversized.entries.get(&1).expect("超限状态仍保留");
+            let session = oversized.sessions.get(&oversized_scope).expect("会话");
+            let entry = session.entries.get(&1).expect("超限状态仍保留");
             assert_eq!(entry.bytes, BASE);
             let stored = entry.reply.borrow();
             let error = stored
@@ -286,17 +487,45 @@ mod tests {
                 .expect_err("超限转错误");
             assert_eq!(error.code(), tonic::Code::OutOfRange);
         }
-        assert_eq!(oversized.used, BASE);
-        assert!(matches!(oversized.start(2, [2; 32]), Ok(Ticket::Run)));
-        assert_eq!(oversized.entries.len(), 2);
-        assert!(matches!(oversized.start(1, [1; 32]), Ok(Ticket::Follow(_))));
+        assert_eq!(
+            oversized.sessions.get(&oversized_scope).expect("会话").used,
+            BASE
+        );
+        assert!(matches!(
+            oversized.start(&oversized_scope, 2, [2; 32]),
+            Ok(Ticket::Run)
+        ));
+        assert_eq!(
+            oversized
+                .sessions
+                .get(&oversized_scope)
+                .expect("会话")
+                .entries
+                .len(),
+            2
+        );
+        assert!(matches!(
+            oversized.start(&oversized_scope, 1, [1; 32]),
+            Ok(Ticket::Follow {
+                in_flight: false,
+                ..
+            })
+        ));
 
         let mut occupied = Receipts::default();
-        assert!(matches!(occupied.start(1, [1; 32]), Ok(Ticket::Run)));
-        assert!(matches!(occupied.start(2, [2; 32]), Ok(Ticket::Run)));
-        occupied.finish(1, Ok(vec![0; max_reply]));
+        let occupied_scope = test_scope("occupied");
+        assert!(matches!(
+            occupied.start(&occupied_scope, 1, [1; 32]),
+            Ok(Ticket::Run)
+        ));
+        assert!(matches!(
+            occupied.start(&occupied_scope, 2, [2; 32]),
+            Ok(Ticket::Run)
+        ));
+        occupied.finish(&occupied_scope, 1, Ok(vec![0; max_reply]));
         {
-            let entry = occupied.entries.get(&1).expect("在途占用下超限");
+            let session = occupied.sessions.get(&occupied_scope).expect("会话");
+            let entry = session.entries.get(&1).expect("在途占用下超限");
             assert_eq!(entry.bytes, BASE);
             let stored = entry.reply.borrow();
             let error = stored
@@ -306,6 +535,6 @@ mod tests {
                 .expect_err("无法腾挪时转错误");
             assert_eq!(error.code(), tonic::Code::OutOfRange);
         }
-        assert!(occupied.used <= BUDGET);
+        assert!(occupied.sessions.get(&occupied_scope).expect("会话").used <= BUDGET);
     }
 }

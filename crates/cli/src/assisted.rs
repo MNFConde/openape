@@ -37,7 +37,27 @@ pub(crate) fn tools() -> [Value; 25] {
     ]
 }
 
-pub(crate) fn call(name: &str, arguments: Value) -> Result<String, String> {
+/// 保留旧版文本错误，同时接受经审批的结构化诊断。
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Failure {
+    Text(String),
+    Diagnostic(Box<openape_diag::Diagnostic>),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::Text(message)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        Self::Text(message.into())
+    }
+}
+
+pub(crate) fn call(name: &str, arguments: Value) -> Result<String, Failure> {
     let action: AssistedAction = serde_json::from_value(json!({"name":name,"arguments":arguments}))
         .map_err(|e| format!("MCP_ARGUMENT: {e}"))?;
     openape_proto::validate_view_action(&action)?;
@@ -63,7 +83,7 @@ pub(crate) fn call(name: &str, arguments: Value) -> Result<String, String> {
 fn exchange(
     mut stream: TcpStream,
     action: &AssistedAction,
-) -> std::io::Result<Result<String, String>> {
+) -> std::io::Result<Result<String, Failure>> {
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     stream.set_read_timeout(Some(Duration::from_secs(90)))?;
     serde_json::to_writer(&stream, action)?;

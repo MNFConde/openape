@@ -319,6 +319,11 @@ fn batched_receipts_keep_item_audit_request_summary_and_logs_token_free() {
                     1,
                     "重放不得重复请求汇总"
                 );
+                assert_eq!(
+                    count("replay_hit", "write_batch", Some(7)),
+                    2,
+                    "每次缓存命中应记录重放审计"
+                );
                 assert_eq!(count("accepted", "write_batch", Some(8)), 1);
                 assert_eq!(count("rpc_error", "write_batch", Some(8)), 1);
                 assert_eq!(

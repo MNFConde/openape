@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use openape_cli::calibration::{self, SessionOptions, WriteOptions};
-use openape_diag::Fault;
+use openape_cli::{commands, output};
+use openape_diag::{DetailLevel, Diagnostic, Domain, Fault, FaultCode, Severity, Target};
 use openape_proto as proto;
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::server::TcpIncoming;
@@ -29,7 +30,9 @@ enum Event {
 struct MockDaemon {
     events: Arc<Mutex<Vec<Event>>>,
     deny_acquire: bool,
+    acquire_failure: Option<Status>,
     fail_write: bool,
+    write_failure: Option<Status>,
 }
 
 impl MockDaemon {
@@ -37,7 +40,9 @@ impl MockDaemon {
         Self {
             events: Arc::new(Mutex::new(Vec::new())),
             deny_acquire: false,
+            acquire_failure: None,
             fail_write: false,
+            write_failure: None,
         }
     }
 
@@ -65,6 +70,45 @@ fn structured_error(message: &'static str, reason: &'static str, action: &'stati
     Status::with_metadata(Code::FailedPrecondition, message, metadata)
 }
 
+fn attach_diagnostic(metadata: &mut MetadataMap, diagnostic: &Diagnostic, include_payload: bool) {
+    let encoded = if include_payload {
+        openape_diag::encode_diagnostic(diagnostic)
+    } else {
+        openape_diag::encode_diagnostic_with_limit(diagnostic, 0)
+    };
+    for (key, value) in encoded.headers() {
+        metadata.insert(
+            key,
+            MetadataValue::try_from(value.to_owned()).expect("摘要头可作元数据"),
+        );
+    }
+    if let Some(payload) = encoded.payload() {
+        metadata.insert_bin(
+            openape_diag::DIAGNOSTIC_PAYLOAD_HEADER,
+            MetadataValue::from_bytes(payload),
+        );
+    }
+}
+
+fn diagnostic_error(diagnostic: &Diagnostic, reason: &'static str, action: &'static str) -> Status {
+    let mut metadata = MetadataMap::new();
+    metadata.insert(REASON_HEADER, MetadataValue::from_static(reason));
+    metadata.insert(ACTION_HEADER, MetadataValue::from_static(action));
+    attach_diagnostic(&mut metadata, diagnostic, true);
+    let mut status = Status::failed_precondition(diagnostic.message());
+    *status.metadata_mut() = metadata;
+    status
+}
+
+fn rendered_json(fault: &Fault) -> serde_json::Value {
+    serde_json::from_str(&output::render_fault(fault, true)).expect("故障 JSON 合法")
+}
+
+fn rendered_diagnostic(fault: &Fault) -> Diagnostic {
+    let text = output::render_fault(fault, true);
+    serde_json::from_str(&text).expect("故障输出可还原为共享诊断")
+}
+
 #[tonic::async_trait]
 impl proto::write_lease_server::WriteLease for MockDaemon {
     async fn acquire(
@@ -76,6 +120,9 @@ impl proto::write_lease_server::WriteLease for MockDaemon {
             kind: actor.kind.clone(),
             name: actor.name.clone(),
         });
+        if let Some(status) = &self.acquire_failure {
+            return Err(status.clone());
+        }
         if self.deny_acquire {
             return Err(structured_error(
                 "写权被占用",
@@ -133,6 +180,9 @@ impl proto::write_server::Write for MockDaemon {
         let lease = lease_header(&request);
         let request = request.into_inner();
         self.record(Event::Write { lease });
+        if let Some(status) = &self.write_failure {
+            return Err(status.clone());
+        }
         if self.fail_write {
             return Err(structured_error(
                 "写入被拒绝",
@@ -376,5 +426,232 @@ async fn busy_lease_is_reported_without_taking_over() {
             kind: "cli".to_owned(),
             name: "cli".to_owned(),
         }]
+    );
+}
+
+#[tokio::test]
+async fn write_timeout_preserves_unknown_result_and_releases_lease() {
+    let diagnostic = Diagnostic::timeout(
+        FaultCode::from_const(Domain::Xcp, openape_xcp::connection::seq::TIMEOUT),
+        Severity::Error,
+        "等待从站响应超时（结果未确认，未自动重发）",
+        Some(Target::session("xcp").with_field("0x04")),
+        "等待响应超时，未收到确定回执",
+    )
+    .with_suggestion("先读回确认从站实际结果，禁止直接重放该命令")
+    .with_detail(DetailLevel::Summary, "command", || "0x04".to_owned());
+    let mut mock = MockDaemon::new();
+    mock.write_failure = Some(diagnostic_error(
+        &diagnostic,
+        "xcp_timeout",
+        "verify_before_retry",
+    ));
+    let (url, server) = serve(mock.clone()).await;
+
+    let fault = calibration::write_via_daemon(&url, &write_options("timeout-cli"), true)
+        .await
+        .expect_err("写后超时应返回未知结果");
+
+    server.abort();
+    let json = rendered_json(&fault);
+    assert_eq!(json["code"], 2001);
+    assert_eq!(json["execution"], "unknown");
+    assert_eq!(json["recovery"], "unknown");
+    assert_eq!(json["retry"]["kind"], "after_verification");
+    assert_eq!(json["target"]["kind"], "session");
+    assert_eq!(json["target"]["id"], "xcp");
+    assert_eq!(json["target"]["field"], "0x04");
+    assert_eq!(json["expected"]["value"], "在时限内收到可核对的执行回执");
+    assert_eq!(json["actual"]["value"], "等待响应超时，未收到确定回执");
+    assert!(!rendered_diagnostic(&fault).auto_retry_allowed());
+    assert_eq!(json["details"]["command"], "0x04");
+    assert_eq!(json["context"]["command"], "0x04");
+    assert_eq!(
+        json["suggestions"][1],
+        "先读回确认从站实际结果，禁止直接重放该命令"
+    );
+    assert_eq!(json["context"]["x-openape-reason"], "xcp_timeout");
+    assert_eq!(json["context"]["x-openape-action"], "verify_before_retry");
+    assert!(output::render_fault(&fault, false).contains("结果未知"));
+    assert_eq!(
+        mock.snapshot(),
+        vec![
+            Event::Acquire {
+                kind: "cli".to_owned(),
+                name: "timeout-cli".to_owned(),
+            },
+            Event::Write {
+                lease: Some("server-token".to_owned()),
+            },
+            Event::Release {
+                lease: Some("server-token".to_owned()),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn expired_lease_keeps_rejection_and_does_not_take_over() {
+    let diagnostic = Diagnostic::lease_expired(
+        FaultCode::from_const(Domain::Session, openape_session::seq::LEASE_EXPIRED),
+        Severity::Error,
+        "写权租约已经超时",
+        Target::session("lease").with_field("token"),
+        "lease_expired",
+    );
+    let mut mock = MockDaemon::new();
+    mock.acquire_failure = Some(diagnostic_error(
+        &diagnostic,
+        "lease_expired",
+        "reacquire_lease",
+    ));
+    let (url, server) = serve(mock.clone()).await;
+
+    let fault = calibration::write_via_daemon(&url, &write_options("expired-cli"), true)
+        .await
+        .expect_err("过期租约应拒绝申请");
+
+    server.abort();
+    let json = rendered_json(&fault);
+    assert_eq!(json["code"], 4021);
+    assert_eq!(json["execution"], "rejected");
+    assert_eq!(json["recovery"], "not_required");
+    assert_eq!(json["retry"]["kind"], "after_condition");
+    assert_eq!(json["target"]["id"], "lease");
+    assert_eq!(json["target"]["field"], "token");
+    assert_eq!(json["expected"]["value"], "有效且未过期的写权租约");
+    assert_eq!(json["actual"]["value"], "lease_expired");
+    assert_eq!(
+        json["suggestions"][0],
+        "重新申请写权租约；旧令牌不会自动恢复"
+    );
+    assert!(!rendered_diagnostic(&fault).auto_retry_allowed());
+    assert_eq!(json["context"]["x-openape-reason"], "lease_expired");
+    assert_eq!(json["context"]["x-openape-action"], "reacquire_lease");
+    assert_eq!(json["hint"], "reacquire_lease");
+    assert_eq!(
+        mock.snapshot(),
+        vec![Event::Acquire {
+            kind: "cli".to_owned(),
+            name: "expired-cli".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn batch_response_rollback_failure_uses_metadata_diagnostic() {
+    let diagnostic = Diagnostic::rollback_failed(
+        FaultCode::from_const(Domain::Session, openape_session::seq::RESTORE),
+        Severity::Error,
+        "批量写入失败，回滚未完成",
+        Some(Target::session("tx-7")),
+        [
+            "engine.speed_limit @ 0x00001000",
+            "engine.limit @ 0x00002000",
+        ],
+        std::iter::empty::<openape_diag::Cause>(),
+    )
+    .with_detail(DetailLevel::Summary, "batch_no", || "tx-7".to_owned());
+    let mut response = Response::new(proto::BatchWriteResult {
+        committed: false,
+        failure: "读取 /home/private/snapshot 失败".to_owned(),
+        unrestored: vec![
+            "engine.speed_limit @ 0x00001000: /home/private/snapshot denied".to_owned(),
+        ],
+        ..Default::default()
+    });
+    attach_diagnostic(response.metadata_mut(), &diagnostic, true);
+
+    let fault = commands::daemon_batch_result(response).expect_err("未提交批次应转为故障");
+    let rendered = output::render_fault(&fault, true);
+    let json: serde_json::Value = serde_json::from_str(&rendered).expect("合法 JSON");
+    assert_eq!(json["code"], 4013);
+    assert_eq!(json["execution"], "partial");
+    assert_eq!(json["recovery"], "failed");
+    assert_eq!(json["retry"]["kind"], "manual");
+    assert_eq!(json["target"]["kind"], "session");
+    assert_eq!(json["target"]["id"], "tx-7");
+    assert_eq!(json["expected"]["value"], "全部已写项恢复并完成读回核对");
+    assert_eq!(
+        json["actual"]["value"],
+        "engine.speed_limit @ 0x00001000, engine.limit @ 0x00002000"
+    );
+    assert_eq!(
+        json["details"]["unrestored"],
+        "engine.speed_limit @ 0x00001000, engine.limit @ 0x00002000"
+    );
+    assert_eq!(json["details"]["batch_no"], "tx-7");
+    assert_eq!(
+        json["context"]["unrestored"],
+        "engine.speed_limit @ 0x00001000, engine.limit @ 0x00002000"
+    );
+    assert!(!rendered_diagnostic(&fault).auto_retry_allowed());
+    assert!(!rendered.contains("/home/private"));
+}
+
+#[test]
+fn summary_only_batch_failure_keeps_state_without_empty_message() {
+    let diagnostic = Diagnostic::rollback_failed(
+        FaultCode::from_const(Domain::Session, openape_session::seq::RESTORE),
+        Severity::Error,
+        "批量写入失败，回滚未完成",
+        None,
+        ["symbol @ 0x1000"],
+        std::iter::empty::<openape_diag::Cause>(),
+    );
+    let mut response = Response::new(proto::BatchWriteResult {
+        committed: false,
+        failure: "不得作为结构化消息的原始失败文本".to_owned(),
+        unrestored: vec!["symbol @ 0x1000".to_owned()],
+        ..Default::default()
+    });
+    attach_diagnostic(response.metadata_mut(), &diagnostic, false);
+
+    let fault = commands::daemon_batch_result(response).expect_err("未提交批次应转为故障");
+    let json = rendered_json(&fault);
+    assert_eq!(json["code"], 4013);
+    assert_eq!(json["message"], "批量写入失败");
+    assert_eq!(json["execution"], "partial");
+    assert_eq!(json["recovery"], "failed");
+    assert_eq!(json["retry"]["kind"], "manual");
+    assert!(!json.to_string().contains("原始失败文本"));
+}
+
+#[test]
+fn batch_failure_without_metadata_is_not_mislabeled_as_rollback_failure() {
+    let response = Response::new(proto::BatchWriteResult {
+        committed: false,
+        failure: "批次预检失败".to_owned(),
+        ..Default::default()
+    });
+
+    let fault = commands::daemon_batch_result(response).expect_err("未提交批次应失败");
+    let json = rendered_json(&fault);
+    assert_eq!(json["code"], 4004);
+    assert_eq!(json["message"], "批次预检失败");
+    assert_eq!(json["execution"], "failed");
+    assert_eq!(json["recovery"], "not_required");
+    assert_eq!(json["retry"]["kind"], "never");
+    assert!(json.get("details").is_none());
+}
+
+#[test]
+fn committed_batch_response_preserves_success_metadata() {
+    let mut response = Response::new(proto::BatchWriteResult {
+        committed: true,
+        ..Default::default()
+    });
+    response.metadata_mut().insert(
+        proto::TRANSACTION_HEADER,
+        MetadataValue::from_static("tx-9"),
+    );
+
+    let response = commands::daemon_batch_result(response).expect("已提交批次保持不变");
+    assert_eq!(
+        response
+            .metadata()
+            .get(proto::TRANSACTION_HEADER)
+            .and_then(|value| value.to_str().ok()),
+        Some("tx-9")
     );
 }

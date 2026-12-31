@@ -256,16 +256,46 @@ impl InteractionState {
         method: &str,
         request_id: Option<u64>,
     ) -> Result<(), Status> {
+        self.record_entry(action, actor, method, request_id, None)
+    }
+
+    fn record_replay(
+        &self,
+        actor: &str,
+        method: &str,
+        request_id: u64,
+        in_flight: bool,
+    ) -> Result<(), Status> {
+        self.record_entry(
+            "replay_hit",
+            actor,
+            method,
+            Some(request_id),
+            Some(in_flight),
+        )
+    }
+
+    fn record_entry(
+        &self,
+        action: &str,
+        actor: &str,
+        method: &str,
+        request_id: Option<u64>,
+        in_flight: Option<bool>,
+    ) -> Result<(), Status> {
         use std::io::Write;
         let Some(dir) = &self.dir else { return Ok(()) };
         let _writer = self
             .journal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = serde_json::json!({
+        let mut entry = serde_json::json!({
             "time_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
             "action": action, "actor": actor, "method": method, "request_id": request_id
         });
+        if let Some(in_flight) = in_flight {
+            entry["in_flight"] = serde_json::Value::Bool(in_flight);
+        }
         std::fs::OpenOptions::new()
             .append(true)
             .create(true)

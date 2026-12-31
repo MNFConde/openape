@@ -1972,7 +1972,7 @@ try {
         [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '允许一次请求')
         $readCases = @("session_health","diagnostics_metrics","diagnostics_faults","project_catalog","daq_events_query","session_channels_list","session_report","calibration_audit_list","calibration_page_get","adapter_capabilities","configuration_read","adapter_config_effective","adapter_config_transactions")
         $viewCases = @("workbench_pages","workbench_selection","workbench_timeline_cursors")
-        foreach ($case in @("reject","disconnect","emergency","status","group","selection","invalid-marker","write","marker","history") + $readCases + $viewCases){
+        foreach ($case in @("reject","disconnect","emergency","status","group","selection","invalid-marker","range","write","marker","history") + $readCases + $viewCases){
             if ($case -eq 'write') {
                 Click-UiaLabel $uiRecord $restarted.Record $script:win 'xcp:obs_rpm'
                 Start-Sleep -Milliseconds 500
@@ -1991,6 +1991,7 @@ try {
             Click-UiaLabel $uiRecord $restarted.Record $script:win '允许一次请求'
             Start-Sleep -Milliseconds 300
             $params=@{name='calibration_write';arguments=@{symbol='cal_kp';expected=1.5;value=2.5}}
+            if ($case -eq 'range') { $params.arguments.value = 20000000000.0 }
             if ($case -eq 'group') { $params=@{name='workbench_group';arguments=@{page='工况 1';operation='create';group='动力';members=@()}} }
             if ($case -eq 'selection') { $params=@{name='calibration_selection';arguments=@{channel='A'}} }
             if ($case -eq 'marker') { $params=@{name='marker_preview';arguments=@{number=1;time_us=$readbackUs}} }
@@ -2029,7 +2030,23 @@ try {
             }
             if (-not $mcp.WaitForExit(12000)) { throw 'mcp timeout' }
             $row=Get-Content -Encoding UTF8 "$prefix.$case.out" |ConvertFrom-Json
-            if ($row.id -ne 1 -or $row.result.isError -ne ($case -in @('reject','emergency','invalid-marker'))) {throw "unexpected result $case"}
+            if ($row.id -ne 1 -or $row.result.isError -ne ($case -in @('reject','emergency','invalid-marker','range'))) {throw "unexpected result $case"}
+            if ($case -eq 'range') {
+                $diagnostic = $row.result.structuredContent
+                if ($diagnostic.code -ne 4015 -or $diagnostic.mcp_code -cne 'MCP_REJECTED' -or
+                    $diagnostic.target.id -cne 'cal_kp' -or $diagnostic.target.field -cne 'values[0]' -or
+                    $diagnostic.actual.value -ne 20000000000.0 -or $null -eq $diagnostic.expected -or
+                    $diagnostic.execution -cne 'rejected' -or $diagnostic.recovery -cne 'not_required' -or
+                    $diagnostic.auto_retry_allowed -ne $false -or $diagnostic.retry.kind -cne 'after_condition' -or
+                    $row.result.content[0].text -notmatch '超出量程') {
+                    throw 'Range error lost its shared diagnosis or manual retry condition'
+                }
+                if (Test-Path $auditPath) { throw 'Rejected range request created write audit' }
+                [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '已核对结果')
+                if (Find-UiaElement $script:win '允许一次请求') { throw 'Write failure bypassed manual reconciliation' }
+                Click-UiaLabel $uiRecord $restarted.Record $script:win '已核对结果'
+                [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '允许一次请求')
+            }
             if ($case -eq 'invalid-marker' -and $row.result.content[0].text -notmatch 'MCP_STOP') {
                 throw 'Missing marker must stop before approval'
             }

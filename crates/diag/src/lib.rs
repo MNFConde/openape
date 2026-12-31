@@ -8,7 +8,13 @@
 pub mod blackbox;
 pub mod diagnostic;
 mod diagnostic_wire;
-pub use diagnostic_wire::decode_diagnostic;
+mod presets;
+pub use diagnostic_wire::{
+    DIAGNOSTIC_CODE_HEADER, DIAGNOSTIC_DETAIL_LEVEL_HEADER, DIAGNOSTIC_EXECUTION_HEADER,
+    DIAGNOSTIC_PAYLOAD_HEADER, DIAGNOSTIC_RECOVERY_HEADER, DIAGNOSTIC_RETRY_HEADER,
+    DIAGNOSTIC_SEVERITY_HEADER, EncodedDiagnostic, MAX_DIAGNOSTIC_METADATA_BYTES,
+    MAX_DIAGNOSTIC_WIRE_BYTES, decode_diagnostic, encode_diagnostic, encode_diagnostic_with_limit,
+};
 pub mod fault;
 pub mod log;
 pub mod metrics;

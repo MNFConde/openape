@@ -183,6 +183,12 @@ fn tool_list() -> Vec<serde_json::Value> {
 
 fn mcp_code(text: &str) -> &'static str {
     for code in [
+        "MCP_READ_ARGUMENT",
+        "MCP_READ_TIMEOUT",
+        "MCP_READ_UNAVAILABLE",
+        "MCP_READ_REJECTED",
+        "MCP_READ_TOO_LARGE",
+        "MCP_READ_FAILED",
         "MCP_ARGUMENT",
         "MCP_DENIED",
         "MCP_OFFLINE",
@@ -211,9 +217,37 @@ struct ToolFailure {
 }
 
 impl ToolFailure {
+    fn from_assisted(failure: crate::assisted::Failure) -> Self {
+        use crate::assisted::Failure;
+        match failure {
+            Failure::Text(text) => Self::from_text(text),
+            Failure::Diagnostic(diagnostic) => {
+                let mcp_code = match (diagnostic.execution(), diagnostic.recovery()) {
+                    (ExecutionState::Rejected, RecoveryState::NotRequired) => "MCP_REJECTED",
+                    (ExecutionState::Partial, RecoveryState::Failed) => "MCP_RECOVERY_FAILED",
+                    _ => "MCP_UNKNOWN",
+                };
+                Self {
+                    text: format!("{mcp_code}: {diagnostic}"),
+                    mcp_code,
+                    diagnostic,
+                }
+            }
+        }
+    }
+
     fn from_text(text: String) -> Self {
         let mcp_code = mcp_code(&text);
         let (fault_code, retry) = match mcp_code {
+            "MCP_READ_ARGUMENT"
+            | "MCP_READ_TIMEOUT"
+            | "MCP_READ_UNAVAILABLE"
+            | "MCP_READ_REJECTED"
+            | "MCP_READ_TOO_LARGE"
+            | "MCP_READ_FAILED" => (
+                FaultCode::from_const(Domain::Session, 53),
+                RetryCondition::manual("核对只读查询条件并重新取得人工批准"),
+            ),
             "MCP_ARGUMENT" => (
                 FaultCode::from_const(Domain::Internal, 1),
                 RetryCondition::after_condition("修正 MCP 工具参数后重试"),
@@ -312,7 +346,9 @@ impl ToolFailure {
         );
         structured.insert(
             "auto_retry_allowed".to_owned(),
-            serde_json::Value::Bool(self.diagnostic.auto_retry_allowed()),
+            serde_json::Value::Bool(
+                self.mcp_code != "MCP_UNKNOWN" && self.diagnostic.auto_retry_allowed(),
+            ),
         );
         serde_json::json!({
             "content": [{"type": "text", "text": self.text}],
@@ -357,7 +393,7 @@ fn call_tool(request: &serde_json::Value) -> Result<String, ToolFailure> {
         | "workbench_pages"
         | "workbench_selection"
         | "workbench_timeline_cursors" => {
-            crate::assisted::call(name, arguments).map_err(ToolFailure::from_text)
+            crate::assisted::call(name, arguments).map_err(ToolFailure::from_assisted)
         }
         "script_capabilities" => Ok(capabilities()),
         "script_samples" => Ok(samples()),
@@ -524,6 +560,53 @@ pub fn limits_json() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assisted_failures_keep_typed_diagnostics_and_legacy_text() {
+        let code = FaultCode::from_const(Domain::Session, 53);
+        let target = Target::session("main").with_field("value");
+        let diagnostics = [
+            Diagnostic::out_of_range(
+                code,
+                Severity::Error,
+                "越界",
+                target.clone(),
+                "0..1".into(),
+                "2".into(),
+            ),
+            Diagnostic::lease_expired(code, Severity::Error, "写权到期", target.clone(), "expired"),
+            Diagnostic::timeout(
+                code,
+                Severity::Error,
+                "超时",
+                Some(target.clone()),
+                "未收到回执",
+            ),
+            Diagnostic::rollback_failed(code, Severity::Error, "恢复失败", Some(target), ["x"], []),
+        ];
+        for diagnostic in diagnostics {
+            let json = serde_json::to_value(&diagnostic).unwrap();
+            let failure = ToolFailure::from_assisted(serde_json::from_value(json.clone()).unwrap());
+            let response = failure.response();
+            let fields = &response["structuredContent"];
+            assert_eq!(fields["auto_retry_allowed"], false);
+            for (key, value) in json.as_object().unwrap() {
+                assert_eq!(&fields[key], value);
+            }
+            assert!(
+                response["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(diagnostic.message())
+            );
+        }
+        for code in ["MCP_DENIED", "MCP_READ_TIMEOUT", "MCP_READ_REJECTED"] {
+            let failure = ToolFailure::from_assisted(
+                serde_json::from_value(serde_json::json!(code)).unwrap(),
+            );
+            assert_eq!(failure.mcp_code, code);
+        }
+    }
 
     fn error_fields(failure: ToolFailure) -> serde_json::Value {
         let response = failure.response();

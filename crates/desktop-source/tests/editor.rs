@@ -652,12 +652,12 @@ async fn commit_prepares_each_then_writes_one_leased_batch_and_clears_draft() {
 }
 
 #[tokio::test]
-async fn failed_batch_returns_audit_failure_and_unrestored_without_retry() {
+async fn failed_batch_hides_private_text_and_unrestored_without_retry() {
     let mut state = source_state();
     state.result = p::BatchWriteResult {
         committed: false,
-        failure: "第二个标定量下载失败".to_owned(),
-        unrestored: vec!["0x1002".to_owned()],
+        failure: "读取 /home/private/snapshot 失败".to_owned(),
+        unrestored: vec!["0x1002 /home/private/snapshot token=private-token".to_owned()],
         written: vec![p::WriteResponse {
             symbol: "cal_kp".to_owned(),
             address: "0x1000".to_owned(),
@@ -679,10 +679,12 @@ async fn failed_batch_returns_audit_failure_and_unrestored_without_retry() {
         .expect_err("未提交必须返回错误");
     assert!(error.contains("审计:"));
     assert!(error.contains("2026-12-21T02:03:04Z"));
-    assert!(error.contains("第二个标定量下载失败"));
+    assert!(error.contains("失败: 批量写入失败，回滚未完成"));
     assert!(error.contains("批次: batch-recovery"));
     assert!(error.contains("恢复: cal_kp · 已回写并核对"));
-    assert!(error.contains("未恢复: 0x1002"));
+    assert!(error.contains("未恢复: 未报告可公开的未恢复项"));
+    assert!(!error.contains("/home/private"));
+    assert!(!error.contains("private-token"));
 
     assert_eq!(harness.mock.snapshot().batches.len(), 1, "禁止自动重试");
     let calls = harness.mock.snapshot().calls.len();

@@ -55,3 +55,5 @@ pub const CAPABILITY: u32 = 30;
 pub const IDENTITY: u32 = 31;
 /// 配置事务（快照、账本、守卫）失败。
 pub const CONFIG_TX: u32 = 32;
+/// 标定写批在产生副作用前被拒绝。
+pub const WRITE_PREFLIGHT: u32 = 33;

@@ -295,6 +295,28 @@ pub fn daemon_status_fault(status: tonic::Status) -> Fault {
     crate::lease::status_fault(status)
 }
 
+/// 消费 daemon 的批量写回执。
+///
+/// 批量回滚失败会作为成功 gRPC 响应的元数据诊断返回。这里优先采用该共享诊断，
+/// 避免把响应里可能含内部路径的 `failure` 原文重新变成外部错误；旧 daemon 没有
+/// 诊断元数据时仍保留既有失败文本。`committed=true` 原样返回响应与元数据。
+pub fn daemon_batch_result(
+    response: tonic::Response<openape_proto::BatchWriteResult>,
+) -> Result<tonic::Response<openape_proto::BatchWriteResult>, Fault> {
+    if response.get_ref().committed {
+        return Ok(response);
+    }
+    if let Some(fault) = crate::lease::response_fault(response.metadata(), "批量写入失败") {
+        return Err(fault);
+    }
+    let failure = response.get_ref().failure.trim();
+    Err(daemon_fault(if failure.is_empty() {
+        "批量写入失败（daemon 未报告具体原因）"
+    } else {
+        failure
+    }))
+}
+
 /// 建链报告的双模渲染，两条路径共用，输出不会漂移。
 pub fn render_connect(json: bool, report: &ConnectReport) -> Result<String, Fault> {
     let channel = &report.channel;
