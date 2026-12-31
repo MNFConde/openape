@@ -43,6 +43,7 @@
 | [vendor-a2ltool.sh](vendor-a2ltool.sh) | 从上游 `DanielT/a2ltool`（默认 tag v3.4.2）重新生成 `vendor/a2ltool-dwarf`：只复制 `src/debuginfo/`、`src/symbol.rs` 与双 LICENSE，复制后打印 diff 核对口径 | 手动（升级上游时） |
 | [xcplite-interop.sh](xcplite-interop.sh) | M5-12 互通验收：构建 XCPlite（MIT，`tmp/XCPlite`，缺则提示 clone `github.com/vectorgrp/XCPlite`）→ 起 `hello_xcp` 从站（UDP 5555，CTR 头）→ 算 `global_counter` 符号偏移 → 跑 `#[ignore]` 互通测试。依赖 cmake/gcc | 手动（互通复验时） |
 | [perf-loopback.py](perf-loopback.py) | Linux UDP 基线。先运行 `cargo build --locked -p openape-daemon -p openape-cli` 和 `cargo build --locked -p openape-sim-ecu --example perf_udp`，再运行 `python3 script/perf-loopback.py`，输出 `tmp/perf-loopback/report.json` | M5-19 本机复测 |
+| [perf_etw.py](perf_etw.py) | Windows 固定核四档 CPU 离线复算。用 `python3 -B script/perf_etw.py 证据目录 --seconds 10` 读取 inputs.json、done.json 与 raw-10.jsonl（另支持 30 秒）。校验五轮配对、时间与丢失，输出含分档增量和逐项判定的 JSON。无效、噪声、需复测或回退均非零退出。[单测](test_perf_etw.py) | M9-05.10 本机复核，独立于 Criterion |
 | [perf-gate.py](perf-gate.py) | M5-19 L3 Criterion 门：同机同配置分别跑固定基准提交与当前提交的 `daq_layout_decode` / `header_mode_unwrap_all` / `encode_row`；严格校验三项数据与基准集一致，缺数据判红；夜间连续超容差失败、噪声返回复测码，PR 只做冒烟报告 | `ci.yml` 的 `perf-smoke`（PR）；[nightly-perf.yml](../.github/workflows/nightly-perf.yml)（夜间/手动，固定 runner 标签 `openape-perf`） |
 | [test_gui_spike.py](test_gui_spike.py) | GUI 回调分位数、重复样本和 GPU 缺测处理 | 同下方 Python 单测入口 |
 | [test_perf_gate.py](test_perf_gate.py) | `perf-gate.py` 纯标准库单测：Criterion 解析、连续越界、噪声复测、缺数据判红、符号链接与非有限值防护 | `python3 -m unittest discover -s script -p 'test_*.py'`；`perf-smoke` 与夜间探测先跑 |
@@ -72,6 +73,7 @@ WSL 交叉 build 两种 D3D11 后端时，分别将 GPUI_SHADERS_DIR 指向相�
 在 Windows 工作区根目录，依次对 egui 和 gpui 执行 `python script/gui_spike.py egui test --release`、`python script/gui_spike.py egui build --release`，将候选名替换为 gpui 即可构建另一套。交叉构建时两者都追加 `--target x86_64-pc-windows-gnu`，按上节准备着色器。原生 Windows 构建在 PowerShell 中执行 `& ./script/gui_bench/Invoke-Mixed.ps1 -Target ''`，Windows GNU 交叉产物则省略 -Target。默认输出 tmp/gui-mixed，不覆盖已有回调记录，另跑请传 -OutputDirectory。保持窗口可见、前台不操作，最后运行 `python script/gui_mixed.py tmp/gui-mixed`。短验可用 -Rounds 1 和 --rounds 1。
 
 ## 临时探针台账
+- 2027-01-01：`tmp/p10clock/` 下的 switch.c、timing.py 和 paired.py 用于 Windows ETW 调度驻留时间与进程记账同步采样，control.c 和 control.py 独立验证周期负载。原始窗口的离线复核已固化为 perf_etw.py。
 - 2026-12-26：tmp/collect26.py 校验指定 CI run、下载双端回归产物并生成 RESULTS 可用的 jobs.json；tmp/candidate26.sh 编排候选 prepare、golden、diagnostics 与双端 soak；tmp/cases26.py 补 diagnostics 用例与模拟类型；tmp/release26c.sh、tmp/quiet26.sh 与 tmp/fixed26.sh 跑双端 script_link 链路复测，tmp/fixed26win.sh 封装 Windows 侧调用。
 - 2026-12-26：tmp/session26latest.py、tmp/session26windows.py 分别使用 Linux 和 Windows 候选包复验双 CLI 独占、强退与心跳。
 - 2026-12-26：tmp/portprobe26/run.sh 配合 Windows 首次退出替身和真实 GPUI，验证就绪前换端口。
