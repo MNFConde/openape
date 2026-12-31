@@ -297,8 +297,7 @@ async fn mcp_stdio_script_session_rejects_bad_candidates_and_restores_source() {
     let daemon = DemoHarness::start().await;
     let port = daemon.port;
     let initial = ready_version(port).await;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("协作端口");
-    listener.set_nonblocking(true).expect("非阻塞");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("协作端口");
     let mut child = tokio::process::Command::new(cli())
         .arg("mcp")
         .env(
@@ -334,8 +333,7 @@ async fn mcp_stdio_script_session_rejects_bad_candidates_and_restores_source() {
                 .write_all(format!("{line}\n").as_bytes())
                 .await
                 .expect("请求");
-            let one = TcpListener::from_std(listener.try_clone().expect("邀请")).expect("协作监听");
-            let intent = Intent::accept(one)
+            let intent = cli_binary::next_intent(&listener)
                 .await
                 .expect("收到请求")
                 .bind_config(port)

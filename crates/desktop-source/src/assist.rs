@@ -332,10 +332,19 @@ impl Intent {
         }
         let (socket, _) = listener.accept().await.map_err(|e| e.to_string())?;
         drop(listener);
-        Self::receive(socket).await
+        Self::from_loopback(socket).await
     }
 
-    async fn receive(mut socket: TcpStream) -> Result<Self, String> {
+    /// 从已接受的本机连接接收一条待审意图，不授予执行权限。
+    /// 同时检查两端，外部调用方不得用非回环套接字绕开监听限制。
+    pub async fn from_loopback(mut socket: TcpStream) -> Result<Self, String> {
+        if !socket
+            .local_addr()
+            .is_ok_and(|addr| addr.ip().is_loopback())
+            || !socket.peer_addr().is_ok_and(|addr| addr.ip().is_loopback())
+        {
+            return Err("仅允许本机回环".into());
+        }
         let mut line = String::new();
         let mut reader =
             BufReader::new((&mut socket).take(openape_proto::ASSIST_LINE_LIMIT as u64));

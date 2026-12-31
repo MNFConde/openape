@@ -9,7 +9,7 @@ use axum::{
 };
 use openape_daemon::boot::{self, Args};
 use openape_desktop_source::{
-    assist::{Intent, assist_intent},
+    assist::assist_intent,
     assist_read::{self, ReadKind, read},
 };
 use openape_diag::Metrics;
@@ -241,7 +241,7 @@ fn now_ms() -> u64 {
 
 struct Mcp {
     safety: Safety,
-    listener: std::net::TcpListener,
+    listener: TcpListener,
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
     id: u64,
@@ -301,9 +301,7 @@ impl Mcp {
     ) -> Result<Value, String> {
         self.send("tools/call", json!({"name":tool,"arguments":{}}))
             .await;
-        let listener =
-            TcpListener::from_std(self.listener.try_clone().expect("复制监听")).expect("回环监听");
-        let intent = Intent::accept(listener)
+        let intent = cli_binary::next_intent(&self.listener)
             .await
             .expect("接收 CLI 请求")
             .bind_config(port)
@@ -502,8 +500,7 @@ async fn desktop_queries_match_approved_stdio_results_errors_permissions_and_aud
     let monitor = Monitor::default();
     let (demo, server) = serve(demo_args(&dir), &monitor).await;
     let (replay, playback) = serve(replay_args(&dir.join("replay")), &monitor).await;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("邀请端口");
-    listener.set_nonblocking(true).expect("非阻塞");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("邀请端口");
     let mut child = tokio::process::Command::new(cli)
         .arg("mcp")
         .env(

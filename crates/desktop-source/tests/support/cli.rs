@@ -36,3 +36,11 @@ pub(super) fn cli() -> OsString {
     })
     .clone()
 }
+
+// 同一个监听套接字只向 Tokio 注册一次，Windows 下重复克隆后注册会丢失就绪通知。
+pub(super) async fn next_intent(
+    listener: &tokio::net::TcpListener,
+) -> Result<openape_desktop_source::assist::Intent, String> {
+    let (socket, _) = listener.accept().await.map_err(|error| error.to_string())?;
+    openape_desktop_source::assist::Intent::from_loopback(socket).await
+}

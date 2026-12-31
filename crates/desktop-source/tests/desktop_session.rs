@@ -187,11 +187,9 @@ async fn force_killed_cli_blocks_desktop_until_production_expiry() {
 /// 在发起设备操作前拒绝，用相同意图另验人工接管能使已确认命令失效。
 #[tokio::test]
 async fn all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp() {
-    use openape_desktop_source::assist::Intent;
     use openape_workbench::takeover::{Actor, AuditAction, OperationId, Safety, Source};
     use tokio::net::TcpListener;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("审批端口");
-    listener.set_nonblocking(true).expect("非阻塞");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("审批端口");
     let mut process = tokio::process::Command::new(cli())
         .arg("mcp")
         .env(
@@ -218,13 +216,12 @@ async fn all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp() {
         let op = OperationId::new(id);
         let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":case["arguments"]}});
         tokio::time::timeout(Duration::from_secs(8), async {
-            let one = TcpListener::from_std(listener.try_clone().expect("邀请")).expect("监听");
             input
                 .write_all(format!("{request}\n").as_bytes())
                 .await
                 .expect("提交");
             let intent = tokio::select! {
-                result=Intent::accept(one)=>result.unwrap_or_else(|err|panic!("{name} {err}")),
+                result=cli_binary::next_intent(&listener)=>result.unwrap_or_else(|err|panic!("{name} {err}")),
                 early=replies.next_line()=>panic!("{name} 还未审批便返回 {early:?}"),
             };
             assert_eq!(intent.capability(), case["capability"], "{name}");

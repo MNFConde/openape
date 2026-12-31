@@ -337,16 +337,15 @@ async fn takeover_drains_in_flight_operation_and_blocks_new_requests() {
                 .await
         })
     };
-    for _ in 0..100_000 {
-        if state.interaction.blocked.load(Ordering::Acquire) {
-            break;
+    // 固定让出次数无法保证后台任务已获调度并写完待核查文件。
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.interaction.blocked.load(Ordering::Acquire) {
+            assert!(!takeover.is_finished(), "接管在进入待核查前结束");
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        state.interaction.blocked.load(Ordering::Acquire),
-        "接管应进入待核查"
-    );
+    })
+    .await
+    .expect("接管应进入待核查");
     assert!(!takeover.is_finished(), "有在途操作时不得完成接管");
     let blocked = state
         .interaction

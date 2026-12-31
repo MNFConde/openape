@@ -49,15 +49,15 @@
         {
           "path": "crates/desktop-source/tests/support/cli.rs",
           "format": "text",
-          "sha256": "57ccd22a543af8d351a349211bc217745b521dbf694ac15df95604a040a5f9af"
+          "sha256": "64215ca90c581329bd318ccb87b570f28a35542e413e4068e1cca643f7815d2c"
         },
         {
           "path": "crates/desktop-source/tests/desktop_session.rs",
           "format": "text",
-          "sha256": "064c80c63501aff968656fb0c6af88fa797277da9fc63293e2295bdc9d189134"
+          "sha256": "ce8d21585d548d70fcc728dc910c6946514be3f805c1a314c7eb7c27543995c7"
         }
       ],
-      "fixture_sha256": "e82f16301e70bd07cc9c735b5602f76540b522b2407964387fcf530b448d9b53",
+      "fixture_sha256": "c8998183ea2a2a9bd88c74b815c2c0569fafdb550bcadb76f1f983d75264784f",
       "injection": "OPENAPE_TEST_CLI 指向候选包 CLI；桌面经共享端口本地访问锁接管 CLI 会话",
       "expectation": {
         "verdict": "passed",
@@ -2310,12 +2310,12 @@
         {
           "path": "crates/desktop-source/tests/support/cli.rs",
           "format": "text",
-          "sha256": "57ccd22a543af8d351a349211bc217745b521dbf694ac15df95604a040a5f9af"
+          "sha256": "64215ca90c581329bd318ccb87b570f28a35542e413e4068e1cca643f7815d2c"
         },
         {
           "path": "crates/desktop-source/tests/desktop_session.rs",
           "format": "text",
-          "sha256": "064c80c63501aff968656fb0c6af88fa797277da9fc63293e2295bdc9d189134"
+          "sha256": "ce8d21585d548d70fcc728dc910c6946514be3f805c1a314c7eb7c27543995c7"
         }
       ],
       "injection": "持有交互权的 CLI 强退",
@@ -2329,7 +2329,7 @@
       "cleanup": [
         "停止测试进程与本地服务，清理隔离状态目录"
       ],
-      "fixture_sha256": "e82f16301e70bd07cc9c735b5602f76540b522b2407964387fcf530b448d9b53"
+      "fixture_sha256": "c8998183ea2a2a9bd88c74b815c2c0569fafdb550bcadb76f1f983d75264784f"
     },
     {
       "scope": "M9-software",
