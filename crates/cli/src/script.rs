@@ -144,11 +144,12 @@ pub fn samples() -> String {
             "{{\"topic\":\"mux\",\"how\":\"先解选择器（无条件），按**未缩放原值**比对 mux_value——选择器带 scale/offset 时也不是比物理值；选择器缺失或未命中时复用字段不出值，选择器本身照出\"}},",
             "{{\"topic\":\"dto\",\"how\":\"DTO 用绝对 ODT 号匹配，私有布局自己定起始位；一个批次可以带多个 ODT\"}},",
             "{{\"topic\":\"timeout\",\"how\":\"用 batch.time_us 做有限状态超时，状态放 state 表并声明 state_version\"}}",
-            "],\"vector_script\":{}}}"
+            "],\"vector_script\":{},\"cases\":[{}]}}"
         ),
         ABI_VERSION,
         escape(&Capability::probe().engine),
         escape(script),
+        vector_case_entries(),
     )
 }
 
@@ -347,26 +348,7 @@ impl ToolFailure {
     }
 
     fn from_script(error: &ScriptError) -> Self {
-        let (execution, retry) = match error.code() {
-            Code::Timeout
-            | Code::WorkerCrash
-            | Code::WorkerUnavailable
-            | Code::DeadlineMissed
-            | Code::Busy
-            | Code::CacheCorrupt
-            | Code::NotCompiled => (
-                ExecutionState::Failed,
-                RetryCondition::after_condition("确认脚本宿主与制品可用后重试"),
-            ),
-            _ => (
-                ExecutionState::Rejected,
-                RetryCondition::never("修正脚本后重新校验"),
-            ),
-        };
-        let diagnostic = Diagnostic::from_fault(&error.fault())
-            .with_execution(execution)
-            .with_recovery(RecoveryState::NotRequired)
-            .with_retry(retry);
+        let diagnostic = script_diagnostic(error, &error.fault());
         Self {
             text: error.to_json(),
             mcp_code: error.code().as_str(),
@@ -486,28 +468,38 @@ fn call_tool(request: &serde_json::Value) -> Result<String, ToolFailure> {
                 .cloned(),
         )
         .map_err(ToolFailure::from_assisted),
-        "script_capabilities" => Ok(capabilities()),
-        "script_probe" => {
-            let source = probe_source_argument(&arguments)?;
-            Ok(probe(&source))
-        }
-        "diagnostics_doctor" => {
+        "script_capabilities"
+        | "script_samples"
+        | "adapter_vector_cases"
+        | "diagnostics_doctor" => {
             if !arguments
                 .as_object()
                 .is_some_and(|object| object.is_empty())
             {
-                return Err(ToolFailure::from_text(
-                    "MCP_ARGUMENT: diagnostics_doctor 不接受参数".to_owned(),
-                ));
+                return Err(ToolFailure::from_text(format!(
+                    "MCP_ARGUMENT: {name} 不接受参数"
+                )));
             }
-            Ok(doctor_snapshot())
+            Ok(match name {
+                "script_capabilities" => capabilities(),
+                "script_samples" => samples(),
+                "adapter_vector_cases" => format!("{{\"cases\":[{}]}}", vector_case_entries()),
+                _ => doctor_snapshot(),
+            })
         }
-        "script_samples" => Ok(samples()),
-        "adapter_vector_cases" => Ok(vector_cases_json()),
+        "script_probe" => {
+            let source = probe_source_argument(&arguments)?;
+            Ok(probe(&source))
+        }
         "script_verify" => {
             let source = script_source(&arguments)?;
             match vectors::verify_script(&source) {
-                Ok(report) => Ok(report.to_json()),
+                Ok(report) if report.is_ok() => Ok(report.to_json()),
+                Ok(report) => Err(ToolFailure {
+                    text: report.to_json(),
+                    mcp_code: "vector_mismatch",
+                    diagnostic: Box::new(verify_diagnostic(&vector_fault(&report))),
+                }),
                 Err(error) => Err(ToolFailure::from_script(&error)),
             }
         }
@@ -524,8 +516,16 @@ fn call_tool(request: &serde_json::Value) -> Result<String, ToolFailure> {
     }
 }
 
-/// 从工具参数里取脚本源码：给 source 用 source，否则读 path。
+/// 只允许一种输入，避免忽略额外的路径或授权参数。
 fn script_source(arguments: &serde_json::Value) -> Result<String, ToolFailure> {
+    if !arguments
+        .as_object()
+        .is_some_and(|object| object.len() == 1)
+    {
+        return Err(ToolFailure::from_text(
+            "MCP_ARGUMENT: 仅接受 source 或 path 之一".to_owned(),
+        ));
+    }
     if let Some(source) = arguments.get("source").and_then(|v| v.as_str()) {
         return Ok(source.to_owned());
     }
@@ -615,6 +615,19 @@ pub fn verify_report(source: &str) -> Result<vectors::VerifyReport, ScriptError>
 /// "某个用例的输出对不上"是误导：参数没写错，是脚本语义错了。所以单开一条，
 /// 直接点名到用例，并把下一步指到 SKILL.md 的字段映射 / 复用 / 端序三节。
 pub fn verify_fault(report: &vectors::VerifyReport) -> Fault {
+    let fault = vector_fault(report);
+    let diagnostic = verify_diagnostic(&fault);
+    crate::lease::attach_diagnostic_fields(fault, &diagnostic)
+}
+
+fn verify_diagnostic(fault: &Fault) -> Diagnostic {
+    Diagnostic::from_fault(fault)
+        .with_execution(ExecutionState::Rejected)
+        .with_recovery(RecoveryState::NotRequired)
+        .with_retry(RetryCondition::never("修正脚本后重新核对"))
+}
+
+fn vector_fault(report: &vectors::VerifyReport) -> Fault {
     let names: Vec<&str> = report
         .divergences
         .iter()
@@ -657,7 +670,7 @@ pub fn verify_fault(report: &vectors::VerifyReport) -> Fault {
     ))
 }
 
-fn vector_cases_json() -> String {
+fn vector_case_entries() -> String {
     let cases: Vec<String> = vectors::cases()
         .iter()
         .map(|case| {
@@ -683,12 +696,37 @@ fn vector_cases_json() -> String {
             .to_string()
         })
         .collect();
-    format!("{{\"cases\":[{}]}}", cases.join(","))
+    cases.join(",")
+}
+
+fn script_diagnostic(error: &ScriptError, fault: &Fault) -> Diagnostic {
+    let (execution, retry) = match error.code() {
+        Code::Timeout
+        | Code::WorkerCrash
+        | Code::WorkerUnavailable
+        | Code::DeadlineMissed
+        | Code::Busy
+        | Code::CacheCorrupt
+        | Code::NotCompiled => (
+            ExecutionState::Failed,
+            RetryCondition::after_condition("确认脚本宿主与制品可用后重试"),
+        ),
+        _ => (
+            ExecutionState::Rejected,
+            RetryCondition::never("修正脚本后重新校验"),
+        ),
+    };
+    Diagnostic::from_fault(fault)
+        .with_execution(execution)
+        .with_recovery(RecoveryState::NotRequired)
+        .with_retry(retry)
 }
 
 /// 把脚本诊断转成 diag 故障（CLI 退出码按故障域分段）。
 pub fn to_fault(error: &ScriptError) -> Fault {
-    error.fault()
+    let fault = error.fault();
+    let diagnostic = script_diagnostic(error, &fault);
+    crate::lease::attach_diagnostic_fields(fault, &diagnostic)
 }
 
 /// 供诊断打印的域与稳定码组合（测试与文档引用同一处）。

@@ -33,6 +33,7 @@ struct MockDaemon {
     acquire_failure: Option<Status>,
     fail_write: bool,
     write_failure: Option<Status>,
+    batch_failure: Option<Diagnostic>,
 }
 
 impl MockDaemon {
@@ -43,6 +44,7 @@ impl MockDaemon {
             acquire_failure: None,
             fail_write: false,
             write_failure: None,
+            batch_failure: None,
         }
     }
 
@@ -263,6 +265,49 @@ impl proto::write_server::Write for MockDaemon {
     }
 }
 
+#[tonic::async_trait]
+impl proto::calibration_server::Calibration for MockDaemon {
+    async fn write_batch(
+        &self,
+        request: Request<proto::BatchWriteRequest>,
+    ) -> Result<Response<proto::BatchWriteResult>, Status> {
+        self.record(Event::Write {
+            lease: lease_header(&request),
+        });
+        assert!(request.metadata().contains_key(proto::CORRELATION_HEADER));
+        let writes = request.into_inner().writes;
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].symbol, "gain");
+        assert_eq!(writes[0].address, "0x00001000");
+        assert_eq!(writes[1].value, Some(-1.0));
+        if let Some(diagnostic) = &self.batch_failure {
+            let mut response = Response::new(proto::BatchWriteResult {
+                failure: "private-device-text".into(),
+                ..Default::default()
+            });
+            attach_diagnostic(response.metadata_mut(), diagnostic, true);
+            return Ok(response);
+        }
+        if let Some(status) = &self.write_failure {
+            return Err(status.clone());
+        }
+        Ok(Response::new(proto::BatchWriteResult {
+            committed: true,
+            written: writes
+                .into_iter()
+                .map(|w| proto::WriteResponse {
+                    symbol: w.symbol,
+                    address: w.address,
+                    before_hex: "00".into(),
+                    after_hex: "01".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }))
+    }
+}
+
 async fn serve(mock: MockDaemon) -> (String, tokio::task::JoinHandle<()>) {
     let incoming =
         TcpIncoming::bind("127.0.0.1:0".parse().expect("测试地址合法")).expect("绑定随机端口");
@@ -271,6 +316,9 @@ async fn serve(mock: MockDaemon) -> (String, tokio::task::JoinHandle<()>) {
     let server = tokio::spawn(async move {
         let result = tonic::transport::Server::builder()
             .add_service(proto::write_lease_server::WriteLeaseServer::new(
+                server_mock.clone(),
+            ))
+            .add_service(proto::calibration_server::CalibrationServer::new(
                 server_mock.clone(),
             ))
             .add_service(proto::write_server::WriteServer::new(server_mock))
@@ -654,4 +702,223 @@ fn committed_batch_response_preserves_success_metadata() {
             .and_then(|value| value.to_str().ok()),
         Some("tx-9")
     );
+}
+
+async fn run_batch_cli(url: &str, json: bool) -> std::process::Output {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_openape"));
+    command.kill_on_drop(true).env("TOKIO_WORKER_THREADS", "1");
+    if json {
+        command.arg("--json");
+    }
+    command.arg(format!("--via-daemon={url}")).args([
+        "write-batch",
+        "--actor",
+        "fixture",
+        "--set",
+        "gain@0x1000=2",
+        "--set",
+        "bias@4100=-1",
+    ]);
+    tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+        .await
+        .expect("CLI 进程超时")
+        .expect("运行 CLI")
+}
+
+async fn run_batch_mcp(diagnostic: &Diagnostic) -> serde_json::Value {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("监听");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_openape"))
+        .arg("mcp")
+        .env("TOKIO_WORKER_THREADS", "1")
+        .env(
+            "OPENAPE_ASSIST_PORT",
+            listener.local_addr().expect("地址").port().to_string(),
+        )
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("启动 MCP");
+    let request = serde_json::json!({"id":1,"method":"tools/call","params":{
+    "name":"calibration_batch_write","arguments":{"changes":[
+        {"symbol":"gain","shape":[],"expected":[1.0],"values":[2.0]},
+        {"symbol":"bias","shape":[],"expected":[0.0],"values":[-1.0]}
+    ]}}});
+    child
+        .stdin
+        .take()
+        .expect("输入")
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .expect("请求");
+    let (socket, _) = listener.accept().await.expect("接收");
+    let mut socket = BufReader::new(socket);
+    let mut line = String::new();
+    socket.read_line(&mut line).await.expect("读取意图");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&line).expect("意图"),
+        request["params"]
+    );
+    let probe = "OPENAPE-CHECK 0123456789abcdef\n";
+    socket
+        .get_mut()
+        .write_all(probe.as_bytes())
+        .await
+        .expect("写前探测");
+    line.clear();
+    socket.read_line(&mut line).await.expect("探测回声");
+    assert_eq!(line, probe);
+    let reply = serde_json::json!({"Err":diagnostic});
+    socket
+        .get_mut()
+        .write_all(format!("{reply}\n").as_bytes())
+        .await
+        .expect("返回诊断");
+    drop(socket);
+    let output = child.wait_with_output().await.expect("MCP 结束");
+    assert!(output.status.success());
+    serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("MCP 返回")["result"].clone()
+}
+
+#[tokio::test]
+async fn batch_cli_and_mcp_processes_keep_four_faults_without_retry() {
+    let target = Target::variable("gain").with_field("values[0]");
+    let cases = [
+        Diagnostic::out_of_range(
+            FaultCode::from_const(Domain::Session, 15),
+            Severity::Error,
+            "越界",
+            target.clone(),
+            "0..=1".into(),
+            "2".into(),
+        ),
+        Diagnostic::lease_expired(
+            FaultCode::from_const(Domain::Session, 21),
+            Severity::Error,
+            "写权到期",
+            Target::session("lease").with_field("token"),
+            "lease_expired",
+        ),
+        Diagnostic::timeout(
+            FaultCode::from_const(Domain::Xcp, 1),
+            Severity::Error,
+            "等待超时",
+            Some(target.clone()),
+            "无回执",
+        ),
+        Diagnostic::rollback_failed(
+            FaultCode::from_const(Domain::Session, 13),
+            Severity::Error,
+            "恢复失败",
+            Some(target),
+            ["gain"],
+            [openape_diag::Cause::new("未恢复")],
+        )
+        .with_detail(DetailLevel::Summary, "batch_no", || "tx-7".into()),
+    ];
+    for diagnostic in cases {
+        let mut mock = MockDaemon::new();
+        if diagnostic.code().get() == 4021 {
+            let mut status = Status::failed_precondition("写权到期");
+            attach_diagnostic(status.metadata_mut(), &diagnostic, true);
+            mock.write_failure = Some(status);
+        } else {
+            mock.batch_failure = Some(diagnostic.clone());
+        }
+        let (url, server) = serve(mock.clone()).await;
+        for json in [true, false] {
+            let output = run_batch_cli(&url, json).await;
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(diagnostic.exit_code()))
+            );
+            let text = String::from_utf8(output.stderr).expect("CLI 错误");
+            assert!(!text.contains("private-device-text"));
+            if json {
+                assert_eq!(
+                    serde_json::from_str::<Diagnostic>(&text).expect("CLI 诊断"),
+                    diagnostic
+                );
+            } else {
+                assert!(text.contains(&diagnostic.to_string()), "{text}");
+            }
+        }
+        server.abort();
+        let events = mock.snapshot();
+        assert_eq!(events.len(), 6);
+        for sequence in events.as_chunks::<3>().0 {
+            assert_eq!(
+                sequence.as_slice(),
+                [
+                    Event::Acquire {
+                        kind: "cli".into(),
+                        name: "fixture".into()
+                    },
+                    Event::Write {
+                        lease: Some("server-token".into())
+                    },
+                    Event::Release {
+                        lease: Some("server-token".into())
+                    },
+                ]
+            );
+        }
+        let projected = diagnostic.for_assisted_batch(&["gain", "bias"]);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            run_batch_mcp(&projected),
+        )
+        .await
+        .expect("MCP 限时");
+        let fields = &result["structuredContent"];
+        assert_eq!(result["isError"], true);
+        assert_eq!(fields["auto_retry_allowed"], false);
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .expect("提示")
+                .contains(&projected.to_string())
+        );
+        assert_eq!(
+            serde_json::from_value::<Diagnostic>(fields.clone()).expect("MCP 诊断"),
+            projected
+        );
+        assert_eq!(projected.code(), diagnostic.code());
+        assert_eq!(projected.execution(), diagnostic.execution());
+        assert_eq!(projected.recovery(), diagnostic.recovery());
+        assert_eq!(projected.retry().kind(), diagnostic.retry().kind());
+    }
+}
+
+#[tokio::test]
+async fn batch_cli_sends_one_rpc_and_treats_lost_receipt_as_unknown() {
+    for fail in [false, true] {
+        let mut mock = MockDaemon::new();
+        if fail {
+            mock.write_failure = Some(Status::unavailable("private-device-text"));
+        }
+        let (url, server) = serve(mock.clone()).await;
+        let output = run_batch_cli(&url, true).await;
+        server.abort();
+        assert_eq!(mock.snapshot().len(), 3);
+        assert_eq!(output.status.success(), !fail);
+        if fail {
+            let diagnostic: Diagnostic = serde_json::from_slice(&output.stderr).expect("故障");
+            assert_eq!(
+                diagnostic.execution(),
+                openape_diag::ExecutionState::Unknown
+            );
+            assert!(diagnostic.detail("batch_no").is_some());
+            assert!(!diagnostic.auto_retry_allowed());
+        } else {
+            let receipt: proto::BatchWriteResult =
+                serde_json::from_slice(&output.stdout).expect("回执");
+            assert!(receipt.committed);
+            assert_eq!(receipt.written.len(), 2);
+        }
+    }
 }

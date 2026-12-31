@@ -73,9 +73,34 @@ where
 
     match (operation_result, release_result) {
         (Ok(value), Ok(())) => Ok(value),
-        (Ok(_), Err(release)) => Err(release.with_context("operation", "completed")),
+        (Ok(_), Err(release)) => {
+            let diagnostic = Diagnostic::new(
+                release.code(),
+                release.severity(),
+                "主操作已完成，释放写权未确认",
+            )
+            .with_target(Target::session("lease").with_field("release"))
+            .with_execution(openape_diag::ExecutionState::Succeeded)
+            .with_recovery(openape_diag::RecoveryState::Unknown)
+            .with_detail(DetailLevel::Summary, "operation", || "completed".into())
+            .with_unconfirmed_release();
+            Err(attach_diagnostic_fields(
+                Fault::new(
+                    diagnostic.code(),
+                    diagnostic.severity(),
+                    diagnostic.message(),
+                ),
+                &diagnostic,
+            ))
+        }
         (Err(operation), Ok(())) => Err(operation),
-        (Err(operation), Err(release)) => Err(operation.with_cause(release)),
+        (Err(operation), Err(release)) => {
+            let diagnostic = carried_diagnostic(&operation)
+                .unwrap_or_else(|| Diagnostic::from_fault(&operation))
+                .with_cause(Cause::new("释放写权未确认").with_code(release.code()))
+                .with_unconfirmed_release();
+            Err(attach_diagnostic_fields(operation, &diagnostic))
+        }
     }
 }
 
@@ -163,7 +188,7 @@ fn metadata_diagnostic(metadata: &MetadataMap, message: &str) -> Option<Diagnost
     })
 }
 
-fn attach_diagnostic_fields(mut fault: Fault, diagnostic: &Diagnostic) -> Fault {
+pub(crate) fn attach_diagnostic_fields(mut fault: Fault, diagnostic: &Diagnostic) -> Fault {
     if let Some(target) = diagnostic.target() {
         fault = attach_target_context(fault, target);
     }
@@ -368,6 +393,7 @@ mod tests {
     struct FakeLease {
         calls: Arc<Mutex<Vec<String>>>,
         acquire_error: bool,
+        release_error: bool,
     }
 
     impl LeaseRpc for FakeLease {
@@ -391,8 +417,12 @@ mod tests {
         fn release_lease(&mut self, token: &str) -> impl Future<Output = Result<(), Fault>> + Send {
             let calls = Arc::clone(&self.calls);
             let token = token.to_owned();
+            let release_error = self.release_error;
             async move {
                 calls.lock().unwrap().push(format!("release:{token}"));
+                if release_error {
+                    return Err(daemon_fault("private-release-error"));
+                }
                 Ok(())
             }
         }
@@ -404,6 +434,7 @@ mod tests {
         let mut lease = FakeLease {
             calls: Arc::clone(&calls),
             acquire_error: false,
+            release_error: false,
         };
 
         let value = with_cli_lease(&mut lease, "writer", |token| async move {
@@ -429,6 +460,7 @@ mod tests {
         let mut lease = FakeLease {
             calls: Arc::clone(&calls),
             acquire_error: false,
+            release_error: false,
         };
 
         let fault = with_cli_lease(&mut lease, "writer", |_| async {
@@ -448,11 +480,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn release_failure_preserves_primary_result_and_disables_retry() {
+        for completed in [false, true] {
+            let mut lease = FakeLease {
+                release_error: true,
+                ..Default::default()
+            };
+            let fault = with_cli_lease(&mut lease, "writer", |_| async {
+                if completed {
+                    return Ok(());
+                }
+                let diagnostic = Diagnostic::lease_expired(
+                    FaultCode::from_const(Domain::Session, 21),
+                    Severity::Error,
+                    "写权到期",
+                    Target::session("lease").with_field("token"),
+                    "lease_expired",
+                );
+                Err(attach_diagnostic_fields(
+                    Fault::new(
+                        diagnostic.code(),
+                        diagnostic.severity(),
+                        diagnostic.message(),
+                    ),
+                    &diagnostic,
+                ))
+            })
+            .await
+            .expect_err("未确认释放");
+            let diagnostic = carried_diagnostic(&fault).expect("共享诊断");
+            assert_eq!(diagnostic.detail("lease_release"), Some("unconfirmed"));
+            assert!(!diagnostic.auto_retry_allowed());
+            assert!(!crate::output::render_fault(&fault, true).contains("private-release-error"));
+            if completed {
+                assert_eq!(diagnostic.execution(), ExecutionState::Succeeded);
+                assert_eq!(diagnostic.detail("operation"), Some("completed"));
+            } else {
+                assert_eq!(diagnostic.code().get(), 4021);
+                assert_eq!(diagnostic.execution(), ExecutionState::Rejected);
+                assert_eq!(diagnostic.recovery(), RecoveryState::NotRequired);
+                assert_eq!(diagnostic.causes().len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn acquisition_failure_never_calls_release() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut lease = FakeLease {
             calls: Arc::clone(&calls),
             acquire_error: true,
+            release_error: false,
         };
 
         let fault = with_cli_lease(&mut lease, "writer", |_| async { Ok::<_, Fault>(()) })

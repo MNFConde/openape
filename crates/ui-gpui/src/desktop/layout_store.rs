@@ -551,6 +551,101 @@ mod tests {
     }
 
     #[test]
+    fn virtual_displays_restore_native_across_scale_change_unplug_and_redock() {
+        use super::super::layout::{
+            Controller, DisplayArea, Extent, display_for_rect, recover_native,
+        };
+        use gpui::DisplayId;
+        // GPUI exposes logical work areas. Model 100%, 125%, 150% without changing host settings.
+        let primary = DisplayArea {
+            id: DisplayId::new(1),
+            key: "primary".into(),
+            primary: true,
+            visible: FloatRect {
+                x: 0.,
+                y: 0.,
+                width: 1920.,
+                height: 1040.,
+            },
+        };
+        let bounds = Extent::new(1320., 820.);
+        let directory = TempDir::new("virtual-displays");
+        for scale in [1., 1.25, 1.5] {
+            let width = 2560. / scale;
+            for x in [-width, 1920.] {
+                let secondary = DisplayArea {
+                    id: DisplayId::new(2),
+                    key: "secondary".into(),
+                    primary: false,
+                    visible: FloatRect {
+                        x,
+                        y: -160.,
+                        width,
+                        height: 1400. / scale,
+                    },
+                };
+                let displays = [primary.clone(), secondary.clone()];
+                let mut layout = Controller::new();
+                layout.float(bounds);
+                layout.enter_native(bounds);
+                let rect = FloatRect {
+                    x: x + width - 780.,
+                    y: 80.,
+                    width: 760.,
+                    height: 620.,
+                };
+                let selected = display_for_rect(rect, &displays).expect("跨屏定位");
+                assert_eq!(selected.id, secondary.id);
+                let mut snapshot = sample_snapshot();
+                snapshot.layout = layout.snapshot();
+                snapshot.native = NativePlacement {
+                    display: Some(selected.key.clone()),
+                    rect: Some(rect),
+                };
+                save(&directory.0, &snapshot).expect("持久化跨屏布局");
+                let stored = load(&directory.0).expect("读取布局").expect("保存记录");
+                let mut reopened = Controller::new();
+                reopened.restore(&stored.layout, bounds);
+                assert!(reopened.is_native());
+                let target = recover_native(&stored.native, &displays);
+                assert_eq!(target.display, Some(secondary.id));
+                assert_eq!(target.rect, rect);
+                // Re-enumerated screen has a new numeric id and a smaller logical work area.
+                let changed = DisplayArea {
+                    id: DisplayId::new(3),
+                    visible: FloatRect {
+                        x: -1280.,
+                        y: 0.,
+                        width: 1280.,
+                        height: 680.,
+                    },
+                    ..secondary
+                };
+                for areas in [
+                    &[changed.clone(), primary.clone()][..],
+                    std::slice::from_ref(&primary),
+                ] {
+                    let target = recover_native(&stored.native, areas);
+                    let expected = &areas[0];
+                    assert_eq!(target.display, Some(expected.id));
+                    let r = target.rect;
+                    let a = expected.visible;
+                    assert!(
+                        r.x >= a.x
+                            && r.y >= a.y
+                            && r.x + r.width <= a.x + a.width
+                            && r.y + r.height <= a.y + a.height
+                    );
+                }
+                reopened.leave_native();
+                reopened.dock(Some(DockSide::Right), bounds);
+                assert_eq!(reopened.snapshot().surface, Surface::Docked);
+                assert_eq!(reopened.dock_side(), DockSide::Right);
+            }
+        }
+    }
+
+    #[test]
     fn saved_snapshot_contains_only_layout_fields() {
         let encoded = encode(&sample_snapshot()).expect("编码布局");
         assert!(encoded.starts_with(&format!("{HEADER}\n")));

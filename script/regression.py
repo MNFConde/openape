@@ -198,6 +198,7 @@ SCENARIOS: tuple[Scenario, ...] = (
                 "--test", "structured_diagnostics",
                 "-p", "openape-desktop-source", "--test", "desktop_session",
                 "--test", "assisted_script",
+                "--test", "assisted_queries",
                 "--test", "assisted_lease",
                 "--test", "assisted_formats",
                 "--test", "assisted_config",

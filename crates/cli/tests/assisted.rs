@@ -863,3 +863,61 @@ fn script_lifecycle_uses_one_approval_per_action_and_never_retries_denial() {
         }
     }
 }
+
+#[test]
+fn history_gap_stops_mcp_and_requires_a_new_invitation() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("监听");
+    let mut process = Command::new(env!("CARGO_BIN_EXE_openape"))
+        .arg("mcp")
+        .env(
+            "OPENAPE_ASSIST_PORT",
+            listener.local_addr().expect("端口").port().to_string(),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("MCP");
+    let request = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"operation_history","arguments":{"follow_seconds":1},"_meta":{"progressToken":"gap"}}});
+    writeln!(process.stdin.take().expect("标准输入"), "{request}").expect("请求");
+    let (mut socket, _) = listener.accept().expect("收到连接");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("超时");
+    let mut lines = BufReader::new(socket.try_clone().expect("读取")).lines();
+    lines.next().expect("订阅").expect("意图");
+    writeln!(socket, "OPENAPE-FEED-1").expect("允许");
+    lines.next().expect("订阅").expect("订阅帧");
+    for frame in [
+        json!({"type":"snapshot","schema_version":1,"watermark":0,"truncated":false,"events":[]}),
+        json!({"type":"gap","schema_version":1,"from_seq":1,"to_seq":3,"watermark":3,"reason":"missed"}),
+        json!({"type":"finished","schema_version":1,"watermark":3}),
+    ] {
+        writeln!(socket, "{frame}").expect("帧");
+    }
+    let output = process.wait_with_output().expect("退出");
+    assert!(output.status.success());
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .expect("UTF-8")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("JSON"))
+        .collect();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let gap: Value = serde_json::from_str(rows[1]["params"]["message"].as_str().expect("缺口通知"))
+        .expect("缺口帧");
+    assert_eq!(gap["type"], "gap");
+    assert_eq!(
+        rows[2]["result"]["structuredContent"]["mcp_code"],
+        "MCP_STOP"
+    );
+    assert!(
+        rows[2]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("错误说明")
+            .contains("缺口至 #3")
+    );
+    listener.set_nonblocking(true).expect("非阻塞");
+    assert_eq!(
+        listener.accept().expect_err("不得重连").kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

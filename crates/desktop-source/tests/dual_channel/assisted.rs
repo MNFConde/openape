@@ -1198,3 +1198,53 @@ async fn page_switch_checks_baseline_and_approval_before_changing_demo() {
     }
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn manual_staging_and_approved_batch_reject_same_range_without_writing() {
+    use tokio::io::AsyncReadExt as _;
+    let daemon = DemoHarness::start("batch-diagnostic-range").await;
+    let mut editor = Editor::new(daemon.port);
+    editor
+        .run_detailed(Action::Acquire)
+        .await
+        .expect("取得人工写权");
+    editor
+        .run_detailed(Action::Read("cal_kp".into()))
+        .await
+        .expect("读基线");
+    let error = editor
+        .stage_detailed("cal_kp=20000000000")
+        .expect_err("越界");
+    let manual: openape_diag::Diagnostic =
+        serde_json::from_str(&error.diagnostic_json().expect("手动复制诊断")).expect("编辑器 JSON");
+    assert!(error.report().contains(&manual.to_string()));
+    editor
+        .run_detailed(Action::Release)
+        .await
+        .expect("释放人工写权");
+    let (intent, mut client) = file_or_device_request(p::AssistedAction::CalibrationBatchWrite {
+        changes: vec![p::BatchChange {
+            symbol: "cal_kp".into(),
+            shape: vec![],
+            expected: vec![1.5],
+            values: vec![2.0e10],
+        }],
+    })
+    .await;
+    let (_stop, rx) = oneshot::channel();
+    let local = intent.approve(daemon.port, rx).await.expect_err("预检拒绝");
+    assert!(local.contains("超出量程"), "{local}");
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire).await.expect("MCP 诊断");
+    let result: Result<String, Box<openape_diag::Diagnostic>> =
+        serde_json::from_slice(&wire).expect("结构化错误");
+    let public = result.expect_err("拒绝");
+    assert_eq!(*public, manual.for_assisted_batch(&["cal_kp"]));
+    assert_eq!(public.code().get(), 4015);
+    assert_eq!(public.actual(), manual.actual());
+    assert_eq!(public.expected(), manual.expected());
+    assert_eq!(public.target(), manual.target());
+    assert!(!public.auto_retry_allowed());
+    assert!(audits(daemon.port).await.is_empty());
+    daemon.stop().await;
+}

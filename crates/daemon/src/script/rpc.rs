@@ -105,21 +105,29 @@ impl p::script_runtime_server::ScriptRuntime for OpenApeService {
                     false
                 }
             }
-            "deploy" => {
-                let warmup = WarmupPlan {
-                    samples: vec![BatchIn::empty(
-                        1,
-                        id.script_generation.saturating_add(1),
-                        id.epoch.unwrap_or_default(),
-                        1,
-                    )],
-                    max_step_us: None,
-                };
-                matches!(
-                    handle.swap_inline_checked(&id, &source, &warmup).await,
-                    SwapOutcome::Switched { .. }
-                )
-            }
+            // 必测样例和本机预算由内联换版入口统一注入，RPC 不接受客户端覆盖。
+            "deploy" => match handle
+                .swap_inline_checked(&id, &source, &WarmupPlan::default())
+                .await
+            {
+                SwapOutcome::Switched { .. } => true,
+                SwapOutcome::Rejected { error } => {
+                    journal("script_failed")?;
+                    // 只透出宿主配置提示与稳定码，避免把 Lua 错误正文带到协作端。
+                    let hint = handle
+                        .inner
+                        .lock()
+                        .await
+                        .deploy_budget
+                        .err()
+                        .unwrap_or("候选未通过，核对运行报告后重新审批");
+                    return Err(Status::failed_precondition(format!(
+                        "{}：{hint}",
+                        error.code().as_str()
+                    )));
+                }
+                _ => false,
+            },
             _ => matches!(
                 handle.rollback_checked(&id).await,
                 SwapOutcome::RolledBack { .. }

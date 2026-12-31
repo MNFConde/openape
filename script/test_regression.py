@@ -171,7 +171,7 @@ class MatrixTests(unittest.TestCase):
                 "openape-daemon": {"adapter", "config_tx", "script_intent"},
                 "openape-script": {"lifecycle"},
                 "openape-cli": {"assisted", "mcp_resources_prompts", "structured_diagnostics"},
-                "openape-desktop-source": {"assisted_script", "assisted_lease", "assisted_config",
+                "openape-desktop-source": {"assisted_queries", "assisted_script", "assisted_lease", "assisted_config",
                                            "assisted_dual", "assisted_formats", "report"},
             },
             "udp-loopback": {

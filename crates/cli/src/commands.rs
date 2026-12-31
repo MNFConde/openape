@@ -264,11 +264,7 @@ pub struct DaemonClients {
 
 /// 连到 daemon。`write`/`page` 那几条命令也走这里，避免两套连接逻辑。
 pub async fn connect_daemon(url: &str) -> Result<DaemonClients, Fault> {
-    let channel = tonic::transport::Endpoint::new(url.to_owned())
-        .map_err(|err| daemon_fault(format!("连不上 daemon {url}：{err}")))?
-        .connect()
-        .await
-        .map_err(|err| daemon_fault(format!("连不上 daemon {url}：{err}")))?;
+    let channel = daemon_channel(url).await?;
     Ok(DaemonClients {
         catalog: openape_proto::catalog_client::CatalogClient::new(channel.clone()),
         loader: openape_proto::project_loader_client::ProjectLoaderClient::new(channel.clone()),
@@ -279,6 +275,14 @@ pub async fn connect_daemon(url: &str) -> Result<DaemonClients, Fault> {
         project: ProjectClient::new(channel.clone()),
         metrics: MetricsClient::new(channel),
     })
+}
+
+pub(crate) async fn daemon_channel(url: &str) -> Result<Channel, Fault> {
+    tonic::transport::Endpoint::new(url.to_owned())
+        .map_err(|err| daemon_fault(format!("连不上 daemon {url}：{err}")))?
+        .connect()
+        .await
+        .map_err(|err| daemon_fault(format!("连不上 daemon {url}：{err}")))
 }
 
 /// daemon 侧的失败。归会话域：设备在 daemon 手里，问题出在那条会话上。

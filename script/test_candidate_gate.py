@@ -118,19 +118,27 @@ class CandidateGateTests(unittest.TestCase):
                 )
                 path.write_text("\n".join(lines) + "\n")
                 if row["target"] == diagnostics.GUIDE:
-                    path.write_bytes(json.dumps(diagnostics.SUMMARY, sort_keys=True).encode())
+                    trace = [[1, "dto", 0], [2, "slow_consumer", 3], [5, "dto", 0], [6, "dto", 0]]
+                    path.write_bytes(json.dumps(dict(diagnostics.SUMMARY, deliveries=trace),
+                                                sort_keys=True).encode())
                 row["observed"] = diagnostics.observed_evidence(
                     row, path.read_text(encoding="utf8"))
+                guide = row["target"] == diagnostics.GUIDE
+                ports = [43123] if row["target"] == "runtime_e2e" else []
                 row["cleanup_receipt"] = diagnostics.cleanup_receipt(
-                    diagnostics.GUIDE_SCOPE if row["target"] == diagnostics.GUIDE
-                    else diagnostics.TEST_SCOPE,
-                    0, descendants=None if row["target"] == diagnostics.GUIDE else 0,
-                    locks=0, listeners=2 if row["target"] == diagnostics.GUIDE else 0,
+                    diagnostics.GUIDE_SCOPE if guide else diagnostics.TEST_SCOPE,
+                    0, descendants=None if guide else 0, locks=int(guide),
+                    listeners=3 if guide else len(ports), ports=None if guide else ports,
                 )
+                if not guide:
+                    with path.open("ab") as output:
+                        output.write((diagnostics.resource_record(row["cleanup_receipt"]) + "\n").encode())
                 row.update(status="passed", elapsed=1, exit_code=0,
                            sha256=self.sha256(path))
                 row["cleanup_receipt"].update(case_id=row["case_id"], attachment_sha256=row["sha256"])
             (directory / "results.json").write_text(json.dumps(cases))
+            for stage in ("software", "combined"):
+                diagnostics._write_stage(directory, cases, stage)
 
     def test_diagnostics_reject_bad_identity_missing_and_untrusted_evidence(self):
         data = self.manifest()

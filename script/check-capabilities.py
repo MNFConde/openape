@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -43,12 +44,18 @@ MIN_IMPLEMENTED_TOOLS = 77
 MAX_EXEMPT_CAPABILITIES = 5
 MIN_PARTIAL_EVENT_CHAINS = 77
 SHARED_EVENT_ACTIONS = {
+    "propose": "IntentShown",
+    "begin_step": "StepStarted",
+    "takeover": "TakenOver",
     "confirm": "Confirmed",
     "reject": "Denied",
     "finish_step": "StepFinished",
     "disconnect": "Disconnected",
 }
 SHARED_EVENT_VALUES = {
+    "propose": "intent_shown",
+    "begin_step": "step_started",
+    "takeover": "taken_over",
     "confirm": "confirmed",
     "reject": "denied",
     "finish_step": "step_finished",
@@ -426,7 +433,7 @@ def _skip_rust_space(masked, index, limit):
     return index
 
 
-def _match_arms(body, scrutinee):
+def _match_arms(body, scrutinee, *, literal_patterns=False):
     masked = _mask_rust_tokens(body)
     match = re.search(rf"\bmatch\s+{re.escape(scrutinee)}\s*\{{", masked)
     if match is None:
@@ -456,7 +463,7 @@ def _match_arms(body, scrutinee):
             index += 1
         if arrow < 0:
             raise ValueError(f"match {scrutinee} 分支缺少 =>")
-        pattern = masked[arm_start:arrow].strip()
+        pattern = (body if literal_patterns else masked)[arm_start:arrow].strip()
         index = _skip_rust_space(masked, arrow + 2, close_brace)
         expr_start = index
         if index < close_brace and masked[index] == "{":
@@ -599,6 +606,201 @@ def _validate_shared_event_chain(root, errors):
             errors.append(
                 f"共享 UI 事件链 AuditAction::{action} 业务映射无效"
             )
+
+
+MCP_LOG_REGISTRY = Path("crates/cli/src/script/mcp.rs")
+LOCAL_EVENT_TOOLS = {
+    "diagnostics_doctor": "diagnostics.doctor",
+    "script_capabilities": "script.capabilities",
+    "script_check": "script.check",
+    "script_verify": "script.verify",
+    "script_samples": "script.samples",
+    "adapter_vector_cases": "script.vector_cases",
+    "script_probe": "script.probe",
+}
+
+
+@lru_cache(maxsize=8)
+def _event_routes(ui, history, read, script, log):
+    """按生产分发链推导证据上限，不能从清单自证。"""
+    def require(source, function, *parts):
+        body = _mask_rust(_rust_function_body(source, function), mask_strings=True)
+        code = re.sub(r"\s+", "", body)
+        for part in parts:
+            if part not in code:
+                raise ValueError(f"{function} 缺少事件路径 {part}")
+
+    require(log, "handle_request", "letresult=dispatch(request);", "append_session_log(method,request,outcome)")
+    require(log, "read_resource", "session_log_text()")
+    require(history, "capture", "letaudit=safety.audit();", "entry.seq", "entry.operation.map(",
+            "Source::Ai=>", "Source::Human=>")
+    require(log, "append_session_log", "entries.push_back(SessionLogEntry{", "registered_tool(request)")
+    require(log, "registered_tool", "tool_list()", ".find(|s|s.as_str()==name)")
+    require(history, "assist_intent", "capability:capability.to_owned()", "actor:Actor::ai(")
+    require(ui, "invite", "letcapability=intent.capability()", "panel.safety.propose(",
+            "intent.operation_intent(id,label.clone(),parameters)")
+    require(history, "operation_intent", "assist_intent(id,capability,", "self.scalar_change()", "self.raw_change()", "self.batch_changes()")
+    require(ui, "decide", "panel.safety.confirm(", "panel.safety.reject(",
+            "panel.safety.begin_step(", "panel.safety.finish_step(", "intent.approve(")
+    require(ui, "assist_bar", "panel.safety.takeover(")
+    require(ui, "diagnostics_bar", ".on_click(", "view.query_local(kind,title,cx)")
+    require(ui, "query_local", "assist_intent(id,kind.capability(),", "intent.actor=human()",
+            "panel.safety.propose(", "panel.safety.begin_step(", "assist_read::read(port,kind)",
+            "panel.safety.finish_step(")
+    require(history, "approve", "self.read_kind()", "assist_read::read(port,kind)")
+
+    assisted = set()
+    for pattern, _, expr in _match_arms(_rust_function_body(script, "call_tool"), "name",
+                                        literal_patterns=True):
+        if re.match(r"crate\s*::\s*assisted\s*::\s*call\s*\(\s*name\s*,\s*arguments\s*,", expr):
+            assisted.update(_pattern_literal_names(pattern))
+    kinds = _read_kind_capability_map(read)
+    action_ids = _action_capability_map(history, kinds)
+    routes = {name: (cap_id, "session_log") for name, cap_id in LOCAL_EVENT_TOOLS.items()}
+    for variant, cap_id in action_ids.items():
+        tool = _snake_case(variant)
+        if tool not in assisted:
+            raise ValueError(f"{tool} 未分发至桌面协作审批")
+        routes[tool] = (cap_id, "desktop_approval")
+    bar = _mask_rust(_rust_function_body(ui, "diagnostics_bar"), mask_strings=True)
+    buttons = re.search(r"for\s*\(\s*kind\s*,\s*title\s*\)\s*in\s*\[(.*?)\]", bar, re.S)
+    visible = re.findall(r"\(\s*ReadKind\s*::\s*(\w+)\s*,", buttons[1] if buttons else "")
+    queries = {}
+    for pattern, _, expr in _match_arms(_rust_function_body(history, "read_kind"), "&self.action"):
+        action = re.fullmatch(r"AssistedAction\s*::\s*(\w+)\s*\{\s*\}", pattern)
+        if action:
+            kind = re.fullmatch(r"Some\(ReadKind::(\w+)\)", re.sub(r"\s+", "", expr).strip("{}"))
+            if kind is None or action[1] in queries:
+                raise ValueError(f"{action[1]} 只读分发无效")
+            queries[action[1]] = kind[1]
+    # MemoryRead 有地址/长度参数，不走无参诊断栏。
+    for kind, cap_id in kinds.items():
+        if kind == "MemoryRead":
+            continue
+        if visible.count(kind) != 1:
+            raise ValueError(f"{cap_id} 人工查询按钮缺失或重复")
+        if queries.get(kind) != kind or action_ids.get(kind) != cap_id:
+            raise ValueError(f"{cap_id} 人工与 MCP 查询分发不一致")
+        routes[_snake_case(kind)] = (cap_id, "desktop_query")
+    return routes
+
+
+APPROVAL_MATRIX = ("crates/desktop-source/tests/desktop_session.rs",
+                   "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp")
+QUERY_MATRIX = ("crates/desktop-source/tests/assisted_queries.rs",
+                "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit")
+LOCAL_MATRIX = ("crates/cli/tests/mcp_resources_prompts.rs",
+                "local_session_tools_match_cli_results_permissions_and_redacted_log")
+LOCAL_FAILURES = (LOCAL_MATRIX[0], "local_script_failures_match_cli_diagnostics_and_session_outcomes")
+EVENT_TESTS = {
+    "desktop_approval": (APPROVAL_MATRIX,),
+    "desktop_query": (APPROVAL_MATRIX, QUERY_MATRIX),
+    "session_log": (LOCAL_MATRIX, LOCAL_FAILURES),
+}
+
+
+def _approval_cases(root, routes):
+    source = root / "crates/desktop-source/tests/support/approval.jsonl"
+    rows = [json.loads(line) for line in source.read_text(encoding="utf-8").splitlines()]
+    expected = {(name, cap) for name, (cap, route) in routes.items() if route != "session_log"}
+    actual = set()
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get("arguments"), dict)
+                or not isinstance(row.get("name"), str) or not isinstance(row.get("capability"), str)):
+            raise ValueError("审批夹具字段无效")
+        actual.add((row["name"], row["capability"]))
+    if len(rows) != len(expected) or actual != expected:
+        raise ValueError("审批夹具与实际桌面分发集合不符")
+
+
+def _run_event_tests(root, binary):
+    """仅接受本轮成功执行的具名测试，零匹配、忽略和提前退出均失败。"""
+    for path, name in (APPROVAL_MATRIX, QUERY_MATRIX, LOCAL_MATRIX, LOCAL_FAILURES):
+        crate = "openape-" + Path(path).parts[1]
+        command = ["cargo", "test", "--locked", "-p", crate, "--test", Path(path).stem,
+                   name, "--", "--exact", "--format", "pretty"]
+        result = subprocess.run(command, cwd=root, env={**os.environ, "OPENAPE_TEST_CLI": str(binary.resolve())},
+                                text=True, encoding="utf-8", stdout=subprocess.PIPE, timeout=600)
+        if result.returncode or f"test {name} ... ok" not in result.stdout.splitlines():
+            raise ValueError(f"操作事件对账未通过 {name}: {result.stdout[-2000:]}")
+        print(f"PASS: {name}")
+
+
+def _check_event_routes(root, capabilities, errors):
+    try:
+        routes = _event_routes(*(
+            _read_source(root / path)[0].split("#[cfg(test)]", 1)[0]
+            for path in (SHARED_UI_REGISTRY, HISTORY_REGISTRY, READ_KIND_REGISTRY,
+                         SCRIPT_REGISTRY, MCP_LOG_REGISTRY)
+        ))
+        _approval_cases(root, routes)
+    except (OSError, UnicodeError, ValueError) as exc:
+        errors.append(f"操作事件路径无法核验: {exc}")
+        return
+    for cap in capabilities:
+        if not isinstance(cap, dict) or not isinstance(cap.get("operation_events"), dict):
+            continue
+        events, mcp = cap["operation_events"], cap.get("mcp")
+        if not isinstance(mcp, dict):
+            continue
+        cap_id = cap.get("id")
+        if mcp.get("status") == "exempt":
+            if events.get("status") != "gap" or "route" in events:
+                errors.append(f"{cap_id} 纯视觉豁免不得计入操作事件覆盖")
+            continue
+        tool = mcp.get("tool")
+        if not isinstance(tool, str):
+            continue
+        route = events.get("route")
+        if routes.get(tool) != (cap_id, route):
+            errors.append(f"{cap_id} 的操作事件路径与生产分发不一致: {tool}")
+        human = cap.get("human")
+        if route == "desktop_query" and not (isinstance(human, list) and any(
+            isinstance(h, dict) and h.get("kind") == "desktop-ui"
+            and h.get("entry") == SHARED_UI_REGISTRY.as_posix()
+            and h.get("symbol") == "Workspace::query_local" for h in human
+        )):
+            errors.append(f"{cap_id} 缺少人工查询事件入口")
+        required = list(EVENT_TESTS.get(route, ())) if isinstance(route, str) else []
+        if events.get("status") == "present" and (
+            not required or events.get("verified_by") != [name for _, name in required]
+        ):
+            errors.append(f"{cap_id} 缺少对应事件对账证据，禁止标记 present")
+        if route == "session_log":
+            required.append(("crates/cli/tests/mcp_resources_prompts.rs", "mcp_session_log_is_bounded"))
+        if cap_id == "script.host_runtime":
+            required.append(("crates/desktop-source/tests/assisted_script.rs",
+                             "mcp_stdio_script_session_rejects_bad_candidates_and_restores_source"))
+        if cap_id == "calibration.batch_write":
+            cli = cap.get("cli")
+            if not isinstance(cli, list) or not any(
+                isinstance(item, dict) and item.get("kind") == "cli"
+                and item.get("entry") == "crates/cli/src/calibration.rs"
+                and item.get("symbol") == "write_batch_via_daemon"
+                and isinstance(item.get("command"), str)
+                and re.search(r"\bopenape\s+--via-daemon=\S+\s+write-batch\s+--set\s+", item["command"])
+                for item in cli
+            ):
+                errors.append(f"{cap_id} 缺少 CLI write-batch 入口")
+            required.extend([
+                ("crates/cli/src/calibration.rs", "invalid_batch_is_rejected_before_any_lease_request"),
+                ("crates/cli/tests/lease_via_daemon.rs", "batch_cli_and_mcp_processes_keep_four_faults_without_retry"),
+                ("crates/cli/tests/lease_via_daemon.rs", "batch_cli_sends_one_rpc_and_treats_lost_receipt_as_unknown"),
+                ("crates/desktop-source/tests/editor.rs", "editor_and_approved_mcp_batch_share_four_loopback_failures"),
+                ("crates/desktop-source/tests/dual_channel/assisted.rs", "manual_staging_and_approved_batch_reject_same_range_without_writing"),
+            ])
+        if cap_id == "session.operation_history":
+            required.append(("crates/cli/tests/assisted.rs", "history_gap_stops_mcp_and_requires_a_new_invitation"))
+            required.extend(("crates/desktop-source/src/assist/assist_feed.rs", name) for name in (
+                "approved_server_stops_at_gap_before_sending_later_events",
+                "approved_server_honors_stop_before_request",
+            ))
+        tests = cap.get("tests")
+        for path, name in required:
+            if not isinstance(tests, list) or not any(
+                isinstance(t, dict) and t.get("path") == path and t.get("name") == name for t in tests
+            ):
+                errors.append(f"{cap_id} 缺少操作事件测试映射 {name}")
 
 
 def load_registry(root):
@@ -851,8 +1053,9 @@ def _validate_events(events, label, errors):
         for key in ("gap", "owner", "note"):
             if not _non_empty(events.get(key)):
                 errors.append(f"{label}: operation_events.{key} 不能为空")
-    elif status == "present" and _non_empty(events.get("gap")):
-        errors.append(f"{label}: operation_events.gap 在 present 状态必须为空")
+    elif status == "present":
+        if _non_empty(events.get("gap")):
+            errors.append(f"{label}: operation_events.gap 在 present 状态必须为空")
 
 
 def _validate_special_schema(tool, schema, label, errors):
@@ -1198,6 +1401,7 @@ def check(root, data, tools, registry=None):
         _validate_capability(root, cap, seen_ids, declared_tools, errors)
 
     _validate_shared_event_chain(root, errors)
+    _check_event_routes(root, capabilities, errors)
 
     actual_tools = _parse_tools(tools, errors)
     for tool, meta in declared_tools.items():
@@ -1305,6 +1509,32 @@ def load_tools_json(path):
     return _extract_tools(json.loads(Path(path).read_text(encoding="utf-8")))
 
 
+def _verify_local_event_log(responses):
+    """核对同一进程的实际回执与日志，不将会话日志当作跨入口对账。"""
+    by_id = {}
+    for response in responses:
+        if not isinstance(response, dict) or type(response.get("id")) is not int:
+            raise ValueError("MCP 回执缺少整数请求 ID")
+        if response["id"] in by_id:
+            raise ValueError("MCP 回执重复")
+        by_id[response["id"]] = response.get("result")
+    expected = []
+    for index, tool in enumerate(LOCAL_EVENT_TOOLS, 3):
+        result = by_id.get(index)
+        # 这三项需要脚本输入，空参数必须拒绝。其余四项仅查询本地信息。
+        rejected = tool in ("script_check", "script_verify", "script_probe")
+        if not isinstance(result, dict) or result.get("isError") is not rejected:
+            raise ValueError(f"{tool} 空参数调用回执不符")
+        expected.append(f"- tools/call：{'error' if rejected else 'ok'} {tool}")
+    try:
+        log = by_id[3 + len(LOCAL_EVENT_TOOLS)]["contents"][0]["text"]
+    except (KeyError, TypeError, IndexError) as exc:
+        raise ValueError("MCP 会话日志资源不可读") from exc
+    if not isinstance(log, str) or [line for line in log.splitlines()
+                                    if line.startswith("- tools/call")] != expected:
+        raise ValueError("本地 MCP 工具事件缺失、乱序或结果与回执不一致")
+
+
 def load_tools_from_openape(binary):
     requests = "\n".join([
         json.dumps({
@@ -1318,6 +1548,12 @@ def load_tools_from_openape(binary):
             },
         }),
         json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        # 仅允许固定的本地无写入工具，不执行清单或 tools/list 传入的任意工具。
+        *(json.dumps({"jsonrpc": "2.0", "id": index, "method": "tools/call",
+                      "params": {"name": tool, "arguments": {}}})
+          for index, tool in enumerate(LOCAL_EVENT_TOOLS, 3)),
+        json.dumps({"jsonrpc": "2.0", "id": 3 + len(LOCAL_EVENT_TOOLS),
+                    "method": "resources/read", "params": {"uri": "openape://logs/session"}}),
     ]) + "\n"
     try:
         completed = subprocess.run(
@@ -1344,6 +1580,7 @@ def load_tools_from_openape(binary):
         except json.JSONDecodeError as exc:
             raise ValueError(f"{binary} mcp 输出非 JSON: {exc}") from exc
         responses.append(item)
+    _verify_local_event_log(responses)
     for item in responses:
         if item.get("id") == 2 and isinstance(item.get("result"), dict):
             tools = item["result"].get("tools")
@@ -1376,8 +1613,10 @@ def main(argv=None):
         default=str(CAPABILITIES),
         help="能力清单路径（相对仓库根或绝对路径）",
     )
-    parser.add_argument("--openape", help="openape 可执行文件，运行 mcp 获取 tools/list")
+    parser.add_argument("--openape", help="openape 可执行文件，运行 mcp 获取 tools/list 并核对本地只读工具日志")
     parser.add_argument("--tools-json", help="预采集的 tools/list JSON 文件")
+    parser.add_argument("--require-complete-events", action="store_true",
+                        help="逐项列出未完成的非豁免操作事件并阻止 P10.14 放行")
     args = parser.parse_args(argv)
 
     root = Path(args.root).resolve()
@@ -1412,6 +1651,25 @@ def main(argv=None):
     if errors:
         print(f"FAIL: {len(errors)} capability violation(s)")
         return 1
+    pending = [cap for cap in data["capabilities"] if cap["mcp"]["status"] != "exempt"
+               and cap["operation_events"]["status"] != "present"]
+    if pending:
+        print(f"PENDING: {len(pending)} capabilities lack human/MCP event reconciliation")
+        for route in ("desktop_query", "desktop_approval", "session_log", None):
+            ids = [cap["id"] for cap in pending if cap["operation_events"].get("route") == route]
+            if ids:
+                print(f"  {route or 'gap'} ({len(ids)}): {', '.join(ids)}")
+        if args.require_complete_events:
+            return 1
+    if args.require_complete_events:
+        if args.tools_json:
+            print("FAIL: 事件对账必须提供实际 CLI")
+            return 1
+        try:
+            _run_event_tests(root, binary)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"FAIL: {exc}")
+            return 1
     implemented = sorted(
         cap["mcp"]["tool"]
         for cap in data["capabilities"]

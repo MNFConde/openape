@@ -42,6 +42,7 @@ struct MockState {
     characteristics: p::ProjectItems,
     responses: HashMap<String, p::CalibrationValues>,
     result: p::BatchWriteResult,
+    batch_diagnostic: Option<openape_diag::Diagnostic>,
     fault: Option<Fault>,
     calls: Vec<String>,
     actors: Vec<p::ActorRequest>,
@@ -233,6 +234,27 @@ impl Calibration for Mock {
             result.failure = "rejected".to_owned();
         }
         let mut response = Response::new(result);
+        if let Some(diagnostic) = &state.batch_diagnostic {
+            let encoded = openape_diag::encode_diagnostic(diagnostic);
+            let metadata = response.metadata_mut();
+            for (key, value) in encoded.headers() {
+                metadata.insert(
+                    key,
+                    tonic::metadata::MetadataValue::try_from(value).expect("摘要头"),
+                );
+            }
+            metadata.insert_bin(
+                openape_diag::DIAGNOSTIC_PAYLOAD_HEADER,
+                tonic::metadata::MetadataValue::from_bytes(encoded.payload().expect("诊断载荷")),
+            );
+            if diagnostic.execution() == openape_diag::ExecutionState::Rejected {
+                return Err(Status::with_metadata(
+                    tonic::Code::FailedPrecondition,
+                    diagnostic.message(),
+                    metadata.clone(),
+                ));
+            }
+        }
         if !response.get_ref().unrestored.is_empty() {
             response.metadata_mut().insert(
                 p::TRANSACTION_HEADER,
@@ -972,4 +994,120 @@ async fn rpc_failures_and_rejected_batches_are_not_retried() {
     let mut editor = acquired(&harness).await;
     assert!(call(&mut editor, Action::Release).await.is_err());
     assert_eq!(harness.mock.snapshot().release_leases.len(), 1);
+}
+
+async fn approved_batch_diagnostic(port: u16) -> openape_diag::Diagnostic {
+    use openape_desktop_source::assist::Intent;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("监听");
+    let mut client = tokio::net::TcpStream::connect(listener.local_addr().expect("地址"))
+        .await
+        .expect("连接");
+    let action = p::AssistedAction::CalibrationBatchWrite {
+        changes: vec![p::BatchChange {
+            symbol: "cal_kp".into(),
+            shape: vec![2],
+            expected: vec![1.0, 2.0],
+            values: vec![7.0, 8.0],
+        }],
+    };
+    let mut request = serde_json::to_vec(&action).expect("编码");
+    request.push(b'\n');
+    client.write_all(&request).await.expect("发送");
+    let intent = Intent::accept(listener).await.expect("意图");
+    let (_stop, rx) = tokio::sync::oneshot::channel();
+    let (result, wire) = tokio::join!(intent.approve(port, rx), async {
+        let mut probe = [0; 31];
+        client.read_exact(&mut probe).await.expect("探测");
+        assert!(probe.starts_with(b"OPENAPE-CHECK "));
+        client.write_all(&probe).await.expect("回送");
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.expect("读回");
+        wire
+    });
+    assert!(result.is_err());
+    let reply: Result<String, Box<openape_diag::Diagnostic>> =
+        serde_json::from_slice(&wire).expect("脱敏回执");
+    *reply.expect_err("故障诊断")
+}
+
+#[tokio::test]
+async fn editor_and_approved_mcp_batch_share_four_loopback_failures() {
+    use openape_diag::{Diagnostic, Domain, ExecutionState, FaultCode, Severity, Target};
+    let target = Target::variable("cal_kp").with_field("values[0]");
+    let failures = [
+        Diagnostic::out_of_range(
+            FaultCode::from_const(Domain::Session, 15),
+            Severity::Error,
+            "越界",
+            target.clone(),
+            "0..=5".into(),
+            "7".into(),
+        ),
+        Diagnostic::lease_expired(
+            FaultCode::from_const(Domain::Session, 21),
+            Severity::Error,
+            "写权到期",
+            Target::session("lease").with_field("token"),
+            "lease_expired",
+        ),
+        Diagnostic::timeout(
+            FaultCode::from_const(Domain::Xcp, 1),
+            Severity::Error,
+            "超时",
+            Some(target.clone()),
+            "无回执",
+        ),
+        Diagnostic::rollback_failed(
+            FaultCode::from_const(Domain::Session, 13),
+            Severity::Error,
+            "回滚失败",
+            Some(target),
+            ["cal_kp"],
+            [openape_diag::Cause::new("读回失败")],
+        ),
+    ];
+    for diagnostic in failures {
+        let mut state = source_state();
+        state.batch_diagnostic = Some(diagnostic.clone());
+        state.result.committed = false;
+        state.result.failure = "token=private-token".into();
+        if diagnostic.execution() == ExecutionState::Partial {
+            state.result.unrestored = vec!["cal_kp".into()];
+        }
+        let harness = start(state).await;
+        let mut editor = seeded(&harness).await;
+        let error = editor
+            .run_detailed(Action::Commit("cal_kp = 7 8".into()))
+            .await
+            .expect_err("人工提交应失败");
+        let json = error.diagnostic_json().expect("复制诊断");
+        assert_eq!(
+            serde_json::from_str::<Diagnostic>(&json).expect("解析"),
+            diagnostic
+        );
+        assert!(error.report().contains(&diagnostic.to_string()));
+        assert!(!error.report().contains("private-token"));
+        assert_eq!(
+            editor.draft("cal_kp").is_some(),
+            diagnostic.execution() == ExecutionState::Rejected
+        );
+        assert_eq!(harness.mock.snapshot().batches.len(), 1);
+        call(&mut editor, Action::Release).await.expect("释放");
+        harness.mock.clear();
+        let public = tokio::time::timeout(
+            Duration::from_secs(10),
+            approved_batch_diagnostic(harness.port),
+        )
+        .await
+        .expect("协作限时");
+        assert_eq!(public, diagnostic.for_assisted_batch(&["cal_kp"]));
+        assert!(!public.auto_retry_allowed());
+        let history = harness.mock.snapshot();
+        assert_eq!(history.batches.len(), 1);
+        assert_eq!(history.actors.len(), 1);
+        assert_eq!(history.release_leases.len(), 1);
+    }
 }

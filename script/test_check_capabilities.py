@@ -89,7 +89,7 @@ class CapabilityGateTests(unittest.TestCase):
         data = copy.deepcopy(self.data)
         partial = next(
             cap for cap in data["capabilities"]
-            if cap["operation_events"]["status"] == "partial"
+            if cap["operation_events"]["status"] == "present"
         )
         partial["operation_events"].update(
             status="gap", gap="P10.14", owner="P10.14", note="测试回退"
@@ -101,12 +101,18 @@ class CapabilityGateTests(unittest.TestCase):
             checker._shared_event_chain(ROOT),
             {
                 "ui_calls": {
+                    "propose": True,
+                    "begin_step": True,
+                    "takeover": True,
                     "confirm": True,
                     "reject": True,
                     "finish_step": True,
                     "disconnect": True,
                 },
                 "audit_mapping": {
+                    "propose": "intent_shown",
+                    "begin_step": "step_started",
+                    "takeover": "taken_over",
                     "confirm": "confirmed",
                     "reject": "denied",
                     "finish_step": "step_finished",
@@ -121,6 +127,10 @@ class CapabilityGateTests(unittest.TestCase):
         history_source = (ROOT / history_rel).read_text(encoding="utf-8")
         (ROOT / "tmp").mkdir(exist_ok=True)
         cases = (
+            ("ui", "safety.takeover(", "safety.other("),
+            ("history", 'AuditAction::IntentShown => "intent_shown"', 'AuditAction::IntentShown => "other"'),
+            ("history", 'AuditAction::StepStarted => "step_started"', 'AuditAction::StepStarted => "other"'),
+            ("history", 'AuditAction::TakenOver => "taken_over"', 'AuditAction::TakenOver => "other"'),
             ("ui", "safety.confirm(", "safety.confirmed("),
             ("ui", "safety.reject(", "safety.rejected("),
             ("ui", "safety.finish_step(", "safety.finish("),
@@ -654,17 +664,17 @@ class CapabilityGateTests(unittest.TestCase):
         cases = (
             (
                 "session.status",
-                lambda cap: cap["operation_events"].__setitem__("note", ""),
+                lambda cap: cap["operation_events"].update(status="partial", note=""),
                 "operation_events.note 不能为空",
             ),
             (
                 "session.channels.list",
-                lambda cap: cap["operation_events"].__setitem__("owner", ""),
+                lambda cap: cap["operation_events"].update(status="partial", owner=""),
                 "operation_events.owner 不能为空",
             ),
             (
                 "session.channels.list",
-                lambda cap: cap["operation_events"].__setitem__("gap", ""),
+                lambda cap: cap["operation_events"].update(status="partial", gap=""),
                 "operation_events.gap 不能为空",
             ),
             (
@@ -733,19 +743,19 @@ class CapabilityGateTests(unittest.TestCase):
                 "operation_events.current 不能为空",
             ),
             (
-                lambda cap: cap["operation_events"].pop("gap"),
+                lambda cap: cap["operation_events"].update(status="partial", owner="required", note="required"),
                 "operation_events.gap 不能为空",
             ),
             (
-                lambda cap: cap["operation_events"].pop("owner"),
+                lambda cap: cap["operation_events"].update(status="partial", gap="required", note="required"),
                 "operation_events.owner 不能为空",
             ),
             (
-                lambda cap: cap["operation_events"].pop("note"),
+                lambda cap: cap["operation_events"].update(status="partial", owner="required", gap="required"),
                 "operation_events.note 不能为空",
             ),
             (
-                lambda cap: cap["operation_events"].__setitem__("status", "present"),
+                lambda cap: cap["operation_events"].update(gap="unexpected"),
                 "operation_events.gap 在 present 状态必须为空",
             ),
         )
@@ -758,10 +768,129 @@ class CapabilityGateTests(unittest.TestCase):
         data = copy.deepcopy(self.data)
         events = by_id(data, "workbench.group")["operation_events"]
         events["status"] = "present"
-        events.pop("gap")
-        events.pop("owner")
+        events.pop("verified_by")
         events["note"] = "当前事件已接入"
-        self.assertEqual(checker.check(ROOT, data, self.tools), [])
+        self.assertViolation("禁止标记 present", data=data)
+
+    def test_mass_status_promotion_cannot_reuse_partial_evidence(self):
+        data = copy.deepcopy(self.data)
+        for cap in data["capabilities"]:
+            if cap["mcp"]["status"] == "implemented":
+                events = cap["operation_events"]
+                events["status"] = "present"
+                events.pop("verified_by")
+        errors = checker.check(ROOT, data, self.tools)
+        self.assertEqual(sum("禁止标记 present" in error for error in errors), 77)
+
+    def test_operation_event_paths_cannot_be_swapped_or_borrowed(self):
+        for cap_id, route in (("session.health", "desktop_approval"),
+                              ("script.check", "desktop_query"),
+                              ("workbench.group", "session_log")):
+            with self.subTest(cap=cap_id):
+                data = copy.deepcopy(self.data)
+                by_id(data, cap_id)["operation_events"]["route"] = route
+                self.assertViolation("操作事件路径与生产分发不一致", data=data)
+        data = copy.deepcopy(self.data)
+        by_id(data, "workbench.visual.hover")["operation_events"]["status"] = "partial"
+        self.assertViolation("纯视觉豁免不得计入", data=data)
+        data = copy.deepcopy(self.data)
+        by_id(data, "session.health")["human"] = by_id(data, "workbench.group")["human"]
+        self.assertViolation("缺少人工查询事件入口", data=data)
+
+    def test_source_routes_reject_cross_wiring_and_comment_decoys(self):
+        sources = [(ROOT / path).read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+                   for path in (checker.SHARED_UI_REGISTRY, checker.HISTORY_REGISTRY,
+                                checker.READ_KIND_REGISTRY, checker.SCRIPT_REGISTRY,
+                                checker.MCP_LOG_REGISTRY)]
+        routes = checker._event_routes(*sources)
+        self.assertEqual(len(routes), 77)
+        for index, old, new in (
+            (0, "(ReadKind::SessionHealth,", "(ReadKind::SessionReport,"),
+            (0, "intent.actor = human();", "// intent.actor = human();"),
+            (0, "panel.safety.finish_step(op, outcome,", "panel.safety.skip(op, outcome,"),
+            (0, "panel.safety.finish_step(operation, result,", "panel.safety.skip(operation, result,"),
+            (0, "view.query_local(kind, title, cx)", '"view.query_local(kind, title, cx)"'),
+            (1, "Some(ReadKind::SessionHealth)", "Some(ReadKind::SessionReport)"),
+            (3, "crate::assisted::call(", "crate::other::call("),
+            (4, "append_session_log(method, request, outcome);", "// append_session_log(method, request, outcome);"),
+        ):
+            with self.subTest(old=old):
+                changed = sources.copy()
+                self.assertIn(old, changed[index])
+                changed[index] = changed[index].replace(old, new)
+                with self.assertRaises(ValueError):
+                    checker._event_routes(*changed)
+
+    def test_required_event_tests_cannot_be_replaced_by_generic_tests(self):
+        for cap_id in ("script.host_runtime", "session.operation_history", "script.check"):
+            with self.subTest(cap=cap_id):
+                data = copy.deepcopy(self.data)
+                by_id(data, cap_id)["tests"] = by_id(data, "session.status")["tests"]
+                self.assertViolation("缺少操作事件测试映射", data=data)
+
+    def test_batch_cli_and_history_process_evidence_cannot_disappear(self):
+        data = copy.deepcopy(self.data)
+        batch = by_id(data, "calibration.batch_write")
+        batch["cli"] = []
+        batch["cli_note"] = "无批量写子命令"
+        self.assertViolation("缺少 CLI write-batch 入口", data=data)
+        for cap_id, name in (
+            ("calibration.batch_write", "batch_cli_and_mcp_processes_keep_four_faults_without_retry"),
+            ("session.operation_history", "history_gap_stops_mcp_and_requires_a_new_invitation"),
+        ):
+            data = copy.deepcopy(self.data)
+            cap = by_id(data, cap_id)
+            cap["tests"] = [t for t in cap["tests"] if t["name"] != name]
+            self.assertViolation(f"缺少操作事件测试映射 {name}", data=data)
+
+    def test_local_event_log_must_match_actual_responses_in_order(self):
+        rows = []
+        lines = []
+        for index, tool in enumerate(checker.LOCAL_EVENT_TOOLS, 3):
+            rejected = tool in ("script_check", "script_verify", "script_probe")
+            rows.append({"id": index, "result": {"isError": rejected}})
+            lines.append(f"- tools/call：{'error' if rejected else 'ok'} {tool}")
+        log = {"text": "\n".join(lines)}
+        rows.append({"id": 3 + len(lines), "result": {"contents": [log]}})
+        checker._verify_local_event_log(rows)
+        for changed in (lines[1:], lines[::-1], lines + lines[:1]):
+            log["text"] = "\n".join(changed)
+            with self.assertRaises(ValueError):
+                checker._verify_local_event_log(rows)
+        log["text"] = "\n".join(lines)
+        rows[0]["result"]["isError"] = True
+        with self.assertRaises(ValueError):
+            checker._verify_local_event_log(rows)
+
+    def test_strict_event_gate_requires_real_cli_and_runtime_evidence(self):
+        (ROOT / "tmp").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / "tmp") as temp:
+            tools = Path(temp) / "tools.json"
+            tools.write_text(json.dumps({"tools": self.tools}), encoding="utf-8")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = checker.main(["--tools-json", str(tools), "--require-complete-events"])
+        self.assertEqual(rc, 1)
+        report = out.getvalue()
+        self.assertIn("事件对账必须提供实际 CLI", report)
+
+    def test_incomplete_or_duplicate_desktop_cases_fail(self):
+        data = self.data["capabilities"]
+        routes = {cap["mcp"]["tool"]: (cap["id"],cap["operation_events"]["route"])
+                  for cap in data if cap["mcp"]["status"] == "implemented"}
+        checker._approval_cases(ROOT, routes)
+        routes["session_status"] = ("session.health", "desktop_approval")
+        with self.assertRaises(ValueError):
+            checker._approval_cases(ROOT, routes)
+
+    def test_zero_tests_and_ignored_tests_cannot_pass_runtime_gate(self):
+        from unittest.mock import patch
+        for output in ("running 0 tests", "test " + checker.APPROVAL_MATRIX[1] + " ... ignored"):
+            with patch.object(checker.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                run.return_value.stdout = output
+                with self.assertRaises(ValueError):
+                    checker._run_event_tests(ROOT, Path("openape"))
 
     def test_contract_and_mcp_contract_breaks_are_rejected(self):
         cases = (

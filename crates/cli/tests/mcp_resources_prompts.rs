@@ -449,3 +449,289 @@ fn mcp_session_log_is_bounded() -> Result<(), Box<dyn std::error::Error>> {
     assert!(log.len() < 4096);
     Ok(())
 }
+
+type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+// 逐次读取会话摘要，避免大段 Lua 和响应同时堵住 Windows 匿名管道。
+fn local_call(name: &str, args: Value, port: u16, error: bool) -> TestResult<Value> {
+    let rows = run_mcp(
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":name,"arguments":args,"_meta":{"progressToken":"PRIVATE-TOKEN"}
+            }}),
+            json!({"jsonrpc":"2.0","id":2,"method":"resources/read",
+               "params":{"uri":"openape://logs/session"}}),
+        ],
+        Some(port),
+    )?;
+    assert_eq!(rows.len(), 2);
+    let result = &response(&rows, 1)["result"];
+    assert_eq!(result["isError"], error, "{name}: {result}");
+    let log = response(&rows, 2)["result"]["contents"][0]["text"]
+        .as_str()
+        .ok_or("log")?;
+    let outcome = if error { "error" } else { "ok" };
+    let (_, entries) = log.split_once("\n- ").ok_or("缺少会话摘要")?;
+    assert_eq!(entries, format!("tools/call：{outcome} {name}"));
+    assert!(!log.contains("PRIVATE"));
+    Ok(result.clone())
+}
+
+fn local_cli(args: &[&str], port: u16, names: &[&str], error: bool) -> TestResult<String> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_openape"));
+    if !error {
+        command.arg("--json");
+    }
+    let run = command
+        .arg("--verbose")
+        .args(args)
+        .env("OPENAPE_ASSIST_PORT", port.to_string())
+        .output()?;
+    let stderr = String::from_utf8(run.stderr)?;
+    assert_eq!(run.status.success(), !error, "{args:?}: {stderr}");
+    assert!(!stderr.contains("PRIVATE"), "CLI 日志泄漏输入");
+    let outcome = if error { "error" } else { "ok" };
+    let entries: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("- local："))
+        .collect();
+    let expected: Vec<_> = names
+        .iter()
+        .map(|name| format!("- local：{outcome} {name}"))
+        .collect();
+    assert_eq!(entries, expected);
+    Ok(String::from_utf8(run.stdout)?.trim().to_owned())
+}
+
+fn tool_text(result: &Value) -> TestResult<&str> {
+    result["content"][0]["text"]
+        .as_str()
+        .ok_or_else(|| "缺少工具正文".into())
+}
+
+// 耗时独立测量，只有微秒数可以不同，制品大小和三类输出计数都必须相同。
+fn stable_detail(detail: &str) -> TestResult<String> {
+    let (prefix, rest) = detail.split_once("一拍耗时 ").ok_or("缺少耗时")?;
+    let (duration, suffix) = rest.split_once(" 微秒").ok_or("缺少单位")?;
+    duration.parse::<u64>()?;
+    Ok(format!("{prefix}{suffix}"))
+}
+
+struct LuaFixture(std::path::PathBuf);
+
+impl Drop for LuaFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn lua_fixture(port: u16) -> TestResult<LuaFixture> {
+    let tmp = std::env::current_dir()?
+        .ancestors()
+        .find(|dir| dir.join("crates/cli/Cargo.toml").is_file())
+        .unwrap_or(std::path::Path::new("."))
+        .join("tmp");
+    std::fs::create_dir_all(&tmp)?;
+    let path = tmp.join(format!(
+        "PRIVATE-session-{}-{}.lua",
+        std::process::id(),
+        port
+    ));
+    std::fs::File::create_new(&path)?;
+    Ok(LuaFixture(path))
+}
+
+#[test]
+fn local_session_tools_match_cli_results_permissions_and_redacted_log() -> TestResult<()> {
+    let trap = TcpListener::bind("127.0.0.1:0")?;
+    trap.set_nonblocking(true)?;
+    let port = trap.local_addr()?.port();
+    let fixture = lua_fixture(port)?;
+    let path = fixture.0.to_str().ok_or("脚本路径")?;
+
+    let samples: Value = serde_json::from_str(&local_cli(
+        &["script", "samples"],
+        port,
+        &["script_samples", "adapter_vector_cases"],
+        false,
+    )?)?;
+    let source = format!(
+        "-- PRIVATE-SOURCE\n{}",
+        samples["vector_script"].as_str().ok_or("样例")?
+    );
+    std::fs::write(path, &source)?;
+    let cases = samples["cases"].as_array().ok_or("向量用例")?;
+    assert!(!cases.is_empty());
+    for (name, args) in [
+        ("script_samples", vec!["script", "samples"]),
+        ("adapter_vector_cases", vec!["script", "samples"]),
+        ("script_capabilities", vec!["script", "capabilities"]),
+        ("diagnostics_doctor", vec!["doctor"]),
+        ("script_check", vec!["script", "check", path]),
+        ("script_verify", vec!["script", "verify", path]),
+        ("script_probe", vec!["script", "probe", path]),
+    ] {
+        let input = if args.contains(&path) {
+            json!({"source":source})
+        } else {
+            json!({})
+        };
+        let result = local_call(name, input.clone(), port, false)?;
+        let text = tool_text(&result)?;
+        let cli = match name {
+            "script_samples" => samples.clone(),
+            "adapter_vector_cases" => json!({"cases":cases}),
+            "script_check" => {
+                let detail = local_cli(&args, port, &[name], false)?;
+                assert_eq!(stable_detail(&detail)?, stable_detail(text)?);
+                Value::Null
+            }
+            _ => serde_json::from_str(&local_cli(&args, port, &[name], false)?)?,
+        };
+        if name != "script_check" {
+            let mut actual: Value = serde_json::from_str(text)?;
+            match name {
+                "diagnostics_doctor" => {
+                    assert_eq!(actual["read_only"], true);
+                    let checks = cli.as_array().ok_or("CLI 自检")?;
+                    assert_eq!(checks.len(), 5);
+                    assert_eq!(
+                        actual["checks"].as_array().ok_or("MCP 自检")?.len(),
+                        checks.len()
+                    );
+                    for (i, check) in checks.iter().enumerate() {
+                        let public = &actual["checks"][i];
+                        assert_eq!(public["name"], check["name"]);
+                        assert_eq!(public["outcome"], check["outcome"]);
+                        if i > 0 {
+                            assert_eq!(public["outcome"], "skip");
+                        }
+                        assert!(
+                            !public["detail"]
+                                .as_str()
+                                .ok_or("脱敏说明")?
+                                .contains(['/', '\\'])
+                        );
+                    }
+                }
+                "script_probe" => {
+                    assert_eq!(cli["ok"], true);
+                    assert_eq!(
+                        stable_detail(cli["detail"].as_str().ok_or("CLI detail")?)?,
+                        stable_detail(actual["detail"].as_str().ok_or("MCP detail")?)?
+                    );
+                    actual["detail"] = cli["detail"].clone();
+                    assert_eq!(actual, cli);
+                }
+                _ => {
+                    assert_eq!(actual, cli, "{name}");
+                    if name == "script_verify" {
+                        assert_eq!(actual["ok"], true);
+                        assert_eq!(actual["cases"], cases.len());
+                    }
+                }
+            }
+        }
+
+        let mut extra = input;
+        extra["write_lease"] = json!("PRIVATE-LEASE");
+        let denied = local_call(name, extra, port, true)?;
+        assert_eq!(denied["structuredContent"]["mcp_code"], "MCP_ARGUMENT");
+        assert_eq!(denied["structuredContent"]["auto_retry_allowed"], false);
+        assert!(!denied.to_string().contains("PRIVATE"));
+        let rejected = Command::new(env!("CARGO_BIN_EXE_openape"))
+            .args(&args)
+            .arg("--write-lease")
+            .output()?;
+        assert_eq!(rejected.status.code(), Some(2));
+        assert!(rejected.stdout.is_empty());
+    }
+    assert_eq!(std::fs::read_to_string(path)?, source);
+    assert!(matches!(trap.accept(), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    Ok(())
+}
+
+#[test]
+fn local_script_failures_match_cli_diagnostics_and_session_outcomes() -> TestResult<()> {
+    let trap = TcpListener::bind("127.0.0.1:0")?;
+    trap.set_nonblocking(true)?;
+    let port = trap.local_addr()?.port();
+    let fixture = lua_fixture(port)?;
+    let path = fixture.0.to_str().ok_or("脚本路径")?;
+    let invalid = "-- PRIVATE-SOURCE\nlocal = invalid";
+    std::fs::write(path, invalid)?;
+
+    // probe 完成了只读探测，脚本本身的失败记录在报告内。
+    let probe: Value = serde_json::from_str(&local_cli(
+        &["script", "probe", path],
+        port,
+        &["script_probe"],
+        false,
+    )?)?;
+    let mcp = local_call("script_probe", json!({"source":invalid}), port, false)?;
+    assert_eq!(probe, serde_json::from_str::<Value>(tool_text(&mcp)?)?);
+    assert_eq!(probe["ok"], false);
+    assert_eq!(probe["error"]["code"], "syntax_error");
+
+    let samples: Value = serde_json::from_str(&local_cli(
+        &["script", "samples"],
+        port,
+        &["script_samples", "adapter_vector_cases"],
+        false,
+    )?)?;
+    let wrong = samples["vector_script"].as_str().ok_or("样例")?.replacen(
+        "local MUTATION = \"none\"",
+        "local MUTATION = \"endian\"",
+        1,
+    );
+    for (name, action, source, code) in [
+        ("script_check", "check", invalid, "syntax_error"),
+        ("script_verify", "verify", invalid, "syntax_error"),
+        ("script_verify", "verify", wrong.as_str(), "vector_mismatch"),
+    ] {
+        std::fs::write(path, source)?;
+        let args = ["script", action, path];
+        let stdout = local_cli(&args, port, &[name], true)?;
+        let result = local_call(name, json!({"path":path}), port, true)?;
+        let diagnostic = &result["structuredContent"];
+        assert_eq!(diagnostic["mcp_code"], code);
+        assert_eq!(diagnostic["execution"], "rejected");
+        assert_eq!(diagnostic["auto_retry_allowed"], false);
+        let report: Value = serde_json::from_str(tool_text(&result)?)?;
+        if code == "syntax_error" {
+            assert!(stdout.is_empty());
+            assert_eq!(report, probe["error"]);
+        } else {
+            assert_eq!(serde_json::from_str::<Value>(&stdout)?, report);
+            assert_eq!(report["ok"], false);
+            assert!(
+                report["divergences"]
+                    .as_array()
+                    .is_some_and(|d| !d.is_empty())
+            );
+        }
+        // 同时启用 verbose 也不能破坏 stderr 的独立 JSON 故障。
+        let output = Command::new(env!("CARGO_BIN_EXE_openape"))
+            .args(["--json", "--verbose"])
+            .args(args)
+            .env("OPENAPE_ASSIST_PORT", port.to_string())
+            .output()?;
+        assert_eq!(output.status.code(), Some(40));
+        let cli: Value = serde_json::from_slice(&output.stderr)?;
+        for key in [
+            "code",
+            "message",
+            "severity",
+            "execution",
+            "recovery",
+            "retry",
+            "details",
+            "suggestions",
+        ] {
+            assert!(cli.get(key).is_some(), "{key}: {cli}");
+            assert_eq!(cli[key], diagnostic[key], "{name} {key}");
+        }
+    }
+    assert!(matches!(trap.accept(), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    Ok(())
+}

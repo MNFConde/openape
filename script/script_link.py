@@ -7,7 +7,8 @@ daemon 经 UDP 收，录制关闭。每轮预热 2 秒、采样 10 秒；奇数�
 
 口径：
 * **上游未发齐** = 固定布局每拍帧数 × 采样毫秒数 − sim 自报发送增量 − sim 自报
-  丢帧增量（sim 自己发不出去的那些不算内核丢）；
+  丢帧增量（sim 自己发不出去的那些不算内核丢）。固定节拍用 sim 单调时钟，
+  从预热后的新快照到首个满采样时长的快照，单独记录实际窗口；
 * **内核丢失** = `/proc/<daemon>/net/udp` 的接收队列丢包增量（仅 Linux，内核视角）；
 * **脚本新增丢失** = 脚本报告里的 `units_in − units_committed`（进了脚本但没提交）；
 * **对账** = 脚本报告的批次号连续（`batches == last_batch`）、`consistent` 为真、
@@ -100,6 +101,34 @@ class Reader:
         line, self.buffer = self.buffer.split(b"\n", 1)
         return line.decode("utf-8", "replace").strip()
 
+    def fixed_stats(self, baseline=None, duration=0):
+        """只用完整行。先丢弃预热快照，终点由时间决定，与收发计数无关。"""
+        if baseline is None:
+            self.drain()
+            partial = self.buffer.rsplit(b"\n", 1)[-1]
+            self.buffer = partial
+            if partial:
+                self.line(5)
+        previous = baseline
+        deadline = time.monotonic() + 5
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("等待固定节拍快照超时")
+            line = self.line(remaining)
+            match = re.fullmatch(r"STATS sent=(\d+) dropped=(\d+) at_us=(\d+)", line)
+            if not match:
+                raise RuntimeError("需要带 at_us 单调时间的固定节拍 perf_udp 快照")
+            current = tuple(map(int, match.groups()))
+            if previous is None:
+                return current
+            if (current[2] <= previous[2] or current[0] < previous[0]
+                    or current[1] < previous[1]):
+                raise RuntimeError("固定节拍快照时间或计数回退")
+            if current[2] - baseline[2] >= duration * 1_000_000:
+                return current
+            previous = current
+
     def last_stats(self):
         self.drain()
         matches = re.findall(rb"STATS sent=(\d+) dropped=(\d+)", self.buffer)
@@ -184,7 +213,11 @@ def measure_round(index, args, with_script):
         time.sleep(args.warmup)
 
         # 预热结束时的基线：sim 计数、内核丢包、daemon 指标/脚本报告。
-        sent0, dropped0 = sim_reader.last_stats()
+        if args.fixed_rate:
+            baseline = sim_reader.fixed_stats()
+            sent0, dropped0, start_us = baseline
+        else:
+            sent0, dropped0 = sim_reader.last_stats()
         drops0 = udp_drops(daemon.pid)
         frames0 = int(daemon_metrics(args.cli, url)["daq_frames_total"])
         report0 = read_report(report_path) if with_script else None
@@ -199,15 +232,21 @@ def measure_round(index, args, with_script):
             time.sleep(args.duration)
             elapsed = time.monotonic() - start
             report1 = None
-        sent1, dropped1 = sim_reader.last_stats()
+        if not args.fixed_rate:
+            sent1, dropped1 = sim_reader.last_stats()
         drops1 = udp_drops(daemon.pid)
         frames1 = int(daemon_metrics(args.cli, url)["daq_frames_total"])
 
+        # 等待下一条 STATS 不能延长 daemon 和脚本的采样窗口。
+        sim_elapsed = elapsed
+        if args.fixed_rate:
+            sent1, dropped1, end_us = sim_reader.fixed_stats(baseline, args.duration)
+            sim_elapsed = (end_us - start_us) / 1_000_000
         sent_delta = sent1 - sent0
         sim_dropped = dropped1 - dropped0
         kernel_dropped = None if drops0 is None or drops1 is None else drops1 - drops0
         # 实发速率用于观察调度差异，目标帧数由固定布局独立计算。
-        rate = sent_delta / max(elapsed, 1e-6)
+        rate = sent_delta / max(sim_elapsed, 1e-6)
         row = {
             "round": index,
             "mode": "script" if with_script else "native",
@@ -217,6 +256,8 @@ def measure_round(index, args, with_script):
             "sim_rate_fps": round(rate, 1),
             "kernel_dropped": kernel_dropped,
         }
+        if args.fixed_rate:
+            row.update(sim_start_us=start_us, sim_end_us=end_us)
         if with_script:
             if report0 is not None and report1 is not None:
                 row["script"] = {
@@ -248,6 +289,21 @@ def measure_round(index, args, with_script):
         stop(sim)
 
 
+def account_upstream(rows):
+    # perf_udp 的 maxDto=8，扣除 PID 后只能放 3 个完整信号。
+    per_frame = (8 - 1) // SAMPLE_BYTES
+    frames_per_tick = (SAMPLES + per_frame - 1) // per_frame
+    for row in rows:
+        seconds = row["seconds"]
+        if "sim_start_us" in row:
+            seconds = (row["sim_end_us"] - row["sim_start_us"]) / 1_000_000
+        expected = frames_per_tick * round(seconds * 1000)
+        row["frames_per_tick"] = frames_per_tick
+        row["upstream_expected"] = round(expected, 1)
+        row["upstream_missing"] = round(max(0.0, expected - row["sim_sent"] - row["sim_dropped"]), 1)
+    return frames_per_tick
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--daemon", required=True)
@@ -276,26 +332,23 @@ def main():
         print(json.dumps(row, ensure_ascii=False), flush=True)
     scripted = [row for row in rows if row["mode"] == "script"]
     native = [row for row in rows if row["mode"] == "native"]
-    # perf_udp 的 maxDto=8，扣除 PID 后只能放 3 个完整信号。
-    per_frame = (8 - 1) // SAMPLE_BYTES
-    frames_per_tick = (SAMPLES + per_frame - 1) // per_frame
-    for row in rows:
-        expected = frames_per_tick * row["seconds"] * 1000.0
-        row["frames_per_tick"] = frames_per_tick
-        row["upstream_expected"] = round(expected, 1)
-        row["upstream_missing"] = round(max(0.0, expected - row["sim_sent"] - row["sim_dropped"]), 1)
+    frames_per_tick = account_upstream(rows)
     summary = {
         "frames_per_tick": frames_per_tick,
         "rounds": args.rounds,
         "fixed_rate": args.fixed_rate,
         "native": {
             "sim_sent": [row["sim_sent"] for row in native],
+            "sim_dropped": [row["sim_dropped"] for row in native],
+            "upstream_expected": [row["upstream_expected"] for row in native],
             "daemon_received": [row["daemon_received"] for row in native],
             "upstream_missing": [row["upstream_missing"] for row in native],
             "kernel_dropped": [row["kernel_dropped"] for row in native],
         },
         "script": {
             "sim_sent": [row["sim_sent"] for row in scripted],
+            "sim_dropped": [row["sim_dropped"] for row in scripted],
+            "upstream_expected": [row["upstream_expected"] for row in scripted],
             "daemon_events": [row["script"]["events_seen"] if row["script"] else None for row in scripted],
             "daemon_received": [row["daemon_received"] for row in scripted],
             "upstream_missing": [row["upstream_missing"] for row in scripted],

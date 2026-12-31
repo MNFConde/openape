@@ -134,13 +134,13 @@ pub enum SwapOutcome {
 pub struct WarmupPlan {
     /// 按顺序执行的样例批。空表示只做初始化和状态快照校验。
     pub samples: Vec<BatchIn>,
-    /// 单个样例的宿主侧耗时上限（微秒）。`None` 表示只验正确性；`Some` 至少要求
+    /// 单个样例的宿主侧耗时上限（正整数微秒）。`None` 表示只验正确性；`Some` 至少要求
     /// 一个样例，不能在没有测量对象时声称通过性能门。
     pub max_step_us: Option<u64>,
 }
 
 /// 单次候选预热允许的样例批数上限。
-const MAX_WARMUP_SAMPLES: usize = 16;
+pub const MAX_WARMUP_SAMPLES: usize = 16;
 
 /// 意图门：只有声明过的可写范围能过。权限、代次、审计由宿主上层再复核。
 #[derive(Debug, Clone, Default)]
@@ -217,6 +217,7 @@ pub struct ScriptHost {
     intents: VecDeque<(u64, TxIntent)>,
     counters: StageCounters,
     latency: Latency,
+    warmup_step_us: Vec<u64>,
     cross_ticks: u64,
     paused: bool,
     /// `function step(` 的定义行（列号记 0 用）。宿主门拒收意图时给位置用，
@@ -244,6 +245,7 @@ impl ScriptHost {
             intents: VecDeque::new(),
             counters: StageCounters::default(),
             latency: Latency::with_capacity(1024),
+            warmup_step_us: Vec::new(),
             cross_ticks: 0,
             paused: false,
             peak_pending: 0,
@@ -312,6 +314,7 @@ impl ScriptHost {
 
     fn adopt_load(&mut self, compiled: Compiled, source: &str) -> ArtifactMeta {
         let meta = compiled.meta.clone();
+        self.warmup_step_us.clear();
         self.artifact = Some(compiled);
         self.init_config = None;
         // step 的定义行：宿主门拒收意图时用它做位置，不编行号。
@@ -322,6 +325,7 @@ impl ScriptHost {
 
     /// 直接装入已编译制品（缓存命中或热替换时用）。
     pub fn install(&mut self, compiled: Compiled) {
+        self.warmup_step_us.clear();
         self.artifact = Some(compiled);
     }
 
@@ -353,6 +357,7 @@ impl ScriptHost {
             limits: self.config.limits,
         };
         let state = validate_state_snapshot(&self.engine.init(&artifact, &config)?)?;
+        self.warmup_step_us.clear();
         self.state = state;
         self.init_config = Some(config);
         self.generation = generation;
@@ -686,6 +691,15 @@ impl ScriptHost {
                 .advice("保留代表性样例；完整性能基准走独立固定任务集"),
             };
         }
+        if warmup.max_step_us == Some(0) {
+            return SwapOutcome::Rejected {
+                error: ScriptError::new(
+                    Phase::Host,
+                    Code::LimitsExceeded,
+                    "候选单批性能预算必须大于零",
+                ),
+            };
+        }
         if warmup.samples.is_empty() && warmup.max_step_us.is_some() {
             return SwapOutcome::Rejected {
                 error: ScriptError::new(
@@ -750,10 +764,12 @@ impl ScriptHost {
             Err(error) => return self.restore_after_failed_swap(error),
         };
         // 5. 候选样例与性能门。样例从迁移后的待激活状态副本开始，绝不提交到宿主。
+        let mut timings = Vec::new();
         if !warmup.samples.is_empty() {
-            if let Err(error) = self.warm_candidate_samples(&next, &state, generation, warmup) {
-                return self.restore_after_failed_swap(error);
-            }
+            timings = match self.warm_candidate_samples(&next, &state, generation, warmup) {
+                Ok(times) => times,
+                Err(error) => return self.restore_after_failed_swap(error),
+            };
             // 样例可能改变 VM 内部全局量。先装回旧版，再重新初始化候选，确保即将
             // 生效的是干净 VM，而不是带着样例副作用的实例。
             if let Err(error) = self.restore_previous_engine() {
@@ -774,6 +790,7 @@ impl ScriptHost {
                 Err(error) => return self.restore_after_failed_swap(error),
             }
         }
+        self.warmup_step_us = timings;
         self.artifact = Some(next);
         self.init_config = Some(config);
         self.state = state;
@@ -809,7 +826,8 @@ impl ScriptHost {
         pending_state: &StateSnapshot,
         generation: u64,
         plan: &WarmupPlan,
-    ) -> Result<(), ScriptError> {
+    ) -> Result<Vec<u64>, ScriptError> {
+        let mut timings = Vec::with_capacity(plan.samples.len());
         let mut state = pending_state.clone();
         for (index, sample) in plan.samples.iter().enumerate() {
             let mut batch = sample.clone();
@@ -856,7 +874,10 @@ impl ScriptHost {
                 version: state.version,
                 entries: out.state,
             })?;
-            let elapsed_us = started.elapsed().as_micros() as u64;
+            // 向上取整，避免超限不足一微秒时被截断而误放行。
+            let elapsed_us =
+                u64::try_from(started.elapsed().as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX);
+            timings.push(elapsed_us);
             if let Some(limit) = plan.max_step_us
                 && elapsed_us > limit
             {
@@ -872,7 +893,12 @@ impl ScriptHost {
                 .advice("缩小候选脚本每拍工作量；未过性能门时保持旧版本"));
             }
         }
-        Ok(())
+        Ok(timings)
+    }
+
+    /// 当前版本激活时各隔离样例的耗时（微秒）。不并入采集延迟或跨拍统计。
+    pub fn warmup_step_us(&self) -> &[u64] {
+        &self.warmup_step_us
     }
 
     fn restore_previous_engine(&mut self) -> Result<(), ScriptError> {
@@ -942,6 +968,7 @@ impl ScriptHost {
             });
         match result {
             Ok(state) => {
+                self.warmup_step_us.clear();
                 self.artifact = Some(previous);
                 self.generation = generation;
                 self.state = state;

@@ -46,14 +46,27 @@ impl EditorError {
     }
 
     /// 在核查码、审计和恢复明细之后展示同一诊断，已有完整文本时不重复。
-    pub fn into_report(self) -> String {
-        if let Some(detail) = self.diagnostic {
+    pub fn report(&self) -> String {
+        if let Some(detail) = self.diagnostic() {
             let detail = detail.to_string();
             if !self.text.contains(&detail) {
                 return format!("{}\n{detail}", self.text);
             }
         }
-        self.text
+        self.text.clone()
+    }
+
+    /// 消费错误并生成人读报告。
+    pub fn into_report(self) -> String {
+        if self.diagnostic.is_none() {
+            return self.text;
+        }
+        self.report()
+    }
+
+    /// 仅在人工请求复制时序列化，避免把兼容文本中的审计明细混入共享诊断。
+    pub fn diagnostic_json(&self) -> Option<String> {
+        serde_json::to_string_pretty(self.diagnostic()?).ok()
     }
 
     /// 仅取走兼容文本，供旧字符串接口使用。
@@ -328,6 +341,46 @@ mod tests {
             shape: vec![1],
             values: vec![1.0],
         }
+    }
+
+    #[test]
+    fn editor_report_and_json_keep_the_same_four_faults_as_assisted_batch() {
+        let diagnostics = [
+            local_range_diagnostic("gain", 0, 2.0, Some(0.0), Some(1.0), "0..=1"),
+            lease_expired_diagnostic(),
+            unknown_write_diagnostic("abc-7"),
+            rollback_failure_diagnostic(&Default::default(), &[values("gain")], &["gain".into()]),
+        ];
+        for diagnostic in diagnostics {
+            let error = EditorError::from_diagnostic("本地审计明细", diagnostic.clone());
+            let report = error.report();
+            assert!(report.contains(&diagnostic.to_string()));
+            assert_eq!(report, error.clone().into_report());
+            let json = error.diagnostic_json().expect("复制结构化诊断");
+            assert!(!json.contains("本地审计明细"));
+            let restored: Diagnostic = serde_json::from_str(&json).expect("还原");
+            assert_eq!(restored, diagnostic);
+            let public = restored.for_assisted_batch(&["gain"]);
+            assert_eq!(public.code(), diagnostic.code());
+            assert_eq!(public.execution(), diagnostic.execution());
+            assert_eq!(public.recovery(), diagnostic.recovery());
+            assert_eq!(public.retry().kind(), diagnostic.retry().kind());
+            assert!(!public.auto_retry_allowed());
+            assert!(!restored.auto_retry_allowed());
+            if diagnostic.code() == SESSION_RANGE_CODE || diagnostic.code() == SESSION_LEASE_CODE {
+                assert_eq!(public.target(), diagnostic.target());
+                assert_eq!(public.expected(), diagnostic.expected());
+                assert_eq!(public.actual(), diagnostic.actual());
+            }
+            if diagnostic.code() == SESSION_RESTORE_CODE {
+                assert_eq!(public.detail("unrestored"), Some("gain"));
+            }
+        }
+        assert!(
+            EditorError::plain("本地输入错误")
+                .diagnostic_json()
+                .is_none()
+        );
     }
 
     #[test]

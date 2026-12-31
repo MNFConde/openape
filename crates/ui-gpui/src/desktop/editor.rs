@@ -10,7 +10,7 @@ use gpui::{
     },
     *,
 };
-use openape_desktop_source::editor::{Action, CalibrationSnapshot, Editor};
+use openape_desktop_source::editor::{Action, CalibrationSnapshot, Editor, EditorError};
 use openape_workbench::AccessScope;
 
 enum PageSelection {
@@ -45,6 +45,7 @@ pub(super) struct Form {
     available: Vec<AvailableCalibration>,
     confirmation: Option<String>,
     report: String,
+    last_failure: Option<EditorError>,
 }
 
 struct AvailableCalibration {
@@ -154,6 +155,7 @@ impl Form {
             confirmation: None,
             grid: None,
             available: Vec::new(),
+            last_failure: None,
             report:
                 "查询写权和标定量后，申请写权并读取原值。关闭窗口不会释放写权，请用完主动释放。"
                     .into(),
@@ -264,13 +266,11 @@ impl Form {
             None
         };
         let inspect = matches!(action, Action::Inspect);
+        self.last_failure = None;
         self.report = "处理中，请等待回执…".into();
         cx.notify();
         let task = tokio::spawn(async move {
-            let result = editor
-                .run_detailed(action)
-                .await
-                .map_err(|error| error.into_report());
+            let result = editor.run_detailed(action).await;
             (editor, result)
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -278,6 +278,11 @@ impl Form {
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok((editor, result)) => {
+                        let result = result.map_err(|error| {
+                            let report = error.report();
+                            this.last_failure = Some(error);
+                            report
+                        });
                         if inspect
                             && let Ok(text) = &result
                         {
@@ -575,14 +580,13 @@ impl Form {
         if text.trim().is_empty() {
             return;
         }
-        let count = match editor
-            .stage_detailed(&text)
-            .map_err(|error| error.into_report())
-        {
+        self.last_failure = None;
+        let count = match editor.stage_detailed(&text) {
             Ok(n) => n,
             Err(error) => {
                 self.confirmation = None;
-                self.report = error;
+                self.report = error.report();
+                self.last_failure = Some(error);
                 cx.notify();
                 return;
             }
@@ -597,10 +601,7 @@ impl Form {
         if self.confirmation.as_ref() == Some(&text) {
             self.run(Action::Commit(text), window, cx);
         } else {
-            match editor
-                .preview_detailed(&text)
-                .map_err(|error| error.into_report())
-            {
+            match editor.preview_detailed(&text) {
                 Ok(changes) => {
                     self.report = match &self.grid {
                         Some(grid) => format!(
@@ -615,7 +616,8 @@ impl Form {
                 }
                 Err(error) => {
                     self.confirmation = None;
-                    self.report = error;
+                    self.report = error.report();
+                    self.last_failure = Some(error);
                 }
             }
             cx.notify();
@@ -844,6 +846,28 @@ impl Render for Form {
                     })
                     .disabled(self.confirmation.is_some() && !device_allowed)
                     .on_click(cx.listener(|this, _, w, cx| this.submit(false, w, cx))),
+            )
+            .when(
+                self.last_failure
+                    .as_ref()
+                    .and_then(EditorError::diagnostic)
+                    .is_some(),
+                |editor| {
+                    editor.child(
+                        Button::new("copy-calibration-diagnostic")
+                            .label("复制最近标定错误 JSON")
+                            .xsmall()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(json) = this
+                                    .last_failure
+                                    .as_ref()
+                                    .and_then(EditorError::diagnostic_json)
+                                {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(json));
+                                }
+                            })),
+                    )
+                },
             )
             .child(
                 div()

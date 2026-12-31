@@ -3,7 +3,11 @@ use crate::editor::{Action, CalibrationSnapshot, Editor, EditorLease};
 use crate::recording::TimelineEvent;
 use openape_diag::{Diagnostic, ExecutionState, RecoveryState};
 use openape_proto::AssistedAction;
-use openape_workbench::takeover::{OperationId, Phase};
+use openape_workbench::identity::{DataKey, Generation, Kind};
+use openape_workbench::takeover::{
+    self, Actor, Binding, OperationClass, OperationId, Parameter, Phase, Step, StepKind, Target,
+    TaskId,
+};
 use std::{
     net::Ipv4Addr,
     sync::{
@@ -22,6 +26,208 @@ use tokio::{
 /// 显式人工批准后复用原回环连接发送脱敏协作事件。
 pub mod assist_feed;
 pub use crate::calibration_tools::CalibrationApproval;
+
+/// 将审批摘要转换成带来源、权限与差异的协作意图。
+pub fn assist_intent(
+    id: u64,
+    capability: &str,
+    report: bool,
+    summary: String,
+    mut parameters: Vec<Parameter>,
+    change: Option<(&str, f64, f64)>,
+) -> takeover::Intent {
+    let write = matches!(
+        capability,
+        "calibration.scalar_write"
+            | "calibration.batch_write"
+            | "calibration.raw_write"
+            | "calibration.dataset_restore"
+            | "script.intent_write"
+    );
+    let targets = if let Some((symbol, expected, value)) = change {
+        parameters.push(Parameter::new("symbol", symbol));
+        parameters.push(Parameter::new("expected", expected.to_string()));
+        parameters.push(Parameter::new("value", value.to_string()));
+        let key = DataKey {
+            project: "desktop".into(),
+            source: "mcp".into(),
+            channel: "primary".into(),
+            kind: Kind::Calibration,
+            object: symbol.into(),
+        };
+        vec![Target::write(key, expected.to_string(), value.to_string())]
+    } else {
+        Vec::new()
+    };
+    let steps = if write {
+        vec![Step::new("人工确认后执行标定写入", StepKind::Write)]
+    } else if capability == "calibration.page_diff" {
+        vec![Step::new(
+            "切换标定页取样，恢复并回读原页",
+            StepKind::PageSwitch,
+        )]
+    } else if capability == "calibration.selection" {
+        vec![Step::new("审批后载入各页标定选量", StepKind::Local)]
+    } else if capability == "workbench.marker_preview" {
+        vec![Step::new("人工确认后定位当前图表标记", StepKind::Local)]
+    } else if matches!(
+        capability,
+        "recording.live_continuous"
+            | "recording.save_window"
+            | "recording.multi_track"
+            | "recording.playback_open"
+    ) {
+        vec![Step::new("按审批快照操作本机录制", StepKind::Local)]
+    } else if matches!(
+        capability,
+        "session.connect"
+            | "session.disconnect"
+            | "project.load"
+            | "capture.set"
+            | "calibration.page_set"
+            | "session.ecu_unlock"
+            | "session.write_lease"
+            | "session.interactive_lease"
+            | "script.host_runtime"
+            | "adapter.config_apply"
+            | "adapter.config_rollback"
+            | "configuration.replace"
+            | "daq.events.switch"
+    ) {
+        vec![Step::new(
+            "按审批内容变更主通道，未确认时禁止重试",
+            StepKind::Control,
+        )]
+    } else if matches!(
+        capability,
+        "workbench.calibration_panels" | "workbench.portable_package"
+    ) {
+        vec![Step::new(
+            "人工确认后操作本机网格或导入工程",
+            StepKind::Local,
+        )]
+    } else if capability == "workbench.group" {
+        vec![Step::new("人工确认后调整当前工况视图", StepKind::Local)]
+    } else if capability == "project.binding_preview" {
+        vec![Step::new("人工确认后共享只读绑定预览", StepKind::Local)]
+    } else if capability == "project.a2l_export" {
+        vec![Step::new("共享 ELF 符号及地址并导出 A2L", StepKind::Local)]
+    } else if capability == "project.descriptor_probe" {
+        vec![Step::new(
+            "人工确认后探测已选描述文件内存快照",
+            StepKind::Local,
+        )]
+    } else if capability == "workbench.layout_export" {
+        vec![Step::new("人工确认后共享布局导出脱敏预览", StepKind::Local)]
+    } else if capability == "session.operation_history" {
+        vec![Step::new("人工确认后共享协作摘要", StepKind::Local)]
+    } else if capability == "replay.analysis" {
+        vec![Step::new("人工确认后读取离线分析摘要", StepKind::Local)]
+    } else if matches!(
+        capability,
+        "calibration.stage_preview" | "calibration.dataset_diff"
+    ) {
+        vec![Step::new("人工确认后只读试算标定结果", StepKind::Local)]
+    } else if report {
+        vec![Step::new("人工确认后导出文件", StepKind::Local)]
+    } else {
+        vec![Step::new("人工确认后执行本机查询", StepKind::Read)]
+    };
+    takeover::Intent {
+        task: TaskId::new(id),
+        operation: OperationId::new(id),
+        capability: capability.to_owned(),
+        actor: Actor::ai("mcp"),
+        class: if write {
+            OperationClass::Write
+        } else {
+            OperationClass::Gated
+        },
+        channel: parameters
+            .iter()
+            .find(|p| p.name == "channel")
+            .map_or_else(|| "主通道".into(), |p| p.value.clone()),
+        summary,
+        parameters,
+        targets,
+        binding: Binding::new(
+            Generation {
+                instance: 0,
+                epoch: 0,
+                revision: 0,
+            },
+            if write { "human:desktop" } else { "" },
+        ),
+        steps,
+    }
+}
+
+impl Intent {
+    /// 审批窗口和操作记录共用同一份目标与变更参数，拒绝和接管也保留原操作编号。
+    pub fn operation_intent(
+        &self,
+        id: u64,
+        label: String,
+        parameters: Vec<Parameter>,
+    ) -> takeover::Intent {
+        let capability = self.capability();
+        // 原始字节按多行显示给审批人。审计摘要仅保留标题，完整差异绑定到 targets。
+        let label = if self.raw_change().is_some() {
+            label.lines().next().unwrap_or_default().to_owned()
+        } else {
+            label
+        };
+        let mut request = assist_intent(
+            id,
+            capability,
+            self.is_report() || matches!(capability, "project.publish" | "experiment.publish"),
+            label,
+            parameters,
+            self.scalar_change(),
+        );
+        if let Some((expected, target)) = self.raw_change() {
+            for before in &expected.entries {
+                if let Some(after) = target
+                    .entries
+                    .iter()
+                    .find(|item| item.symbol == before.symbol)
+                {
+                    let key = DataKey {
+                        project: "desktop".into(),
+                        source: "mcp".into(),
+                        channel: "primary".into(),
+                        kind: Kind::Calibration,
+                        object: before.symbol.clone(),
+                    };
+                    request.targets.push(Target::write(
+                        key,
+                        before.raw_hex.clone(),
+                        after.raw_hex.clone(),
+                    ));
+                }
+            }
+        }
+        for change in self.batch_changes() {
+            let key = DataKey {
+                project: "desktop".into(),
+                source: "mcp".into(),
+                channel: "primary".into(),
+                kind: Kind::Calibration,
+                object: change.symbol.clone(),
+            };
+            request.targets.push(Target::write(
+                key,
+                format!("{:?}", change.expected),
+                format!("{:?}", change.values),
+            ));
+            request.parameters.push(Parameter::new(
+                format!("{}.shape", change.symbol),
+                format!("{:?}", change.shape),
+            ));
+        }
+        request
+    }
+}
 
 struct PeerControlWatch {
     peer_lost: Arc<AtomicBool>,
@@ -1589,6 +1795,12 @@ impl Intent {
                 assist_feed::serve_approved(socket, initial, updates, signal, Default::default())
                     .await
                     .map_err(|_| "MCP_STOP: 订阅中断，需重新授权")?;
+            if summary.gaps != 0 {
+                return Err(format!(
+                    "MCP_STOP: 协作事件缺口至 #{}，请核对历史并重新授权",
+                    summary.watermark
+                ));
+            }
             Ok(format!("协作订阅结束 · 水位 {}", summary.watermark))
         };
         tokio::select! {

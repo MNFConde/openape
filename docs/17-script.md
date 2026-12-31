@@ -2,7 +2,7 @@
 type: architecture
 status: active
 summary: "M9-03 现场脚本扩展：六候选实测选型、宿主接口 v1、受限工作进程隔离、制品缓存与原子热替换、转接开发辅助工具与三档基准证据"
-updated: 2026-12-30
+updated: 2027-01-01
 ---
 
 # 现场脚本扩展
@@ -682,3 +682,9 @@ Linux 与 Windows 回环 UDP 的真实 worker 实测，旧版写入 AABB，修�
 补充更正（2026-12-31）。单拍仅产生一条意图时，控制回执另含 `trial_intent_digest`。独立授权的 `CheckedCalibration/WriteBatch` 可内嵌此次试运行，要求唯一意图的地址和字节与批准的单项完全匹配，再核查实例、配置、连接、工程模式、原值与写权，走正式批写、回读、失败恢复及审计。直接调用 `ScriptRuntime/Change` 的试运行不会触发设备写入。空输入批不能证明真实采集流下的时序或性能。
 
 MCP 可读取 `openape://definitions/tools` 核对当前输入契约，以及 `openape://logs/session` 核对本进程最近 64 条请求结果。后者不记录参数、原始输出、路径或未登记工具名。常用提示 `script_trial`、`script_deploy`、`script_rollback` 只生成流程说明。实际操作使用 `script_host_runtime`，例如 `{"operation":"inspect","source":""}`。核查、试运行、部署和回退分次审批，回退时源码同样为空。
+
+### 2027-01-01 换版预算与隔离样例
+
+挂载前在显式状态目录放置纯文本文件 `script-deploy-max-step-us`。内容为正整数微秒，须小于 2 秒工作进程看门狗。非演示环境缺失、非法值、符号链接或文件超过 32 字节时拒绝换版，修正后重新挂载。演示仅在缺少配置时使用 100000 微秒。换版过程中修改文件不会改变本次挂载的预算。
+
+文件和内联换版均先对候选执行两批混合 CAN、DTO 和信号样例，分别为 96 和 700 个信号。调用者可追加最多 14 个样例或收紧上限。单步计时涵盖引擎调用、输出编解码、意图门和状态校验，向上取整至微秒，输出与意图不提交。任一失败保留旧版。运行报告的 `deploy_max_step_us`、`deploy_budget_error` 和 `warmup_step_us` 分别表示预算、配置错误和当前候选预热耗时。试运行、换版准入和真实链路性能分开核对，见 [D-42](decisions.md)。

@@ -776,6 +776,15 @@ fn swap_warmup_rejects_empty_performance_gate_and_oversized_plans() {
         other => panic!("空样例不能冒充性能门通过：{other:?}"),
     }
 
+    let zero_gate = WarmupPlan {
+        samples: vec![BatchIn::empty(1, 0, 1, 1_000)],
+        max_step_us: Some(0),
+    };
+    match host.swap_with_warmup(compiled(SCRIPT_B), "cfg-b", 0, false, &zero_gate) {
+        SwapOutcome::Rejected { error } => assert_eq!(error.code(), Code::LimitsExceeded),
+        other => panic!("零预算必须在候选执行前拒绝：{other:?}"),
+    }
+
     let oversized = WarmupPlan {
         samples: (1..=17)
             .map(|batch_no| BatchIn::empty(batch_no, 0, 1, batch_no * 1_000))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import socket
 from pathlib import Path
 import subprocess
 import sys
@@ -127,8 +128,32 @@ class DiagnosticProcessTests(unittest.TestCase):
         self.assertIs(report["observation_complete"], True)
         self.assertEqual(report["remaining_processes"], 0)
         self.assertEqual(report["remaining_pids"], [])
-        self.assertIsNone(report["ports_released"])
+        self.assertEqual(report["sampled_tcp_listeners"], [])
         self.assertIsNone(report["locks_released"])
+
+    @unittest.skipUnless(SUPPORTED_PLATFORM, "仅支持 Linux/WSL 与 Windows")
+    def test_listener_is_owned_by_child_and_unrelated_listener_is_ignored(self):
+        code = (
+            "import socket,time; s=socket.socket(); s.bind(('127.0.0.1',0)); "
+            "s.listen(); print(s.getsockname()[1], flush=True); time.sleep(.5)"
+        )
+        with socket.socket() as unrelated:
+            unrelated.bind(("127.0.0.1", 0))
+            unrelated.listen()
+            completed, report = diagnostic_process.run_guarded(
+                [sys.executable, "-c", code], cwd=self.cwd, env=None, timeout=10)
+            self.assertTrue(report["guard_passed"], report)
+            self.assertEqual(report["sampled_tcp_listeners"], [int(completed.stdout)])
+
+    @unittest.skipUnless(SUPPORTED_PLATFORM, "仅支持 Linux/WSL 与 Windows")
+    def test_listener_observer_error_blocks_success(self):
+        sample = "_windows_listeners" if os.name == "nt" else "_linux_listeners"
+        with mock.patch.object(diagnostic_process, sample, side_effect=OSError("拒绝采样")):
+            completed, report = diagnostic_process.run_guarded(
+                [sys.executable, "-c", "pass"], cwd=self.cwd, env=None, timeout=10)
+        self.assertEqual(completed.returncode, 0)
+        self.assertFalse(report["guard_passed"])
+        self.assertIn("拒绝采样", report["errors"])
 
     @unittest.skipUnless(SUPPORTED_PLATFORM, "仅支持 Linux/WSL 与 Windows")
     def test_nonzero_exit_without_residual_keeps_command_status(self):

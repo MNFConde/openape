@@ -14,6 +14,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -56,7 +57,7 @@ ELAPSED_GRACE_SECONDS = 1
 CLEANUP_RECEIPT_KEYS = {
     "scope", "isolated_tmpdir", "entries_removed", "removed", "absent",
     "process_exited", "exit_code", "case_id", "attachment_sha256",
-    "process_scope", "observed_descendants", "device_locks_reacquired", "listeners_closed",
+    "process_scope", "observed_descendants", "device_locks_reacquired", "listeners_closed", "sampled_tcp_listeners",
 }
 TEST_RESULT_PATTERN = re.compile(
     r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
@@ -155,8 +156,13 @@ def _check_exact_set(value, expected, label):
 
 def _validate_guide_summary(summary, ops_count, label):
     require(isinstance(summary, dict), f"{label}.summary 必须是对象")
-    _check_keys(summary, {"request_ids", "revisions", "probe", "restored", "reacquired", "demo_restored"},
+    _check_keys(summary, {"request_ids", "revisions", "probe", "restored", "reacquired", "demo_restored", "udp_fault", "backlog"},
                 label=f"{label}.summary")
+    require(_same_json(summary["udp_fault"], dict(blackhole_attempts=2, recovery_attempts=2,
+            epochs=[0, 0, 1], disconnected=True, config_restored=True, udp_rebound=True)),
+            f"{label}.summary.udp_fault 非法")
+    require(_same_json(summary["backlog"], dict(reason="slow_consumer", accounted=True, resumed=True)),
+            f"{label}.summary.backlog 非法")
     request_ids = summary["request_ids"]
     require(isinstance(request_ids, list) and len(request_ids) == ops_count
             and all(type(item) is int for item in request_ids)
@@ -478,7 +484,7 @@ def redact(rows):
     require(results[6].get("digest") == original and results[6]["config"].get("digest") == original)
     require(results[4]["config"].get("config_revision") == SUMMARY["revisions"][1])
     require(results[6]["config"].get("config_revision") == SUMMARY["revisions"][2])
-    return {k: v for k, v in SUMMARY.items() if k not in ("reacquired", "demo_restored")}
+    return {k: v for k, v in SUMMARY.items() if k not in ("reacquired", "demo_restored", "udp_fault", "backlog")}
 
 
 def guide_commands(text):
@@ -644,11 +650,31 @@ def _run_test(binary, row, output, env):
         total = tree["job_total_processes"]
         require(type(total) is int and total >= 2 and tree["job_active_processes"] == 0,
                 "Windows 诊断 Job 进程计数不符")
-        return total - 2
-    return len(tree["observed_descendant_pids"])
+        descendants = total - 2
+    else:
+        descendants = len(tree["observed_descendant_pids"])
+    ports = tree["sampled_tcp_listeners"]
+    _validate_ports(row, ports)
+    for port in ports:
+        _check_listener_closed(("127.0.0.1", port))
+    return descendants, ports
 
 
-def cleanup_receipt(scope, entries_removed, *, descendants, locks, listeners):
+def _validate_ports(case, ports):
+    require(isinstance(ports, list) and all(type(p) is int and 1 <= p <= 65535 for p in ports)
+            and ports == sorted(set(ports)), "监听端口观测无效")
+    if case["target"] == "runtime_e2e":
+        require(ports, "原包服务未观测到监听端口")
+
+
+def resource_record(receipt):
+    return "OPENAPE_RESOURCES " + json.dumps({
+        key: receipt[key] for key in
+        ("sampled_tcp_listeners", "listeners_closed", "device_locks_reacquired")
+    }, sort_keys=True)
+
+
+def cleanup_receipt(scope, entries_removed, *, descendants, locks, listeners, ports=None):
     require(scope in (TEST_SCOPE, GUIDE_SCOPE), "清理回执范围无效")
     require(type(entries_removed) is int and entries_removed >= 0, "清理条目计数无效")
     return {
@@ -662,6 +688,7 @@ def cleanup_receipt(scope, entries_removed, *, descendants, locks, listeners):
         "observed_descendants": descendants,
         "device_locks_reacquired": locks,
         "listeners_closed": listeners,
+        "sampled_tcp_listeners": ports,
         "exit_code": 0 if scope == TEST_SCOPE else None,
     }
 
@@ -682,16 +709,320 @@ def validate_cleanup_receipt(case, receipt, expected_hash):
         require(type(receipt[field]) is int and receipt[field] >= 0, f"清理回执 {field} 无效")
     descendants = receipt["observed_descendants"]
     if scope == TEST_SCOPE:
+        ports = receipt["sampled_tcp_listeners"]
+        _validate_ports(case, ports)
         require(receipt["process_scope"] == "isolated-tree" and type(descendants) is int
-                and descendants >= 0 and receipt["listeners_closed"] == 0, "测试进程观测不符")
+                and descendants >= 0 and receipt["listeners_closed"] == len(ports), "测试进程观测不符")
         require(type(receipt["exit_code"]) is int and receipt["exit_code"] == 0,
                 "清理回执退出码不符")
     else:
         require(receipt["process_scope"] == "guide-children" and descendants is None
-                and receipt["listeners_closed"] == 2, "指南监听或进程观测不符")
+                and receipt["sampled_tcp_listeners"] is None and receipt["listeners_closed"] == 3
+                and receipt["device_locks_reacquired"] >= 1, "指南监听或进程观测不符")
         # 指南由多个进程组成，daemon 由执行器显式终止，不虚构统一退出码。
         require(receipt["exit_code"] is None, "指南清理回执不应有统一退出码")
     return receipt
+
+
+def _udp_fault_drill(session, state):
+    """隔离回环黑洞耗尽一次重试，再单独建链，首包丢弃后允许第二次成功。"""
+    import concurrent.futures
+    import threading
+
+    def call(operations):
+        rows = session([json.dumps(dict(op, request_id=i))
+                        for i, op in enumerate(operations, 1)])
+        require(len(rows) == len(operations)
+                and _same_json([row.get("request_id") for row in rows],
+                               list(range(1, len(rows) + 1)))
+                and rows[-1].get("result") == "exit", "UDP 故障演练回执缺失或错序")
+        return rows
+
+    def receive():
+        packet, peer = ecu.recvfrom(2048)
+        require(peer[0] == "127.0.0.1", "UDP 故障演练收到非回环请求")
+        return packet, peer
+
+    def check_empty():
+        try:
+            receive()
+        except TimeoutError:
+            return
+        raise ValueError("UDP 故障演练存在额外命令")
+
+    def respond():
+        # 独立手写 XCP CONNECT/DISCONNECT 字节，不复用客户端编码或解码。
+        packets = []
+        while not stop.is_set():
+            try:
+                packet, peer = receive()
+            except TimeoutError:
+                continue
+            packets.append(packet)
+            if len(packets) <= 2:
+                require(packet == b"\xff\x00", "UDP 恢复阶段出现非 CONNECT 命令")
+                if len(packets) == 2:
+                    active = peer
+                    ecu.sendto(bytes.fromhex("ff 05 00 08 08 00 01 01"), peer)
+            else:
+                require(len(packets) == 3 and packet == b"\xfe" and peer == active,
+                        "UDP 恢复阶段出现额外命令或错误的 DISCONNECT")
+                ecu.sendto(b"\xff", peer)
+                return packets
+        raise ValueError("UDP 恢复阶段未收到完整命令序列")
+
+    with socket.socket(type=socket.SOCK_DGRAM) as ecu:
+        ecu.bind(("127.0.0.1", 0))
+        address = ecu.getsockname()
+        ecu.settimeout(.1)
+        config = (f'schema_version = 2\nxcp_udp = "127.0.0.1:{address[1]}"\n'
+                  '[adapter]\nreconnect_attempts = 1\nreconnect_delay_ms = 20\n')
+        first = call([dict(op="effective"), dict(op="apply", toml=config, revision=2,
+                      operation_id="diag-udp"), dict(op="capabilities"), dict(op="connect"),
+                      dict(op="capabilities"), dict(op="exit")])
+        require([row.get("status") for row in first] == ["ok"] * 3 + ["error", "ok", "ok"]
+                and first[1]["result"]["committed"] is True
+                and first[3].get("code") == "FailedPrecondition"
+                and "超时" in first[3].get("message", ""), "UDP 黑洞未返回预期超时")
+        lost = [receive()[0] for _ in range(2)]
+        require(lost == [b"\xff\x00"] * 2, "UDP 黑洞阶段命令不符")
+        check_empty()
+        stop = threading.Event()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(respond)
+            try:
+                second = call([dict(op="connect"), dict(op="capabilities"), dict(op="disconnect"),
+                               dict(op="rollback", revision=3, operation_id="diag-udp-restore"),
+                               dict(op="effective"), dict(op="exit")])
+            finally:
+                stop.set()
+            packets = pending.result()
+        check_empty()
+        require(all(row.get("status") == "ok" for row in second)
+                and second[0]["result"]["linked"] is True and second[0]["result"]["channel"] == "udp"
+                and second[2]["result"]["linked"] is False
+                and second[2]["result"]["capturing"] is False
+                and second[3]["result"]["committed"] is True
+                and second[4]["result"]["config_revision"] == 4
+                and second[4]["result"]["digest"] == first[0]["result"]["digest"],
+                "UDP 断开或配置恢复不符")
+        require(not (Path(state) / "write-audit.jsonl").exists()
+                and not any((Path(state) / "snapshots").glob("*")), "故障演练产生了写入副作用")
+    with socket.socket(type=socket.SOCK_DGRAM) as probe:
+        probe.bind(address)
+    evidence = dict(blackhole_attempts=len(lost), recovery_attempts=len(packets) - 1,
+                    epochs=[row["result"]["connection_epoch"]
+                            for row in (first[2], first[4], second[1])],
+                    disconnected=True, config_restored=True, udp_rebound=True)
+    require(_same_json(evidence, SUMMARY["udp_fault"]), "UDP 故障演练连接代次或重试数不符")
+    return evidence
+
+
+def _lock_fault_drill(daemon, session):
+    """只在隔离目录内争用 SocketCAN 锁，通道名超过 Linux 接口名上限。"""
+    channel = "openape-diag-no-device"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        address = sock.getsockname()
+    addr = f"127.0.0.1:{address[1]}"
+
+    def probe():
+        rows = session([json.dumps(dict(request_id=1, op="probe",
+                        toml=f'schema_version = 2\nchannel = "{channel}"\n')),
+                        '{"request_id":2,"op":"exit"}'], addr)
+        require(len(rows) == 2 and rows[0].get("request_id") == 1
+                and rows[0].get("status") == "error" and rows[0].get("code") == "probe_unavailable"
+                and rows[0]["result"]["ok"] is False and rows[0]["result"]["channel"] == channel
+                and rows[1] == dict(request_id=2, status="ok", result="exit"),
+                "隔离设备探测未按预期拒绝")
+        return rows[0]["result"]["message"]
+
+    holder_code = """
+import os, pathlib, sys, time
+with open(sys.argv[1], 'r+b') as stream:
+    if os.name == 'nt':
+        import msvcrt
+        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    pathlib.Path(sys.argv[2]).touch()
+    time.sleep(60)
+"""
+    with _isolated_scratch("openape-diag-lock-") as (state, cleanup):
+        env = _scratch_env(state)
+        proc = subprocess.Popen([daemon, "--backend", "socketcan", "--listen", addr,
+                                 "--state-dir", state], env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            _guide_wait_ready(proc, address, "设备锁演练服务")
+            baseline = probe()
+            require("已被占用" not in baseline and _check_device_locks(state) == 1,
+                    "探测未产生可重新取得的设备锁")
+            lock = next((Path(state) / "openape-locks").glob("*.lock"))
+            ready = Path(state) / "holder.ready"
+            holder = subprocess.Popen([sys.executable, "-I", "-c", holder_code, lock, ready],
+                                      env=env, stdin=subprocess.DEVNULL)
+            try:
+                deadline = time.monotonic() + 10
+                while not ready.exists():
+                    require(holder.poll() is None and time.monotonic() < deadline, "独立持锁进程未就绪")
+                    time.sleep(.02)
+                require(f"{channel} 已被占用" in probe() and holder.poll() is None,
+                        "原包探测未识别跨进程设备锁冲突")
+            finally:
+                holder.kill()
+                holder.wait(timeout=10)
+            require(probe() == baseline, "持锁进程强退后设备探测未恢复")
+        finally:
+            _stop_process(proc, "设备锁演练服务")
+        closed = _check_listener_closed(address)
+        locks = _check_device_locks(state)
+        require(locks == 1, "强退后未重新取得设备锁")
+    return cleanup["entries_removed"], closed, locks
+
+
+def _proto_fields(data):
+    """只解析 AdapterEvent 和 GapSample 需要的 varint 与长度前缀字段。"""
+    pos = 0
+
+    def number():
+        nonlocal pos
+        value = 0
+        for shift in range(0, 64, 7):
+            require(pos < len(data), "订阅字段截断")
+            byte = data[pos]
+            pos += 1
+            value |= (byte & 127) << shift
+            if byte < 128:
+                require(value < 2**64, "订阅字段溢出")
+                return value
+        raise ValueError("订阅字段过长")
+
+    fields = {}
+    while pos < len(data):
+        key = number()
+        tag, wire = divmod(key, 8)
+        require(tag and tag not in fields and wire in (0, 2), "订阅字段重复或类型异常")
+        value = number()
+        if wire == 2:
+            end = pos + value
+            require(end <= len(data), "订阅载荷截断")
+            value = data[pos:end]
+            pos = end
+        fields[tag] = value
+    return fields
+
+
+def _delivery(data):
+    fields = _proto_fields(data)
+    require(fields.get(1) == 1 and type(fields.get(12)) is int
+            and fields[12] > 0 and not ({16, 18} & fields.keys())
+            and (17 in fields) != (19 in fields), "订阅事件版本、序号或载荷异常")
+    if 17 in fields:
+        require(isinstance(fields[17], bytes) and fields[17], "DTO 载荷为空")
+        return [fields[12], "dto", 0]
+    require(isinstance(fields[19], bytes), "空洞类型异常")
+    gap = _proto_fields(fields[19])
+    require(gap.get(1) == b"slow_consumer" and type(gap.get(2)) is int
+            and gap[2] > 0, "非慢端空洞或缺失丢弃数")
+    return [fields[12], "slow_consumer", gap[2]]
+
+
+def _check_backlog(trace):
+    require(isinstance(trace, list) and 4 <= len(trace) <= 256, "订阅记录数量异常")
+    require(_same_json(trace[0], [1, "dto", 0]), "缺少积压前的首条 DTO")
+    cursor = 1
+    skipped = resumed = 0
+    for item in trace:
+        require(isinstance(item, list) and len(item) == 3, "订阅记录结构异常")
+        seq, kind, count = item
+        require(type(seq) is int and seq == cursor < 2**64 and type(count) is int,
+                "订阅序号与空洞不连续")
+        if kind == "dto":
+            require(count == 0, "DTO 不得计为丢弃")
+            cursor += 1
+            if skipped:
+                resumed += 1
+        else:
+            require(kind == "slow_consumer" and 0 < count < 2**64, "慢端空洞计数异常")
+            skipped += count
+            cursor += count
+            resumed = 0
+    require(skipped and resumed >= 2, "未观测到积压空洞或未连续恢复")
+    return dict(reason="slow_consumer", accounted=True, resumed=True)
+
+
+def _backlog_drill(address):
+    """回环 h2c 单流。只给一个字节窗口，收到 DATA 后暂停，再放行并核对缺口。"""
+    def frame(kind, flags, stream, body):
+        return (len(body).to_bytes(3, "big") + bytes([kind, flags])
+                + stream.to_bytes(4, "big") + body)
+
+    def read(size):
+        buf = bytearray()
+        while len(buf) < size:
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "订阅演练超时")
+            sock.settimeout(remaining)
+            part = sock.recv(size - len(buf))
+            require(part, "订阅提前关闭")
+            buf.extend(part)
+        return bytes(buf)
+
+    # HPACK 静态表 POST、http，其他字段用无索引字面量，不依赖第三方 gRPC 包。
+    def literal(index, value):
+        return bytes([index, len(value)]) + value
+
+    headers = (b"\x83\x86" + literal(4, b"/openape.v1.Adapter/SubscribeVersioned")
+               + literal(1, f"127.0.0.1:{address[1]}".encode())
+               + b"\x0f\x10\x10application/grpc\x00\x02te\x08trailers")
+    request = b"\x08\x01\x12\x0adto_stream"
+    deadline = time.monotonic() + 10
+    with socket.create_connection(address, timeout=3) as sock:
+        sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+                     + frame(4, 0, 0, b"\x00\x04\x00\x00\x00\x01")
+                     + frame(1, 4, 1, headers)
+                     + frame(0, 1, 1, len(request).to_bytes(5, "big") + request))
+        buf = bytearray()
+        trace = []
+        resumed = None
+        released = False
+        while len(trace) < 256:
+            header = read(9)
+            size = int.from_bytes(header[:3], "big")
+            require(size <= 16384, "订阅帧过长")
+            kind, flags = header[3:5]
+            body = read(size)
+            if kind in (4, 6) and not flags & 1:
+                sock.sendall(frame(kind, 1, 0, body if kind == 6 else b""))
+            require(kind not in (3, 7) and not (kind in (0, 1) and flags & 1),
+                    "订阅被拒绝或提前结束")
+            if kind != 0:
+                continue
+            require(header[5:] == b"\x00\x00\x00\x01" and flags == 0, "订阅数据帧异常")
+            buf.extend(body)
+            if not released:
+                require(len(buf) == 1, "慢端窗口未生效")
+                time.sleep(1)
+                sock.sendall(frame(8, 0, 1, (65534).to_bytes(4, "big")))
+                released = True
+            while len(buf) >= 5:
+                end = 5 + int.from_bytes(buf[1:5], "big")
+                require(buf[0] == 0 and 5 < end <= 8192, "订阅消息压缩或长度异常")
+                if len(buf) < end:
+                    break
+                item = _delivery(bytes(buf[5:end]))
+                del buf[:end]
+                trace.append(item)
+                if item[1] == "slow_consumer":
+                    resumed = 0
+                elif resumed is not None:
+                    resumed += 1
+                    if resumed == 2:
+                        _check_backlog(trace)
+                        return trace
+        raise ValueError("未触发慢端空洞")
 
 
 def guide(package, platform, daemon):
@@ -699,32 +1030,37 @@ def guide(package, platform, daemon):
         sock.bind(("127.0.0.1", 0))
         address = sock.getsockname()
     addr = f"127.0.0.1:{address[1]}"
-    cli = [package / executable(platform, "openape"), "--via-daemon=http://" + addr, "session"]
+    cli = package / executable(platform, "openape")
     commands = discover_guide(package, platform, addr)
+
+    def session(lines, endpoint=addr):
+        command = [cli, "--via-daemon=http://" + endpoint, "session"]
+        result = subprocess.run(command, input="\n".join(lines) + "\n", encoding="utf8",
+                                capture_output=True, timeout=30, check=True)
+        return [_strict_json_loads(line, "原包会话") for line in result.stdout.splitlines()]
+
     with _isolated_scratch("openape-diag-guide-") as (state, cleanup):
         proc = subprocess.Popen([daemon, "--listen", addr, "--state-dir", state],
                                 env=_scratch_env(state), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             _guide_wait_ready(proc, address, "诊断服务")
 
-            def session(lines):
-                result = subprocess.run(cli, input="\n".join(lines) + "\n", encoding="utf8",
-                                        capture_output=True, timeout=30, check=True)
-                return [json.loads(line) for line in result.stdout.splitlines()]
-
             report = redact(session(commands))
             again = session([commands[0], commands[-1]])
             require(len(again) == 2 and all(r["status"] == "ok" for r in again))
             require(again[0]["result"]["config_revision"] == 2 and again[1]["result"] == "exit")
+            report["udp_fault"] = _udp_fault_drill(session, state)
         finally:
             _stop_process(proc, "诊断服务")
         closed = _check_listener_closed(address)
         locks = _check_device_locks(state)
-    drill_entries, drill_closed, drill_locks = guide_write_drill(package, platform, daemon)
+    lock_entries, lock_closed, lock_count = _lock_fault_drill(daemon, session)
+    drill_entries, drill_closed, drill_locks, trace = guide_write_drill(package, platform, daemon)
+    report.update(backlog=_check_backlog(trace), deliveries=trace)
     payload = json.dumps(dict(report, reacquired=True, demo_restored=True), sort_keys=True).encode()
-    return payload, cleanup_receipt(GUIDE_SCOPE, cleanup["entries_removed"] + drill_entries,
-                                    descendants=None, locks=locks + drill_locks,
-                                    listeners=closed + drill_closed)
+    return payload, cleanup_receipt(GUIDE_SCOPE, cleanup["entries_removed"] + drill_entries + lock_entries,
+                                    descendants=None, locks=locks + drill_locks + lock_count,
+                                    listeners=closed + drill_closed + lock_closed)
 
 
 def guide_write_drill(package, platform, daemon):
@@ -768,10 +1104,12 @@ def guide_write_drill(package, platform, daemon):
 
     with _isolated_scratch("openape-guide-drill-") as (state, cleanup):
         proc = subprocess.Popen([daemon, "--demo", "--listen", addr, "--state-dir", state],
-                                env=_scratch_env(state), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                env=dict(_scratch_env(state), OPENAPE_SUBSCRIPTION_SLOT_ITEMS="8"),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         session = None
         try:
             _guide_wait_ready(proc, ("127.0.0.1", port), "指南演练 daemon ")
+            trace = _backlog_drill(("127.0.0.1", port))
             read(initial)
             err = Path(state) / "session.err"
             with err.open("wb") as stderr:
@@ -846,7 +1184,7 @@ def guide_write_drill(package, platform, daemon):
                 _stop_process(proc, "指南演练 daemon")
         closed = _check_listener_closed(("127.0.0.1", port))
         locks = _check_device_locks(state)
-    return cleanup["entries_removed"], closed, locks
+    return cleanup["entries_removed"], closed, locks, trace
 
 
 def recovery_evidence(case, log):
@@ -901,15 +1239,58 @@ def test_log_ok(case, log):
 def observed_evidence(case, log):
     if case["target"] == GUIDE:
         summary = case["expectation"]["summary"]
-        require(log == json.dumps(summary, sort_keys=True), "随包指南摘要与预期不符")
-        try:
-            measured = json.loads(log)
-        except json.JSONDecodeError as error:
-            raise ValueError("随包指南输出不是合法 JSON") from error
-        return {**measured, "scope": GUIDE_SCOPE}
+        measured = _strict_json_loads(log, "随包指南输出")
+        require(isinstance(measured, dict), "随包指南输出必须是对象")
+        trace = measured.pop("deliveries", None)
+        require(_same_json(_check_backlog(trace), summary["backlog"]), "空洞核算不符")
+        require(_same_json(measured, summary)
+                and log == json.dumps(dict(summary, deliveries=trace), sort_keys=True),
+                "随包指南摘要与预期不符")
+        return {**measured, "deliveries": trace, "scope": GUIDE_SCOPE}
     process = test_log_observation(case, log)
     recovery = recovery_evidence(case, log)
     return recovery["observed"] if recovery else process
+
+
+def stage_summary(rows, stage):
+    """软件子集先出，随后并入两条独立的写回恢复实测。"""
+    require(stage in ("software", "combined"), "未知诊断阶段")
+    subset = [r for r in rows if stage == "combined" or "recovery" not in r]
+    require(subset, "软件子集为空")
+    require(len({row["case_id"] for row in subset}) == len(subset), "阶段汇总用例重复")
+    first = subset[0]
+    links = {}
+    reports = []
+    for row in subset:
+        require(type(row["schema_version"]) is int and row["schema_version"] == SCHEMA_VERSION
+                and all(row[key] == first[key] for key in ("platform", "commit", "manifest_sha256")),
+                "阶段汇总版本或来源不一致")
+        require(row["status"] == "passed" and type(row["exit_code"]) is int
+                and row["exit_code"] == 0, "存在未通过用例")
+        limit = GUIDE_TIMEOUT_SECONDS if row["target"] == GUIDE else (
+            CASE_TIMEOUT_SECONDS + ELAPSED_GRACE_SECONDS)
+        require(type(row["elapsed"]) in (int, float) and 0 <= row["elapsed"] <= limit,
+                "阶段汇总用例耗时异常")
+        validate_cleanup_receipt(row, row["cleanup_receipt"], row["sha256"])
+        if "recovery" in row:
+            name = row["simulation"]
+            require(name not in links and _same_json(row["observed"], row["recovery"]),
+                    "模拟链路重复或未恢复")
+            links[name] = row["case_id"]
+        reports.append({k: row[k] for k in ("case_id", "layer", "simulation", "attachment",
+                                             "sha256", "elapsed", "status")})
+    if stage == "combined":
+        require(set(links) == {"virtual-bus", "udp-sim-ecu"}, "缺少双模拟恢复证据")
+    return dict(schema_version=SCHEMA_VERSION, scope=SCOPE, stage=stage,
+                commit=first["commit"], platform=first["platform"],
+                manifest_sha256=first["manifest_sha256"], passed=len(reports),
+                recovery_links=links, cases=reports)
+
+
+def _write_stage(directory, rows, stage):
+    report = stage_summary(rows, stage)
+    with (directory / (stage + ".json")).open("x", encoding="utf8") as file:
+        json.dump(report, file, indent=2)
 
 
 def run(root, platform, commit):
@@ -927,7 +1308,8 @@ def run(root, platform, commit):
     directory = root / ("diagnostics-" + platform)
     directory.mkdir()
     (directory / "plan.json").write_text(json.dumps(cases, indent=2))
-    for row in cases:
+
+    def execute(row):
         start = time.monotonic()
         target = row["target"]
         path = directory / row["attachment"]
@@ -945,15 +1327,28 @@ def run(root, platform, commit):
                            OPENAPE_TEST_SCRIPT_WORKER=str(worker),
                            OPENAPE_TEST_CLI=str(package / executable(platform, "openape")))
                 with path.open("xb") as output:
-                    descendants = _run_test(binary, row, output, env=env)
+                    descendants, ports = _run_test(binary, row, output, env=env)
                 locks = _check_device_locks(scratch)
             receipt = cleanup_receipt(TEST_SCOPE, cleanup["entries_removed"],
-                                      descendants=descendants, locks=locks, listeners=0)
+                                      descendants=descendants, locks=locks, listeners=len(ports), ports=ports)
+            with path.open("ab") as output:
+                output.write(("\n" + resource_record(receipt) + "\n").encode("ascii"))
         row["observed"] = observed_evidence(row, path.read_text(encoding="utf8"))
         row.update(status="passed", elapsed=time.monotonic() - start, exit_code=0, sha256=digest(path))
         row["cleanup_receipt"] = dict(receipt, case_id=row["case_id"], attachment_sha256=row["sha256"])
+
+    # 保持计划与最终结果的冻结顺序，仅将两个恢复用例推迟到第二阶段。
+    for row in cases:
+        if "recovery" not in row:
+            execute(row)
+    require(digest(package / "SHA256SUMS") == manifest, "软件子集执行期间候选包摘要发生变化")
+    _write_stage(directory, cases, "software")
+    for row in cases:
+        if "recovery" in row:
+            execute(row)
     require(digest(package / "SHA256SUMS") == manifest, "诊断期间候选包摘要发生变化")
     (directory / "results.json").write_text(json.dumps(cases, indent=2))
+    _write_stage(directory, cases, "combined")
     return verify(root, platform, commit, manifest)
 
 
@@ -1007,8 +1402,18 @@ def verify(root, platform, commit, package_hash):
                 f"诊断 observed 与实际输出不符: {case['case_id']}")
         require("cleanup_receipt" in row, "诊断结果缺少独立清理回执")
         receipt = validate_cleanup_receipt(case, row["cleanup_receipt"], expected_hash)
+        if case["target"] != GUIDE:
+            markers = [line for line in log.splitlines() if line.startswith("OPENAPE_RESOURCES")]
+            require(markers == [resource_record(receipt)], "资源复核记录与清理回执不符")
         require(_same_json(row, dict(
                     case, elapsed=elapsed, status="passed", exit_code=0,
                     sha256=expected_hash, observed=observed, cleanup_receipt=receipt)),
                 f"诊断结果与预期不符: {case['case_id']}")
+    expected_files = {"plan.json", "results.json", *(case["attachment"] for case in cases)}
+    for stage in ("software", "combined"):
+        name = stage + ".json"
+        require((directory / name).is_file(), f"{stage} 阶段汇总缺失")
+        require(_same_json(read(name), stage_summary(rows, stage)), f"{stage} 阶段汇总不符")
+        expected_files.add(name)
+    require({path.name for path in directory.iterdir()} == expected_files, "诊断目录存在未登记的附件")
     return len(cases)

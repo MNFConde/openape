@@ -2,7 +2,7 @@
 """跨 Windows/WSL 诊断子进程监护。
 
 Linux 使用独立会话，Windows 使用带 KILL_ON_JOB_CLOSE 的 Job Object。
-报告只包含实际观测结果，不探测端口或文件锁；``guard_passed`` 只表示监护与
+报告只包含实际观测结果，采样 IPv4 TCP 回环监听，释放由调用方复核；``guard_passed`` 只表示监护与
 收尾通过，命令退出状态仍看 ``returncode``。
 """
 
@@ -14,6 +14,8 @@ import math
 import os
 from pathlib import Path
 import signal
+import socket
+import threading
 import subprocess
 import sys
 import time
@@ -433,6 +435,95 @@ def _wait_windows_job(
         time.sleep(POLL_INTERVAL_SECONDS)
 
 
+def _linux_listeners(session_id):
+    """只认隔离会话当前持有的 IPv4 TCP 监听 socket，避免探测无关服务。"""
+    inodes = set()
+    for pid in _read_linux_session(session_id):
+        try:
+            with os.scandir(LINUX_PROC / str(pid) / "fd") as entries:
+                for entry in entries:
+                    try:
+                        target = os.readlink(entry.path)
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    if target.startswith("socket:["):
+                        inodes.add(target[8:-1])
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    if not inodes:
+        return set()
+    ports = set()
+    for line in (LINUX_PROC / "net/tcp").read_text().splitlines()[1:]:
+        fields = line.split()
+        if fields[3] == "0A" and fields[9] in inodes:
+            address, port = fields[1].split(":")
+            if int(address, 16) != int.from_bytes(socket.inet_aton("127.0.0.1"), sys.byteorder):
+                raise ValueError("诊断服务监听地址越出本机回环")
+            ports.add(int(port, 16))
+    return ports
+
+
+def _windows_listeners(job):
+    # JobObjectBasicProcessIdList 的头部为两个 DWORD，后接 ULONG_PTR 数组。
+    for capacity in (32, 256, 4096):
+        buffer = ctypes.create_string_buffer(8 + capacity * ctypes.sizeof(ctypes.c_size_t))
+        if job.api.QueryInformationJobObject(job.handle, 3, buffer, len(buffer), None):
+            count = ctypes.c_uint32.from_buffer(buffer, 4).value
+            pids = set((ctypes.c_size_t * count).from_buffer(buffer, 8))
+            break
+        if ctypes.get_last_error() != 234:  # ERROR_MORE_DATA
+            raise _windows_error("查询诊断 Job 进程列表失败")
+    else:
+        raise OSError("诊断 Job 进程列表过大")
+    if not pids:
+        return set()
+    # TCP_TABLE_OWNER_PID_LISTENER = 3，MIB_TCPROW_OWNER_PID 含六个 DWORD。
+    table = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
+    size = ctypes.c_uint32(4096)
+    for _ in range(5):
+        buffer = ctypes.create_string_buffer(size.value)
+        code = table(buffer, ctypes.byref(size), False, socket.AF_INET, 3, 0)
+        if code == 0:
+            count = ctypes.c_uint32.from_buffer(buffer).value
+            rows = ((ctypes.c_uint32 * 6) * count).from_buffer(buffer, 4)
+            ports = set()
+            for _, address, port, _, _, pid in rows:
+                if pid in pids:
+                    if address != int.from_bytes(socket.inet_aton("127.0.0.1"), "little"):
+                        raise ValueError("诊断服务监听地址越出本机回环")
+                    ports.add(socket.ntohs(port & 0xffff))
+            return ports
+        if code != 122:  # ERROR_INSUFFICIENT_BUFFER
+            raise OSError(code, "查询诊断监听端口失败")
+    raise OSError("诊断监听表持续变化")
+
+
+class _ListenerMonitor:
+    """采样与 communicate 并行，避免阻塞管道。短命监听可能漏采，原包用例另设下限。"""
+    def __init__(self, sample):
+        self.sample = sample
+        self.ports = set()
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._watch, daemon=True)
+        self.error = None
+
+    def _watch(self):
+        try:
+            while not self.stop.is_set():
+                self.ports.update(self.sample())
+                self.stop.wait(.01)
+        except Exception as error:
+            self.error = error
+
+    def communicate(self, process, timeout):
+        self.thread.start()
+        try:
+            return process.communicate(timeout=timeout)
+        finally:
+            self.stop.set()
+            self.thread.join()
+
+
 def _run_linux(args: list[str], cwd: str | None, env: dict[str, str] | None, timeout: float):
     started = time.monotonic()
     process = subprocess.Popen(
@@ -458,7 +549,8 @@ def _run_linux(args: list[str], cwd: str | None, env: dict[str, str] | None, tim
         if root is not None and root.get("alive") is True:
             root_token = int(root["start_token"])
         try:
-            output, _ = process.communicate(timeout=timeout)
+            monitor = _ListenerMonitor(lambda: _linux_listeners(process.pid))
+            output, _ = monitor.communicate(process, timeout)
             stdout = _decode(output)
             rows, scan_error = _scan_linux_session(process.pid)
             if scan_error is not None:
@@ -499,6 +591,8 @@ def _run_linux(args: list[str], cwd: str | None, env: dict[str, str] | None, tim
         _close_fd(pidfd)
         raise
 
+    if monitor.error is not None:
+        _note_error(errors, monitor.error)
     observation_complete = not errors and remaining_rows is not None
     remaining_rows = remaining_rows or []
     if remaining_rows:
@@ -537,7 +631,7 @@ def _run_linux(args: list[str], cwd: str | None, env: dict[str, str] | None, tim
         "guard_passed": not reasons,
         "failure_reasons": reasons,
         "errors": errors,
-        "ports_released": None,
+        "sampled_tcp_listeners": sorted(monitor.ports),
         "locks_released": None,
     }
     completed = subprocess.CompletedProcess(
@@ -600,7 +694,8 @@ def _run_windows(
         process.stdin = None
 
         try:
-            output, _ = process.communicate(timeout=timeout)
+            monitor = _ListenerMonitor(lambda: _windows_listeners(job))
+            output, _ = monitor.communicate(process, timeout)
             stdout = _decode(output)
         except subprocess.TimeoutExpired:
             timed_out = True
@@ -653,6 +748,8 @@ def _run_windows(
         job.close()
 
     assert process is not None
+    if monitor.error is not None:
+        _note_error(errors, monitor.error)
     observation_complete = not errors and active is not None
     tree_exited = None if not observation_complete else active == 0
     reasons: list[str] = []
@@ -686,7 +783,7 @@ def _run_windows(
         "job_active_processes": active,
         "job_total_processes": total,
         "errors": errors,
-        "ports_released": None,
+        "sampled_tcp_listeners": sorted(monitor.ports),
         "locks_released": None,
     }
     completed = subprocess.CompletedProcess(

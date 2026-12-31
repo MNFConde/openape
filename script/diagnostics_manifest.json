@@ -47,12 +47,17 @@
       "simulation": "software",
       "fixtures": [
         {
+          "path": "crates/desktop-source/tests/support/cli.rs",
+          "format": "text",
+          "sha256": "57ccd22a543af8d351a349211bc217745b521dbf694ac15df95604a040a5f9af"
+        },
+        {
           "path": "crates/desktop-source/tests/desktop_session.rs",
           "format": "text",
-          "sha256": "8f57e7c6960e40a08a7037d1f4b6a2e6f674ca13ed8221d01a4ba64d83352378"
+          "sha256": "064c80c63501aff968656fb0c6af88fa797277da9fc63293e2295bdc9d189134"
         }
       ],
-      "fixture_sha256": "7df7832b861061b6b8f096beaec43dbda28cc999020b73c1eb0d76d6f9732d7e",
+      "fixture_sha256": "e82f16301e70bd07cc9c735b5602f76540b522b2407964387fcf530b448d9b53",
       "injection": "OPENAPE_TEST_CLI 指向候选包 CLI；桌面经共享端口本地访问锁接管 CLI 会话",
       "expectation": {
         "verdict": "passed",
@@ -82,7 +87,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -90,7 +95,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "Barrier 同步两个线程对同一 ArtifactCache 键并发 compile",
       "expectation": {
         "verdict": "passed",
@@ -344,7 +349,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -352,7 +357,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "HostConfig deadline_us=50 下提交 SLOW_SCRIPT 批次",
       "expectation": {
         "verdict": "passed",
@@ -381,7 +386,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -389,7 +394,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "有状态主机在代次 0 热替换为 state_version=2 的不兼容脚本 B",
       "expectation": {
         "verdict": "passed",
@@ -418,7 +423,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -426,7 +431,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "有状态主机在批 1 提交后直接投入批 3 制造缺批，再调用 resume_at_safe_point(0, 4)",
       "expectation": {
         "verdict": "passed",
@@ -1162,7 +1167,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -1170,7 +1175,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "HostConfig stateful true/false 下先提交批 1，再调用 input_gap() 后提交本地连续批 2",
       "expectation": {
         "verdict": "passed",
@@ -1199,7 +1204,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "1ece13da9b38b2c85646251ab3971f70e965745c61e9d71b87e3cbf9659f02a2"
+          "sha256": "9511156ca2105f7aa18f8fb724fbadba043698d833dfaacb9d56fcee7f299a5f"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -1212,7 +1217,7 @@
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
         }
       ],
-      "fixture_sha256": "4778b4fa041f657cc47537c41266818ea1206fc4676d76f89d20290d3d34287c",
+      "fixture_sha256": "b84cfe35b27f6e73344b877dfdf8b6921e072a05062577c8e25a8b0fe730f5fd",
       "injection": "回环 UDP SimEcu + fixtures/elf/test.elf；分别注入无令牌、错代次、越界地址、错误长度意图",
       "expectation": {
         "verdict": "passed",
@@ -1242,7 +1247,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "1ece13da9b38b2c85646251ab3971f70e965745c61e9d71b87e3cbf9659f02a2"
+          "sha256": "9511156ca2105f7aa18f8fb724fbadba043698d833dfaacb9d56fcee7f299a5f"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -1255,7 +1260,7 @@
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
         }
       ],
-      "fixture_sha256": "4778b4fa041f657cc47537c41266818ea1206fc4676d76f89d20290d3d34287c",
+      "fixture_sha256": "b84cfe35b27f6e73344b877dfdf8b6921e072a05062577c8e25a8b0fe730f5fd",
       "injection": "回环 UDP SimEcu + fixtures/elf/test.elf；持有效写权与代次提交 2 字节意图",
       "expectation": {
         "verdict": "passed",
@@ -1285,7 +1290,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "1ece13da9b38b2c85646251ab3971f70e965745c61e9d71b87e3cbf9659f02a2"
+          "sha256": "9511156ca2105f7aa18f8fb724fbadba043698d833dfaacb9d56fcee7f299a5f"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -1298,7 +1303,7 @@
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
         }
       ],
-      "fixture_sha256": "4778b4fa041f657cc47537c41266818ea1206fc4676d76f89d20290d3d34287c",
+      "fixture_sha256": "b84cfe35b27f6e73344b877dfdf8b6921e072a05062577c8e25a8b0fe730f5fd",
       "injection": "回环 UDP SimEcu + fixtures/elf/test.elf；提交前中止从站使写入应答不明",
       "expectation": {
         "verdict": "passed",
@@ -1816,7 +1821,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -1824,7 +1829,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "ArtifactCache 以同一 CacheKey 连续 compile 两次（计数引擎记录加载次数）",
       "expectation": {
         "verdict": "passed",
@@ -1854,7 +1859,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -1862,7 +1867,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "缓存首编后将 artifact.bin 覆盖为非法字节码，再 lookup 并重新 compile",
       "expectation": {
         "verdict": "passed",
@@ -1892,7 +1897,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -1900,7 +1905,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "同一 CacheKey 依次改变 engine_version、target、mapping_digest、源码摘要后 compile",
       "expectation": {
         "verdict": "passed",
@@ -1930,7 +1935,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -1938,7 +1943,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "无状态 ScriptHost 在批间 swap 到 SCRIPT_B（generation 1）",
       "expectation": {
         "verdict": "passed",
@@ -1967,7 +1972,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -1975,7 +1980,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "宿主产出 1 条待确认意图后执行 rollback 到前一制品",
       "expectation": {
         "verdict": "passed",
@@ -2004,7 +2009,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -2012,7 +2017,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "无状态 ScriptHost 连续投入批 1、批 2 后再 service",
       "expectation": {
         "verdict": "passed",
@@ -2303,9 +2308,14 @@
       "simulation": "software",
       "fixtures": [
         {
+          "path": "crates/desktop-source/tests/support/cli.rs",
+          "format": "text",
+          "sha256": "57ccd22a543af8d351a349211bc217745b521dbf694ac15df95604a040a5f9af"
+        },
+        {
           "path": "crates/desktop-source/tests/desktop_session.rs",
           "format": "text",
-          "sha256": "8f57e7c6960e40a08a7037d1f4b6a2e6f674ca13ed8221d01a4ba64d83352378"
+          "sha256": "064c80c63501aff968656fb0c6af88fa797277da9fc63293e2295bdc9d189134"
         }
       ],
       "injection": "持有交互权的 CLI 强退",
@@ -2319,7 +2329,7 @@
       "cleanup": [
         "停止测试进程与本地服务，清理隔离状态目录"
       ],
-      "fixture_sha256": "7df7832b861061b6b8f096beaec43dbda28cc999020b73c1eb0d76d6f9732d7e"
+      "fixture_sha256": "e82f16301e70bd07cc9c735b5602f76540b522b2407964387fcf530b448d9b53"
     },
     {
       "scope": "M9-software",
@@ -3145,7 +3155,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "1ece13da9b38b2c85646251ab3971f70e965745c61e9d71b87e3cbf9659f02a2"
+          "sha256": "9511156ca2105f7aa18f8fb724fbadba043698d833dfaacb9d56fcee7f299a5f"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -3153,7 +3163,7 @@
           "sha256": "092d164b5d4d976002b682bf6592f2d7556994f9f4041e1a5c6eab4cc38ddb36"
         }
       ],
-      "fixture_sha256": "28c3a7caa8418ffe01feff98276568555458cc653fe2a0650c2045fb0badf57b",
+      "fixture_sha256": "f7282e880be184ee3a583014aefcaa8ba2eebeac4bfa8ca558d9114c0514b8e1",
       "injection": "两个 TestDir 分别创建独立临时目录，在 writer/audit.jsonl 写入标记后清理 reader 目录",
       "expectation": {
         "verdict": "passed",
@@ -3181,7 +3191,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "1ece13da9b38b2c85646251ab3971f70e965745c61e9d71b87e3cbf9659f02a2"
+          "sha256": "9511156ca2105f7aa18f8fb724fbadba043698d833dfaacb9d56fcee7f299a5f"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -3194,7 +3204,7 @@
           "sha256": "acd6a7ca593f53b199bdad36ad9de7781050f5bc6f73581bc14aef8b5a1ffabe"
         }
       ],
-      "fixture_sha256": "efe6906f749f9949b5e50c44e5556d1d75f8374087aa4c1e86a68ba63929cb88",
+      "fixture_sha256": "34fbabab27dfa005936dcb251667b69584e9cd44bbb661251e3df459414cb505",
       "injection": "AppState::idle + 真实 openape-script-worker 装载 fixtures/script-tasks/link-adapter.lua，随后释放 AppState 强引用",
       "expectation": {
         "verdict": "passed",
@@ -3224,7 +3234,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "1ece13da9b38b2c85646251ab3971f70e965745c61e9d71b87e3cbf9659f02a2"
+          "sha256": "9511156ca2105f7aa18f8fb724fbadba043698d833dfaacb9d56fcee7f299a5f"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -3237,7 +3247,7 @@
           "sha256": "acd6a7ca593f53b199bdad36ad9de7781050f5bc6f73581bc14aef8b5a1ffabe"
         }
       ],
-      "fixture_sha256": "efe6906f749f9949b5e50c44e5556d1d75f8374087aa4c1e86a68ba63929cb88",
+      "fixture_sha256": "34fbabab27dfa005936dcb251667b69584e9cd44bbb661251e3df459414cb505",
       "injection": "同一 AppState::idle 上连续两次 script::attach 装载 link-adapter.lua",
       "expectation": {
         "verdict": "passed",
@@ -3266,7 +3276,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "1ece13da9b38b2c85646251ab3971f70e965745c61e9d71b87e3cbf9659f02a2"
+          "sha256": "9511156ca2105f7aa18f8fb724fbadba043698d833dfaacb9d56fcee7f299a5f"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -3279,7 +3289,7 @@
           "sha256": "acd6a7ca593f53b199bdad36ad9de7781050f5bc6f73581bc14aef8b5a1ffabe"
         }
       ],
-      "fixture_sha256": "efe6906f749f9949b5e50c44e5556d1d75f8374087aa4c1e86a68ba63929cb88",
+      "fixture_sha256": "34fbabab27dfa005936dcb251667b69584e9cd44bbb661251e3df459414cb505",
       "injection": "AppState::idle 装载 link-adapter.lua 后各重复两次调用 handle.shutdown 与 script::shutdown",
       "expectation": {
         "verdict": "passed",
@@ -3307,7 +3317,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "1ece13da9b38b2c85646251ab3971f70e965745c61e9d71b87e3cbf9659f02a2"
+          "sha256": "9511156ca2105f7aa18f8fb724fbadba043698d833dfaacb9d56fcee7f299a5f"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -3320,7 +3330,7 @@
           "sha256": "acd6a7ca593f53b199bdad36ad9de7781050f5bc6f73581bc14aef8b5a1ffabe"
         }
       ],
-      "fixture_sha256": "efe6906f749f9949b5e50c44e5556d1d75f8374087aa4c1e86a68ba63929cb88",
+      "fixture_sha256": "34fbabab27dfa005936dcb251667b69584e9cd44bbb661251e3df459414cb505",
       "injection": "AppState::idle 装载 link-adapter.lua 并调用 handle.shutdown，读取最终 JSON 报告",
       "expectation": {
         "verdict": "passed",
@@ -3411,7 +3421,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -3419,7 +3429,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "候选首拍抛错",
       "expectation": {
         "verdict": "passed",
@@ -3448,7 +3458,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -3456,7 +3466,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "候选样例修改状态、全局量并产生意图",
       "expectation": {
         "verdict": "passed",
@@ -3485,7 +3495,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -3493,7 +3503,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "候选样例超过单批耗时上限",
       "expectation": {
         "verdict": "passed",
@@ -3522,7 +3532,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -3530,7 +3540,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "候选产生未授权写意图",
       "expectation": {
         "verdict": "passed",
@@ -3559,7 +3569,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -3567,7 +3577,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "指定耗时门限却未提供样例，或提供超过 16 批样例",
       "expectation": {
         "verdict": "passed",
@@ -3820,7 +3830,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -3828,7 +3838,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "有状态宿主先以 SCRIPT_A 提交状态 1，换版 SCRIPT_B 提交状态 2，再从回退点回滚",
       "expectation": {
         "verdict": "passed",
@@ -3857,7 +3867,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -3865,7 +3875,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "将初始化预算设为 1 或 2 后，从 SCRIPT_A 换版到需要恢复旧 VM 状态的 SCRIPT_B_V2_STATE",
       "expectation": {
         "verdict": "passed",
@@ -3894,7 +3904,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -3902,7 +3912,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "宿主初始化 SCRIPT_A 后回滚到 init 抛错的候选脚本",
       "expectation": {
         "verdict": "passed",
@@ -3931,7 +3941,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -3939,7 +3949,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "有状态宿主已有状态 1 时换版到 init 抛错的候选脚本",
       "expectation": {
         "verdict": "passed",
@@ -3968,7 +3978,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -3976,7 +3986,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "有状态宿主在存在待处理批时回滚，服务该批后再回滚兼容版本，最后尝试不兼容状态版本的回滚",
       "expectation": {
         "verdict": "passed",
@@ -4005,7 +4015,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -4013,7 +4023,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "有状态换版提交不兼容的状态版本",
       "expectation": {
         "verdict": "passed",
@@ -4041,7 +4051,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -4049,7 +4059,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "两个线程从同一基线通过宿主互斥边界换版",
       "expectation": {
         "verdict": "passed",
@@ -4077,7 +4087,7 @@
         {
           "path": "crates/script/tests/lifecycle.rs",
           "format": "text",
-          "sha256": "2fd9e9267d6fafd23882f6c3b8e1df509fd1c2bd679de65efd1a88439dfe2ab0"
+          "sha256": "7630be97cbc8d65f7465c79983fc09b47426364aac7886c35b04433ec5164c76"
         },
         {
           "path": "crates/script/tests/lifecycle/m9_03_18.rs",
@@ -4085,7 +4095,7 @@
           "sha256": "d1aa847a97474fcbdc35abc2c54c3a034642259d8f7a56eabe6131d288c9f981"
         }
       ],
-      "fixture_sha256": "fd7dbabcdf71147d68f01301e84516ae808d73226f400c2f11a393f06e7b95e0",
+      "fixture_sha256": "1e1ece44568174aab6bbf5a3d5647dd08746f6f8eddc8064dbde447d6727394b",
       "injection": "换版排空时旧批次迟到",
       "expectation": {
         "verdict": "passed",
@@ -4220,10 +4230,10 @@
         }
       ],
       "fixture_sha256": "e451e3819c3e249b481be4fd869a40f79681131c34c19dac46430b1807e6fee8",
-      "injection": "候选包内 skills/openape-session/SKILL.md、openaped 空状态服务与包内 openape session --guide/--via-daemon",
+      "injection": "候选包内 skills/openape-session/SKILL.md、openaped 空状态服务与包内 openape session --guide/--via-daemon；演示 daemon 订阅队列上限 8，DTO 流窗口 1 字节后暂停 1 秒再放行",
       "expectation": {
         "verdict": "passed",
-        "outcome": "CLI 帮助可发现 session --guide，包内指南与 CLI 输出一致且含 9 个固定操作；按指南执行 9 步回执符合固定摘要，重取第 1/9 步确认代次 2 与退出，模拟 ECU 验证独占拒写、释放后写入、读回、恢复及两份快照和审计",
+        "outcome": "CLI 帮助可发现 session --guide，包内指南与 CLI 输出一致且含 9 个固定操作；按指南执行 9 步回执符合固定摘要，重取第 1/9 步确认代次 2 与退出，模拟 ECU 验证独占拒写、释放后写入、读回、恢复及两份快照和审计。回环 UDP 黑洞收到两次 CONNECT 后超时且代次不变，再次申请时丢首包、第二次建链成功，断开后恢复原配置并重绑端口。不存在的 SocketCAN 通道在独立进程持锁时拒绝探测，强退后恢复原探测结果并重新取得文件锁。DTO 交付从 1 连续计数，每个 slow_consumer 空洞跳过正数项，末次空洞后连续恢复至少两条 DTO",
         "ops": [
           "capabilities",
           "effective",
@@ -4255,7 +4265,24 @@
           "probe": "probe_unavailable",
           "restored": true,
           "reacquired": true,
-          "demo_restored": true
+          "demo_restored": true,
+          "backlog": {
+            "reason": "slow_consumer",
+            "accounted": true,
+            "resumed": true
+          },
+          "udp_fault": {
+            "blackhole_attempts": 2,
+            "recovery_attempts": 2,
+            "epochs": [
+              0,
+              0,
+              1
+            ],
+            "disconnected": true,
+            "config_restored": true,
+            "udp_rebound": true
+          }
         }
       },
       "forbidden_side_effects": [

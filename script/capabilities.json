@@ -45,7 +45,7 @@
       "cli_note": "只经工作台人工批准的 MCP 本机协作通道读取。",
       "contract": {
         "input": "省略参数冻结审批前的记录。follow_seconds 指定持续共享 1～60 秒，到期或停止后重新申请。",
-        "result": "MCP text 内为 JSON，含 schema_version、last_seq、truncated 和按序排列的 events，仅含序号、时间、来源、任务、操作、动作及进度。订阅返回 frames、watermark 和 gaps，可带 progressToken 逐帧接收通知。",
+        "result": "MCP text 内为 JSON，含 schema_version、last_seq、truncated 和按序排列的 events，仅含序号、时间、来源、任务、操作、动作及进度。订阅返回 frames、watermark 和 gaps，可带 progressToken 逐帧接收通知。 遇缺口先通知缺失序号范围，再返回 MCP_STOP，须重新邀请，禁止自动重连。",
         "errors": [
           "MCP_ARGUMENT",
           "MCP_DENIED",
@@ -62,11 +62,12 @@
         "notes": "单次人工批准，仅返回脱敏事件，不含用户输入或设备值。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机协作栏显示来源、进度、历史与审计。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "MCP_ARGUMENT",
@@ -89,6 +90,22 @@
         {
           "path": "crates/ui-gpui/src/desktop/assist.rs",
           "name": "history_page_stays_on_audit_sequence_during_new_observations"
+        },
+        {
+          "path": "crates/desktop-source/src/assist/assist_feed.rs",
+          "name": "approved_server_stops_at_gap_before_sending_later_events"
+        },
+        {
+          "path": "crates/desktop-source/src/assist/assist_feed.rs",
+          "name": "approved_server_honors_stop_before_request"
+        },
+        {
+          "path": "crates/cli/tests/assisted.rs",
+          "name": "history_gap_stops_mcp_and_requires_a_new_invitation"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -147,11 +164,12 @@
         "notes": "仅本机回环桌面协作；单次人工批准后发送一次查询，不申请写权，不自动重试。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "桌面协作栏展示确认摘要并单次批准；无写审计或统一能力事件流。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "MCP_ARGUMENT",
@@ -177,6 +195,10 @@
         {
           "path": "crates/cli/tests/assisted.rs",
           "name": "assisted_tools_validate_before_sending_and_ignore_notifications"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -257,11 +279,13 @@
         "notes": "只读；直连或经 daemon 探测，不碰 ECU。 MCP 仅查询主通道，逐次人工确认后返回脱敏摘要。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机协作栏显示来源、进度、历史与审计。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "人工和 MCP 查询共用读取路径，核对审批、返回、故障、RPC 权限和写入审计。",
+        "route": "desktop_query",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp",
+          "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
+        ]
       },
       "diagnostics": [
         "FaultCode 1xxx",
@@ -285,6 +309,14 @@
         {
           "path": "crates/desktop-source/src/assist_read.rs",
           "name": "extra_query_ids_match_the_desktop_contract"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/assisted_queries.rs",
+          "name": "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
         }
       ]
     },
@@ -384,11 +416,12 @@
         "notes": "只读探测；xcp 真建链会触碰设备但不写标定。 人工批准后探测指定本机 CAN 通道，可能短暂打开设备，不解锁。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "FaultCode 1xxx",
@@ -413,6 +446,10 @@
         {
           "path": "crates/desktop-source/src/assist_probe.rs",
           "name": "channel_probe_json_is_versioned_bounded_and_whitelisted"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -487,11 +524,13 @@
         "notes": "只读健康探测；不碰硬件，不申请租约。 MCP 仅查询桌面主通道，逐次人工批准。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机协作栏显示来源、进度、历史与审计。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "人工和 MCP 查询共用读取路径，核对审批、返回、故障、RPC 权限和写入审计。",
+        "route": "desktop_query",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp",
+          "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
+        ]
       },
       "diagnostics": [
         "FaultCode 4xxx",
@@ -514,6 +553,14 @@
         {
           "path": "crates/desktop-source/src/assist_read.rs",
           "name": "capability_ids_are_fixed"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/assisted_queries.rs",
+          "name": "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
         }
       ]
     },
@@ -587,11 +634,13 @@
         "notes": "只读会话状态，不申请写权。 MCP 仅查询主通道，逐次人工确认后返回脱敏摘要。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机协作栏显示来源、进度、历史与审计。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "人工和 MCP 查询共用读取路径，核对审批、返回、故障、RPC 权限和写入审计。",
+        "route": "desktop_query",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp",
+          "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
+        ]
       },
       "diagnostics": [
         "SessionReport 字段",
@@ -613,6 +662,14 @@
         {
           "path": "crates/desktop-source/src/assist_read.rs",
           "name": "extra_query_ids_match_the_desktop_contract"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/assisted_queries.rs",
+          "name": "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
         }
       ]
     },
@@ -681,11 +738,12 @@
         "notes": "受独占交互租约守卫；不自动接管。 人工批准后按当前主通道配置连接 ECU，不重试。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "FaultCode 1xxx/2xxx",
@@ -709,6 +767,10 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "settings_require_a_live_bound_single_approval"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -777,11 +839,12 @@
         "notes": "受独占交互租约守卫；不恢复过期写权。 人工批准后断开主通道，写权随之失效。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "FaultCode 4xxx",
@@ -804,6 +867,10 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "settings_require_a_live_bound_single_approval"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -891,11 +958,12 @@
         "notes": "接管须人工明确触发；交互权与写权分开，心跳只续交互权。 人工批准后一次申请、心跳确认并释放交互租约，不接管。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "4004 permission_denied",
@@ -923,6 +991,10 @@
         {
           "path": "crates/desktop-source/tests/assisted_lease.rs",
           "name": "approved_one_shot_leases_are_exclusive_confirmed_and_released"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -998,11 +1070,12 @@
         "notes": "写权需持有效交互会话或空闲；CLI 只申请不接管，失败也归还。 人工批准后一次申请、复核并释放主通道写权，不接管。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "lease_expired",
@@ -1034,6 +1107,10 @@
         {
           "path": "crates/desktop-source/tests/assisted_lease.rs",
           "name": "approved_one_shot_leases_are_exclusive_confirmed_and_released"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -1089,11 +1166,12 @@
         "notes": "受独占交互与写权租约守卫。 人工批准后使用主通道现有授权服务请求 ECU 解锁一次。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "FaultCode 2xxx",
@@ -1115,6 +1193,10 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "device_commands_stop_before_acquiring_a_lease_on_cancellation"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -1176,11 +1258,12 @@
         "notes": "第二端口显式配置，不自动启动或重定向到 A。 人工批准后分别查询本机 A/B 通道状态，不传入端口。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "禁用 B 提示",
@@ -1202,6 +1285,10 @@
         {
           "path": "crates/desktop-source/tests/assisted_dual.rs",
           "name": "independent_loopback_channels_are_queried_once_in_parallel"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -1300,11 +1387,12 @@
         "notes": "人工读取沿用现有只读流程；MCP 逐次人工确认后经固定本机回环调用同一 Session/ReadMemory，继承 daemon 交互守卫与只读权限，不申请写权、不直连设备、不复用授权。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "桌面协作将读取意图映射到 memory.read，并通过共享操作历史审计；专属生命周期事件尚未覆盖。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "P10.05b 仍需补齐读取参数脱敏事件与断连/缺口后的对账。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "FaultCode 1xxx",
@@ -1354,6 +1442,10 @@
         {
           "path": "crates/desktop-source/src/assist_read/extra.rs",
           "name": "memory_read_render_normalizes_bounds_and_rejects_mismatch"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -1423,11 +1515,12 @@
         "notes": "受交互守卫；不申请写权。 人工批准后重载本机启动参数指定的工程，不接受路径。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "FaultCode 3xxx",
@@ -1450,6 +1543,10 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "settings_require_a_live_bound_single_approval"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -1529,11 +1626,13 @@
         "notes": "只读目录查询。 MCP 仅查询桌面主通道，逐次人工批准。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机协作栏显示来源、进度、历史与审计。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "人工和 MCP 查询共用读取路径，核对审批、返回、故障、RPC 权限和写入审计。",
+        "route": "desktop_query",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp",
+          "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
+        ]
       },
       "diagnostics": [
         "工程未装载",
@@ -1555,6 +1654,14 @@
         {
           "path": "crates/desktop-source/src/assist_read.rs",
           "name": "capability_ids_are_fixed"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/assisted_queries.rs",
+          "name": "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
         }
       ]
     },
@@ -1631,11 +1738,12 @@
         "notes": "只读本地输入，不碰设备；MCP 必须逐次人工确认并绑定界面冻结的 ELF/A2L 字节，不接受任意路径。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "描述文件探测意图经桌面审批、快照复核和共享操作历史审计；专属生命周期事件尚未覆盖。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "P10.05b 仍需补齐探测事件细节及断连/缺口后的对账。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "FaultCode 3xxx",
@@ -1675,6 +1783,10 @@
         {
           "path": "crates/ui-gpui/src/desktop/assist.rs",
           "name": "descriptor_probe_approval_checks_current_snapshot"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -1761,11 +1873,12 @@
         "notes": "库级本地转换，不碰设备。 人工批准后从冻结 ELF 导出含符号和地址的 A2L，须列出全部角色。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "未绑定表轴提示",
@@ -1788,6 +1901,10 @@
         {
           "path": "crates/desktop-source/src/assist_formats.rs",
           "name": "a2l_export_from_bounded_elf_uses_explicit_roles_and_binding"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -1870,11 +1987,12 @@
         "notes": "库级只读解析，不碰设备。 人工批准后解析内联 CDF 并按明确名称核对匹配项。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "CDF 解析告警",
@@ -1897,6 +2015,10 @@
         {
           "path": "crates/desktop-source/src/assist_formats.rs",
           "name": "cdf_import_projects_entries_shape_notes_and_exact_assignments"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -1981,11 +2103,12 @@
         "notes": "启动配置加载；只读解码。 人工批准后解析内联 DBC 并返回有界消息和信号清单。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "DBC 解析失败",
@@ -2008,6 +2131,10 @@
         {
           "path": "crates/desktop-source/src/assist_formats.rs",
           "name": "dbc_import_parses_messages_and_signals_into_bounded_json"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -2104,11 +2231,12 @@
         "notes": "人工读取沿用现有流程；MCP 逐次确认后若桌面已持写权，只在本次请求内借用只读句柄执行 CalibrationView/ReadValues，不修改桌面草稿也不释放；否则临时取得并按次释放。写权被占用、对象不在选量或审批后状态变化即拒绝。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "标定读取通过桌面协作工具审批并进入共享操作历史审计；专属生命周期事件尚未覆盖。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "P10.05b 仍需补齐读取参数脱敏与结果事件、断连/缺口对账。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "写权过期",
@@ -2156,6 +2284,10 @@
         {
           "path": "crates/desktop-source/src/calibration_tools.rs",
           "name": "readonly_group_requires_selected_objects_and_fixed_bounds"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -2225,11 +2357,12 @@
         "notes": "只在本地汇总分页标定符号并载入选量，不申请写权、不访问 ECU。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "桌面协作栏展示确认摘要，批准后载入选量。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "MCP_ARGUMENT",
@@ -2247,6 +2380,10 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "calibration_selection_requires_current_layout"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -2350,11 +2487,12 @@
         "notes": "仅本机回环；桌面单次人工批准后才申请临时写权，写前须完成连接往返确认，期望值不符或非标量零写入；已下发结果未知禁止重试，桌面不自动接管。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "桌面协作栏展示确认摘要；写入以 ai:mcp 署名进入写权审计、快照与读回。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件序号、进度、接管阻断与历史回查按 P10.05b 补齐。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "MCP_ARGUMENT",
@@ -2401,6 +2539,10 @@
         {
           "path": "crates/daemon/tests/demo.rs",
           "name": "demo_calibration_write_reads_back_through_the_service"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -2475,11 +2617,12 @@
         "notes": "服务端 CalibrationView/Prepare 沿用现有写权授权检查。MCP 无参数且只预检桌面当前暂存批次；桌面已持写权时沿用该租约，不额外释放，否则临时取得并按次释放。只校验，不执行写入。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "写入预检经桌面协作审批并进入共享操作历史审计；预检专属进度/差异事件尚未覆盖。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "P10.05b 仍需补齐预检事件与差异展示的持续会话联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "形状或元素数量已改变",
@@ -2526,6 +2669,10 @@
         {
           "path": "crates/desktop-source/src/calibration_tools.rs",
           "name": "readonly_group_requires_selected_objects_and_fixed_bounds"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -2618,11 +2765,18 @@
           ]
         }
       },
-      "cli": [],
-      "cli_note": "无批量写子命令；单点/原始写见 calibration.raw_write。",
+      "cli": [
+        {
+          "command": "openape --via-daemon=<url> write-batch --set <symbol>@<address>=<value> [--set ...] [--actor <name>]",
+          "kind": "cli",
+          "entry": "crates/cli/src/calibration.rs",
+          "symbol": "write_batch_via_daemon",
+          "detail": "仅经 daemon 申请写权，发送一次批写 RPC，核对回执并释放写权。"
+        }
+      ],
       "contract": {
-        "input": "MCP changes 每项含 symbol、shape、expected 与 values，合计至多 1024 个值。人工入口 1～256 项 CalibrationValues，须与暂存批次一致且通过提交前基线重读。",
-        "result": "BatchWriteResult：committed/failure/unrestored 与逐项审计；写后逐项读回。断链可按请求核查码 x-openape-correlation 核查账本，禁止自动重试。可选响应元数据 x-openape-transaction 关联审计，x-openape-recovery-bin 提供逆序恢复明细。",
+        "input": "MCP changes 每项含 symbol、shape、expected 与 values，合计至多 1024 个值。人工入口 1～256 项 CalibrationValues，须与暂存批次一致且通过提交前基线重读。 CLI 必须显式指定 --via-daemon，重复 --set 传入 1～256 个标量，符号与地址分别唯一，地址支持十进制和 0x 十六进制，物理值须有限。",
+        "result": "BatchWriteResult：committed/failure/unrestored 与逐项审计；写后逐项读回。断链可按请求核查码 x-openape-correlation 核查账本，禁止自动重试。可选响应元数据 x-openape-transaction 关联审计，x-openape-recovery-bin 提供逆序恢复明细。 CLI 核对成功回执的项数、顺序、符号及地址，丢失或不一致时报告结果未知。",
         "errors": [
           "写权过期",
           "外部修改冲突",
@@ -2635,14 +2789,15 @@
         "interaction_lease": true,
         "write_lease": true,
         "human_confirmation": true,
-        "notes": "桌面人工确认后一次提交；写权过期保留草稿但禁止自动重试；结果未知清草稿并要求核对。"
+        "notes": "桌面人工确认后一次提交；写权过期保留草稿但禁止自动重试；结果未知清草稿并要求核对。 CLI 由操作者显式发起，审计署名默认 operator，独立获取写权。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "写前快照、写入审计、逆序回滚与未恢复项报告已存在。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、进度与接管后旧命令失效按 P10.05b 接入。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "设备值已在本地编辑期间被外部修改",
@@ -2653,7 +2808,8 @@
       "examples": [
         "openape mcp → calibration_batch_write {changes:[{symbol:cal_kp,shape:[],expected:[1.5],values:[2.5]}]}",
         "桌面标定网格暂存多项后确认提交",
-        "Editor::run(Action::Commit(\"a = 5\\nb = 6\"))"
+        "Editor::run(Action::Commit(\"a = 5\\nb = 6\"))",
+        "openape --json --via-daemon=<url> write-batch --actor operator --set gain@0x1000=2 --set bias@4100=-1"
       ],
       "tests": [
         {
@@ -2675,6 +2831,30 @@
         {
           "path": "crates/desktop-source/tests/editor_safety.rs",
           "name": "unknown_write_result_clears_drafts_and_prevents_direct_retry"
+        },
+        {
+          "path": "crates/cli/src/calibration.rs",
+          "name": "invalid_batch_is_rejected_before_any_lease_request"
+        },
+        {
+          "path": "crates/cli/tests/lease_via_daemon.rs",
+          "name": "batch_cli_and_mcp_processes_keep_four_faults_without_retry"
+        },
+        {
+          "path": "crates/cli/tests/lease_via_daemon.rs",
+          "name": "batch_cli_sends_one_rpc_and_treats_lost_receipt_as_unknown"
+        },
+        {
+          "path": "crates/desktop-source/tests/editor.rs",
+          "name": "editor_and_approved_mcp_batch_share_four_loopback_failures"
+        },
+        {
+          "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
+          "name": "manual_staging_and_approved_batch_reject_same_range_without_writing"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -2867,11 +3047,12 @@
         "notes": "直连无租约、经 daemon 自动申请并释放写权；不自动接管。 人工核对单个标定符号、地址和前后字节，独占复核后写入。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "越界拒绝",
@@ -2908,6 +3089,10 @@
         {
           "path": "crates/session/src/write.rs",
           "name": "batch_external_change_preserves_conflicting_item_and_restores_prior_write"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -3021,11 +3206,12 @@
         "notes": "逐次人工确认后仅对审批时冻结的桌面读取与暂存快照做纯内存试算，不改真实暂存、不访问设备、不申请写权。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "暂存预览经桌面协作审批并进入共享操作历史审计；本地暂存变更的逐项事件尚未覆盖。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "P10.05b 仍需补齐暂存差异/撤销事件与持续会话联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "一次最多暂存 256 项",
@@ -3069,6 +3255,10 @@
         {
           "path": "crates/desktop-source/src/calibration_tools.rs",
           "name": "readonly_group_requires_selected_objects_and_fixed_bounds"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -3142,11 +3332,13 @@
         "notes": "daemon 持有独占链路并检查交互归属，向 ECU 发出读页命令。MCP 须逐次人工批准，不申请写权。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机协作栏显示来源、进度、历史与审计。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "人工和 MCP 查询共用读取路径，核对审批、返回、故障、RPC 权限和写入审计。",
+        "route": "desktop_query",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp",
+          "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
+        ]
       },
       "diagnostics": [
         "FaultCode 2xxx",
@@ -3168,6 +3360,14 @@
         {
           "path": "crates/desktop-source/src/assist_read.rs",
           "name": "extra_query_ids_match_the_desktop_contract"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/assisted_queries.rs",
+          "name": "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
         }
       ]
     },
@@ -3252,11 +3452,12 @@
         "notes": "切页改变 ECU 页状态，需写权租约。 按预期当前页切换主通道标定页并回读。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "FaultCode 2xxx",
@@ -3279,6 +3480,10 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "page_switch_checks_baseline_and_approval_before_changing_demo"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -3380,11 +3585,12 @@
         "notes": "daemon 的 Write/DiffPages 沿用独占链路与写权检查并会切页。桌面已持写权时只在本次确认内借用，否则临时租约；比较参考页与工作页后必须恢复进入时的页并核对，临时租约随后释放；恢复或释放未确认即返回 MCP_UNKNOWN 闭锁。只读标定值，结果裁剪地址与原始字节。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "标定页差异经桌面协作审批并进入共享操作历史审计；页切换/恢复的专属事件尚未覆盖。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "P10.05b 仍需补齐页差异过程与恢复结果事件。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "FaultCode 2xxx",
@@ -3426,6 +3632,10 @@
         {
           "path": "crates/desktop-source/src/calibration_tools.rs",
           "name": "readonly_group_requires_selected_objects_and_fixed_bounds"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -3487,11 +3697,13 @@
         "notes": "只读审计列表。 MCP 仅查询主通道，逐次人工确认后返回脱敏摘要。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机协作栏显示来源、进度、历史与审计。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "人工和 MCP 查询共用读取路径，核对审批、返回、故障、RPC 权限和写入审计。",
+        "route": "desktop_query",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp",
+          "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
+        ]
       },
       "diagnostics": [
         "write-audit.jsonl",
@@ -3514,6 +3726,14 @@
         {
           "path": "crates/desktop-source/src/assist_read.rs",
           "name": "extra_query_ids_match_the_desktop_contract"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/assisted_queries.rs",
+          "name": "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
         }
       ]
     },
@@ -3707,11 +3927,12 @@
         "notes": "MCP 仅对调用方内联且经人工确认的有界数据复用 cal-core 的 dataset 比较模型，不读取任何本地文件、不访问设备、不申请权限。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "数据集比较经桌面协作审批并进入共享操作历史审计；比较明细事件尚未覆盖。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "P10.05b 仍需补齐比较事件与持续会话联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "schema 版本",
@@ -3754,6 +3975,10 @@
         {
           "path": "crates/desktop-source/src/calibration_tools.rs",
           "name": "readonly_group_requires_selected_objects_and_fixed_bounds"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -3931,11 +4156,12 @@
         "notes": "直连写回；不自动重试不确定写入。 按已批准的符号和原始字节批量恢复同模式快照。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "快照解析失败",
@@ -3958,6 +4184,10 @@
         {
           "path": "crates/desktop-source/src/assist_raw.rs",
           "name": "prepare_and_describe_cover_full_changed_ranges"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -4047,11 +4277,12 @@
         "notes": "配置变更受交互守卫；不写 ECU。 人工批准后按事件、预分频和完整信号列表替换主通道采集。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "事件不可用",
@@ -4075,6 +4306,10 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "settings_require_a_live_bound_single_approval"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -4147,11 +4382,13 @@
         "notes": "受交互守卫，只读。 MCP 仅查询桌面主通道，逐次人工批准。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机协作栏显示来源、进度、历史与审计。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "人工和 MCP 查询共用读取路径，核对审批、返回、故障、RPC 权限和写入审计。",
+        "route": "desktop_query",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp",
+          "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
+        ]
       },
       "diagnostics": [
         "FaultCode 2xxx",
@@ -4169,6 +4406,14 @@
         {
           "path": "crates/desktop-source/src/assist_read.rs",
           "name": "capability_ids_are_fixed"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/assisted_queries.rs",
+          "name": "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
         }
       ]
     },
@@ -4253,11 +4498,12 @@
         "notes": "受交互守卫；禁止自动重发不确定切换。 人工批准后切换已查询列表的事件，绑定原事件和目录代次。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "布局令牌过期",
@@ -4280,6 +4526,10 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "settings_require_a_live_bound_single_approval"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -4346,11 +4596,13 @@
         "notes": "只读流式订阅。 MCP 逐次批准。主通道 · 混合观测，共享DAQ 帧长度和 CAN 物理值，订阅最多 1 秒、8 帧。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "短订阅通过桌面逐次审批，进入共享协作历史，返回至多八帧。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "持续流生命周期、断连及缺口重同步尚待联验。"
+        "status": "present",
+        "current": "人工和 MCP 查询共用读取路径，核对审批、返回、故障、RPC 权限和写入审计。",
+        "route": "desktop_query",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp",
+          "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
+        ]
       },
       "diagnostics": [
         "CAN 过滤需 DBC",
@@ -4373,6 +4625,14 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "stream_snapshots_require_approval_and_release_subscriptions"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/assisted_queries.rs",
+          "name": "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
         }
       ]
     },
@@ -4446,11 +4706,13 @@
         "notes": "只读流；每订阅独立额度，不拖住采集。 MCP 逐次批准。主通道 · 桌面观测，共享每帧最多 16 个信号物理值和帧摘要，订阅最多 1 秒、8 帧。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "短订阅通过桌面逐次审批，进入共享协作历史，返回至多八帧。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "持续流生命周期、断连及缺口重同步尚待联验。"
+        "status": "present",
+        "current": "人工和 MCP 查询共用读取路径，核对审批、返回、故障、RPC 权限和写入审计。",
+        "route": "desktop_query",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp",
+          "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
+        ]
       },
       "diagnostics": [
         "缺口摘要",
@@ -4477,6 +4739,14 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "stream_snapshots_require_approval_and_release_subscriptions"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/assisted_queries.rs",
+          "name": "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
         }
       ]
     },
@@ -4550,11 +4820,13 @@
         "notes": "只读能力声明。 MCP 仅查询主通道，逐次人工确认后返回脱敏摘要。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机协作栏显示来源、进度、历史与审计。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "人工和 MCP 查询共用读取路径，核对审批、返回、故障、RPC 权限和写入审计。",
+        "route": "desktop_query",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp",
+          "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
+        ]
       },
       "diagnostics": [
         "能力标签",
@@ -4577,6 +4849,14 @@
         {
           "path": "crates/desktop-source/src/assist_read.rs",
           "name": "extra_query_ids_match_the_desktop_contract"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/assisted_queries.rs",
+          "name": "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
         }
       ]
     },
@@ -4651,11 +4931,13 @@
         "notes": "只读流；重启产生新实例标识。 MCP 逐次批准。主通道 · 版本订阅，共享版本、代次、序号、信号物理值与缺口，订阅最多 1 秒、8 帧。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "短订阅通过桌面逐次审批，进入共享协作历史，返回至多八帧。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "持续流生命周期、断连及缺口重同步尚待联验。"
+        "status": "present",
+        "current": "人工和 MCP 查询共用读取路径，核对审批、返回、故障、RPC 权限和写入审计。",
+        "route": "desktop_query",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp",
+          "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
+        ]
       },
       "diagnostics": [
         "实例标识",
@@ -4678,6 +4960,14 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "stream_snapshots_require_approval_and_release_subscriptions"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/assisted_queries.rs",
+          "name": "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
         }
       ]
     },
@@ -4761,11 +5051,12 @@
         "notes": "只读校验，不开设备、不写入、不改变代次；CLI 可直接 dry-run，MCP 逐次人工确认后仅查询主通道。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "适配配置校验经桌面协作审批并进入共享操作历史审计；字段级事件尚未覆盖。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "P10.05b 仍需补齐配置校验结果事件与持续会话联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "invalid_config",
@@ -4804,6 +5095,10 @@
         {
           "path": "crates/desktop-source/src/assist_read/extra.rs",
           "name": "config_check_render_is_whitelisted_bounded_and_redacted"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -4888,11 +5183,12 @@
         "notes": "受交互守卫；短暂取设备锁但不抢占活动链路。 人工批准后按通道生成候选配置并探测设备锁，不应用配置。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "probe_unavailable",
@@ -4911,6 +5207,10 @@
         {
           "path": "crates/desktop-source/src/assist_probe.rs",
           "name": "config_probe_json_is_whitelisted_and_never_echoes_message"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -4997,11 +5297,12 @@
         "notes": "受交互守卫；重复 operation_id 不重复发布，结果未知先查 transactions。 应用人工编辑的适配配置草稿并复读有效配置。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "stale_revision",
@@ -5025,6 +5326,10 @@
         {
           "path": "crates/desktop-source/tests/assisted_config.rs",
           "name": "takeover_guard_cancels_before_apply_and_releases_real_leases"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -5110,11 +5415,12 @@
         "notes": "受交互守卫；回滚同样推进修订号。 回滚最近一次适配配置并复读有效配置。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "无可回滚版本",
@@ -5133,6 +5439,10 @@
         {
           "path": "crates/desktop-source/tests/assisted_config.rs",
           "name": "takeover_guard_cancels_before_apply_and_releases_real_leases"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -5206,11 +5516,13 @@
         "notes": "只读配置视图。 MCP 仅查询主通道，逐次人工确认后返回脱敏摘要。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机协作栏显示来源、进度、历史与审计。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "人工和 MCP 查询共用读取路径，核对审批、返回、故障、RPC 权限和写入审计。",
+        "route": "desktop_query",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp",
+          "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
+        ]
       },
       "diagnostics": [
         "revision",
@@ -5229,6 +5541,14 @@
         {
           "path": "crates/desktop-source/src/assist_read.rs",
           "name": "extra_query_ids_match_the_desktop_contract"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/assisted_queries.rs",
+          "name": "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
         }
       ]
     },
@@ -5289,11 +5609,13 @@
         "notes": "只读导出。 人工批准后共享有效配置 v2 文档，包含连接地址、回放路径和字段映射。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "人工和 MCP 查询共用读取路径，核对审批、返回、故障、RPC 权限和写入审计。",
+        "route": "desktop_query",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp",
+          "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
+        ]
       },
       "diagnostics": [
         "schema_version = 2",
@@ -5315,6 +5637,14 @@
         {
           "path": "crates/desktop-source/src/assist_probe.rs",
           "name": "export_is_valid_reusable_v2_and_drops_sensitive_fields"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/assisted_queries.rs",
+          "name": "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
         }
       ]
     },
@@ -5388,11 +5718,13 @@
         "notes": "只读历史查询。 MCP 仅查询主通道，逐次人工确认后返回脱敏摘要。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机协作栏显示来源、进度、历史与审计。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "人工和 MCP 查询共用读取路径，核对审批、返回、故障、RPC 权限和写入审计。",
+        "route": "desktop_query",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp",
+          "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
+        ]
       },
       "diagnostics": [
         "transaction 状态",
@@ -5415,6 +5747,14 @@
         {
           "path": "crates/desktop-source/src/assist_read.rs",
           "name": "extra_query_ids_match_the_desktop_contract"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/assisted_queries.rs",
+          "name": "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
         }
       ]
     },
@@ -5487,11 +5827,13 @@
         "notes": "只读配置。 MCP 仅查询主通道，逐次人工确认后返回脱敏摘要。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机协作栏显示来源、进度、历史与审计。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "人工和 MCP 查询共用读取路径，核对审批、返回、故障、RPC 权限和写入审计。",
+        "route": "desktop_query",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp",
+          "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
+        ]
       },
       "diagnostics": [
         "EffectiveConfig 字段",
@@ -5514,6 +5856,14 @@
         {
           "path": "crates/desktop-source/src/assist_read.rs",
           "name": "extra_query_ids_match_the_desktop_contract"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/assisted_queries.rs",
+          "name": "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
         }
       ]
     },
@@ -5576,11 +5926,12 @@
         "notes": "受交互守卫；人工在桌面确认后替换。 人工批准后整体应用桌面中人工编辑的配置草稿，不接受远程路径或文档。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "invalid_config",
@@ -5607,6 +5958,10 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "settings_require_a_live_bound_single_approval"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -5669,11 +6024,13 @@
         "notes": "只读流。 MCP 逐次批准。主通道 · 录制样本，共享DAQ 时间、PID 与帧长度，订阅最多 1 秒、8 帧。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "短订阅通过桌面逐次审批，进入共享协作历史，返回至多八帧。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "持续流生命周期、断连及缺口重同步尚待联验。"
+        "status": "present",
+        "current": "人工和 MCP 查询共用读取路径，核对审批、返回、故障、RPC 权限和写入审计。",
+        "route": "desktop_query",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp",
+          "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
+        ]
       },
       "diagnostics": [
         "订阅取消",
@@ -5696,6 +6053,14 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "stream_snapshots_require_approval_and_release_subscriptions"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/assisted_queries.rs",
+          "name": "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
         }
       ]
     },
@@ -5771,11 +6136,12 @@
         "notes": "仅本地写录制文件；所选信号通道无写权时禁止录制（见桌面实现）。 人工批准后按显式动作开始、暂停、恢复或停止本机连续录制。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "incomplete 标记",
@@ -5802,6 +6168,10 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "recording_commands_decline_stale_or_cancelled_approval"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -5864,11 +6234,12 @@
         "notes": "只写本地文件，不碰 ECU。 人工批准后保存并重开当前单路窗口，不接受路径。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "有限值校验",
@@ -5891,6 +6262,10 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "recording_commands_decline_stale_or_cancelled_approval"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -5947,11 +6322,12 @@
         "notes": "只写本地文件。 人工批准后保存并重开当前多路窗口，不接受路径。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "轨冲突",
@@ -5974,6 +6350,10 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "recording_commands_decline_stale_or_cancelled_approval"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -6037,11 +6417,12 @@
         "notes": "本地只读或 daemon 只读流。 人工批准后打开录制列表中已选录制的末段，不接受路径。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "文件不存在",
@@ -6073,6 +6454,10 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "recording_commands_decline_stale_or_cancelled_approval"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -6174,11 +6559,12 @@
         "notes": "仅读取或调整当前桌面工况视图，逐次人工批准；不访问设备或文件。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机协作栏显示来源、进度、历史与审计。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "无效页操作保持原状态",
@@ -6205,6 +6591,10 @@
         {
           "path": "crates/desktop-source/src/assist_view.rs",
           "name": "non_cursor_actions_execute_without_samples_or_range"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -6284,11 +6674,12 @@
         "notes": "仅读取或调整当前页信号选量与共轴视图，逐次人工批准；不访问设备或文件。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机协作栏显示来源、进度、历史与审计。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "来源前缀清理",
@@ -6311,6 +6702,10 @@
         {
           "path": "crates/desktop-source/src/assist_view.rs",
           "name": "stale_or_malformed_actions_never_modify_state"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -6404,11 +6799,12 @@
         "notes": "本地编辑；提交时经写权与人工确认。 在主通道标定网格选择单表零基单元格，或撤销最近一批本地编辑。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "单元格行列",
@@ -6443,6 +6839,10 @@
         {
           "path": "crates/desktop-source/src/editor.rs",
           "name": "holder_observation_expires_without_granting_authority"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -6513,11 +6913,12 @@
         "notes": "实际导出只能由人工在桌面选择新目标并再次确认；MCP 共享预览不写盘、不访问设备。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "布局导出预览经桌面审批、当前快照复核并进入共享操作历史审计；实际导入/导出事件尚未覆盖。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "P10.05b 仍需补齐导入导出结果事件与持续会话联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "无效布局拒绝",
@@ -6561,6 +6962,10 @@
         {
           "path": "crates/ui-gpui/src/desktop/assist.rs",
           "name": "workbench_layout_export_intent_is_local_and_gated"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -6624,11 +7029,12 @@
         "notes": "本地文件打包/解包；容器不解释设备写入意图。 将人工选定的便携包导入指定空目录，不加载设备。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "SHA-256 校验",
@@ -6656,6 +7062,10 @@
         {
           "path": "crates/desktop-source/src/assist_package.rs",
           "name": "prepares_and_imports_frozen_package_into_missing_and_empty_targets"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -6748,11 +7158,12 @@
         "notes": "仅读取或设置桌面双游标视图，逐次人工批准；不访问设备或文件。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机协作栏显示来源、进度、历史与审计。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "缺失值标记",
@@ -6775,6 +7186,10 @@
         {
           "path": "crates/desktop-source/src/assist_view.rs",
           "name": "readout_rejects_unselected_signals_before_reading_samples"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -7154,11 +7569,13 @@
         "notes": "默认只读；--connect 会建链但不写标定。MCP 不接收路径、通道或 daemon，只枚举适配器并输出固定脱敏说明。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机 MCP 会话记录登记工具名和成功或错误分类，最多 64 条，不保留参数及输出。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "会话内摘要不提供桌面同步、持久审计或接管证明。"
+        "status": "present",
+        "current": "本地只读调用按工具核对 CLI 结果、MCP 回执与脱敏会话日志。",
+        "route": "session_log",
+        "verified_by": [
+          "local_session_tools_match_cli_results_permissions_and_redacted_log",
+          "local_script_failures_match_cli_diagnostics_and_session_outcomes"
+        ]
       },
       "diagnostics": [
         "DoctorCheck 结果",
@@ -7182,6 +7599,18 @@
         {
           "path": "crates/cli/tests/mcp_probe.rs",
           "name": "local_probe_tools_are_strict_and_read_only"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "mcp_session_log_is_bounded"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "local_session_tools_match_cli_results_permissions_and_redacted_log"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "local_script_failures_match_cli_diagnostics_and_session_outcomes"
         }
       ]
     },
@@ -7243,11 +7672,13 @@
         "notes": "只读故障列表。 MCP 仅查询桌面主通道，逐次人工批准。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机协作栏显示来源、进度、历史与审计。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "人工和 MCP 查询共用读取路径，核对审批、返回、故障、RPC 权限和写入审计。",
+        "route": "desktop_query",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp",
+          "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
+        ]
       },
       "diagnostics": [
         "Fault 类型映射",
@@ -7265,6 +7696,14 @@
         {
           "path": "crates/desktop-source/src/assist_read.rs",
           "name": "capability_ids_are_fixed"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/assisted_queries.rs",
+          "name": "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
         }
       ]
     },
@@ -7345,11 +7784,13 @@
         "notes": "只读指标。 MCP 仅查询桌面主通道，逐次人工批准。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机协作栏显示来源、进度、历史与审计。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "人工和 MCP 查询共用读取路径，核对审批、返回、故障、RPC 权限和写入审计。",
+        "route": "desktop_query",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp",
+          "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
+        ]
       },
       "diagnostics": [
         "MetricsSnapshot 字段",
@@ -7372,6 +7813,14 @@
         {
           "path": "crates/desktop-source/src/assist_read.rs",
           "name": "capability_ids_are_fixed"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/assisted_queries.rs",
+          "name": "desktop_queries_match_approved_stdio_results_errors_permissions_and_audit"
         }
       ]
     },
@@ -7427,11 +7876,13 @@
         "notes": "本地只读能力查询。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机 MCP 会话记录登记工具名和成功或错误分类，最多 64 条，不保留参数及输出。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "会话内摘要不提供桌面同步、持久审计或接管证明。"
+        "status": "present",
+        "current": "本地只读调用按工具核对 CLI 结果、MCP 回执与脱敏会话日志。",
+        "route": "session_log",
+        "verified_by": [
+          "local_session_tools_match_cli_results_permissions_and_redacted_log",
+          "local_script_failures_match_cli_diagnostics_and_session_outcomes"
+        ]
       },
       "diagnostics": [
         "ABI 版本",
@@ -7450,6 +7901,18 @@
         {
           "path": "crates/cli/tests/assisted.rs",
           "name": "assisted_tools_validate_before_sending_and_ignore_notifications"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "mcp_session_log_is_bounded"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "local_session_tools_match_cli_results_permissions_and_redacted_log"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "local_script_failures_match_cli_diagnostics_and_session_outcomes"
         }
       ]
     },
@@ -7532,11 +7995,13 @@
         "notes": "本地沙箱校验，不写设备。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机 MCP 会话记录登记工具名和成功或错误分类，最多 64 条，不保留参数及输出。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "会话内摘要不提供桌面同步、持久审计或接管证明。"
+        "status": "present",
+        "current": "本地只读调用按工具核对 CLI 结果、MCP 回执与脱敏会话日志。",
+        "route": "session_log",
+        "verified_by": [
+          "local_session_tools_match_cli_results_permissions_and_redacted_log",
+          "local_script_failures_match_cli_diagnostics_and_session_outcomes"
+        ]
       },
       "diagnostics": [
         "阶段",
@@ -7557,6 +8022,18 @@
         {
           "path": "crates/script/tests/vectors.rs",
           "name": "missing_entry_is_reported_at_compile_time"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "mcp_session_log_is_bounded"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "local_session_tools_match_cli_results_permissions_and_redacted_log"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "local_script_failures_match_cli_diagnostics_and_session_outcomes"
         }
       ]
     },
@@ -7628,11 +8105,13 @@
         "notes": "本地沙箱校验，不写设备。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机 MCP 会话记录登记工具名和成功或错误分类，最多 64 条，不保留参数及输出。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "会话内摘要不提供桌面同步、持久审计或接管证明。"
+        "status": "present",
+        "current": "本地只读调用按工具核对 CLI 结果、MCP 回执与脱敏会话日志。",
+        "route": "session_log",
+        "verified_by": [
+          "local_session_tools_match_cli_results_permissions_and_redacted_log",
+          "local_script_failures_match_cli_diagnostics_and_session_outcomes"
+        ]
       },
       "diagnostics": [
         "偏差用例名",
@@ -7655,6 +8134,18 @@
         {
           "path": "crates/script/tests/vectors.rs",
           "name": "rust_reference_agrees_with_hand_vectors"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "mcp_session_log_is_bounded"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "local_session_tools_match_cli_results_permissions_and_redacted_log"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "local_script_failures_match_cli_diagnostics_and_session_outcomes"
         }
       ]
     },
@@ -7710,11 +8201,13 @@
         "notes": "本地只读样例。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机 MCP 会话记录登记工具名和成功或错误分类，最多 64 条，不保留参数及输出。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "会话内摘要不提供桌面同步、持久审计或接管证明。"
+        "status": "present",
+        "current": "本地只读调用按工具核对 CLI 结果、MCP 回执与脱敏会话日志。",
+        "route": "session_log",
+        "verified_by": [
+          "local_session_tools_match_cli_results_permissions_and_redacted_log",
+          "local_script_failures_match_cli_diagnostics_and_session_outcomes"
+        ]
       },
       "diagnostics": [
         "ABI",
@@ -7733,6 +8226,18 @@
         {
           "path": "crates/cli/tests/assisted.rs",
           "name": "assisted_tools_validate_before_sending_and_ignore_notifications"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "mcp_session_log_is_bounded"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "local_session_tools_match_cli_results_permissions_and_redacted_log"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "local_script_failures_match_cli_diagnostics_and_session_outcomes"
         }
       ]
     },
@@ -7781,11 +8286,13 @@
         "notes": "本地只读。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机 MCP 会话记录登记工具名和成功或错误分类，最多 64 条，不保留参数及输出。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "会话内摘要不提供桌面同步、持久审计或接管证明。"
+        "status": "present",
+        "current": "本地只读调用按工具核对 CLI 结果、MCP 回执与脱敏会话日志。",
+        "route": "session_log",
+        "verified_by": [
+          "local_session_tools_match_cli_results_permissions_and_redacted_log",
+          "local_script_failures_match_cli_diagnostics_and_session_outcomes"
+        ]
       },
       "diagnostics": [
         "用例名",
@@ -7803,6 +8310,18 @@
         {
           "path": "crates/cli/tests/assisted.rs",
           "name": "assisted_tools_validate_before_sending_and_ignore_notifications"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "mcp_session_log_is_bounded"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "local_session_tools_match_cli_results_permissions_and_redacted_log"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "local_script_failures_match_cli_diagnostics_and_session_outcomes"
         }
       ]
     },
@@ -7869,11 +8388,13 @@
         "notes": "本地只读探测；MCP 仅收有界源码，在沙箱内编译并跑一拍合成输入，不部署、不连接设备。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "本机 MCP 会话记录登记工具名和成功或错误分类，最多 64 条，不保留参数及输出。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "会话内摘要不提供桌面同步、持久审计或接管证明。"
+        "status": "present",
+        "current": "本地只读调用按工具核对 CLI 结果、MCP 回执与脱敏会话日志。",
+        "route": "session_log",
+        "verified_by": [
+          "local_session_tools_match_cli_results_permissions_and_redacted_log",
+          "local_script_failures_match_cli_diagnostics_and_session_outcomes"
+        ]
       },
       "diagnostics": [
         "capabilities",
@@ -7904,6 +8425,18 @@
         {
           "path": "crates/cli/tests/mcp_probe.rs",
           "name": "local_probe_tools_are_strict_and_read_only"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "mcp_session_log_is_bounded"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "local_session_tools_match_cli_results_permissions_and_redacted_log"
+        },
+        {
+          "path": "crates/cli/tests/mcp_resources_prompts.rs",
+          "name": "local_script_failures_match_cli_diagnostics_and_session_outcomes"
         }
       ]
     },
@@ -7998,11 +8531,12 @@
         "notes": "Inspect 只读。Change 的 trial、deploy 和 rollback 需要临时写权，令牌不交给 Lua，宿主须未获写权。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "脚本报告 JSON",
@@ -8048,12 +8582,20 @@
           "name": "desktop_intent_approves_script_lifecycle_and_rejects_stale_versions"
         },
         {
+          "path": "crates/desktop-source/tests/assisted_script.rs",
+          "name": "mcp_stdio_script_session_rejects_bad_candidates_and_restores_source"
+        },
+        {
           "path": "crates/cli/tests/assisted.rs",
           "name": "script_lifecycle_uses_one_approval_per_action_and_never_retries_denial"
         },
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "name": "grpc_script_runtime_trial_deploy_and_rollback_are_guarded"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -8243,11 +8785,12 @@
         "notes": "必须持写权令牌；越权整批拒绝；设备结果不明按未确认处理，不回放。 隔离运行 Lua 一拍，仅当唯一意图与人工批准的标定地址和字节一致时写入。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏逐次确认、拒绝和回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "跨入口操作事件联验。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "lease_required",
@@ -8279,6 +8822,10 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "name": "checked_calibration_trial_writes_only_the_approved_unique_intent"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -8382,11 +8929,12 @@
         "notes": "仅当前页，不操作设备。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "协作栏人工确认页名、组名与成员。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "MCP_ARGUMENT",
@@ -8403,6 +8951,10 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "group_approval_is_bound_to_page_and_members"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -8474,11 +9026,12 @@
         "notes": "仅定位本机当前图表中已有标记，不改变录制、采集、标定或设备，不申请写权租约。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "桌面协作栏展示标记编号、时间与人工确认摘要，批准后只定位当前图表标记。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "MCP_ARGUMENT",
@@ -8501,6 +9054,10 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "marker_preview_requires_a_live_approval"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -8570,11 +9127,12 @@
         "notes": "只读当前桌面回放，不接受调用方路径，不创建文件，不访问 ECU。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "桌面协作栏显示摘要读取意图、人工确认与只读回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "MCP_ARGUMENT",
@@ -8605,6 +9163,10 @@
         {
           "path": "crates/cli/tests/assisted.rs",
           "name": "assisted_tools_validate_before_sending_and_ignore_notifications"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -8666,11 +9228,12 @@
         "notes": "仅导出本机已打开的回放，不接受调用方路径，不访问 ECU。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "桌面协作栏显示导出意图、人工确认与回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "MCP_ARGUMENT",
@@ -8701,6 +9264,10 @@
         {
           "path": "crates/desktop-source/tests/report.rs",
           "name": "fixed_sample_exports_real_formats_and_passes_external_parse_checks"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -8759,11 +9326,12 @@
         "notes": "材料及输出目录仅由人工指定，重新验证审批快照并核对连接。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "桌面协作栏显示导出意图、人工确认与回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "MCP_ARGUMENT",
@@ -8789,6 +9357,10 @@
         {
           "path": "crates/desktop-source/src/archive/draft.rs",
           "name": "blocks_unsupported_axes_and_post_approval_changes"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -8847,11 +9419,12 @@
         "notes": "用途路径仅由桌面提供，拒绝过期预览。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "桌面协作栏显示导出意图、人工确认与回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "MCP_ARGUMENT",
@@ -8877,6 +9450,10 @@
         {
           "path": "crates/desktop-source/tests/project_export.rs",
           "name": "signal_profile_whitelists_content_and_binds_local_definitions"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     },
@@ -8954,11 +9531,12 @@
         "notes": "须先由人工在桌面生成当前包、映射和本机目录的绑定预览，再逐次批准；快照或包内容变化即拒绝。"
       },
       "operation_events": {
-        "status": "partial",
-        "current": "桌面协作栏显示绑定预览意图、人工确认与回执。",
-        "gap": "P10.05b",
-        "owner": "P10.05b",
-        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
       },
       "diagnostics": [
         "MCP_ARGUMENT",
@@ -8984,6 +9562,10 @@
         {
           "path": "crates/ui-gpui/src/desktop/assist.rs",
           "name": "binding_preview_approval_checks_request_and_current_snapshot"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
         }
       ]
     }

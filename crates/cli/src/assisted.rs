@@ -215,10 +215,13 @@ fn follow(
                 Ok(())
             });
             let summary=tokio::time::timeout(Duration::from_secs(u64::from(seconds)+4),receive).await.map_err(std::io::Error::other)?.map_err(std::io::Error::other)?;
-            Ok(json!({"watermark":summary.watermark,"gaps":summary.gaps,"frames":frames}).to_string())
+            if summary.gaps != 0 {
+                return Ok(Err(Failure::from(format!("MCP_STOP: 协作事件缺口至 #{}，请核对历史并重新授权",summary.watermark))));
+            }
+            Ok(Ok(json!({"watermark":summary.watermark,"gaps":summary.gaps,"frames":frames}).to_string()))
         })
     })?.join().map_err(|_|std::io::Error::other("订阅线程退出"))??;
-    Ok(Ok(result))
+    Ok(result)
 }
 
 fn exchange(

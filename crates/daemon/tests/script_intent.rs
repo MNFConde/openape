@@ -1057,6 +1057,11 @@ end
             }],
         )
         .await;
+        std::fs::write(
+            harness.dir.path().join("script-deploy-max-step-us"),
+            "250000\n",
+        )
+        .expect("明确指定测试环境的候选单批预算");
         let (handle, report_path) =
             harness.attach_script("inline-live.lua", SWAP_STATUS, false, 5_000, None);
         let before = wait_for_report(handle.as_ref(), "checked 换版前脚本运行", |report| {
@@ -1149,6 +1154,56 @@ end
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn inline_deploy_requires_frozen_budget_and_preserves_active_version() {
+        for (suite, budget, expected) in [
+            ("inline-missing-budget", None, Code::LimitsExceeded),
+            ("inline-slow-candidate", Some("1"), Code::DeadlineMissed),
+        ] {
+            let harness = Harness::start(
+                suite,
+                Duration::from_millis(10),
+                vec![boot::SampleSpec {
+                    address: 0x3000,
+                    len: 2,
+                }],
+            )
+            .await;
+            let path = harness.dir.path().join("script-deploy-max-step-us");
+            if let Some(value) = budget {
+                std::fs::write(&path, value).expect("设置预算");
+            }
+            let (handle, report_path) =
+                harness.attach_script("live.lua", SWAP_STATUS, false, 5_000, None);
+            wait_for_report(handle.as_ref(), "等建链代次稳定", |r| {
+                number(r, "/batches") >= 2
+            })
+            .await;
+            let id = handle.inline_identity().await.expect("原身份");
+            std::fs::write(&path, "250000").expect("挂载后的修改不能放宽门限");
+            let plan = WarmupPlan {
+                samples: vec![],
+                max_step_us: Some(250_000),
+            };
+            match handle
+                .swap_inline_checked(&id, &SWAP_STATUS.replace("swap_status", "new"), &plan)
+                .await
+            {
+                SwapOutcome::Rejected { error } => assert_eq!(error.code(), expected, "{error}"),
+                other => panic!("预算缺失或超限不应换版：{other:?}"),
+            }
+            let candidate = harness.dir.path().join("candidate.lua");
+            std::fs::write(&candidate, SWAP_STATUS).expect("写文件候选");
+            match handle.swap(&candidate).await {
+                SwapOutcome::Rejected { error } => assert_eq!(error.code(), expected, "{error}"),
+                other => panic!("文件换版也必须遵守冻结预算：{other:?}"),
+            }
+            assert_eq!(handle.inline_identity().await.expect("原身份"), id);
+            assert!(harness.audit().await.is_empty());
+            let _ = shutdown_and_read_report(handle.as_ref(), &report_path).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn grpc_script_runtime_trial_deploy_and_rollback_are_guarded() {
         let harness = Harness::start(
             "script-runtime-rpc",
@@ -1160,6 +1215,11 @@ end
         )
         .await;
         let target = harness.writable_target();
+        std::fs::write(
+            harness.dir.path().join("script-deploy-max-step-us"),
+            "250000\n",
+        )
+        .expect("明确指定测试环境的候选单批预算");
         let (handle, report_path) =
             harness.attach_script("rpc-live.lua", SWAP_STATUS, false, 5_000, None);
         let before = wait_for_report(handle.as_ref(), "RPC 操作前脚本运行", |report| {
@@ -1232,6 +1292,31 @@ end
         );
         assert!(harness.audit().await.is_empty(), "trial 不得写入设备审计");
 
+        // 如果部署仍使用空批、只执行第一档或漏传任一类输入，坏候选会错误生效。
+        let mut bad = Request::new(p::ScriptChange {
+            expected: Some(initial.clone()),
+            operation: "deploy".to_owned(),
+            source: SWAP_STATUS.replace(
+                "state.n = state.n + 1",
+                "if batch.batch_no == 2 and #batch.signals == 700 and #batch.frames > 0 and #batch.dtos > 0 then error('mixed') end",
+            ),
+        });
+        bad.metadata_mut()
+            .insert("x-openape-lease", token.parse().expect("写权租约元数据"));
+        let rejected = client.change(bad).await.expect_err("第二档样例异常应拒绝");
+        assert_eq!(rejected.code(), tonic::Code::FailedPrecondition);
+        assert!(rejected.message().contains(Code::RuntimeError.as_str()));
+        assert!(!rejected.message().contains("mixed"));
+        assert_eq!(
+            client
+                .inspect(Request::new(p::Empty {}))
+                .await
+                .expect("旧版本仍在运行")
+                .into_inner(),
+            initial
+        );
+        assert!(harness.audit().await.is_empty());
+
         let deployed_source = SWAP_STATUS.replace("swap_status", "rpc_deployed");
         let mut deploy_request = Request::new(p::ScriptChange {
             expected: Some(initial.clone()),
@@ -1250,6 +1335,16 @@ end
             .expect("deploy 回执应携带当前身份");
         assert!(deployed.generation > initial.generation);
         assert_ne!(deployed.source_digest, initial.source_digest);
+        let report: serde_json::Value =
+            serde_json::from_str(&handle.report_json().await).expect("部署报告");
+        assert_eq!(number(&report, "/deploy_max_step_us"), 250_000);
+        let timings = report["warmup_step_us"].as_array().expect("预热分批耗时");
+        assert_eq!(timings.len(), 2);
+        assert!(
+            timings
+                .iter()
+                .all(|us| matches!(us.as_u64(), Some(1..=250_000)))
+        );
 
         let mut stale_request = Request::new(p::ScriptChange {
             expected: Some(initial.clone()),
@@ -1282,6 +1377,9 @@ end
             .expect("rollback 回执应携带当前身份");
         assert!(restored.generation > deployed.generation);
         assert_eq!(restored.source_digest, initial.source_digest);
+        let report: serde_json::Value =
+            serde_json::from_str(&handle.report_json().await).expect("回退报告");
+        assert_eq!(report["warmup_step_us"], serde_json::json!([]));
         assert_eq!(
             client
                 .inspect(Request::new(p::Empty {}))
@@ -1518,6 +1616,11 @@ end
         let target = harness.writable_target();
         let (token, holder_actor) = harness.lease("script-swap").await;
         let a_source = SWAP_A.replace("__TARGET__", &format!("0x{target:x}"));
+        std::fs::write(
+            harness.dir.path().join("script-deploy-max-step-us"),
+            "250000",
+        )
+        .expect("明确设置部署预算");
         let (handle, report_path) =
             harness.attach_script("swap-a.lua", &a_source, false, 5_000, Some(token));
         let initial = wait_for_report(handle.as_ref(), "旧版脚本首拍写入", |report| {
@@ -1626,6 +1729,11 @@ end
             }],
         )
         .await;
+        std::fs::write(
+            harness.dir.path().join("script-deploy-max-step-us"),
+            "250000",
+        )
+        .expect("明确设置部署预算");
         let (handle, report_path) =
             harness.attach_script("swap-live.lua", SWAP_STATUS, false, 5_000, None);
         let before = wait_for_report(handle.as_ref(), "旧脚本运行", |report| {
@@ -1687,6 +1795,11 @@ end
             }],
         )
         .await;
+        std::fs::write(
+            harness.dir.path().join("script-deploy-max-step-us"),
+            "250000",
+        )
+        .expect("明确设置部署预算");
         let (handle, report_path) =
             harness.attach_script("swap-interaction-a.lua", SWAP_STATUS, false, 5_000, None);
         let before = wait_for_report(handle.as_ref(), "交互独占前旧脚本运行", |report| {

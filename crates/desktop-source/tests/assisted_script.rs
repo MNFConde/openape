@@ -20,6 +20,10 @@ use tokio::{
 };
 use tonic::Request;
 
+#[path = "support/cli.rs"]
+mod cli_binary;
+use cli_binary::cli;
+
 static DIR_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 struct DemoHarness {
@@ -217,17 +221,7 @@ end
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn desktop_intent_approves_script_lifecycle_and_rejects_stale_versions() {
     let daemon = DemoHarness::start().await;
-    let initial = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        loop {
-            let version = inspect(daemon.port).await;
-            if version.epoch.is_some() {
-                break version;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("等待演示 ECU 建链后再冻结审批版本");
+    let initial = ready_version(daemon.port).await;
     assert!(
         !initial.source_digest.is_empty() && !initial.artifact_digest.is_empty(),
         "真实脚本宿主已启动"
@@ -278,6 +272,134 @@ async fn desktop_intent_approves_script_lifecycle_and_rejects_stale_versions() {
     assert_eq!(
         restored.source_digest, initial.source_digest,
         "回退恢复原脚本"
+    );
+    daemon.stop().await;
+}
+
+async fn ready_version(port: u16) -> p::ScriptVersion {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let version = inspect(port).await;
+            if version.epoch.is_some() {
+                break version;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("等待演示 ECU 建链后再冻结审批版本")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_stdio_script_session_rejects_bad_candidates_and_restores_source() {
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let daemon = DemoHarness::start().await;
+    let port = daemon.port;
+    let initial = ready_version(port).await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("协作端口");
+    listener.set_nonblocking(true).expect("非阻塞");
+    let mut child = tokio::process::Command::new(cli())
+        .arg("mcp")
+        .env(
+            "OPENAPE_ASSIST_PORT",
+            listener.local_addr().expect("地址").port().to_string(),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("启动 MCP");
+    let mut input = child.stdin.take().expect("stdin");
+    let mut output = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let mut previous = initial.clone();
+    let invalid = "state_version=1\nfunction step(";
+    for (id, (op, source, approve)) in [
+        ("inspect", "", true),
+        ("trial", invalid, true),
+        ("deploy", invalid, true),
+        ("trial", CANDIDATE, true),
+        ("deploy", CANDIDATE, false),
+        ("inspect", "", true),
+        ("deploy", CANDIDATE, true),
+        ("rollback", "", true),
+        ("inspect", "", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let line = serde_json::json!({"jsonrpc":"2.0","method":"tools/call","id":id,"params":{"name":"script_host_runtime","arguments":{"operation":op,"source":source}}});
+        tokio::time::timeout(Duration::from_secs(15), async {
+            input
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .expect("请求");
+            let one = TcpListener::from_std(listener.try_clone().expect("邀请")).expect("协作监听");
+            let intent = Intent::accept(one)
+                .await
+                .expect("收到请求")
+                .bind_config(port)
+                .await
+                .expect("冻结脚本版本");
+            assert!(intent.summary().contains(op));
+            let (_keep, stop) = oneshot::channel();
+            if !approve {
+                assert!(
+                    intent
+                        .reject()
+                        .await
+                        .expect_err("人工拒绝")
+                        .contains("MCP_DENIED")
+                );
+            } else {
+                let receipt = intent.approve(port, stop).await;
+                if source == invalid {
+                    receipt.expect_err("错误脚本不得通过");
+                } else {
+                    let receipt = receipt.expect("有效候选");
+                    if op == "trial" {
+                        assert!(receipt.contains("trial_outputs"));
+                    }
+                }
+            }
+            let response = output.next_line().await.expect("读取").expect("回执");
+            let value: serde_json::Value = serde_json::from_str(&response).expect("JSON");
+            assert_eq!(value["id"], id);
+            assert_eq!(
+                value["result"]["isError"],
+                !approve || source == invalid,
+                "{value}"
+            );
+            if !approve {
+                assert_eq!(
+                    value["result"]["structuredContent"]["mcp_code"],
+                    "MCP_DENIED"
+                );
+            }
+            let current = inspect(port).await;
+            match op {
+                "deploy" if approve && source == CANDIDATE => {
+                    assert_ne!(current.source_digest, initial.source_digest);
+                    assert_eq!(current.generation, initial.generation + 1);
+                }
+                "rollback" => {
+                    assert_eq!(current.source_digest, initial.source_digest);
+                    assert_eq!(current.generation, initial.generation + 2);
+                }
+                _ => assert_eq!(current, previous),
+            }
+            previous = current;
+        })
+        .await
+        .unwrap_or_else(|_| panic!("MCP 请求 {id} {op} 超时"));
+    }
+    drop(input);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("关闭 stdin 后应退出")
+            .expect("退出状态")
+            .success()
     );
     daemon.stop().await;
 }

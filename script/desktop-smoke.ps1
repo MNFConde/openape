@@ -5,12 +5,14 @@ param(
     [switch]$VerifyEditor,
     [switch]$VerifyWorkspace,
     [switch]$VerifyAssist,
+    [switch]$VerifyAssistScript,
     [switch]$VerifyArchive,
     [switch]$VerifyAdvanced,
     [switch]$VerifyTimeline
 )
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+if ($VerifyAssistScript) { $VerifyAssist = $true }
 if ($VerifyAssist -and ($VerifyEditor -or $VerifyAdvanced -or $VerifyWorkspace -or $VerifyTimeline)) { throw 'VerifyAssist requires a separate demo session' }
 if ($VerifyEditor) { $VerifyWorkspace = $true }
 if ($VerifyAdvanced) { $VerifyWorkspace = $true }
@@ -3462,6 +3464,10 @@ try {
         [Environment]::SetEnvironmentVariable('OPENAPE_PORT', [string]$script:occupied, 'Process')
         [Environment]::SetEnvironmentVariable('OPENAPE_DAEMON', $null, 'Process'); [Environment]::SetEnvironmentVariable('OPENAPE_UI_DIR', $null, 'Process')
         $uiArgs = if ($VerifyEditor -or $VerifyAssist -or $VerifyArchive) { '--demo --state-dir "{0}"' -f $editorState } else { '--demo' }
+        if ($VerifyAssistScript) {
+            $luaPath = Resolve-SmokeInput $resolvedBin 'link-adapter.lua' 'fixtures\script-tasks\link-adapter.lua'
+            $uiArgs += ' --script "{0}"' -f $luaPath
+        }
         $script:ui = Start-Process -FilePath $uiPath -ArgumentList $uiArgs -WorkingDirectory $resolvedBin `
             -RedirectStandardOutput "$prefix.ui.stdout.log" -RedirectStandardError "$prefix.ui.stderr.log" -PassThru
         # Windows PowerShell needs an open process handle to retrieve ExitCode after exit.
@@ -3488,6 +3494,84 @@ try {
     $restarted = WaitHealthy -ParentId $script:ui.Id -OldPid $initial.Record.Id; Log -Level PASS -Message "Replacement sidecar PID $($restarted.Record.Id), healthy port $($restarted.Port)"
     if ($VerifyAssist) {
         $auditPath = Join-Path $editorState 'write-audit.jsonl'
+        if ($VerifyAssistScript) {
+            $candidate = 'state_version=1; function init(c) return {} end; function step(s,b) return {{key="verified", physical=7}},{} end'
+            $sourceHash = [Security.Cryptography.SHA256]::Create()
+            try { $expectedDigest = [BitConverter]::ToString($sourceHash.ComputeHash($script:utf8.GetBytes($candidate))).Replace('-', '').ToLowerInvariant() }
+            finally { $sourceHash.Dispose() }
+            foreach ($stage in @('inspect','trial','deny','unchanged','deploy','rollback','restored')) {
+                $op = switch ($stage) { 'deny' {'deploy'} 'unchanged' {'inspect'} 'restored' {'inspect'} default {$stage} }
+                $source = if ($op -in @('trial','deploy')) { $candidate } else { '' }
+                $params = @{name='script_host_runtime';arguments=@{operation=$op;source=$source}}
+                $req = @{jsonrpc='2.0';id=1;method='tools/call';params=$params} | ConvertTo-Json -Depth 5 -Compress
+                $base = "$prefix.script-$stage"
+                [IO.File]::WriteAllText("$base.in",$req+[Environment]::NewLine,$script:utf8)
+                Click-UiaLabel $uiRecord $restarted.Record $script:win '允许一次请求'
+                Start-Sleep -Milliseconds 300
+                $client = Start-Process -FilePath $cliPath -ArgumentList 'mcp' -WorkingDirectory $resolvedBin -RedirectStandardInput "$base.in" -RedirectStandardOutput "$base.out" -PassThru
+                try {
+                    $choice = if ($stage -eq 'deny') { '拒绝' } else { '确认本次' }
+                    Click-UiaLabel $uiRecord $restarted.Record $script:win $choice
+                    if (-not $client.WaitForExit(12000)) { throw "MCP Lua timeout $stage" }
+                } finally {
+                    if (-not $client.HasExited) { $client.Kill(); [void]$client.WaitForExit(5000) }
+                }
+                $row = Get-Content -Encoding UTF8 "$base.out" | ConvertFrom-Json
+                if ($row.id -ne 1 -or $row.result.isError -ne ($stage -eq 'deny') -or (Test-Path $auditPath)) { throw "Unexpected Lua result or ECU write $stage" }
+                if ($stage -eq 'deny') {
+                    if ($row.result.structuredContent.mcp_code -cne 'MCP_DENIED') { throw 'Lua denial not confirmed' }
+                } else {
+                    $receipt = $row.result.content[0].text | ConvertFrom-Json
+                    if ($stage -eq 'inspect') {
+                        $original = $receipt.source_digest
+                        if ($original -cnotmatch '^[a-f0-9]{64}$' -or $original -eq $expectedDigest) { throw 'Invalid initial Lua digest' }
+                    }
+                    $expected = if ($stage -eq 'deploy') { $expectedDigest } else { $original }
+                    $generation = if ($stage -in @('rollback','restored')) { 2 } elseif ($stage -eq 'deploy') { 1 } else { 0 }
+                    if ($receipt.operation -cne $op -or $receipt.generation -ne $generation -or $receipt.source_digest -cne $expected) { throw "Lua version mismatch $stage" }
+                    if ($stage -eq 'trial' -and ($receipt.trial_outputs -ne 1 -or $receipt.trial_intents -ne 0)) { throw 'Lua trial output mismatch' }
+                }
+                Log -Level PASS -Message "Lua MCP $stage"
+            }
+            # 同一 stdio 进程预排一条写入。撤回本轮邀请后，该命令必须离线失败。
+            foreach ($interrupt in @('takeover','disconnect')) {
+                $base = "$prefix.feed-$interrupt"
+                $subscribe = @{jsonrpc='2.0';id=1;method='tools/call';params=@{name='operation_history';arguments=@{follow_seconds=20};_meta=@{progressToken='watch'}}} | ConvertTo-Json -Depth 6 -Compress
+                $queued = @{jsonrpc='2.0';id=2;method='tools/call';params=@{name='calibration_write';arguments=@{symbol='cal_kp';expected=1.5;value=2.5}}} | ConvertTo-Json -Depth 6 -Compress
+                [IO.File]::WriteAllLines("$base.in",[string[]]@($subscribe,$queued),$script:utf8)
+                Click-UiaLabel $uiRecord $restarted.Record $script:win '允许一次请求'
+                Start-Sleep -Milliseconds 300
+                $client = Start-Process -FilePath $cliPath -ArgumentList 'mcp' -WorkingDirectory $resolvedBin -RedirectStandardInput "$base.in" -RedirectStandardOutput "$base.out" -PassThru
+                try {
+                    Click-UiaLabel $uiRecord $restarted.Record $script:win '确认本次'
+                    $limit = [DateTime]::UtcNow.AddSeconds(8)
+                    while ((Get-Item -LiteralPath "$base.out").Length -eq 0) {
+                        if ($client.HasExited -or [DateTime]::UtcNow -gt $limit) { throw "No progress before $interrupt" }
+                        Start-Sleep -Milliseconds 100
+                    }
+                    if ($interrupt -eq 'takeover') {
+                        Click-UiaLabel $uiRecord $restarted.Record $script:win '人工接管'
+                    } else { $client.Kill() }
+                    if (-not $client.WaitForExit(8000)) { throw "Live history did not stop after $interrupt" }
+                } finally {
+                    if (-not $client.HasExited) { $client.Kill(); [void]$client.WaitForExit(5000) }
+                }
+                $frames = @(Get-Content -Encoding UTF8 "$base.out" | ForEach-Object { $_ | ConvertFrom-Json })
+                $first = $frames[0].params.message | ConvertFrom-Json
+                if ($first.type -ne 'snapshot' -or $first.watermark -lt 1) { throw 'Missing shared snapshot' }
+                if ($interrupt -eq 'takeover') {
+                    $watermark = $first.watermark
+                    if ($frames[-2].id -ne 1 -or $frames[-2].result.structuredContent.mcp_code -ne 'MCP_STOP' -or
+                        $frames[-1].id -ne 2 -or $frames[-1].result.structuredContent.mcp_code -ne 'MCP_OFFLINE') { throw 'Old session command was not invalidated' }
+                } elseif ($first.watermark -le $watermark -or $first.events.action -notcontains 'taken_over' -or
+                          $first.events.action -notcontains 'disconnected' -or $first.events.action -notcontains 'resynced') {
+                    throw 'Missing takeover, disconnect or synchronization after a new invitation'
+                }
+                [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '允许一次请求')
+                if ((Find-UiaElement $script:win '确认本次') -or (Test-Path $auditPath)) { throw 'Unexpected write after interruption' }
+                Log -Level PASS -Message "Live history $interrupt watermark $($first.watermark)"
+            }
+        }
         Click-UiaLabel $uiRecord $restarted.Record $script:win '本机诊断'
         $localQueries = @('健康状态','运行指标','最近故障','工程目录','DAQ 事件','通道列表','会话参数','写入审计摘要','当前标定页','适配能力','配置摘要','适配有效值','配置事务')
         # 13 个诊断按钮会折行；逐项按 UIA 矩形核验可见且位于客户区，不假定同一行或固定坐标。

@@ -298,6 +298,12 @@ async fn serve_connected(
                     if !frames.is_empty() {
                         for frame in frames {
                             send_server_frame(&mut writer, &frame, &config, &mut counts).await?;
+                            // 缺口后的事件不能作为连续观察结果交给 AI。以缺口末尾关闭本次授权。
+                            if let FeedFrame::Gap { watermark, .. } = frame {
+                                let finished = FeedFrame::Finished { schema_version: SCHEMA_VERSION, watermark };
+                                send_server_frame(&mut writer, &finished, &config, &mut counts).await?;
+                                return Ok(counts.summary(ServerEnd::Stopped, watermark, state.stale_snapshots));
+                            }
                         }
                         heartbeat_at = Instant::now() + config.heartbeat;
                     }
@@ -748,10 +754,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approved_server_streams_snapshot_gap_heartbeat_and_stops() {
+    async fn approved_server_stops_at_gap_before_sending_later_events() {
         let (server_stream, client_stream) = approved_loopback_pair().await;
         let (updates_tx, updates_rx) = mpsc::channel(4);
-        let (server_stop_tx, server_stop) = stop_channel();
+        let (_server_stop_tx, server_stop) = stop_channel();
         let config = test_config();
         let server = tokio::spawn(serve_approved(
             server_stream,
@@ -786,38 +792,30 @@ mod tests {
             .send(history(vec![event(1), event(2), event(4)], Some(4), false))
             .await
             .expect("发送更新");
-        let mut saw_gap = false;
-        let mut saw_four = false;
-        let mut saw_heartbeat = false;
-        for _ in 0..8 {
-            let frame = next_frame(&mut reader, config.max_frame_bytes).await;
-            match frame {
+        loop {
+            match next_frame(&mut reader, config.max_frame_bytes).await {
+                FeedFrame::Heartbeat { watermark: 2, .. } => continue,
                 FeedFrame::Gap {
                     from_seq: 3,
                     to_seq: 3,
                     watermark: 3,
                     reason: GapReason::Missed,
                     ..
-                } => saw_gap = true,
-                FeedFrame::Event { event, .. } if event.seq == 4 => saw_four = true,
-                FeedFrame::Heartbeat { watermark: 4, .. } if saw_gap && saw_four => {
-                    saw_heartbeat = true;
-                    break;
-                }
-                _ => {}
+                } => break,
+                other => panic!("缺口前不得发出后续事件 {other:?}"),
             }
         }
-        assert!(saw_gap);
-        assert!(saw_four);
-        assert!(saw_heartbeat);
-        server_stop_tx.stop();
+        assert!(matches!(
+            next_frame(&mut reader, config.max_frame_bytes).await,
+            FeedFrame::Finished { watermark: 3, .. }
+        ));
         let summary = tokio::time::timeout(Duration::from_secs(2), server)
             .await
             .expect("服务端停止")
             .expect("服务端任务")
             .expect("服务成功");
         assert_eq!(summary.end, ServerEnd::Stopped);
-        assert_eq!(summary.watermark, 4);
+        assert_eq!(summary.watermark, 3);
         assert_eq!(summary.gaps, 1);
     }
 

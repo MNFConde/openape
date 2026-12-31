@@ -31,6 +31,7 @@ use openape_script::{
 use openape_session::EventReader;
 use tokio::task::JoinHandle;
 
+mod deployment;
 mod inline;
 mod rpc;
 use inline::Candidate;
@@ -137,6 +138,7 @@ pub struct ScriptReport {
 /// 脚本运行时当前状态。
 struct Inner {
     host: ScriptHost,
+    deploy_budget: Result<u64, &'static str>,
     options: ScriptOptions,
     generation: u64,
     config_generation: u64,
@@ -277,16 +279,25 @@ impl ScriptHandle {
         };
         let (path, source, expected_identity) = match candidate {
             Candidate::Path(path) => (path.to_owned(), None, None),
-            Candidate::Inline(source, identity) => {
-                let inner = self.inner.lock().await;
-                if let Err(error) = inline::check(&inner, &application, identity) {
+            Candidate::Inline(source, identity) => (
+                PathBuf::from("inline.lua"),
+                Some(source.to_owned()),
+                Some(identity),
+            ),
+        };
+        let warmup = {
+            let mut inner = self.inner.lock().await;
+            if let Some(identity) = expected_identity
+                && let Err(error) = inline::check(&inner, &application, identity)
+            {
+                return SwapOutcome::Rejected { error };
+            }
+            match deployment::plan(inner.deploy_budget, baseline.1, warmup) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    inner.report_error(&error);
                     return SwapOutcome::Rejected { error };
                 }
-                (
-                    PathBuf::from("inline.lua"),
-                    Some(source.to_owned()),
-                    Some(identity),
-                )
             }
         };
         let candidate = path.clone();
@@ -397,7 +408,7 @@ impl ScriptHandle {
         let stateful = inner.options.stateful;
         let outcome = inner
             .host
-            .swap_with_warmup(compiled, &digest, expected, stateful, warmup);
+            .swap_with_warmup(compiled, &digest, expected, stateful, &warmup);
         match outcome {
             SwapOutcome::Switched {
                 generation,
@@ -570,6 +581,9 @@ impl Inner {
         serde_json::json!({
             "script": self.options.path.display().to_string(),
             "tick_us": self.tick_us,
+            "deploy_max_step_us": self.deploy_budget.ok(),
+            "warmup_step_us": self.host.warmup_step_us(),
+            "deploy_budget_error": self.deploy_budget.err(),
             "stateful": self.options.stateful,
             "generation": self.generation,
             "config_generation": self.config_generation,
@@ -815,6 +829,7 @@ fn build_handle(
         version_change: Arc::new(tokio::sync::Mutex::new(())),
         inner: Arc::new(tokio::sync::Mutex::new(Inner {
             host,
+            deploy_budget: deployment::budget(state_dir, state.demo),
             options: options.clone(),
             generation,
             config_generation: generation,

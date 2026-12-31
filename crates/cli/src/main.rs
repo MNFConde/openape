@@ -75,6 +75,15 @@ enum Command {
     Read(ReadArgs),
     /// 写一个标定量（单点写，带写前读回、量程校验、快照与审计）
     Write(WriteArgs),
+    /// 经 daemon 一次提交多项物理值。例：--via-daemon write-batch --set gain@0x1000=2 --set bias@0x1004=-1
+    WriteBatch {
+        /// 每项必须明确符号、地址和有限物理值。可重复，最多 256 项。
+        #[arg(long, required = true, value_name = "SYMBOL@ADDRESS=VALUE")]
+        set: Vec<String>,
+        /// 审计署名。
+        #[arg(long, default_value = "operator")]
+        actor: String,
+    },
     /// 标定页：查、切、对比
     Page {
         #[command(subcommand)]
@@ -423,12 +432,54 @@ async fn run(cli: &Cli) -> Result<String, Fault> {
         Command::Project { reload } => project(cli, *reload).await,
         Command::Probe { target } => probe(cli, target).await,
         Command::Metrics { watch } => metrics(cli, *watch).await,
-        Command::Doctor(args) => doctor(cli, args).await,
+        Command::Doctor(args) => {
+            let result = doctor(cli, args).await;
+            if cli.verbose
+                && args.channel.is_none()
+                && args.elf.is_none()
+                && args.a2l.is_none()
+                && args.daemon.is_none()
+                && !args.connect
+            {
+                local_summary("diagnostics_doctor", result.is_ok());
+            }
+            result
+        }
         Command::Read(args) => read(cli, args).await,
         Command::Write(args) => write(cli, args).await,
+        Command::WriteBatch { set, actor } => {
+            let url = cli.via_daemon.as_deref().ok_or_else(|| {
+                openape_cli::usage_fault("批量写入必须显式给 --via-daemon".into())
+            })?;
+            calibration::write_batch_via_daemon(url, actor, set, cli.json).await
+        }
         Command::Page { action } => page(cli, action).await,
         Command::Dataset { action } => dataset(cli, action).await,
-        Command::Script { action } => script_command(action).await,
+        Command::Script { action } => {
+            let result = script_command(action).await;
+            // JSON 故障独占 stderr，避免在机读诊断前插入非 JSON 行。
+            if cli.verbose && (!cli.json || result.is_ok()) {
+                let name = match action {
+                    ScriptAction::Capabilities => "script_capabilities",
+                    ScriptAction::Samples => "script_samples",
+                    ScriptAction::Check { .. } => "script_check",
+                    ScriptAction::Verify { .. } => "script_verify",
+                    ScriptAction::Probe { .. } => "script_probe",
+                };
+                let ok = match (action, &result) {
+                    (ScriptAction::Check { raw_json: true, .. }, Ok(report)) => {
+                        serde_json::from_str::<serde_json::Value>(report)
+                            .is_ok_and(|report| report["ok"] == true)
+                    }
+                    _ => result.is_ok(),
+                };
+                local_summary(name, ok);
+                if matches!(action, ScriptAction::Samples) {
+                    local_summary("adapter_vector_cases", result.is_ok());
+                }
+            }
+            result
+        }
         Command::Mcp => {
             let code = openape_cli::script::mcp_server();
             if code == 0 {
@@ -438,6 +489,12 @@ async fn run(cli: &Cli) -> Result<String, Fault> {
             }
         }
     }
+}
+
+// 与 MCP 会话摘要一样只记录调用结果。probe 的校验结论由报告中的 ok 表达。
+fn local_summary(name: &'static str, success: bool) {
+    let outcome = if success { "ok" } else { "error" };
+    eprintln!("- local：{outcome} {name}");
 }
 
 /// 脚本子命令的实现。判定逻辑全在 `openape_script`，这里只负责读写与渲染。

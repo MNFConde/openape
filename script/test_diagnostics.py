@@ -20,6 +20,7 @@ import package_release as release
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_CRATES = ("daemon", "session", "script", "desktop-source", "xcp")
+TRACE = [[1, "dto", 0], [2, "slow_consumer", 7], [9, "dto", 0], [10, "dto", 0]]
 ORIGINAL = "a" * 64
 CHANGED = "b" * 64
 OTHER = "c" * 64
@@ -301,6 +302,8 @@ def minimal_manifest(root: Path) -> dict[str, object]:
                     "restored": True,
                     "reacquired": True,
                     "demo_restored": True,
+                    "backlog": copy.deepcopy(diagnostics.SUMMARY["backlog"]),
+                    "udp_fault": copy.deepcopy(diagnostics.SUMMARY["udp_fault"]),
                 },
             },
             "forbidden_side_effects": ["不得越出临时目录"],
@@ -1004,6 +1007,7 @@ class RunTests(unittest.TestCase):
             }]
             with (
                 patch.object(diagnostics, "plan", return_value=cases),
+                patch.object(diagnostics, "_write_stage"),
                 patch.object(diagnostics, "verify", return_value=1),
                 patch.object(diagnostics, "_run_test") as run,
             ):
@@ -1024,7 +1028,7 @@ class RunTests(unittest.TestCase):
             self.assertEqual(rows[0]["observed"]["scope"], diagnostics.TEST_SCOPE)
             self.assertEqual(rows[0]["observed"]["passed"], 1)
             self.assertEqual(rows[0]["cleanup_receipt"], diagnostics.cleanup_receipt(
-                diagnostics.TEST_SCOPE, 0, descendants=0, locks=0, listeners=0) | {"case_id": rows[0]["case_id"], "attachment_sha256": rows[0]["sha256"]})
+                diagnostics.TEST_SCOPE, 0, descendants=0, locks=0, listeners=0, ports=[]) | {"case_id": rows[0]["case_id"], "attachment_sha256": rows[0]["sha256"]})
 
     @staticmethod
     def fake_run(binary, row, output, **kwargs):
@@ -1034,7 +1038,7 @@ class RunTests(unittest.TestCase):
             "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
             "0 filtered out; finished in 0.00s\n"
         ).encode())
-        return 0
+        return 0, []
 
     def test_run_fails_cleanly_when_isolated_tmpdir_cannot_be_removed(self):
         tmp = ROOT / "tmp"
@@ -1066,6 +1070,7 @@ class RunTests(unittest.TestCase):
 
             with (
                 patch.object(diagnostics, "plan", return_value=cases),
+                patch.object(diagnostics, "_write_stage"),
                 patch.object(diagnostics, "verify", return_value=1),
                 patch.object(diagnostics, "_run_test", side_effect=locked_run),
                 patch.object(diagnostics.shutil, "rmtree", side_effect=OSError("locked")),
@@ -1283,6 +1288,8 @@ class GuideTests(unittest.TestCase):
             return SimpleNamespace(returncode=0, stdout="\n".join(output) + "\n")
 
         with (
+            patch.object(diagnostics, "_lock_fault_drill", return_value=(0, 1, 1)),
+            patch.object(diagnostics, "_udp_fault_drill", return_value=diagnostics.SUMMARY["udp_fault"]),
             patch.object(diagnostics, "guide_write_drill") as drill,
             patch.object(diagnostics, "discover_guide", side_effect=fake_discover),
             patch.object(diagnostics.socket, "socket", FakeSocket),
@@ -1290,12 +1297,12 @@ class GuideTests(unittest.TestCase):
             patch.object(diagnostics.subprocess, "Popen", return_value=FakeProcess()),
             patch.object(diagnostics.subprocess, "run", side_effect=fake_run),
         ):
-            drill.return_value = (0, 1, 0)
+            drill.return_value = (0, 1, 0, TRACE)
             payload, receipt = diagnostics.guide(self.package, "linux", "openaped")
 
         drill.assert_called_once_with(self.package, "linux", "openaped")
-        self.assertEqual(json.loads(payload), diagnostics.SUMMARY)
-        self.assertEqual(receipt, diagnostics.cleanup_receipt(diagnostics.GUIDE_SCOPE, 0, descendants=None, locks=0, listeners=2))
+        self.assertEqual(json.loads(payload), dict(diagnostics.SUMMARY, deliveries=TRACE))
+        self.assertEqual(receipt, diagnostics.cleanup_receipt(diagnostics.GUIDE_SCOPE, 0, descendants=None, locks=1, listeners=3))
         self.assertEqual(discovered, [(self.package, "linux", "127.0.0.1:43210")])
         self.assertEqual(sessions, [self.commands, [self.commands[0], self.commands[-1]]])
 
@@ -1350,7 +1357,7 @@ class EvidenceTests(unittest.TestCase):
         for row in rows:
             path = self.directory / row["attachment"]
             if row["target"] == diagnostics.GUIDE:
-                log = json.dumps(diagnostics.SUMMARY, sort_keys=True)
+                log = json.dumps(dict(diagnostics.SUMMARY, deliveries=TRACE), sort_keys=True)
                 path.write_bytes(log.encode())
             else:
                 lines = ["running 1 test", f"test {row['expected']} ... ok"]
@@ -1364,15 +1371,23 @@ class EvidenceTests(unittest.TestCase):
                 log = "\n".join(lines) + "\n"
                 path.write_text(log, encoding="utf8")
             row["observed"] = diagnostics.observed_evidence(row, log)
+            guide = row["target"] == diagnostics.GUIDE
+            ports = [43123] if row["target"] == "runtime_e2e" else []
             row["cleanup_receipt"] = diagnostics.cleanup_receipt(
-                diagnostics.GUIDE_SCOPE if row["target"] == diagnostics.GUIDE
-                else diagnostics.TEST_SCOPE,
-                0, descendants=None if row["target"] == diagnostics.GUIDE else 0,
-                    locks=0, listeners=2 if row["target"] == diagnostics.GUIDE else 0,
+                diagnostics.GUIDE_SCOPE if guide else diagnostics.TEST_SCOPE,
+                0, descendants=None if guide else 0, locks=int(guide),
+                listeners=3 if guide else len(ports), ports=None if guide else ports,
             )
+            if not guide:
+                with path.open("ab") as output:
+                    output.write((diagnostics.resource_record(row["cleanup_receipt"]) + "\n").encode())
             row.update(status="passed", elapsed=1, exit_code=0, sha256=self.sha256(path))
             row["cleanup_receipt"].update(case_id=row["case_id"], attachment_sha256=row["sha256"])
             attachments[row["attachment"]] = path.read_bytes()
+        for stage in ("software", "combined"):
+            diagnostics._write_stage(self.directory, rows, stage)
+            name = stage + ".json"
+            attachments[name] = (self.directory / name).read_bytes()
         self.results_text = json.dumps(rows)
         self.attachments = attachments
         (self.directory / "results.json").write_text(self.results_text, encoding="utf8")
@@ -1413,6 +1428,59 @@ class EvidenceTests(unittest.TestCase):
             if row["target"] == target and row["expected"] == expected
         )
 
+    def test_slow_consumer_gap_must_account_for_every_delivery(self):
+        row = next(row for row in self.rows() if row["target"] == diagnostics.GUIDE)
+        for trace in (None, [], TRACE[:-1], TRACE[1:], [TRACE[0], *TRACE[2:]],
+                      [TRACE[0], [2, "slow_consumer", 0], *TRACE[2:]],
+                      [TRACE[0], [2, "slow_consumer", 8], *TRACE[2:]],
+                      [TRACE[0], [2, "upstream", 7], *TRACE[2:]],
+                      [[True, "dto", 0], *TRACE[1:]], [*TRACE, [11, "slow_consumer", 1]]):
+            with self.subTest(trace=trace), self.assertRaises(ValueError):
+                diagnostics.observed_evidence(
+                    row, json.dumps(dict(diagnostics.SUMMARY, deliveries=trace), sort_keys=True))
+        multi = [*TRACE, [11, "slow_consumer", 2], [13, "dto", 0], [14, "dto", 0]]
+        self.assertEqual(diagnostics._check_backlog(multi), diagnostics.SUMMARY["backlog"])
+
+    def test_independent_dto_and_gap_wire_decoder(self):
+        dto = bytes.fromhex("080160018a010412020102")
+        gap = bytes.fromhex("080160029a01110a0d") + b"slow_consumer" + bytes.fromhex("1007")
+        self.assertEqual(diagnostics._delivery(dto), TRACE[0])
+        self.assertEqual(diagnostics._delivery(gap), TRACE[1])
+        for packet in (dto[:-1], gap[:-1], gap + b"\\x60\\x03", gap[:-1] + b"\\x00",
+                       gap.replace(b"slow_consumer", b"fast_consumer"), b"\\x80" * 12):
+            with self.subTest(packet=packet), self.assertRaises(ValueError):
+                diagnostics._delivery(packet)
+
+    def test_stage_boundaries_and_tamper_detection(self):
+        rows = self.rows()
+        software = diagnostics.stage_summary(rows, "software")
+        combined = diagnostics.stage_summary(rows, "combined")
+        self.assertEqual(software["passed"], len(rows) - 2)
+        self.assertEqual(software["recovery_links"], {})
+        self.assertEqual(combined["passed"], len(rows))
+        self.assertEqual(set(combined["recovery_links"]), {"virtual-bus", "udp-sim-ecu"})
+        ids = {r["case_id"] for r in software["cases"]}
+        self.assertTrue(ids.isdisjoint(combined["recovery_links"].values()))
+        partial = [r for r in rows if "recovery" not in r]
+        self.assertEqual(diagnostics.stage_summary(partial, "software"), software)
+        with self.assertRaisesRegex(ValueError, "双模拟"):
+            diagnostics.stage_summary(partial, "combined")
+        with self.assertRaisesRegex(ValueError, "用例重复"):
+            diagnostics.stage_summary(rows + rows[:1], "software")
+        for name, report in (("software", software), ("combined", combined)):
+            self.restore()
+            (self.directory / (name + ".json")).unlink()
+            with self.assertRaisesRegex(ValueError, "阶段汇总缺失"):
+                self.verify()
+            for key, value in (("schema_version", True), ("cases", report["cases"][:-1]),
+                               ("platform", "windows"), ("passed", 0), ("stage", "other")):
+                with self.subTest(name=name, key=key):
+                    self.restore()
+                    path = self.directory / (name + ".json")
+                    path.write_text(json.dumps({**report, key: value}), encoding="utf8")
+                    with self.assertRaisesRegex(ValueError, "阶段汇总"):
+                        self.verify()
+
     def test_accepts_complete_evidence(self):
         self.assertEqual(self.verify(), len(self.cases))
         rows = self.rows()
@@ -1447,7 +1515,52 @@ class EvidenceTests(unittest.TestCase):
         row["sha256"] = self.sha256(path)
         row["cleanup_receipt"]["attachment_sha256"] = row["sha256"]
         self.write_results(rows)
+        with self.assertRaisesRegex(ValueError, "阶段汇总"):
+            self.verify()
+        for stage in ("software", "combined"):
+            (self.directory / (stage + ".json")).unlink()
+            diagnostics._write_stage(self.directory, rows, stage)
         self.assertEqual(self.verify(), len(self.cases))
+
+    def test_runtime_requires_unique_observed_ports_and_guide_requires_real_lock(self):
+        for ports in (None, [], [True], [0], [65536], [43000, 43000], [43001, 43000]):
+            with self.subTest(ports=ports):
+                rows = self.rows()
+                receipt = next(row for row in rows if row["target"] == "runtime_e2e")["cleanup_receipt"]
+                receipt.update(listeners_closed=len(ports or []), sampled_tcp_listeners=ports)
+                self.write_results(rows)
+                with self.assertRaisesRegex(ValueError, "监听端口"):
+                    self.verify()
+        rows = self.rows()
+        guide = next(row for row in rows if row["target"] == diagnostics.GUIDE)
+        guide["cleanup_receipt"]["device_locks_reacquired"] = 0
+        self.write_results(rows)
+        with self.assertRaisesRegex(ValueError, "指南监听"):
+            self.verify()
+
+    def test_rejects_udp_fault_evidence_with_unexpected_epoch_or_missing_retry(self):
+        row = next(row for row in self.rows() if row["target"] == diagnostics.GUIDE)
+        for field, value in (("epochs", [0, 1, 2]), ("blackhole_attempts", 1),
+                             ("recovery_attempts", 3), ("udp_rebound", False),
+                             ("config_restored", False), ("disconnected", False)):
+            with self.subTest(field=field):
+                summary = copy.deepcopy(diagnostics.SUMMARY)
+                summary["deliveries"] = TRACE
+                summary["udp_fault"][field] = value
+                with self.assertRaisesRegex(ValueError, "随包指南摘要"):
+                    diagnostics.observed_evidence(row, json.dumps(summary, sort_keys=True))
+
+    def test_resource_evidence_is_bound_to_log_and_rejects_unplanned_files(self):
+        rows = self.rows()
+        row = next(row for row in rows if row["target"] == "runtime_e2e")
+        row["cleanup_receipt"]["sampled_tcp_listeners"] = [43124]
+        self.write_results(rows)
+        with self.assertRaisesRegex(ValueError, "资源复核记录"):
+            self.verify()
+        self.restore()
+        (self.directory / "orphan.log").write_bytes(b"extra")
+        with self.assertRaisesRegex(ValueError, "未登记"):
+            self.verify()
 
     def test_rejects_swapped_cleanup_receipts(self):
         self.restore()
@@ -2004,7 +2117,7 @@ class EvidenceTests(unittest.TestCase):
             rows = self.rows()
             row = next(row for row in rows if row["target"] == diagnostics.GUIDE)
             path = self.directory / row["attachment"]
-            summary = dict(diagnostics.SUMMARY, reacquired=False)
+            summary = dict(diagnostics.SUMMARY, deliveries=TRACE, reacquired=False)
             path.write_bytes(json.dumps(summary, sort_keys=True).encode())
             row["sha256"] = self.sha256(path)
             self.write_results(rows)
@@ -2016,7 +2129,7 @@ class EvidenceTests(unittest.TestCase):
             rows = self.rows()
             row = next(row for row in rows if row["target"] == diagnostics.GUIDE)
             path = self.directory / row["attachment"]
-            summary = dict(diagnostics.SUMMARY, demo_restored=False)
+            summary = dict(diagnostics.SUMMARY, deliveries=TRACE, demo_restored=False)
             path.write_bytes(json.dumps(summary, sort_keys=True).encode())
             row["sha256"] = self.sha256(path)
             self.write_results(rows)

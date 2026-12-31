@@ -39,6 +39,10 @@ impl ScriptHandle {
     ///
     /// The source is never interpreted as a path. The normal config, interaction,
     /// unconfirmed-intent, state compatibility, warmup, and rollback guards apply.
+    /// The host always runs its two deployment samples. `warmup` may only add
+    /// samples or tighten the per-step budget frozen at attach time. Outside
+    /// demo mode, set `--state-dir` and place a positive integer (microseconds)
+    /// in `script-deploy-max-step-us` there before attaching the script.
     pub async fn swap_inline_checked(
         &self,
         expected: &InlineScriptIdentity,

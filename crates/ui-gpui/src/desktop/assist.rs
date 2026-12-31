@@ -1,13 +1,13 @@
 //! 默认关闭。每次开放只接收一个请求，确认按钮绑定这一条请求的序号。
 use super::settings::{BindingApprovalSnapshot, DescriptorApprovalSnapshot};
 use super::*;
+use openape_desktop_source::assist::assist_intent;
 use openape_desktop_source::assist::{CalibrationApproval, HistorySnapshot, Intent};
 use openape_desktop_source::assist_read::{self, ReadKind};
 use openape_desktop_source::editor::{CalibrationSnapshot, EditorLease};
-use openape_workbench::identity::{DataKey, Generation, Kind};
 use openape_workbench::takeover::{
-    self, Actor, Binding, Link, OperationClass, OperationId, Parameter, Phase, Reconcile, Safety,
-    Step, StepKind, StepOutcome, Target, TaskId,
+    self, Actor, Link, OperationClass, OperationId, Parameter, Phase, Reconcile, Safety,
+    StepOutcome,
 };
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -60,140 +60,6 @@ fn phase_label(phase: Phase) -> &'static str {
         Phase::Failed => "失败",
         Phase::ResultUnknown => "结果未知",
         Phase::Cancelled => "已取消",
-    }
-}
-
-fn assist_intent(
-    id: u64,
-    capability: &str,
-    report: bool,
-    summary: String,
-    mut parameters: Vec<Parameter>,
-    change: Option<(&str, f64, f64)>,
-) -> takeover::Intent {
-    let write = matches!(
-        capability,
-        "calibration.scalar_write"
-            | "calibration.batch_write"
-            | "calibration.raw_write"
-            | "calibration.dataset_restore"
-            | "script.intent_write"
-    );
-    let targets = if let Some((symbol, expected, value)) = change {
-        parameters.push(Parameter::new("symbol", symbol));
-        parameters.push(Parameter::new("expected", expected.to_string()));
-        parameters.push(Parameter::new("value", value.to_string()));
-        let key = DataKey {
-            project: "desktop".into(),
-            source: "mcp".into(),
-            channel: "primary".into(),
-            kind: Kind::Calibration,
-            object: symbol.into(),
-        };
-        vec![Target::write(key, expected.to_string(), value.to_string())]
-    } else {
-        Vec::new()
-    };
-    let steps = if write {
-        vec![Step::new("人工确认后执行标定写入", StepKind::Write)]
-    } else if capability == "calibration.page_diff" {
-        vec![Step::new(
-            "切换标定页取样，恢复并回读原页",
-            StepKind::PageSwitch,
-        )]
-    } else if capability == "calibration.selection" {
-        vec![Step::new("审批后载入各页标定选量", StepKind::Local)]
-    } else if capability == "workbench.marker_preview" {
-        vec![Step::new("人工确认后定位当前图表标记", StepKind::Local)]
-    } else if matches!(
-        capability,
-        "recording.live_continuous"
-            | "recording.save_window"
-            | "recording.multi_track"
-            | "recording.playback_open"
-    ) {
-        vec![Step::new("按审批快照操作本机录制", StepKind::Local)]
-    } else if matches!(
-        capability,
-        "session.connect"
-            | "session.disconnect"
-            | "project.load"
-            | "capture.set"
-            | "calibration.page_set"
-            | "session.ecu_unlock"
-            | "session.write_lease"
-            | "session.interactive_lease"
-            | "script.host_runtime"
-            | "adapter.config_apply"
-            | "adapter.config_rollback"
-            | "configuration.replace"
-            | "daq.events.switch"
-    ) {
-        vec![Step::new(
-            "按审批内容变更主通道，未确认时禁止重试",
-            StepKind::Control,
-        )]
-    } else if matches!(
-        capability,
-        "workbench.calibration_panels" | "workbench.portable_package"
-    ) {
-        vec![Step::new(
-            "人工确认后操作本机网格或导入工程",
-            StepKind::Local,
-        )]
-    } else if capability == "workbench.group" {
-        vec![Step::new("人工确认后调整当前工况视图", StepKind::Local)]
-    } else if capability == "project.binding_preview" {
-        vec![Step::new("人工确认后共享只读绑定预览", StepKind::Local)]
-    } else if capability == "project.a2l_export" {
-        vec![Step::new("共享 ELF 符号及地址并导出 A2L", StepKind::Local)]
-    } else if capability == "project.descriptor_probe" {
-        vec![Step::new(
-            "人工确认后探测已选描述文件内存快照",
-            StepKind::Local,
-        )]
-    } else if capability == "workbench.layout_export" {
-        vec![Step::new("人工确认后共享布局导出脱敏预览", StepKind::Local)]
-    } else if capability == "session.operation_history" {
-        vec![Step::new("人工确认后共享协作摘要", StepKind::Local)]
-    } else if capability == "replay.analysis" {
-        vec![Step::new("人工确认后读取离线分析摘要", StepKind::Local)]
-    } else if matches!(
-        capability,
-        "calibration.stage_preview" | "calibration.dataset_diff"
-    ) {
-        vec![Step::new("人工确认后只读试算标定结果", StepKind::Local)]
-    } else if report {
-        vec![Step::new("人工确认后导出文件", StepKind::Local)]
-    } else {
-        vec![Step::new("人工确认后执行本机查询", StepKind::Read)]
-    };
-    takeover::Intent {
-        task: TaskId::new(id),
-        operation: OperationId::new(id),
-        capability: capability.to_owned(),
-        actor: Actor::ai("mcp"),
-        class: if write {
-            OperationClass::Write
-        } else {
-            OperationClass::Gated
-        },
-        channel: parameters
-            .iter()
-            .find(|p| p.name == "channel")
-            .map_or_else(|| "主通道".into(), |p| p.value.clone()),
-        summary,
-        parameters,
-        targets,
-        binding: Binding::new(
-            Generation {
-                instance: 0,
-                epoch: 0,
-                revision: 0,
-            },
-            if write { "human:desktop" } else { "" },
-        ),
-        steps,
     }
 }
 
@@ -968,34 +834,7 @@ impl Workspace {
                                 }
                             });
                         } else if let Err(error) = panel.safety.propose(
-                            {
-                                let mut request=assist_intent(
-                                id,
-                                capability,
-                                report
-                                    || matches!(
-                                        capability,
-                                        "project.publish" | "experiment.publish"
-                                    ),
-                                label.clone(),
-                                parameters,
-                                intent.scalar_change(),
-                            );
-                                if let Some((expected,target))=intent.raw_change(){
-                                    for before in &expected.entries{
-                                        if let Some(after)=target.entries.iter().find(|item|item.symbol==before.symbol){
-                                            let key=DataKey{project:"desktop".into(),source:"mcp".into(),channel:"primary".into(),kind:Kind::Calibration,object:before.symbol.clone()};
-                                            request.targets.push(Target::write(key,before.raw_hex.clone(),after.raw_hex.clone()));
-                                        }
-                                    }
-                                }
-                                for change in intent.batch_changes() {
-                                    let key=DataKey { project:"desktop".into(),source:"mcp".into(),channel:"primary".into(),kind:Kind::Calibration,object:change.symbol.clone() };
-                                    request.targets.push(Target::write(key,format!("{:?}",change.expected),format!("{:?}",change.values)));
-                                    request.parameters.push(Parameter::new(format!("{}.shape",change.symbol),format!("{:?}",change.shape)));
-                                }
-                                request
-                            },
+                            intent.operation_intent(id,label.clone(),parameters),
                             now_ms(),
                         ) {
                             panel.label = format!("未接受 · {error}");
@@ -1446,6 +1285,7 @@ impl Workspace {
             (None, None)
         };
         let control = panel.control.take();
+        let following = accept && intent.history_duration().is_some();
         let job = if let Some(snapshot) = panel.history_snapshot.take().filter(|_| accept) {
             if let Some(duration) = intent.history_duration() {
                 let (tx, updates) = tokio::sync::mpsc::channel(1);
@@ -1792,7 +1632,8 @@ impl Workspace {
                 None => None,
             };
             let peer_disconnected =
-                matches!(&outcome, Ok(Err(error)) if error.starts_with("MCP_DISCONNECTED"));
+                matches!(&outcome, Ok(Err(error)) if error.starts_with("MCP_DISCONNECTED"))
+                || (following && !matches!(&outcome, Ok(Ok(_))));
             let _ = this.update(cx, |view, cx| {
                 if let Some(lease) = returned_editor.take() {
                     view.form.update(cx, |form, cx| {
@@ -2102,13 +1943,13 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        Actor, BindingApprovalSnapshot, Link, OperationId, Panel, TaskId, assist_intent,
+        Actor, BindingApprovalSnapshot, Link, OperationId, Panel, assist_intent,
         binding_preview_is_approved, human,
     };
     use openape_desktop_source::portable::ExportPurpose;
     use openape_desktop_source::project::{BindingPreview, DeviceRemap, LocalCatalog};
     use openape_workbench::takeover::{
-        Block, Delivery, ObservedEvent, ObservedKind, OperationClass, StepKind,
+        Block, Delivery, ObservedEvent, ObservedKind, OperationClass, StepKind, TaskId,
     };
 
     fn observed(seq: u64) -> ObservedEvent {

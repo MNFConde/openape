@@ -5,55 +5,16 @@ use openape_desktop_source::settings::{access, return_to_manual};
 use openape_proto as p;
 use openape_workbench::Access;
 use serde_json::{Value, json};
-use std::{
-    ffi::OsString,
-    net::SocketAddr,
-    path::PathBuf,
-    process::Stdio,
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use std::{net::SocketAddr, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     task::JoinHandle,
 };
 use tonic::Code;
 
-fn cli() -> OsString {
-    static CLI: OnceLock<OsString> = OnceLock::new();
-    CLI.get_or_init(|| {
-        std::env::var_os("OPENAPE_TEST_CLI").unwrap_or_else(|| {
-            // 候选验收只执行包内 CLI。单独运行此 crate 时 Cargo 不会自动构建其他包的二进制。
-            let output = std::process::Command::new(env!("CARGO"))
-                .args([
-                    "build",
-                    "--locked",
-                    "-p",
-                    "openape-cli",
-                    "--bin",
-                    "openape",
-                    "--message-format=json-render-diagnostics",
-                ])
-                .output()
-                .expect("构建 CLI");
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .find_map(|row| {
-                    (row["target"]["name"] == "openape")
-                        .then(|| row["executable"].as_str().map(OsString::from))
-                        .flatten()
-                })
-                .expect("CLI 构建产物")
-        })
-    })
-    .clone()
-}
+#[path = "support/cli.rs"]
+mod cli_binary;
+use cli_binary::cli;
 
 struct Daemon {
     addr: SocketAddr,
@@ -220,4 +181,102 @@ async fn force_killed_cli_blocks_desktop_until_production_expiry() {
     .await
     .expect("联动超时");
     daemon.stop().await;
+}
+
+/// 每项真实工具都经过 stdio、桌面解码、审批状态机与原连接回执。
+/// 在发起设备操作前拒绝，用相同意图另验人工接管能使已确认命令失效。
+#[tokio::test]
+async fn all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp() {
+    use openape_desktop_source::assist::Intent;
+    use openape_workbench::takeover::{Actor, AuditAction, OperationId, Safety, Source};
+    use tokio::net::TcpListener;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("审批端口");
+    listener.set_nonblocking(true).expect("非阻塞");
+    let mut process = tokio::process::Command::new(cli())
+        .arg("mcp")
+        .env(
+            "OPENAPE_ASSIST_PORT",
+            listener.local_addr().expect("端口").port().to_string(),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("启动 MCP");
+    let mut input = process.stdin.take().expect("stdin");
+    let mut replies = BufReader::new(process.stdout.take().expect("stdout")).lines();
+    let human = Actor::human("operator");
+    let mut seen = std::collections::HashSet::new();
+    let mut safety = Safety::new();
+    safety.connect(0);
+    safety.sync_local(1).expect("本机同步");
+    for (index, line) in include_str!("support/approval.jsonl").lines().enumerate() {
+        let case: Value = serde_json::from_str(line).expect("审批夹具");
+        let name = case["name"].as_str().expect("工具");
+        assert!(seen.insert(name.to_owned()));
+        let id = index as u64 + 1;
+        let op = OperationId::new(id);
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":case["arguments"]}});
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let one = TcpListener::from_std(listener.try_clone().expect("邀请")).expect("监听");
+            input
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .expect("提交");
+            let intent = tokio::select! {
+                result=Intent::accept(one)=>result.unwrap_or_else(|err|panic!("{name} {err}")),
+                early=replies.next_line()=>panic!("{name} 还未审批便返回 {early:?}"),
+            };
+            assert_eq!(intent.capability(), case["capability"], "{name}");
+            let now = id * 10;
+            safety.authorize_ai(&human, now).expect("人工邀请");
+            let proposal = intent.operation_intent(id, intent.summary(), Vec::new());
+            safety
+                .propose(proposal, now + 1)
+                .unwrap_or_else(|e| panic!("{name} {e}"));
+            assert!(safety.begin_step(op, now + 2).is_err(), "{name}");
+            assert!(safety.confirm(&Actor::ai("mcp"), op, now + 3).is_err());
+            let mut takeover = safety.clone();
+            takeover.confirm(&human, op, now + 4).expect("人工确认");
+            takeover.takeover(&human, now + 5).expect("接管");
+            assert!(!takeover.ai_allowed());
+            assert!(takeover.begin_step(op, now + 6).is_err());
+            safety.reject(&human, op, now + 4).expect("人工拒绝");
+            let events = safety
+                .audit()
+                .iter()
+                .filter(|e| e.operation == Some(op))
+                .collect::<Vec<_>>();
+            assert_eq!(events.len(), 3, "{name}: {events:?}");
+            assert_eq!(
+                (events[0].action, events[0].actor.source),
+                (AuditAction::IntentShown, Source::Ai)
+            );
+            assert_eq!(
+                (events[2].action, events[2].actor.source),
+                (AuditAction::Denied, Source::Human)
+            );
+            assert_eq!(events[1].action, AuditAction::Promoted);
+            assert!(events.windows(2).all(|pair| pair[0].seq + 1 == pair[1].seq));
+            assert!(
+                events
+                    .iter()
+                    .all(|e| e.capability == intent.capability() && !e.summary.is_empty())
+            );
+            intent.reject().await.expect_err("向原连接回报拒绝");
+            let response: Value =
+                serde_json::from_str(&replies.next_line().await.expect("读取").expect("回执"))
+                    .expect("JSON");
+            assert_eq!(response["id"], id);
+            assert_eq!(
+                response["result"]["structuredContent"]["mcp_code"], "MCP_DENIED",
+                "{name}: {response}"
+            );
+        })
+        .await
+        .unwrap_or_else(|_| panic!("审批超时 {name}"));
+    }
+    drop(input);
+    assert!(process.wait().await.expect("退出状态").success());
+    assert_eq!(seen.len(), 70);
 }
