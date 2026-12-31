@@ -4,7 +4,7 @@
 use openape_proto as p;
 use serde::Serialize;
 use std::{future::Future, time::Duration};
-use tonic::{Request, metadata::MetadataValue, transport::Endpoint};
+use tonic::{Request, metadata::MetadataValue};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -219,7 +219,7 @@ where
 }
 
 async fn connect(port: u16) -> Result<tonic::transport::Channel, String> {
-    Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+    crate::history::endpoint(format!("http://127.0.0.1:{port}"))
         .map_err(|_| "MCP_CONFIG_UNAVAILABLE".to_owned())?
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(RPC_TIMEOUT)

@@ -262,6 +262,7 @@ fn session_fault(status: Status) -> Fault {
 
 pub(super) async fn run(url: &str, actor: &str) -> Result<String, Fault> {
     let channel = Endpoint::new(url.to_owned())
+        .and_then(|e| e.user_agent("openape-cli"))
         .map_err(daemon_fault)?
         .connect()
         .await

@@ -25,6 +25,8 @@ openape-format-cdf.workspace = true
 openape-format-dbc.workspace = true
 openape-format-elf.workspace = true
 openape-proto.workspace = true
+openape-history.workspace = true
+getrandom.workspace = true
 openape-diag.workspace = true
 tonic.workspace = true
 tokio = { workspace = true, features = ["io-util"] }

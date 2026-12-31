@@ -278,6 +278,16 @@ class OutputParserTests(unittest.TestCase):
 
 
 class RunScenarioTests(unittest.TestCase):
+    def test_cli_daemon_requires_named_passes(self):
+        names = sorted(regression.p10_guard.REQUIRED)
+        for selected in (names, names[:-1]):
+            text = "\n".join([*(f"test {n} ... ok" for n in selected), cargo_result(passed=len(names))])
+            case = make_scenario("cli-daemon", [run_python(f"print({text!r})")])
+            report = regression.run_scenario(case, "linux", "abc123")
+            self.assertEqual(report["status"], "passed" if selected == names else "failed")
+            if selected != names:
+                self.assertIn(names[-1], report["failure_log"])
+
     def test_passing_report_contains_contract_fields(self):
         scenario = make_scenario(
             "fake",

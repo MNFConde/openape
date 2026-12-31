@@ -174,21 +174,21 @@ impl TableDelegate for MeasurementTable {
                 .selectable(false)
                 .text_center(),
             1 => Column::new("signal", "观测信号")
-                .width(px(220.))
-                .resizable(false)
+                .width(px(180.))
+                .resizable(true)
                 .movable(false),
-            2 => Column::new("raw", "原始值")
-                .width(px(96.))
-                .resizable(false)
-                .movable(false)
-                .text_right(),
-            3 => Column::new("physical", "物理值")
+            2 => Column::new("physical", "物理值")
                 .width(px(110.))
                 .resizable(false)
                 .movable(false)
                 .text_right(),
-            4 => Column::new("alias", "别名").width(px(160.)),
-            5 => Column::new("unit", "单位").width(px(80.)),
+            3 => Column::new("unit", "单位").width(px(72.)).movable(false),
+            4 => Column::new("raw", "原始值")
+                .width(px(96.))
+                .resizable(false)
+                .movable(false)
+                .text_right(),
+            5 => Column::new("alias", "别名").width(px(160.)),
             6 => Column::new("meaning", "值含义").width(px(140.)),
             _ => Column::new("period", "声明周期 μs").width(px(110.)),
         }
@@ -295,7 +295,7 @@ impl TableDelegate for MeasurementTable {
                             .child("●"),
                         None => cell.text_color(theme.muted_foreground).child("○"),
                     },
-                    2 | 3 => cell.truncate().text_right().child(
+                    2 | 4 => cell.truncate().text_right().child(
                         self.signal_label(model, &signal, point, col_ix)
                             .unwrap_or_default(),
                     ),
@@ -389,10 +389,17 @@ impl MeasurementTable {
             }
             .to_owned(),
             1 => signal.id.clone(),
-            2 => point.map_or_else(|| "—".to_owned(), |point| point.raw.to_string()),
-            3 => point.map_or_else(|| "—".to_owned(), |point| format_number(point.value)),
-            4 => model.snapshot.signals.get(&signal.id)?.alias.clone(),
-            5 => model.snapshot.signals.get(&signal.id)?.unit.clone(),
+            2 => point.map_or_else(|| "—".to_owned(), |point| format_number(point.value)),
+            3 => {
+                let unit = model.snapshot.signals.get(&signal.id)?.unit.trim();
+                if unit.is_empty() {
+                    "—".into()
+                } else {
+                    unit.into()
+                }
+            }
+            4 => point.map_or_else(|| "—".to_owned(), |point| point.raw.to_string()),
+            5 => model.snapshot.signals.get(&signal.id)?.alias.clone(),
             6 => {
                 let details = model.snapshot.signals.get(&signal.id)?;
                 point

@@ -39,10 +39,10 @@ FIRST_TOOLS = ("session_status", "calibration_write")
 FIRST_TOOL_HUMAN_ENTRY = "crates/desktop-source/src/editor.rs"
 FIRST_TOOL_HUMAN_SYMBOL = "Editor::run"
 ASSISTED_HUMAN_KINDS = frozenset({"desktop-source", "desktop-ui"})
-MIN_CAPABILITIES = 82
-MIN_IMPLEMENTED_TOOLS = 77
+MIN_CAPABILITIES = 83
+MIN_IMPLEMENTED_TOOLS = 78
 MAX_EXEMPT_CAPABILITIES = 5
-MIN_PARTIAL_EVENT_CHAINS = 77
+MIN_PARTIAL_EVENT_CHAINS = 78
 SHARED_EVENT_ACTIONS = {
     "propose": "IntentShown",
     "begin_step": "StepStarted",
@@ -559,6 +559,26 @@ def _action_capability_map(text, read_capabilities):
     return result
 
 
+def _require_history_helpers(capture):
+    code = re.sub(r"\s+", "", _mask_rust(capture, mask_strings=True))
+    for part in ("letaction=crate::history::action_name(entry.action);",
+                 "letsource=crate::history::source_name(entry.actor.source);"):
+        if part not in code:
+            raise ValueError(f"capture 缺少事件路径 {part}")
+
+
+def _audit_names(source, name, enum):
+    body = _rust_function_body(source, name + "_name")
+    mapped = {}
+    for pattern, expression, _ in _match_arms(body, name):
+        variant = re.fullmatch(rf"{enum}\s*::\s*([A-Z]\w*)", pattern)
+        value = _rust_string_value(expression)
+        if not variant or value is None or variant[1] in mapped:
+            raise ValueError(f"审计枚举映射无效 {pattern}")
+        mapped[variant[1]] = value
+    return mapped
+
+
 def _shared_event_chain(root):
     """Read the shared UI calls and their business-audit serialization map."""
     ui_path = _resolve(root, SHARED_UI_REGISTRY.as_posix())
@@ -574,16 +594,17 @@ def _shared_event_chain(root):
         method: bool(re.search(rf"\bsafety\s*\.\s*{method}\s*\(", ui_masked))
         for method in SHARED_EVENT_ACTIONS
     }
-    history_text = history_path.read_text(encoding="utf-8")
-    history_body = _rust_function_body(history_text, "capture")
-    mapped = {}
-    for pattern, expression, _ in _match_arms(history_body, "entry.action"):
-        variants = re.findall(
-            r"\bAuditAction\s*::\s*([A-Z][A-Za-z0-9_]*)", pattern
-        )
-        value = _rust_string_value(expression)
-        if len(variants) == 1 and value is not None:
-            mapped[variants[0]] = value
+    capture = _rust_function_body(_read_source(history_path)[0].split("#[cfg(test)]", 1)[0], "capture")
+    _require_history_helpers(capture)
+    names = _resolve(root, "crates/desktop-source/src/history.rs")
+    if names is None or not names.is_file():
+        raise ValueError("缺少审计枚举映射")
+    source = _read_source(names)[0].split("#[cfg(test)]", 1)[0]
+    mapped = _audit_names(source, "action", "AuditAction")
+    actors = _audit_names(source, "source", "Source")
+    for actor in ("Ai", "Human", "Script", "System"):
+        if actors.get(actor) != actor.lower():
+            raise ValueError(f"审计来源映射无效 Source::{actor}")
     return {
         "ui_calls": ui_calls,
         "audit_mapping": {
@@ -632,8 +653,8 @@ def _event_routes(ui, history, read, script, log):
 
     require(log, "handle_request", "letresult=dispatch(request);", "append_session_log(method,request,outcome)")
     require(log, "read_resource", "session_log_text()")
-    require(history, "capture", "letaudit=safety.audit();", "entry.seq", "entry.operation.map(",
-            "Source::Ai=>", "Source::Human=>")
+    require(history, "capture", "letaudit=safety.audit();", "entry.seq", "entry.operation.map(")
+    _require_history_helpers(_rust_function_body(history, "capture"))
     require(log, "append_session_log", "entries.push_back(SessionLogEntry{", "registered_tool(request)")
     require(log, "registered_tool", "tool_list()", ".find(|s|s.as_str()==name)")
     require(history, "assist_intent", "capability:capability.to_owned()", "actor:Actor::ai(")

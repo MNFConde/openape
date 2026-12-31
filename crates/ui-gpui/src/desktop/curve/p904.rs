@@ -1,6 +1,6 @@
 use super::{
     CurveInteraction, PLAYBACK_SOURCE, TimeWindow, cursor_for_pointer_down,
-    playback_cursor_summary, playback_track_readout,
+    playback::{playback_cursor_summary, playback_track_readout},
 };
 use openape_desktop_source::recording::{Playback, open_playback, save_tracks_with_units};
 use openape_workbench::{Event, Point as SamplePoint, Raw, Workbench};

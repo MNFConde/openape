@@ -122,11 +122,16 @@ class CapabilityGateTests(unittest.TestCase):
         )
 
         ui_rel = checker.SHARED_UI_REGISTRY
-        history_rel = checker.HISTORY_REGISTRY
+        capture_rel = checker.HISTORY_REGISTRY
+        history_rel = Path("crates/desktop-source/src/history.rs")
+        capture = (ROOT / capture_rel).read_text(encoding="utf-8")
         ui_source = (ROOT / ui_rel).read_text(encoding="utf-8")
         history_source = (ROOT / history_rel).read_text(encoding="utf-8")
         (ROOT / "tmp").mkdir(exist_ok=True)
         cases = (
+            ("capture", "action_name(entry.action)", "other(entry.action)"),
+            ("capture", "source_name(entry.actor.source)", "other(entry.actor.source)"),
+            ("history", 'Source::Ai => "ai"', 'Source::Ai => "human"'),
             ("ui", "safety.takeover(", "safety.other("),
             ("history", 'AuditAction::IntentShown => "intent_shown"', 'AuditAction::IntentShown => "other"'),
             ("history", 'AuditAction::StepStarted => "step_started"', 'AuditAction::StepStarted => "other"'),
@@ -151,6 +156,10 @@ class CapabilityGateTests(unittest.TestCase):
                     (fixture / ui_rel).write_text(
                         ui_source.replace(original, replacement)
                         if source_kind == "ui" else ui_source,
+                        encoding="utf-8",
+                    )
+                    (fixture / capture_rel).write_text(
+                        capture.replace(original, replacement) if source_kind == "capture" else capture,
                         encoding="utf-8",
                     )
                     (fixture / history_rel).write_text(
@@ -780,7 +789,7 @@ class CapabilityGateTests(unittest.TestCase):
                 events["status"] = "present"
                 events.pop("verified_by")
         errors = checker.check(ROOT, data, self.tools)
-        self.assertEqual(sum("禁止标记 present" in error for error in errors), 77)
+        self.assertEqual(sum("禁止标记 present" in error for error in errors), 78)
 
     def test_operation_event_paths_cannot_be_swapped_or_borrowed(self):
         for cap_id, route in (("session.health", "desktop_approval"),
@@ -803,7 +812,7 @@ class CapabilityGateTests(unittest.TestCase):
                                 checker.READ_KIND_REGISTRY, checker.SCRIPT_REGISTRY,
                                 checker.MCP_LOG_REGISTRY)]
         routes = checker._event_routes(*sources)
-        self.assertEqual(len(routes), 77)
+        self.assertEqual(len(routes), 78)
         for index, old, new in (
             (0, "(ReadKind::SessionHealth,", "(ReadKind::SessionReport,"),
             (0, "intent.actor = human();", "// intent.actor = human();"),

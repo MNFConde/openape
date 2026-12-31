@@ -114,6 +114,7 @@ public static class SmokeWindow {
             && PostMessage(window, 0x0200, IntPtr.Zero, MousePoint(x, y));
     }
     public static bool Capture(IntPtr window, IntPtr dc) { return PrintWindow(window, dc, 3); }
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
     public static void DpiAware() { SetThreadDpiAwarenessContext(new IntPtr(-4)); }
     public static bool Responsive(IntPtr window) { IntPtr result; return SendMessageTimeout(window, 0, IntPtr.Zero, IntPtr.Zero, 3, 1000, out result) != IntPtr.Zero; }
     public static bool Close(IntPtr window) { return PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero); }
@@ -797,15 +798,18 @@ function Verify-Workspace([string]$UiPath, [string]$CliPath, [string]$Prefix, [s
     }
 
 }
-function Assert-EditorWindow($UiRecord, $DaemonRecord, [IntPtr]$Window) {
+function Assert-LayoutWindow($UiRecord, $DaemonRecord, [IntPtr]$Window) {
     if (-not (Alive $UiRecord)) { throw "VerifyEditor UI PID $($UiRecord.Id) failed PID/creation/path verification" }
     if (-not (Alive $DaemonRecord)) { throw "VerifyEditor daemon PID $($DaemonRecord.Id) failed PID/creation/path verification" }
     if (-not [SmokeWindow]::Owned($Window, [int]$UiRecord.Id)) { throw "VerifyEditor window is not owned by verified UI PID $($UiRecord.Id)" }
+    if (-not [SmokeWindow]::Responsive($Window)) { throw "VerifyEditor window did not respond for verified UI PID $($UiRecord.Id)" }
+}
+function Assert-EditorWindow($UiRecord, $DaemonRecord, [IntPtr]$Window) {
+    Assert-LayoutWindow $UiRecord $DaemonRecord $Window
     $size = [SmokeWindow]::ClientSize($Window)
     $width = if ($size.Length -eq 2) { [int]$size[0] } else { 0 }
     $height = if ($size.Length -eq 2) { [int]$size[1] } else { 0 }
     if ($width -ne 1650 -or $height -ne 1025) { throw "VerifyEditor requires an isolated 1650x1025 client window, got ${width}x${height}" }
-    if (-not [SmokeWindow]::Responsive($Window)) { throw "VerifyEditor window did not respond for verified UI PID $($UiRecord.Id)" }
 }
 function Click-EditorWindow($UiRecord, $DaemonRecord, [IntPtr]$Window, [int]$X, [int]$Y) {
     Assert-EditorWindow $UiRecord $DaemonRecord $Window
@@ -1618,6 +1622,59 @@ function Verify-ExperimentArchive([string]$UiPath, [string]$CliPath, [string]$Pr
     }
     Log -Level PASS -Message 'experiment_publish approved once, re-verified, and kept receipts/history path-free'
 }
+function Save-LayoutEvidence($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$Base, [string[]]$Labels) {
+    Assert-LayoutWindow $UiRecord $DaemonRecord $Window
+    [SmokeWindow]::DpiAware()
+    $frame = FrameColors $Window "$Base.png"
+    if ($frame.Colors -lt 6) { throw "Blank layout frame $Base" }
+    $rects = @()
+    foreach ($label in $Labels) {
+        $hit = Find-UiaElement $Window $label
+        if (-not $hit) { throw "Missing layout control $label" }
+        $r = $hit.Rect
+        $a = [SmokeWindow]::LocalPoint($Window, [Math]::Floor($r.Left), [Math]::Floor($r.Top))
+        $b = [SmokeWindow]::LocalPoint($Window, [Math]::Ceiling($r.Right), [Math]::Ceiling($r.Bottom))
+        if ($a.Length -ne 2 -or $b.Length -ne 2) { throw "Cannot map $label" }
+        $rects += ,@($a[0],$a[1],$b[0],$b[1])
+    }
+    $record = @{width=$frame.Width; height=$frame.Height; dpi=[SmokeWindow]::GetDpiForWindow($Window)
+                labels=$Labels; rects=$rects}
+    $record | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$Base.json" -Encoding UTF8
+    $guard = Join-Path $PSScriptRoot 'p10_guard.py'
+    $python = Get-Command python.exe -ErrorAction SilentlyContinue
+    if ($python -and $python.Source -notlike '*\Microsoft\WindowsApps\*') {
+        & $python.Source -B $guard --layout "$Base.json"
+    } elseif (Get-Command uv.exe -ErrorAction SilentlyContinue) {
+        uv.exe run --offline --no-project python -B $guard --layout "$Base.json"
+    } else {
+        py.exe -3 -B $guard --layout "$Base.json"
+    }
+    if ($LASTEXITCODE -ne 0) { throw "Layout check failed at $Base" }
+}
+
+function Test-EditorLayout($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$Prefix) {
+    $labels = @('连接与配置','录制窗口  F6','任务历史')
+    Save-LayoutEvidence $UiRecord $DaemonRecord $Window "$Prefix.layout" $labels
+    $bounds = [SmokeWindow]::WindowBounds($Window)
+    $initial = [SmokeWindow]::ClientSize($Window)
+    if ($bounds.Length -ne 4 -or $initial.Length -ne 2) { throw 'Cannot snapshot editor bounds' }
+    $w = $bounds[2] - $bounds[0]
+    $h = $bounds[3] - $bounds[1]
+    try {
+        if (-not [SmokeWindow]::MoveWindow($Window,$bounds[0],$bounds[1],($w-120),($h-80))) { throw 'Cannot resize editor' }
+        Start-Sleep -Milliseconds 600
+        $small = [SmokeWindow]::ClientSize($Window)
+        if ($small.Length -ne 2 -or $small[0] -ge $initial[0] -or $small[1] -ge $initial[1]) { throw 'No smaller viewport' }
+        Save-LayoutEvidence $UiRecord $DaemonRecord $Window "$Prefix.layout-small" $labels
+    } finally {
+        Assert-LayoutWindow $UiRecord $DaemonRecord $Window
+        if (-not [SmokeWindow]::MoveWindow($Window,$bounds[0],$bounds[1],$w,$h)) { throw 'Cannot restore editor' }
+        Start-Sleep -Milliseconds 600
+        $restored = [SmokeWindow]::ClientSize($Window)
+        if (($restored -join ',') -ne ($initial -join ',')) { throw 'Editor client size changed' }
+    }
+}
+
 function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$StateDir, [string]$Prefix) {
     Assert-EditorWindow $UiRecord $DaemonRecord $Window
     Start-Sleep -Seconds 2
@@ -1626,6 +1683,8 @@ function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$State
     $auditPath = Join-Path $StateDir 'write-audit.jsonl'
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
+    Assert-EditorWindow $UiRecord $DaemonRecord $Window
+    Test-EditorLayout $UiRecord $DaemonRecord $Window $Prefix
     $beforeConfig = Invoke-OpenApeJson $cliPath $restarted.Port 'metrics'
     Click-UiaLabel $UiRecord $DaemonRecord $Window '连接与配置'
     [void](FrameColors $Window "$Prefix.config-before.png")
@@ -3493,6 +3552,8 @@ try {
     if (-not (StopOwned $initial.Record)) { throw "Unable to kill verified sidecar PID $($initial.Record.Id)" }; Log -Level PASS -Message "Killed verified sidecar PID $($initial.Record.Id)"
     $restarted = WaitHealthy -ParentId $script:ui.Id -OldPid $initial.Record.Id; Log -Level PASS -Message "Replacement sidecar PID $($restarted.Record.Id), healthy port $($restarted.Port)"
     if ($VerifyAssist) {
+        [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '允许一次请求')
+        Save-LayoutEvidence $uiRecord $restarted.Record $script:win "$prefix.layout-assist" @('允许一次请求')
         $auditPath = Join-Path $editorState 'write-audit.jsonl'
         if ($VerifyAssistScript) {
             $candidate = 'state_version=1; function init(c) return {} end; function step(s,b) return {{key="verified", physical=7}},{} end'
@@ -3550,6 +3611,7 @@ try {
                         Start-Sleep -Milliseconds 100
                     }
                     if ($interrupt -eq 'takeover') {
+                        Save-LayoutEvidence $uiRecord $restarted.Record $script:win "$prefix.layout-takeover" @('人工接管')
                         Click-UiaLabel $uiRecord $restarted.Record $script:win '人工接管'
                     } else { $client.Kill() }
                     if (-not $client.WaitForExit(8000)) { throw "Live history did not stop after $interrupt" }

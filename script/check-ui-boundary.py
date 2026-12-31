@@ -48,6 +48,21 @@ def check(metadata: dict) -> list[str]:
 
     def fail(chain: tuple[str, ...], reason: str) -> None:
         violations.add(f"VIOLATION {' -> '.join(chain)}: {reason}")
+    # 客户端可在集成测试中启动真实 daemon，生产代码只能走协议。
+    for package in metadata["packages"]:
+        if not isinstance(package, dict) or not isinstance(package.get("name"), str):
+            continue
+        client = package["name"]
+        for edge in package.get("dependencies", []):
+            if not isinstance(edge, dict):
+                continue
+            target = edge.get("name")
+            if target not in ("openape-cli", "openape-daemon"):
+                continue
+            if (target == "openape-daemon" and edge.get("kind") == "dev"
+                    and client in ("openape-cli", DESKTOP_SOURCE)):
+                continue
+            fail((client, target), "application dependency")
     for model in (WORKBENCH, DESKTOP_SHELL):
         for dependency in graph.get(model, ()):
             fail((model, dependency), f"{model} must depend only on std")
@@ -56,6 +71,8 @@ def check(metadata: dict) -> list[str]:
             continue
         def visit(package: str, chain: tuple[str, ...], active: set[str]) -> None:
             for dependency in graph.get(package, ()):
+                if len(chain) > 1 and dependency in ("openape-cli", "openape-daemon"):
+                    fail(chain + (dependency,), "application dependency")
                 if _is_framework(dependency):
                     fail(chain + (dependency,), "UI framework dependency")
                 elif _is_ui_crate(dependency):

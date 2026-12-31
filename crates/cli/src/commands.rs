@@ -280,6 +280,8 @@ pub async fn connect_daemon(url: &str) -> Result<DaemonClients, Fault> {
 pub(crate) async fn daemon_channel(url: &str) -> Result<Channel, Fault> {
     tonic::transport::Endpoint::new(url.to_owned())
         .map_err(|err| daemon_fault(format!("连不上 daemon {url}：{err}")))?
+        .user_agent("openape-cli")
+        .map_err(daemon_fault)?
         .connect()
         .await
         .map_err(|err| daemon_fault(format!("连不上 daemon {url}：{err}")))
@@ -683,4 +685,44 @@ mod discovery_tests {
         assert!(!render_bus(true, &report)?.contains("enumeration"));
         Ok(())
     }
+}
+
+/// 经 daemon 分页读取任务摘要。不连接 ECU，不重放历史。
+pub async fn task_history(
+    url: &str,
+    before: u64,
+    task: String,
+    json: bool,
+) -> Result<String, Fault> {
+    let channel = daemon_channel(url).await?;
+    let page = openape_proto::task_history_client::TaskHistoryClient::new(channel)
+        .list(openape_proto::TaskQuery { before, task })
+        .await
+        .map_err(daemon_status_fault)?
+        .into_inner();
+    render(json, &page, || {
+        let warning = page
+            .history_loss
+            .then_some("历史曾丢步，请核对独立审计".to_owned());
+        warning
+            .into_iter()
+            .chain(page.events.iter().map(|e| {
+                format!(
+                    "#{} {}.{} {} {} {} +{}µs {} {} {}{}",
+                    e.seq,
+                    e.task,
+                    e.step,
+                    e.source,
+                    e.method,
+                    e.phase,
+                    e.elapsed_us,
+                    e.summary,
+                    e.diagnostic,
+                    e.transaction,
+                    if e.incomplete { " 未闭合" } else { "" }
+                )
+            }))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
 }

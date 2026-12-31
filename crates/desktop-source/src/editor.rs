@@ -14,11 +14,7 @@ use std::{
     collections::{HashMap, HashSet},
     time::Duration,
 };
-use tonic::{
-    Request,
-    metadata::MetadataValue,
-    transport::{Channel, Endpoint},
-};
+use tonic::{Request, metadata::MetadataValue, transport::Channel};
 
 const LEASE_HEADER: &str = "x-openape-lease";
 const ASCII_HEADER: &str = "x-openape-ascii";
@@ -1262,7 +1258,7 @@ impl Editor {
     }
 
     async fn channel_with_timeout(&self, limit: Duration) -> Result<Channel, EditorError> {
-        let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{}", self.port))
+        let endpoint = crate::history::endpoint(format!("http://127.0.0.1:{}", self.port))
             .map_err(|error| EditorError::plain(format!("本机端口无效: {error}")))?
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(limit);

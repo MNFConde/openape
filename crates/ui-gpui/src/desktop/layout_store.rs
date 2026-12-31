@@ -56,6 +56,15 @@ impl From<io::Error> for StoreError {
     }
 }
 
+// 便携工程的有效参数与 Host::start 一致。布局缺省使用 LocalAppData，任务随 daemon。
+pub(super) fn history_dir(project: Option<&openape_desktop_source::project::Project>) -> PathBuf {
+    match project {
+        Some(project) => state_dir_from_args(&project.args),
+        None => state_dir_from_args(std::env::args().skip(1)),
+    }
+    .unwrap_or_else(|| std::env::temp_dir().join("openape"))
+}
+
 pub(super) fn state_dir_from_args<I, S>(args: I) -> Option<PathBuf>
 where
     I: IntoIterator<Item = S>,

@@ -1,7 +1,9 @@
 mod assist;
 mod calibration_window;
 mod channels;
+mod content;
 mod curve;
+mod density;
 mod editor;
 mod experiment;
 mod grid;
@@ -11,7 +13,9 @@ mod markers;
 use markers::Marker;
 mod pagination;
 mod settings;
+mod shortcuts;
 mod table;
+mod tasks;
 
 use gpui::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Theme, ThemeMode,
@@ -30,6 +34,11 @@ use openape_workbench::{Access, AccessScope, Status, Workbench};
 use std::{cell::RefCell, num::NonZeroUsize, path::PathBuf, time::Duration};
 
 const HISTORY_POINTS: usize = 1024;
+
+fn density(window: &Window) -> density::Density {
+    let size = layout::extent(window.viewport_size());
+    density::Density::new(size.width, size.height)
+}
 
 fn recording_root() -> Result<std::path::PathBuf, String> {
     std::env::var_os("OPENAPE_RECORDINGS")
@@ -621,6 +630,7 @@ impl Render for CalibrationPage {
 
 struct Workspace {
     assist: assist::Panel,
+    timeline: Option<tasks::Timeline>,
     model: Entity<WorkspaceModel>,
     area: Entity<DockArea>,
     settings: Entity<settings::Settings>,
@@ -655,6 +665,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let history_dir = layout_store::history_dir(host.project.as_ref());
         let extra = channels::secondary_port(host.port);
         let primary = if matches!(extra, Ok(Some(_))) {
             channels::Channel::Primary
@@ -705,46 +716,7 @@ impl Workspace {
         });
         let form = cx.new(|cx| editor::Form::new(model.clone(), window, cx));
         let pages = cx.new(|cx| pagination::Pages::new(model.clone(), window, cx));
-        let recording = model.clone();
-        let shortcut = cx.observe_keystrokes(move |workspace, event, window, cx| {
-            let Some(shortcut) = global_shortcut(&event.keystroke) else {
-                return;
-            };
-            let allowed = {
-                let model = recording.read(cx);
-                match shortcut.scope(model.playback.is_some()) {
-                    // F6 与按钮走相同的选量通道检查，不能用 A 的持锁状态拦截仅 B 的录制。
-                    AccessScope::Device => !model.recording_blocked(cx),
-                    scope => model.access.allows(scope),
-                }
-            };
-            if !allowed {
-                return;
-            }
-            match shortcut {
-                GlobalShortcut::CaptureWindow => {
-                    recording.update(cx, |model, cx| model.capture_window(cx));
-                }
-                GlobalShortcut::OpenEditor => workspace.show_editor_dialog(window, cx),
-                GlobalShortcut::PreviousPage | GlobalShortcut::NextPage => {
-                    if !window.has_focused_input(cx) && !window.has_active_dialog(cx) {
-                        let offset = if matches!(shortcut, GlobalShortcut::PreviousPage) {
-                            -1
-                        } else {
-                            1
-                        };
-                        workspace
-                            .model
-                            .update(cx, |model, cx| model.cycle_page(offset, cx));
-                    }
-                }
-                GlobalShortcut::OpenPages => {
-                    if !window.has_focused_input(cx) {
-                        pagination::Pages::show(workspace.pages.clone(), window, cx);
-                    }
-                }
-            }
-        });
+        let shortcut = Self::observe_shortcuts(model.clone(), cx);
         let selection_panel = cx.new(|cx| table::SelectionPanel::new(model.clone(), window, cx));
         let curve_panel = cx.new(|cx| curve::CurvePanel::new(model.clone(), cx));
         let workspace_layout = layout::Controller::new();
@@ -808,7 +780,8 @@ impl Workspace {
             .as_ref()
             .map_or(model.read(cx).data.view, |snapshot| snapshot.view);
         let mut workspace = Self {
-            assist: assist::Panel::default(),
+            assist: assist::Panel::recording(&history_dir),
+            timeline: None,
             model,
             area,
             settings,
@@ -1279,69 +1252,16 @@ impl Render for Workspace {
             self.layout
                 .floating_rect(layout::extent(window.viewport_size()))
         };
+        let density = density(window);
+        let compact = density.compact || self.second_form.is_some();
+        let toolbar_button = |id: &'static str| Button::new(id).when(compact, |b| b.xsmall());
         let workspace_title = match self.view {
             WorkspaceView::Observation => "OpenAPE   /   观测工作台",
             WorkspaceView::Calibration => "OpenAPE   /   标定工作台",
             WorkspaceView::Mixed => "OpenAPE   /   混合工作台",
         };
-        let content: AnyElement = if self.view == WorkspaceView::Calibration {
-            if calibration_native {
-                v_flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child("标定编辑器已在独立窗口打开")
-                    .child(
-                        Button::new("calibration-native-focus")
-                            .label("定位独立标定窗口")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.native_window.activate(cx);
-                            })),
-                    )
-                    .into_any_element()
-            } else {
-                self.calibration.clone().into_any_element()
-            }
-        } else if chart_hidden {
-            let below = match self.view {
-                WorkspaceView::Mixed if !calibration_floating && !calibration_native => h_flex()
-                    .size_full()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(self.selection.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(self.calibration.clone()),
-                    )
-                    .into_any_element(),
-                _ => self.selection.clone().into_any_element(),
-            };
-            v_flex()
-                .size_full()
-                .min_h_0()
-                .child(
-                    div()
-                        .flex_none()
-                        .w_full()
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .child(self.curve.clone()),
-                )
-                .child(div().flex_1().min_h_0().child(below))
-                .into_any_element()
-        } else if self.chart_focus && self.view == WorkspaceView::Observation {
-            self.curve.clone().into_any_element()
-        } else {
-            self.area.clone().into_any_element()
-        };
+        let content =
+            self.workspace_content(chart_hidden, calibration_floating, calibration_native, cx);
 
         v_flex()
             .size_full()
@@ -1351,27 +1271,34 @@ impl Render for Workspace {
                 row.child(self.diagnostics_bar(cx))
             })
             .when_some(assist_port, |row, port| {
-                row.child(self.assist_bar(port, cx))
+                row.child(self.assist_bar(port, density.history, cx))
             })
             .child(
                 h_flex()
-                    .h(px(54.))
+                    .when(!compact, |row| row.h(px(54.)))
+                    .when(compact, |row| row.flex_wrap().py_1())
+                    .flex_none()
                     .w_full()
                     .px_4()
                     .items_center()
                     .justify_between()
-                    .gap_4()
+                    .when(compact, |row| row.gap_1())
+                    .when(!compact, |row| row.gap_4())
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
                         div()
                             .text_xl()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(workspace_title),
+                            .when(compact, |title| title.text_sm())
+                            .child(if compact { "OpenAPE" } else { workspace_title }),
                     )
                     .child(
                         div()
                             .text_sm()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_color(theme.muted_foreground)
                             .child(format!(
                                 "观测信号 {}   ·   已选 {}   ·   DAQ 原始帧 {}   ·   拒收 {}",
@@ -1488,7 +1415,7 @@ impl Render for Workspace {
                             ),
                     )
                     .child(
-                        gpui::component::button::Button::new("editor")
+                        toolbar_button("editor")
                             .label(if self.second_form.is_some() {
                                 "A 标定 F4"
                             } else {
@@ -1511,14 +1438,14 @@ impl Render for Workspace {
                             })),
                     )
                     .when_some(self.second_settings.clone(), |row, panel| {
-                        row.child(Button::new("settings-b").label("B 配置").on_click(
+                        row.child(toolbar_button("settings-b").label("B 配置").on_click(
                             move |_, window, cx| {
                                 settings::Settings::show(panel.clone(), window, cx)
                             },
                         ))
                     })
                     .when_some(self.second_form.clone(), |row, form| {
-                        row.child(Button::new("editor-b").label("B 标定").on_click(
+                        row.child(toolbar_button("editor-b").label("B 标定").on_click(
                             move |_, window, cx| editor::Form::show(form.clone(), window, cx, None),
                         ))
                     })
@@ -1531,12 +1458,13 @@ impl Render for Workspace {
                                 "本机诊断"
                             })
                             .on_click(cx.listener(|view, _, _, cx| {
+                                view.timeline = None;
                                 view.assist.diagnostics_open = !view.assist.diagnostics_open;
                                 cx.notify();
                             })),
                     )
                     .child(
-                        gpui::component::button::Button::new("settings")
+                        toolbar_button("settings")
                             .label("连接与配置")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 settings::Settings::show(this.settings.clone(), window, cx);
@@ -1545,11 +1473,14 @@ impl Render for Workspace {
             )
             .child(
                 h_flex()
+                    .flex_none()
+                    .w_full()
                     .px_4()
-                    .gap_2()
+                    .when(compact, |row| row.gap_1())
+                    .when(!compact, |row| row.gap_2())
                     .items_center()
                     .child(
-                        Button::new("prev-page")
+                        toolbar_button("prev-page")
                             .label("上一页")
                             .tooltip("上一页  Ctrl+PgUp")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1557,7 +1488,7 @@ impl Render for Workspace {
                             })),
                     )
                     .child(
-                        Button::new("current-page")
+                        toolbar_button("current-page")
                             .ghost()
                             .label(page_label)
                             .tooltip("管理工况 · F2 重命名")
@@ -1566,7 +1497,7 @@ impl Render for Workspace {
                             })),
                     )
                     .child(
-                        Button::new("next-page")
+                        toolbar_button("next-page")
                             .label("下一页")
                             .tooltip("下一页  Ctrl+PgDn")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1574,7 +1505,7 @@ impl Render for Workspace {
                             })),
                     )
                     .child(
-                        Button::new("new-page")
+                        toolbar_button("new-page")
                             .label("+ 新建工况")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.model.update(cx, |m, cx| {
@@ -1587,7 +1518,7 @@ impl Render for Workspace {
                             })),
                     )
                     .child(
-                        Button::new("manage-pages")
+                        toolbar_button("manage-pages")
                             .label("工况管理")
                             .tooltip("工况管理  Ctrl+Shift+M")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1599,7 +1530,7 @@ impl Render for Workspace {
                             ("copy-page", "复制到下一页", false),
                             ("move-page", "移到下一页", true),
                         ] {
-                            row = row.child(Button::new(id).label(title).on_click(cx.listener(
+                            row = row.child(toolbar_button(id).label(title).on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.model.update(cx, |m, cx| {
                                         let target =
@@ -1622,7 +1553,7 @@ impl Render for Workspace {
                     .when(
                         count > 1 && self.model.read(cx).data.page_is_empty(),
                         |row| {
-                            row.child(Button::new("close-page").label("删除空页").on_click(
+                            row.child(toolbar_button("close-page").label("删除空页").on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.model.update(cx, |m, cx| {
                                         if m.data.page_is_empty() && m.data.close_page() {
@@ -1635,7 +1566,7 @@ impl Render for Workspace {
                     )
                     .flex_wrap()
                     .child(
-                        Button::new("preview-pause")
+                        toolbar_button("preview-pause")
                             .label(if data.preview_paused() {
                                 "恢复预览"
                             } else {
@@ -1650,7 +1581,7 @@ impl Render for Workspace {
                     )
                     .when(!playback, |row| {
                         row.child(
-                            Button::new("live-record")
+                            toolbar_button("live-record")
                                 .label(if recording {
                                     "停止录制"
                                 } else {
@@ -1666,7 +1597,7 @@ impl Render for Workspace {
                         self.model.read(cx).recording.as_ref().map(Recorder::paused),
                         |row, paused| {
                             row.child(
-                                Button::new("pause-record")
+                                toolbar_button("pause-record")
                                     .label(if paused {
                                         "继续录制"
                                     } else {
@@ -1732,9 +1663,13 @@ impl Render for Workspace {
                         root.child(self.floating_calibration(rect, cx))
                     }),
             )
+            .when_some(self.timeline.as_ref(), |root, panel| {
+                root.child(panel.render(density.history, cx))
+            })
             .child(
                 h_flex()
                     .h(px(36.))
+                    .flex_none()
                     .w_full()
                     .px_4()
                     .items_center()
@@ -1748,9 +1683,22 @@ impl Render for Workspace {
                             .id("workspace-status")
                             .role(gpui::accesskit::Role::Label)
                             .aria_value(status.clone())
+                            .min_w_0()
                             .flex_1()
                             .truncate()
                             .child(status),
+                    )
+                    .child(
+                        Button::new("task-history")
+                            .xsmall()
+                            .label(if self.timeline.is_some() {
+                                "收起任务"
+                            } else {
+                                "任务历史"
+                            })
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.toggle_tasks(window, cx)),
+                            ),
                     )
                     .when(self.model.read(cx).playback.is_some(), |row| {
                         row.child(

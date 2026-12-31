@@ -13,7 +13,7 @@ mod snapshots;
 use openape_proto as p;
 use serde::Serialize;
 use std::time::Duration;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 
 /// 当前只读结果格式版本。
 pub const SCHEMA_VERSION: u32 = 1;
@@ -255,7 +255,7 @@ async fn read_inner(port: u16, kind: ReadKind) -> Result<String, String> {
 }
 
 async fn connect_loopback(port: u16) -> Result<Channel, String> {
-    let endpoint = Endpoint::from_shared(format!("http://{LOOPBACK_HOST}:{port}"))
+    let endpoint = crate::history::endpoint(format!("http://{LOOPBACK_HOST}:{port}"))
         .map_err(|_| ERR_FAILED.to_owned())?;
     endpoint
         .connect_timeout(CONNECT_TIMEOUT)

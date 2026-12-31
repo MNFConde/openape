@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import p10_guard
 import json
 import os
 import platform as platform_lib
@@ -157,6 +158,8 @@ SCENARIOS: tuple[Scenario, ...] = (
         description="不依赖硬件通道的 CLI、daemon 与脚本宿主集成测试",
         required_on=("linux", "windows"),
         commands=(
+            _cargo_test("-p", "openape-workbench", "--lib", "takeover::tests::faults"),
+            _cargo_test("-p", "openape-history", "--lib"),
             # lifecycle 先构建同包 worker，供干净检出的 daemon 脚本集成测试启动。
             _cargo_test(
                 "-p",
@@ -499,6 +502,7 @@ def run_scenario(
     counts = {"passed": 0, "failed": 0, "skipped": 0}
     skip_reasons: list[str] = []
     failure_logs: list[str] = []
+    receipts = []
     first_failure_code = 0
     environment = {**os.environ, "CARGO_TERM_COLOR": "never"}
 
@@ -518,6 +522,8 @@ def run_scenario(
             )
             output = _combined_output(completed.stdout, completed.stderr)
             exit_code = completed.returncode
+            if scenario.id == "cli-daemon" and exit_code == 0:
+                receipts.append(completed.stdout or "")
         except subprocess.TimeoutExpired as error:
             output = _combined_output(error.stdout, error.stderr)
             exit_code = 124
@@ -552,6 +558,11 @@ def run_scenario(
                 _failure_log(argv, command.cwd, exit_code, output)
             )
 
+    if scenario.id == "cli-daemon":
+        missing = p10_guard.missing_tests("\n".join(receipts))
+        if missing:
+            first_failure_code = first_failure_code or 1
+            failure_logs.append("P10.19 缺少成功回执 " + ", ".join(missing))
     skip_reasons = _dedupe(skip_reasons)
     executed = counts["passed"] + counts["failed"]
     if counts["skipped"] > 0 and not skip_reasons:

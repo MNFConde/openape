@@ -63,6 +63,15 @@ enum Command {
         #[command(subcommand)]
         target: ProbeTarget,
     },
+    /// 按序号倒序查看跨重启任务步骤，单页 32 条。
+    TaskHistory {
+        /// 上页最小序号（不含），默认从最新开始
+        #[arg(long, default_value_t = 0)]
+        before: u64,
+        /// 只查指定任务
+        #[arg(long, default_value = "")]
+        task: String,
+    },
     /// daemon 指标（性能面板的终端侧）。--watch 每秒刷新一行。
     Metrics {
         /// 循环刷新而不是打一次就走
@@ -431,20 +440,19 @@ async fn run(cli: &Cli) -> Result<String, Fault> {
         }
         Command::Project { reload } => project(cli, *reload).await,
         Command::Probe { target } => probe(cli, target).await,
-        Command::Metrics { watch } => metrics(cli, *watch).await,
-        Command::Doctor(args) => {
-            let result = doctor(cli, args).await;
-            if cli.verbose
-                && args.channel.is_none()
-                && args.elf.is_none()
-                && args.a2l.is_none()
-                && args.daemon.is_none()
-                && !args.connect
-            {
-                local_summary("diagnostics_doctor", result.is_ok());
-            }
-            result
+        Command::TaskHistory { before, task } => {
+            commands::task_history(
+                cli.via_daemon
+                    .as_deref()
+                    .unwrap_or(commands::DAEMON_DEFAULT),
+                *before,
+                task.clone(),
+                cli.json,
+            )
+            .await
         }
+        Command::Metrics { watch } => metrics(cli, *watch).await,
+        Command::Doctor(args) => run_doctor(cli, args).await,
         Command::Read(args) => read(cli, args).await,
         Command::Write(args) => write(cli, args).await,
         Command::WriteBatch { set, actor } => {
@@ -778,34 +786,19 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "main_tests.rs"]
+mod tests;
 
-    #[test]
-    fn hex_and_decimal_ids_parse() {
-        assert_eq!(parse_u32("0x600").expect("十六进制"), 0x600);
-        assert_eq!(parse_u32("0X10").expect("大写前缀"), 0x10);
-        assert_eq!(parse_u32("1536").expect("十进制"), 1536);
-        assert!(parse_u32("0xZZ").is_err());
+async fn run_doctor(cli: &Cli, args: &DoctorArgs) -> Result<String, Fault> {
+    let result = doctor(cli, args).await;
+    if cli.verbose
+        && args.channel.is_none()
+        && args.elf.is_none()
+        && args.a2l.is_none()
+        && args.daemon.is_none()
+        && !args.connect
+    {
+        local_summary("diagnostics_doctor", result.is_ok());
     }
-
-    #[test]
-    fn via_daemon_defaults_to_the_local_daemon() {
-        let cli = Cli::try_parse_from(["openape", "--via-daemon", "probe", "bus"]).expect("可解析");
-        assert_eq!(
-            cli.via_daemon.as_deref(),
-            Some(commands::DAEMON_DEFAULT),
-            "不带值时用默认地址"
-        );
-
-        let cli = Cli::try_parse_from(["openape", "--via-daemon=http://box:47711", "probe", "bus"])
-            .expect("可解析");
-        assert_eq!(cli.via_daemon.as_deref(), Some("http://box:47711"));
-    }
-
-    #[test]
-    fn cli_definition_is_valid() {
-        use clap::CommandFactory;
-        Cli::command().debug_assert();
-    }
+    result
 }

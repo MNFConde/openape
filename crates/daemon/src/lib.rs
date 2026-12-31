@@ -16,6 +16,7 @@ mod configuration;
 mod control;
 mod daq_events;
 mod editor;
+mod history;
 mod interaction;
 mod lease;
 mod observation;

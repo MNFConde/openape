@@ -99,6 +99,29 @@ class WindowsTiming(unittest.TestCase):
         with self.assertRaises(ValueError):
             gate.check_inputs(dict(paths=paths))
 
+    def test_fixed_matrix_decodes_gap_and_script_loss(self):
+        from perf_fixed import matrix
+        self.assertEqual(matrix.TIERS, gate.TIERS)
+        self.assertEqual((matrix.FRAMES_PER_TICK, matrix.EVENT_PERIOD_US), (32, 1000))
+        event = bytearray(b"\x60\x07\x9a\x01\x07\x0a\x03gap\x10\x02")
+        self.assertEqual(matrix._parse_event(event, 0, len(event)), (7, 19, True, "gap", 2))
+        start = dict(events_seen=0, events_gap=0, batches=0, units_in=0, units_committed=0, counters={})
+        end = dict(start, units_in=8, units_committed=5, latency={}, cross_tick_ratio=0,
+                   consistent=False, last_batch=1, intents=[])
+        self.assertEqual(matrix.script_delta(start, end)["script_added_loss"], 3)
+
+    def test_fixed_capture_rejects_replaced_tools(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture"
+            path.write_bytes(b"fixed")
+            inputs = {"paths":{"fixture":gate.digest(path)}}
+            gate.verify_files(inputs,{"fixture":path})
+            path.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError,"fixture"):
+                gate.verify_files(inputs,{"fixture":path})
+
     def test_thresholds_and_direction(self):
         for series, expected in (([115] * 5, "pass"), ([110, 111, 110, 110, 110], "pass"),
                                  ([100, 111, 100, 100, 100], "noise"),

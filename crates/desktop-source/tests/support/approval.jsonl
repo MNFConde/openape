@@ -68,3 +68,4 @@
 {"capability": "experiment.publish", "name": "experiment_publish", "arguments": {}}
 {"capability": "project.publish", "name": "project_publish", "arguments": {}}
 {"capability": "project.binding_preview", "name": "project_binding_preview", "arguments": {"channels": "", "objects": ""}}
+{"capability": "session.task_history", "name": "task_history", "arguments": {}}

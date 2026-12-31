@@ -1,6 +1,7 @@
 """Offline verification of paired Windows CPU windows. No ETW privileges needed."""
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -156,6 +157,16 @@ def evaluate(rows, masks, duration):
         }
     passed = all(cell["decision"] == "pass" for t in comparisons.values() for cell in t.values())
     return dict(passed=passed, comparisons=comparisons, increments=increments, measurements=values)
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def verify_files(inputs, files):
+    for key, path in files.items():
+        require(inputs["paths"][key] == digest(path), f"fixture changed: {key}")
 
 
 def check_inputs(inputs):

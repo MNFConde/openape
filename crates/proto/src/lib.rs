@@ -323,6 +323,15 @@ pub enum AssistedAction {
     ProjectDescriptorProbe {},
     /// 仅发布桌面冻结的离线试验归档，不接受远程路径。
     ExperimentPublish {},
+    /// 跨重启只读任务时间线。
+    TaskHistory {
+        /// 上页最小序号，零取最新。
+        #[serde(default)]
+        before: u64,
+        /// 单个任务编号，空字符串取全部。
+        #[serde(default)]
+        task: String,
+    },
     /// 当前工作台会话最近一页协作审计摘要。
     OperationHistory {
         /// 显式请求持续共享的秒数。缺省仅取审批前的快照。
@@ -590,16 +599,7 @@ pub fn validate_view_action(action: &AssistedAction) -> Result<(), String> {
             return Err("MCP_ARGUMENT: 目标页与原页相同".into());
         }
         AssistedAction::ScriptHostRuntime { operation, source } => {
-            let valid = match operation.as_str() {
-                "inspect" | "rollback" => source.is_empty(),
-                "trial" | "deploy" => {
-                    validate_config_check_input(source).is_ok() && !source.trim().is_empty()
-                }
-                _ => false,
-            };
-            if !valid {
-                return Err("MCP_ARGUMENT: 脚本动作或内联源码无效".into());
-            }
+            validate_script_operation(operation, source)?
         }
         AssistedAction::AdapterConfigCheck { toml } => {
             validate_config_check_input(toml)?;
@@ -640,16 +640,9 @@ pub fn validate_view_action(action: &AssistedAction) -> Result<(), String> {
         {
             return Err("MCP_ARGUMENT: 录制动作无效".into());
         }
-        AssistedAction::MemoryRead { address, len } => {
-            let Some(address) = parse_memory_read_address(address) else {
-                return Err("MCP_ARGUMENT: memory_read.address 须为 0x 加 1～8 位十六进制".into());
-            };
-            if !(1..=MEMORY_READ_MAX_BYTES).contains(len) {
-                return Err("MCP_ARGUMENT: memory_read.len 须在 1～256 字节内".into());
-            }
-            if address.checked_add(u32::from(*len - 1)).is_none() {
-                return Err("MCP_ARGUMENT: memory_read 地址范围超出 32 位地址空间".into());
-            }
+        AssistedAction::MemoryRead { address, len } => validate_memory_read(address, *len)?,
+        AssistedAction::TaskHistory { task, .. } if !task.is_empty() && !valid_task_id(task) => {
+            return Err("MCP_ARGUMENT: 任务号应为 32 位十六进制".into());
         }
         AssistedAction::OperationHistory {
             follow_seconds: Some(n),
@@ -924,129 +917,8 @@ fn validate_view_signal(value: &str) -> Result<(), String> {
 
 // 协议侧只做无状态的格式与上限预检，确保错误在连接桌面前返回 MCP_ARGUMENT。
 // 桌面侧 DeviceRemap::parse 仍是最终解析入口，并继续核对工程内源引用与本机目标。
-fn validate_binding_preview_action(channels: &str, objects: &str) -> Result<(), String> {
-    validate_binding_remap_text(channels, "通道映射", 64, true)?;
-    validate_binding_remap_text(objects, "对象映射", 256, false)
-}
-
-fn validate_binding_remap_text(
-    input: &str,
-    label: &str,
-    max_entries: usize,
-    channels: bool,
-) -> Result<(), String> {
-    if input.len() > 16 * 1024 {
-        return Err(format!("MCP_ARGUMENT: {label}文本超过 16384 字节上限"));
-    }
-    if input
-        .chars()
-        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
-    {
-        return Err(format!("MCP_ARGUMENT: {label}含非法控制字符"));
-    }
-    let mut entries = 0usize;
-    let mut seen_channels = std::collections::BTreeSet::new();
-    let mut seen_objects = std::collections::BTreeSet::new();
-    for (line_index, line) in input.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        for item in line.split(';') {
-            let item = item.trim();
-            if item.is_empty() || item.starts_with('#') {
-                continue;
-            }
-            if item.len() > 512 {
-                return Err(format!(
-                    "MCP_ARGUMENT: {label}第 {} 行单项超过 512 字节上限",
-                    line_index + 1
-                ));
-            }
-            let (from, to) = item
-                .split_once('=')
-                .ok_or_else(|| format!("MCP_ARGUMENT: {label}第 {} 行缺少 =", line_index + 1))?;
-            if to.contains('=') {
-                return Err(format!(
-                    "MCP_ARGUMENT: {label}第 {} 行存在多个 =",
-                    line_index + 1
-                ));
-            }
-            let from = from.trim();
-            let to = to.trim();
-            if from.is_empty() || to.is_empty() {
-                return Err(format!(
-                    "MCP_ARGUMENT: {label}第 {} 行缺少源或目标",
-                    line_index + 1
-                ));
-            }
-            entries += 1;
-            if entries > max_entries {
-                return Err(format!("MCP_ARGUMENT: {label}超过 {max_entries} 项上限"));
-            }
-            if channels {
-                validate_binding_channel(from).map_err(|detail| {
-                    format!("MCP_ARGUMENT: {label}第 {} 行{detail}", line_index + 1)
-                })?;
-                validate_binding_channel(to).map_err(|detail| {
-                    format!("MCP_ARGUMENT: {label}第 {} 行{detail}", line_index + 1)
-                })?;
-                if !seen_channels.insert(from.to_owned()) {
-                    return Err(format!("MCP_ARGUMENT: {label}重复源：{from}"));
-                }
-            } else {
-                let source = validate_binding_reference(from).map_err(|detail| {
-                    format!("MCP_ARGUMENT: {label}第 {} 行源{detail}", line_index + 1)
-                })?;
-                validate_binding_reference(to).map_err(|detail| {
-                    format!("MCP_ARGUMENT: {label}第 {} 行目标{detail}", line_index + 1)
-                })?;
-                if !seen_objects.insert(source) {
-                    return Err(format!("MCP_ARGUMENT: {label}重复源：{from}"));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_binding_channel(value: &str) -> Result<(), String> {
-    if value.is_empty()
-        || value.len() > 64
-        || value.trim() != value
-        || value
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '/')
-    {
-        return Err(format!("逻辑通道名无效：{value:?}"));
-    }
-    Ok(())
-}
-
-fn validate_binding_reference(reference: &str) -> Result<(String, String), String> {
-    if let Some((channel, object)) = reference.split_once('/') {
-        if object.contains('/') {
-            return Err(format!("对象引用含多余分隔符：{reference}"));
-        }
-        validate_binding_channel(channel)?;
-        validate_binding_object(object)?;
-        Ok((channel.to_owned(), object.to_owned()))
-    } else {
-        validate_binding_object(reference)?;
-        Ok(("default".to_owned(), reference.to_owned()))
-    }
-}
-
-fn validate_binding_object(object: &str) -> Result<(), String> {
-    if object.is_empty()
-        || object.trim() != object
-        || object.chars().count() > 256
-        || object.chars().any(|ch| ch.is_control() || ch == '/')
-    {
-        return Err(format!("对象 ID 无效：{object:?}"));
-    }
-    Ok(())
-}
+mod binding;
+use binding::validate_binding_preview_action;
 
 #[cfg(test)]
 mod calibration_action_tests {
@@ -1326,4 +1198,55 @@ mod batch_action_tests {
             assert!(check(vec![bad]).is_err());
         }
     }
+}
+
+/// 任务号仅用于定位历史，不代表操作凭证。
+pub fn valid_task_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+enum ArgumentError {
+    Address,
+    Length,
+    Overflow,
+    Script,
+}
+impl From<ArgumentError> for String {
+    fn from(error: ArgumentError) -> Self {
+        match error {
+            ArgumentError::Address => {
+                "MCP_ARGUMENT: memory_read.address 须为 0x 加 1～8 位十六进制"
+            }
+            ArgumentError::Length => "MCP_ARGUMENT: memory_read.len 须在 1～256 字节内",
+            ArgumentError::Overflow => "MCP_ARGUMENT: memory_read 地址范围超出 32 位地址空间",
+            ArgumentError::Script => "MCP_ARGUMENT: 脚本动作或内联源码无效",
+        }
+        .to_owned()
+    }
+}
+fn validate_memory_read(address: &str, len: u16) -> Result<(), ArgumentError> {
+    let Some(address) = parse_memory_read_address(address) else {
+        return Err(ArgumentError::Address);
+    };
+    if !(1..=MEMORY_READ_MAX_BYTES).contains(&len) {
+        return Err(ArgumentError::Length);
+    }
+    if address.checked_add(u32::from(len - 1)).is_none() {
+        return Err(ArgumentError::Overflow);
+    }
+    Ok(())
+}
+
+fn validate_script_operation(operation: &str, source: &str) -> Result<(), ArgumentError> {
+    let valid = match operation {
+        "inspect" | "rollback" => source.is_empty(),
+        "trial" | "deploy" => {
+            validate_config_check_input(source).is_ok() && !source.trim().is_empty()
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(ArgumentError::Script);
+    }
+    Ok(())
 }

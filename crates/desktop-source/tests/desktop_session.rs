@@ -275,5 +275,87 @@ async fn all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp() {
     }
     drop(input);
     assert!(process.wait().await.expect("退出状态").success());
-    assert_eq!(seen.len(), 70);
+    assert_eq!(seen.len(), 71);
+}
+
+#[tokio::test]
+async fn task_timeline_agrees_across_desktop_cli_and_approved_mcp() {
+    use openape_desktop_source::{
+        assist::{Intent, assist_intent},
+        history,
+    };
+    use openape_workbench::takeover::{Actor, OperationId, Safety};
+    use tokio::net::{TcpListener, TcpStream};
+    let daemon = Daemon::start().await;
+    let port = daemon.addr.port();
+    let mut safety = Safety::new();
+    history::observe(&mut safety, &daemon.dir).expect("监听");
+    let human = Actor::human("sensitive-name");
+    safety.connect(0);
+    safety.sync_local(1).expect("同步");
+    safety.authorize_ai(&human, 2).expect("授权");
+    safety
+        .propose(
+            assist_intent(
+                42,
+                "session.status",
+                false,
+                "secret-input".into(),
+                vec![],
+                None,
+            ),
+            3,
+        )
+        .expect("提议");
+    let id = OperationId::new(42);
+    safety.clone().confirm(&human, id, 4).expect("推演");
+    safety.reject(&human, id, 8).expect("拒绝");
+    drop(safety);
+    let events = history::page(port, 0, String::new()).await.expect("桌面");
+    let first = &events.events[0];
+    assert_eq!(first.phase, "denied");
+    assert_eq!(first.elapsed_us, 5000);
+    let task = first.task.clone();
+    let expected = history::page(port, 0, task.clone()).await.expect("按任务");
+    assert!(!expected.history_loss);
+    assert_eq!(expected.events.len(), 3);
+    assert_eq!(expected.events[2].phase, "intent_shown");
+    assert_eq!(expected.events[1].phase, "promoted");
+    assert!(!expected.events[1].incomplete);
+    let output = tokio::process::Command::new(cli())
+        .arg(format!("--via-daemon=http://{}", daemon.addr))
+        .args(["task-history", "--task", &task, "--json"])
+        .output()
+        .await
+        .expect("CLI");
+    assert!(
+        output.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let page: p::TaskPage = serde_json::from_slice(&output.stdout).expect("CLI 任务页");
+    assert_eq!(page, expected);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("审批");
+    let mut client = TcpStream::connect(listener.local_addr().expect("地址"))
+        .await
+        .expect("连接");
+    let request = json!({"name":"task_history","arguments":{"task":task}});
+    client
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .expect("请求");
+    let intent = Intent::accept(listener).await.expect("意图");
+    let (_stop, rx) = tokio::sync::oneshot::channel();
+    intent.share_tasks(port, rx).await.expect("批准");
+    let wire = BufReader::new(client)
+        .lines()
+        .next_line()
+        .await
+        .expect("读取")
+        .expect("回执");
+    assert!(!wire.contains("sensitive-name") && !wire.contains("secret-input"));
+    let reply: Result<String, String> = serde_json::from_str(&wire).expect("MCP 外壳");
+    let shared: p::TaskPage = serde_json::from_str(&reply.expect("MCP")).expect("事件");
+    assert_eq!(shared, expected);
+    daemon.stop().await;
 }

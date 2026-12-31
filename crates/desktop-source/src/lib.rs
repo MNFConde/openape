@@ -14,6 +14,7 @@ mod assist_view;
 mod calibration_tools;
 pub mod descriptor;
 pub mod editor;
+pub mod history;
 pub mod layout_export;
 pub mod portable;
 pub mod project;
@@ -24,7 +25,7 @@ use openape_proto::{MixedRequest, observation_sample::Sample, telemetry_client::
 use openape_workbench::{Event, Point, Raw};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tonic::{Request, metadata::MetadataValue, transport::Endpoint};
+use tonic::{Request, metadata::MetadataValue};
 
 const SEGMENTS_HEADER: &str = "x-openape-segments";
 
@@ -94,7 +95,7 @@ async fn pump(
     can_ids: Vec<String>,
     sink: &Sink,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))?
+    let endpoint = crate::history::endpoint(format!("http://127.0.0.1:{port}"))?
         .connect_timeout(Duration::from_secs(3));
     let mut client = TelemetryClient::new(endpoint.connect().await?);
     let segmented = sink.segmented();

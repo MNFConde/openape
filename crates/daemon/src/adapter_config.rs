@@ -1176,6 +1176,51 @@ pub(crate) fn transactions_view(
     Ok(list)
 }
 
+impl OpenApeService {
+    async fn commit_rpc(
+        &self,
+        kind: ConfigOperation,
+        request: Request<proto::ConfigCommitRequest>,
+    ) -> Result<Response<proto::ConfigCommitResult>, Status> {
+        let mut request = request;
+        if let Some(label) = self.state.interaction.actor_label(&request).await? {
+            request.get_mut().actor = label;
+        }
+        let response = self
+            .state
+            .interaction
+            .once(kind.label(), request, |request| async move {
+                crate::history::step("execute", kind.label());
+                let inner = request.into_inner();
+                let submitted = self
+                    .submit_toml(CommitArgs {
+                        toml: match kind {
+                            ConfigOperation::Apply => Some(inner.toml),
+                            ConfigOperation::Rollback => None,
+                        },
+                        operation_id: &inner.operation_id,
+                        actor: &inner.actor,
+                        instance: &inner.instance_id,
+                        expected_revision: inner.expected_revision,
+                        expected_epoch: inner.expected_epoch,
+                        operation_kind: kind,
+                        entry: Entry::AdapterConfig,
+                    })
+                    .await;
+                Ok(Response::new(submitted.result))
+            })
+            .await?;
+        // 缓存回执也要记录业务结果，只有首次调用记录执行。
+        let ok = response.get_ref().committed;
+        crate::history::outcome(
+            ok,
+            format!("committed={ok}"),
+            (!ok).then_some("CONFIG_COMMIT_FAILED"),
+        );
+        Ok(response)
+    }
+}
+
 #[tonic::async_trait]
 impl proto::adapter_config_server::AdapterConfig for OpenApeService {
     async fn check(
@@ -1191,58 +1236,14 @@ impl proto::adapter_config_server::AdapterConfig for OpenApeService {
         &self,
         request: Request<proto::ConfigCommitRequest>,
     ) -> Result<Response<proto::ConfigCommitResult>, Status> {
-        let mut request = request;
-        if let Some(label) = self.state.interaction.actor_label(&request).await? {
-            request.get_mut().actor = label;
-        }
-        self.state
-            .interaction
-            .once("apply", request, |request| async move {
-                let inner = request.into_inner();
-                let submitted = self
-                    .submit_toml(CommitArgs {
-                        toml: Some(inner.toml),
-                        operation_id: &inner.operation_id,
-                        actor: &inner.actor,
-                        instance: &inner.instance_id,
-                        expected_revision: inner.expected_revision,
-                        expected_epoch: inner.expected_epoch,
-                        operation_kind: ConfigOperation::Apply,
-                        entry: Entry::AdapterConfig,
-                    })
-                    .await;
-                Ok(Response::new(submitted.result))
-            })
-            .await
+        self.commit_rpc(ConfigOperation::Apply, request).await
     }
 
     async fn rollback(
         &self,
         request: Request<proto::ConfigCommitRequest>,
     ) -> Result<Response<proto::ConfigCommitResult>, Status> {
-        let mut request = request;
-        if let Some(label) = self.state.interaction.actor_label(&request).await? {
-            request.get_mut().actor = label;
-        }
-        self.state
-            .interaction
-            .once("rollback", request, |request| async move {
-                let inner = request.into_inner();
-                let submitted = self
-                    .submit_toml(CommitArgs {
-                        toml: None,
-                        operation_id: &inner.operation_id,
-                        actor: &inner.actor,
-                        instance: &inner.instance_id,
-                        expected_revision: inner.expected_revision,
-                        expected_epoch: inner.expected_epoch,
-                        operation_kind: ConfigOperation::Rollback,
-                        entry: Entry::AdapterConfig,
-                    })
-                    .await;
-                Ok(Response::new(submitted.result))
-            })
-            .await
+        self.commit_rpc(ConfigOperation::Rollback, request).await
     }
 
     async fn probe(
@@ -1250,7 +1251,14 @@ impl proto::adapter_config_server::AdapterConfig for OpenApeService {
         request: Request<proto::ConfigDocument>,
     ) -> Result<Response<proto::ConfigProbe>, Status> {
         let text = request.into_inner().toml;
-        Ok(Response::new(probe_document(self, &text).await))
+        crate::history::step("execute", "probe");
+        let result = probe_document(self, &text).await;
+        crate::history::outcome(
+            result.ok,
+            format!("ok={}", result.ok),
+            (!result.ok).then_some("CONFIG_PROBE_FAILED"),
+        );
+        Ok(Response::new(result))
     }
 
     async fn effective(
@@ -1288,48 +1296,7 @@ impl proto::adapter_config_server::AdapterConfig for OpenApeService {
 }
 
 #[cfg(test)]
-mod probe_tests {
-    use super::{AppState, OpenApeService, probe_with};
-    use openape_assembly::DeviceLock;
-    use openape_diag::Metrics;
-    use std::{sync::Arc, time::Duration};
+mod probe_tests;
 
-    #[tokio::test]
-    async fn slow_open_times_out_without_releasing_the_slot_or_blocking_runtime()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let service = OpenApeService::new(Arc::new(AppState::idle(Arc::new(Metrics::new()))));
-        let text = "schema_version = 2\nchannel = \"probe0\"\n[adapter]\ntimeout_ms = 200\n";
-        let channel = format!("probe-timeout-{}", std::process::id());
-        let name = channel.clone();
-        let (finish, wait) = std::sync::mpsc::channel::<()>();
-        let (started, ready) = tokio::sync::oneshot::channel();
-        let slow = probe_with(&service, text, move |_| {
-            let _held = DeviceLock::acquire("test", &name).map_err(|e| e.to_string())?;
-            let _ = started.send(());
-            wait.recv_timeout(Duration::from_secs(4))
-                .map_err(|e| e.to_string())?;
-            Ok("late".into())
-        });
-        tokio::pin!(slow);
-        tokio::select! {
-            result=&mut slow => return Err(format!("驱动等待前已结束：{}",result.message).into()),
-            done=ready=>done?,
-        }
-        let result = slow.await;
-        assert!(
-            !result.ok && result.message.contains("200 ms"),
-            "{}",
-            result.message
-        );
-        assert_eq!(result.device_lock, "busy");
-        assert!(DeviceLock::acquire("test", &channel).is_err());
-        let duplicate = probe_with(&service, text, |_| panic!("重复打开设备")).await;
-        assert!(!duplicate.ok && duplicate.message.contains("已有探测"));
-        finish.send(())?;
-        let slot = tokio::time::timeout(Duration::from_secs(2), service.state.probe_slot.acquire())
-            .await??;
-        let _held = DeviceLock::acquire("test", &channel).map_err(|e| e.to_string())?;
-        drop(slot);
-        Ok(())
-    }
-}
+#[cfg(test)]
+mod history_tests;

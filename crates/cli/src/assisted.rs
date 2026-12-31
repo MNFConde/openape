@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-pub(crate) fn tools() -> [Value; 70] {
+pub(crate) fn tools() -> [Value; 71] {
     [
         json!({"name":"marker_preview","description":"请求人工确认，在当前图表定位指定编号和微秒时刻的标记。仅调整视图。","inputSchema":{"type":"object","properties":{"number":{"type":"integer","minimum":0},"time_us":{"type":"integer","minimum":0}},"required":["number","time_us"],"additionalProperties":false}}),
         json!({"name":"workbench_group","description":"人工批准后操作当前页分组。assign 覆盖该组成员，其他操作 members 须为空。图表显隐 group 须为空。","inputSchema":{"type": "object", "properties": {"page": {"type": "string", "minLength": 1, "maxLength": 64}, "operation": {"type": "string", "enum": ["create", "remove", "collapse", "expand", "share", "split", "assign", "sort", "hide_chart", "show_chart"]}, "group": {"type": "string", "maxLength": 64}, "members": {"type": "array", "items": {"type": "string"}, "maxItems": 32, "uniqueItems": true}}, "required": ["page", "operation", "group", "members"], "additionalProperties": false}}),
@@ -65,6 +65,7 @@ pub(crate) fn tools() -> [Value; 70] {
         json!({"name":"diagnostics_faults","description":"人工批准后共享主通道最近故障脱敏摘要，返回版本化 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"project_catalog","description":"人工批准后共享主通道工程目录脱敏摘要，返回版本化 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"daq_events_query","description":"人工批准后共享主通道DAQ 事件脱敏摘要，返回版本化 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"task_history","description":"每次人工确认后查询主通道跨重启的脱敏任务步骤，按序号倒序最多 32 条，不重放设备操作。","inputSchema":{"type":"object","properties":{"before":{"type":"integer","minimum":0},"task":{"type":"string","pattern":"^[0-9a-fA-F]{32}$"}},"additionalProperties":false}}),
         json!({"name":"operation_history","description":"请求人工批准，查看本次工作台会话最近 32 条协作事件，可用 follow_seconds 持续订阅 1～60 秒的序号、时间、任务、来源、动作与进度，不含参数、路径或设备值。","inputSchema":{"type":"object","properties":{"follow_seconds":{"type":"integer","minimum":1,"maximum":60}},"additionalProperties":false}}),
         json!({"name":"session_status","description":"请求桌面确认并查询主通道写权和标定目录","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"calibration_batch_write","description":"主通道一次提交 1～256 项共至多 1024 个物理值。逐项核对完整形状和原值，人工批准后写前再次核查，失败逆序恢复，未知结果禁止自动重试。","inputSchema":{"type":"object","properties":{"changes":{"type":"array","items":{"type":"object","properties":{"symbol":{"type":"string","pattern":"^[A-Za-z0-9_.]{1,64}$"},"shape":{"type":"array","items":{"type":"integer","minimum":1,"maximum":1024},"maxItems":5},"expected":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":1024},"values":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":1024}},"required":["symbol","shape","expected","values"],"additionalProperties":false},"minItems":1,"maxItems":256}},"required":["changes"],"additionalProperties":false}}),

@@ -84,11 +84,11 @@
       ],
       "tests": [
         {
-          "path": "crates/desktop-source/src/assist.rs",
+          "path": "crates/desktop-source/src/assist/tests.rs",
           "name": "history_is_ordered_bounded_and_excludes_operator_text"
         },
         {
-          "path": "crates/ui-gpui/src/desktop/assist.rs",
+          "path": "crates/ui-gpui/src/desktop/assist/tests.rs",
           "name": "history_page_stays_on_audit_sequence_during_new_observations"
         },
         {
@@ -303,7 +303,7 @@
           "name": "probe_bus_lists_and_inspects_channels"
         },
         {
-          "path": "crates/daemon/src/service.rs",
+          "path": "crates/daemon/src/service/tests.rs",
           "name": "zlg_reports_unavailable_discovery_without_opening_hardware"
         },
         {
@@ -985,7 +985,7 @@
           "name": "desktop_takeover_revokes_cli_without_replaying_changes"
         },
         {
-          "path": "crates/daemon/src/interaction.rs",
+          "path": "crates/daemon/src/interaction/recovery_tests.rs",
           "name": "timed_out_takeover_stays_blocked_after_completion_and_restart"
         },
         {
@@ -1432,7 +1432,7 @@
           "name": "memory_read_validates_bounds_and_uses_check_handshake"
         },
         {
-          "path": "crates/desktop-source/src/assist.rs",
+          "path": "crates/desktop-source/src/assist/tests.rs",
           "name": "memory_read_summary_maps_capability_and_read_kind"
         },
         {
@@ -1777,11 +1777,11 @@
           "name": "descriptor_probe_is_read_only_bounded_and_hides_paths"
         },
         {
-          "path": "crates/desktop-source/src/assist.rs",
+          "path": "crates/desktop-source/src/assist/tests.rs",
           "name": "descriptor_probe_consumes_frozen_memory_snapshot"
         },
         {
-          "path": "crates/ui-gpui/src/desktop/assist.rs",
+          "path": "crates/ui-gpui/src/desktop/assist/tests.rs",
           "name": "descriptor_probe_approval_checks_current_snapshot"
         },
         {
@@ -5085,7 +5085,7 @@
           "name": "adapter_config_check_validates_schema_and_uses_check_handshake"
         },
         {
-          "path": "crates/desktop-source/src/assist.rs",
+          "path": "crates/desktop-source/src/assist/tests.rs",
           "name": "config_check_summary_hides_inline_document_and_maps_capability"
         },
         {
@@ -6371,7 +6371,7 @@
         },
         {
           "kind": "desktop-ui",
-          "entry": "crates/ui-gpui/src/desktop/curve.rs",
+          "entry": "crates/ui-gpui/src/desktop/curve/library.rs",
           "symbol": "CurvePanel::open_recording",
           "detail": "回放面板打开录制"
         }
@@ -6817,11 +6817,11 @@
       ],
       "tests": [
         {
-          "path": "crates/ui-gpui/src/desktop/grid.rs",
+          "path": "crates/ui-gpui/src/desktop/grid/tests.rs",
           "name": "sparse_sheet_keeps_large_map_edits_and_folds_committed_values"
         },
         {
-          "path": "crates/ui-gpui/src/desktop/grid.rs",
+          "path": "crates/ui-gpui/src/desktop/grid/tests.rs",
           "name": "ascii_text_fill_converts_selection_to_padded_values"
         },
         {
@@ -6829,7 +6829,7 @@
           "name": "page_calibrations_keep_channel_order_limits_and_validation"
         },
         {
-          "path": "crates/ui-gpui/src/desktop/grid.rs",
+          "path": "crates/ui-gpui/src/desktop/grid/tests.rs",
           "name": "assist_cell_selection_is_bounded_deduplicated_and_rejects_invalid_input"
         },
         {
@@ -6956,11 +6956,11 @@
           "name": "workbench_layout_export_rejects_targets_and_uses_check_handshake"
         },
         {
-          "path": "crates/desktop-source/src/assist.rs",
+          "path": "crates/desktop-source/src/assist/tests.rs",
           "name": "layout_export_consumes_only_sanitized_preview"
         },
         {
-          "path": "crates/ui-gpui/src/desktop/assist.rs",
+          "path": "crates/ui-gpui/src/desktop/assist/tests.rs",
           "name": "workbench_layout_export_intent_is_local_and_gated"
         },
         {
@@ -7180,7 +7180,7 @@
           "name": "dual_cursors_report_signed_time_and_only_complete_value_deltas"
         },
         {
-          "path": "crates/ui-gpui/src/desktop/curve.rs",
+          "path": "crates/ui-gpui/src/desktop/curve/tests.rs",
           "name": "playback_dual_cursor_marks_missing_values_and_preserves_order"
         },
         {
@@ -7250,11 +7250,11 @@
       ],
       "tests": [
         {
-          "path": "crates/ui-gpui/src/desktop/curve.rs",
+          "path": "crates/ui-gpui/src/desktop/curve/tests.rs",
           "name": "time_zoom_keeps_cursor_anchor_and_reset_restores_auto_range"
         },
         {
-          "path": "crates/ui-gpui/src/desktop/curve.rs",
+          "path": "crates/ui-gpui/src/desktop/curve/tests.rs",
           "name": "value_zoom_tracks_anchor_and_clamps_pan"
         }
       ]
@@ -7310,11 +7310,11 @@
       ],
       "tests": [
         {
-          "path": "crates/ui-gpui/src/desktop/curve.rs",
+          "path": "crates/ui-gpui/src/desktop/curve/tests.rs",
           "name": "hover_rows_preserve_all_selected_signals_in_order"
         },
         {
-          "path": "crates/ui-gpui/src/desktop/curve.rs",
+          "path": "crates/ui-gpui/src/desktop/curve/tests.rs",
           "name": "hover_marks_samples_beyond_declared_period_as_missing"
         }
       ]
@@ -7371,11 +7371,11 @@
       ],
       "tests": [
         {
-          "path": "crates/ui-gpui/src/desktop/curve.rs",
+          "path": "crates/ui-gpui/src/desktop/curve/tests.rs",
           "name": "shared_axis_warning_reports_unit_and_range_conflicts"
         },
         {
-          "path": "crates/ui-gpui/src/desktop/curve.rs",
+          "path": "crates/ui-gpui/src/desktop/curve/tests.rs",
           "name": "shared_axis_domain_ignores_empty_and_non_finite_series"
         }
       ]
@@ -8415,11 +8415,11 @@
           "name": "deadline_drops_late_results_without_committing"
         },
         {
-          "path": "crates/cli/src/script.rs",
+          "path": "crates/cli/src/script/tests.rs",
           "name": "script_probe_keeps_check_diagnostics_without_host_paths"
         },
         {
-          "path": "crates/cli/src/script.rs",
+          "path": "crates/cli/src/script/tests.rs",
           "name": "local_probe_arguments_reject_paths_without_echo"
         },
         {
@@ -9048,7 +9048,7 @@
       ],
       "tests": [
         {
-          "path": "crates/ui-gpui/src/desktop/curve.rs",
+          "path": "crates/ui-gpui/src/desktop/curve/tests.rs",
           "name": "marker_navigation_follows_time_order_and_preserves_cursors"
         },
         {
@@ -9157,7 +9157,7 @@
           "name": "approved_analysis_is_read_only_and_hides_paths"
         },
         {
-          "path": "crates/ui-gpui/src/desktop/assist.rs",
+          "path": "crates/ui-gpui/src/desktop/assist/tests.rs",
           "name": "analysis_intent_is_local_and_gated"
         },
         {
@@ -9560,12 +9560,118 @@
           "name": "binding_preview_is_bound_and_redacted"
         },
         {
-          "path": "crates/ui-gpui/src/desktop/assist.rs",
+          "path": "crates/ui-gpui/src/desktop/assist/tests.rs",
           "name": "binding_preview_approval_checks_request_and_current_snapshot"
         },
         {
           "path": "crates/desktop-source/tests/desktop_session.rs",
           "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        }
+      ]
+    },
+    {
+      "id": "session.task_history",
+      "domain": "session",
+      "title": "跨重启任务历史",
+      "summary": "主通道分页追踪脱敏任务步骤，含耗时、故障和事务。",
+      "human": [
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/tasks.rs",
+          "symbol": "Workspace::toggle_tasks",
+          "detail": "任务时间线按序号翻页和任务号筛选"
+        }
+      ],
+      "mcp": {
+        "status": "implemented",
+        "tool": "task_history",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "before": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "task": {
+                "type": "string",
+                "pattern": "^[0-9a-fA-F]{32}$"
+              }
+            },
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN"
+          ]
+        }
+      },
+      "cli": [
+        {
+          "command": "openape task-history",
+          "kind": "cli",
+          "entry": "crates/cli/src/commands.rs",
+          "symbol": "task_history",
+          "detail": "主通道任务步骤只读分页"
+        }
+      ],
+      "contract": {
+        "input": "before 为上页最小序号，默认最新。可指定 32 位十六进制 task。",
+        "result": "MCP text 内为降序 JSON 数组，每页至多 32 条，包含任务、步骤、耗时、摘要、诊断及未闭合标记。",
+        "errors": [
+          "MCP_ARGUMENT",
+          "MCP_DENIED",
+          "MCP_OFFLINE",
+          "MCP_EXPIRED",
+          "MCP_STOP",
+          "MCP_UNKNOWN"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "单次人工批准，仅返回脱敏事件，不含用户输入或设备值。"
+      },
+      "operation_events": {
+        "status": "present",
+        "current": "桌面展示意图并记录人工决定。按操作号核对拒绝回执、来源、序号和接管失效。",
+        "route": "desktop_approval",
+        "verified_by": [
+          "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        ]
+      },
+      "diagnostics": [
+        "MCP_ARGUMENT",
+        "MCP_DENIED",
+        "MCP_OFFLINE",
+        "MCP_EXPIRED",
+        "MCP_STOP",
+        "MCP_UNKNOWN"
+      ],
+      "examples": [
+        "桌面 → 任务 → 点击任务号",
+        "openape task-history --json",
+        "openape mcp → tools/call task_history {}"
+      ],
+      "tests": [
+        {
+          "path": "crates/daemon/src/history/tests.rs",
+          "name": "restart_and_read_only_history"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "all_desktop_tools_reconcile_manual_denial_and_takeover_with_mcp"
+        },
+        {
+          "path": "crates/desktop-source/tests/desktop_session.rs",
+          "name": "task_timeline_agrees_across_desktop_cli_and_approved_mcp"
         }
       ]
     }

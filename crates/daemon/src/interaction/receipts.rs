@@ -193,6 +193,7 @@ impl InteractionState {
         F: FnOnce(Request<I>) -> Fut,
         Fut: Future<Output = Result<Response<O>, Status>>,
     {
+        crate::history::step("input", format!("bytes={}", req.get_ref().encoded_len()));
         let Some(raw) = req.metadata().get("x-openape-request-id") else {
             return run(req).await;
         };
@@ -234,6 +235,7 @@ impl InteractionState {
         } = ticket
         {
             self.record_replay(&actor, method, id, in_flight)?;
+            crate::history::step("retry", if in_flight { "following" } else { "cached" });
             let outcome = reply
                 .wait_for(Option::is_some)
                 .await

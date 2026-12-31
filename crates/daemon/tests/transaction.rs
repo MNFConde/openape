@@ -1127,6 +1127,7 @@ async fn replayed_failed_batch_keeps_receipt_order_and_device_calls() {
         device_calls,
         "失败重放不能增加设备调用次数"
     );
+    assert_failed_retry_timeline(&harness.url, batch_id.to_str().expect("批次号")).await;
     let replayed_audit = clients
         .writer
         .list_audit(Request::new(p::Empty {}))
@@ -1141,6 +1142,40 @@ async fn replayed_failed_batch_keeps_receipt_order_and_device_calls() {
     );
 
     harness.stop().await;
+}
+
+async fn assert_failed_retry_timeline(url: &str, transaction: &str) {
+    let mut history = p::task_history_client::TaskHistoryClient::connect(url.to_owned())
+        .await
+        .expect("连接任务历史");
+    let events = history
+        .list(p::TaskQuery::default())
+        .await
+        .expect("读取重试步骤")
+        .into_inner()
+        .events;
+    let retry = events
+        .iter()
+        .find(|step| step.phase == "retry")
+        .expect("同号重试");
+    let steps = events
+        .iter()
+        .filter(|e| e.task == retry.task)
+        .collect::<Vec<_>>();
+    assert_eq!(steps[0].phase, "failed");
+    assert_eq!(steps[0].transaction, transaction);
+    assert!(!steps[0].diagnostic.is_empty());
+    assert!(
+        steps
+            .iter()
+            .any(|e| e.phase == "output" && e.summary.contains("recovered=2"))
+    );
+    assert!(
+        !steps
+            .iter()
+            .any(|e| matches!(e.phase.as_str(), "execute" | "rollback"))
+    );
+    assert_eq!(events.iter().filter(|e| e.phase == "rollback").count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

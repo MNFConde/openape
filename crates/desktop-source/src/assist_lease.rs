@@ -6,11 +6,7 @@
 use openape_proto as p;
 use std::{future::Future, time::Duration};
 use tokio::sync::oneshot;
-use tonic::{
-    Request, Status,
-    metadata::MetadataValue,
-    transport::{Channel, Endpoint},
-};
+use tonic::{Request, Status, metadata::MetadataValue, transport::Channel};
 
 const ACTOR_KIND: &str = "ai";
 const ACTOR_NAME: &str = "mcp";
@@ -175,7 +171,7 @@ where
 }
 
 async fn connect(port: u16) -> Result<Channel, String> {
-    Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+    crate::history::endpoint(format!("http://127.0.0.1:{port}"))
         .map_err(|_| ERR_OFFLINE.to_owned())?
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(RPC_TIMEOUT)

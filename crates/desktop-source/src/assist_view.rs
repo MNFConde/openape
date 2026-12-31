@@ -15,8 +15,8 @@ use openape_proto::{
 use openape_workbench::{
     WorkspaceView,
     assisted_view::{
-        AssistedViewAction, AssistedViewSnapshot, CursorBounds, CursorReadout, CursorSample,
-        apply_view_action, cursor_readout,
+        AssistedViewAction, AssistedViewSnapshot, CursorReadout, CursorSample, ViewError,
+        ViewErrorKind, apply_view_command,
     },
 };
 use serde_json::{Value, json};
@@ -24,15 +24,6 @@ use serde_json::{Value, json};
 const CURSOR_READOUT_SCHEMA_VERSION: u32 = 1;
 const MAX_CURSOR_IDS: usize = 256;
 const REDACTED: &str = "[redacted]";
-
-const ERROR_SHAPE: &str = "MCP_ARGUMENT: 工作台视图操作参数与 operation 不匹配";
-const ERROR_UNSUPPORTED: &str = "MCP_ARGUMENT: 请求不是受限工作台视图操作";
-const ERROR_STALE: &str = "MCP_STOP: 工作台视图已改变，需重新预览并审批";
-const ERROR_NO_CURSOR_RANGE: &str = "MCP_ARGUMENT: 当前没有可用游标范围";
-const ERROR_CURSOR_RANGE: &str = "MCP_ARGUMENT: 游标时间超出当前范围";
-const ERROR_UNSELECTED: &str = "MCP_ARGUMENT: 只能读取当前页已选信号";
-const ERROR_DUPLICATE_ID: &str = "MCP_ARGUMENT: 游标读数信号不得重复";
-const ERROR_NO_ACTIVE_PAGE: &str = "MCP_ARGUMENT: 当前工作台没有工况页";
 
 enum ViewRequest {
     Snapshot,
@@ -126,95 +117,127 @@ pub fn apply(
     approved: &openape_workbench::assisted_view::AssistedViewSnapshot,
     range: Option<(u64, u64)>,
 ) -> Result<String, String> {
-    let request = map_action(action)?;
-    let current = AssistedViewSnapshot::capture(data, *cursors);
-    if &current != approved {
-        return Err(ERROR_STALE.to_owned());
-    }
-
-    match request {
-        ViewRequest::Snapshot => Ok(snapshot_json(&current)),
-        ViewRequest::Readout { ids, a_us, b_us } => {
-            validate_selected_ids(&current, &ids)?;
-            let bounds = required_bounds(range)?;
-            if !bounds.contains(a_us) || !bounds.contains(b_us) {
-                return Err(ERROR_CURSOR_RANGE.to_owned());
+    ViewRequest::try_from(action)
+        .and_then(|request| match request {
+            ViewRequest::Snapshot => {
+                approved.verify(data, *cursors)?;
+                Ok(snapshot_json(approved))
             }
-            let readout = cursor_readout(data, ids.as_slice(), [Some(a_us), Some(b_us)]);
-            Ok(cursor_readout_json(&readout))
-        }
-        ViewRequest::Apply(view_action) => {
-            let bounds = if matches!(&view_action, AssistedViewAction::SetCursors { .. }) {
-                required_bounds(range)?
-            } else {
-                neutral_bounds()?
-            };
-            let change = apply_view_action(data, cursors, approved, &view_action, bounds)
-                .map_err(|error| error.to_string())?;
-            Ok(snapshot_json(&change.snapshot))
+            ViewRequest::Readout { ids, a_us, b_us } => {
+                let readout =
+                    approved.approved_readout(data, *cursors, &ids, [a_us, b_us], range)?;
+                Ok(cursor_readout_json(&readout))
+            }
+            ViewRequest::Apply(command) => {
+                let change = apply_view_command(data, cursors, approved, &command, range)?;
+                Ok(snapshot_json(&change.snapshot))
+            }
+        })
+        .map_err(|error| error.to_string())
+}
+
+impl TryFrom<&AssistedAction> for ViewRequest {
+    type Error = ViewError;
+
+    fn try_from(action: &AssistedAction) -> Result<Self, Self::Error> {
+        match action {
+            AssistedAction::WorkbenchPages {
+                operation,
+                index,
+                target,
+                name,
+                id,
+                move_item,
+            } => Self::pages(
+                *operation,
+                *index,
+                *target,
+                name.as_deref(),
+                id.as_deref(),
+                *move_item,
+            ),
+            AssistedAction::WorkbenchSelection { operation, id } => {
+                Self::selection(*operation, id.as_deref())
+            }
+            AssistedAction::WorkbenchTimelineCursors {
+                operation,
+                ids,
+                a_us,
+                b_us,
+            } => Self::timeline(*operation, ids, *a_us, *b_us),
+            _ => Err(ViewError::new(
+                ViewErrorKind::Unsupported,
+                "请求不是受限工作台视图操作",
+            )),
         }
     }
 }
 
-fn map_action(action: &AssistedAction) -> Result<ViewRequest, String> {
-    match action {
-        AssistedAction::WorkbenchPages {
-            operation,
-            index,
-            target,
-            name,
-            id,
-            move_item,
-        } => match (*operation, index, target, name, id, move_item) {
+impl ViewRequest {
+    fn invalid_shape() -> ViewError {
+        ViewError::new(
+            ViewErrorKind::Invalid,
+            "工作台视图操作参数与 operation 不匹配",
+        )
+    }
+
+    fn pages(
+        operation: PageOp,
+        index: Option<usize>,
+        target: Option<usize>,
+        name: Option<&str>,
+        id: Option<&str>,
+        move_item: Option<bool>,
+    ) -> Result<Self, ViewError> {
+        match (operation, index, target, name, id, move_item) {
             (PageOp::Snapshot, None, None, None, None, None) => Ok(ViewRequest::Snapshot),
             (PageOp::ClosePage, None, None, None, None, None) => {
                 Ok(ViewRequest::Apply(AssistedViewAction::ClosePage))
             }
             (PageOp::ShowPage, Some(index), None, None, None, None) => {
-                Ok(ViewRequest::Apply(AssistedViewAction::ShowPage {
-                    index: *index,
-                }))
+                Ok(ViewRequest::Apply(AssistedViewAction::ShowPage { index }))
             }
             (PageOp::AddPage, None, None, Some(name), None, None) => {
                 Ok(ViewRequest::Apply(AssistedViewAction::AddPage {
-                    name: name.clone(),
+                    name: name.to_owned(),
                 }))
             }
             (PageOp::RenamePage, None, None, Some(name), None, None) => {
                 Ok(ViewRequest::Apply(AssistedViewAction::RenamePage {
-                    name: name.clone(),
+                    name: name.to_owned(),
                 }))
             }
             (PageOp::MovePage, Some(index), None, None, None, None) => {
-                Ok(ViewRequest::Apply(AssistedViewAction::MovePage {
-                    index: *index,
-                }))
+                Ok(ViewRequest::Apply(AssistedViewAction::MovePage { index }))
             }
             (PageOp::CopySelectionToPage, None, Some(target), None, None, None) => Ok(
-                ViewRequest::Apply(AssistedViewAction::CopySelectionToPage { target: *target }),
+                ViewRequest::Apply(AssistedViewAction::CopySelectionToPage { target }),
             ),
             (PageOp::MoveSelectionToPage, None, Some(target), None, None, None) => Ok(
-                ViewRequest::Apply(AssistedViewAction::MoveSelectionToPage { target: *target }),
+                ViewRequest::Apply(AssistedViewAction::MoveSelectionToPage { target }),
             ),
             (PageOp::TransferSignal, None, Some(target), None, Some(id), Some(move_item)) => {
                 Ok(ViewRequest::Apply(AssistedViewAction::TransferSignal {
-                    id: id.clone(),
-                    target: *target,
-                    move_item: *move_item,
+                    id: id.to_owned(),
+                    target,
+                    move_item,
                 }))
             }
-            _ => Err(ERROR_SHAPE.to_owned()),
-        },
-        AssistedAction::WorkbenchSelection { operation, id } => match (*operation, id) {
+            _ => Err(Self::invalid_shape()),
+        }
+    }
+
+    fn selection(operation: SelectionOp, id: Option<&str>) -> Result<Self, ViewError> {
+        match (operation, id) {
             (SelectionOp::Snapshot, None) => Ok(ViewRequest::Snapshot),
             (SelectionOp::ToggleSignal, Some(id)) => {
                 Ok(ViewRequest::Apply(AssistedViewAction::ToggleSignal {
-                    id: id.clone(),
+                    id: id.to_owned(),
                 }))
             }
             (SelectionOp::RemoveSignal, Some(id)) => {
                 Ok(ViewRequest::Apply(AssistedViewAction::RemoveSignal {
-                    id: id.clone(),
+                    id: id.to_owned(),
                 }))
             }
             (SelectionOp::ClearSelection, None) => {
@@ -222,67 +245,42 @@ fn map_action(action: &AssistedAction) -> Result<ViewRequest, String> {
             }
             (SelectionOp::ToggleCoaxis, Some(id)) => {
                 Ok(ViewRequest::Apply(AssistedViewAction::ToggleCoaxis {
-                    id: id.clone(),
+                    id: id.to_owned(),
                 }))
             }
-            _ => Err(ERROR_SHAPE.to_owned()),
-        },
-        AssistedAction::WorkbenchTimelineCursors {
-            operation,
-            ids,
-            a_us,
-            b_us,
-        } => match (*operation, ids, a_us, b_us) {
-            (TimelineOp::Snapshot, ids, None, None) if ids.is_empty() => Ok(ViewRequest::Snapshot),
+            _ => Err(Self::invalid_shape()),
+        }
+    }
+
+    fn timeline(
+        operation: TimelineOp,
+        ids: &[String],
+        a_us: Option<u64>,
+        b_us: Option<u64>,
+    ) -> Result<Self, ViewError> {
+        match (operation, ids, a_us, b_us) {
+            (TimelineOp::Snapshot, [], None, None) => Ok(ViewRequest::Snapshot),
             (TimelineOp::Readout, ids, Some(a_us), Some(b_us))
                 if !ids.is_empty() && ids.len() <= MAX_CURSOR_IDS =>
             {
                 Ok(ViewRequest::Readout {
-                    ids: ids.clone(),
-                    a_us: *a_us,
-                    b_us: *b_us,
+                    ids: ids.to_vec(),
+                    a_us,
+                    b_us,
                 })
             }
-            (TimelineOp::SetCursors, ids, a_us, b_us)
-                if ids.is_empty() && (a_us.is_some() || b_us.is_some()) =>
-            {
+            (TimelineOp::SetCursors, [], a_us, b_us) if a_us.is_some() || b_us.is_some() => {
                 Ok(ViewRequest::Apply(AssistedViewAction::SetCursors {
-                    a_us: *a_us,
-                    b_us: *b_us,
+                    a_us,
+                    b_us,
                 }))
             }
-            (TimelineOp::ClearCursors, ids, None, None) if ids.is_empty() => {
+            (TimelineOp::ClearCursors, [], None, None) => {
                 Ok(ViewRequest::Apply(AssistedViewAction::ClearCursors))
             }
-            _ => Err(ERROR_SHAPE.to_owned()),
-        },
-        _ => Err(ERROR_UNSUPPORTED.to_owned()),
-    }
-}
-
-fn validate_selected_ids(snapshot: &AssistedViewSnapshot, ids: &[String]) -> Result<(), String> {
-    let page = snapshot
-        .pages
-        .get(snapshot.active_page)
-        .ok_or_else(|| ERROR_NO_ACTIVE_PAGE.to_owned())?;
-    for (index, id) in ids.iter().enumerate() {
-        if ids[..index].iter().any(|seen| seen == id) {
-            return Err(ERROR_DUPLICATE_ID.to_owned());
-        }
-        if !page.selected.iter().any(|selected| selected == id) {
-            return Err(ERROR_UNSELECTED.to_owned());
+            _ => Err(Self::invalid_shape()),
         }
     }
-    Ok(())
-}
-
-fn required_bounds(range: Option<(u64, u64)>) -> Result<CursorBounds, String> {
-    let (start_us, end_us) = range.ok_or_else(|| ERROR_NO_CURSOR_RANGE.to_owned())?;
-    CursorBounds::new(start_us, end_us).map_err(|error| error.to_string())
-}
-
-fn neutral_bounds() -> Result<CursorBounds, String> {
-    CursorBounds::new(0, 1).map_err(|error| error.to_string())
 }
 
 fn view_name(view: WorkspaceView) -> &'static str {
@@ -527,8 +525,21 @@ mod tests {
             Some((0, 30)),
         )
         .expect_err("不得读取未选信号");
-        assert_eq!(error, ERROR_UNSELECTED);
+        assert_eq!(error, "MCP_ARGUMENT: 只能读取当前页已选信号");
         assert_eq!(AssistedViewSnapshot::capture(&data, cursors), approved);
+
+        for (ids, error) in [
+            (vec!["can:a", "can:a"], "MCP_ARGUMENT: 游标读数信号不得重复"),
+            (vec!["can:a"], "MCP_ARGUMENT: 游标时间超出当前范围"),
+        ] {
+            let request = timeline_action(TimelineOp::Readout, &ids, Some(15), Some(31));
+            assert_eq!(
+                apply(&request, &mut data, &mut cursors, &approved, Some((0, 30)))
+                    .expect_err("无效读数"),
+                error
+            );
+            assert_eq!(AssistedViewSnapshot::capture(&data, cursors), approved);
+        }
 
         let selected =
             timeline_action(TimelineOp::Readout, &["can:c", "can:a"], Some(15), Some(25));
@@ -556,7 +567,7 @@ mod tests {
 
         let error =
             apply(&set, &mut data, &mut cursors, &approved, None).expect_err("无范围不得设置游标");
-        assert_eq!(error, ERROR_NO_CURSOR_RANGE);
+        assert_eq!(error, "MCP_ARGUMENT: 当前没有可用游标范围");
         assert_eq!(cursors, [Some(5), Some(6)]);
         assert_eq!(AssistedViewSnapshot::capture(&data, cursors), approved);
 
@@ -585,7 +596,7 @@ mod tests {
         let malformed = page_action(PageOp::ShowPage, None, Some(0), None, None, None);
         assert_eq!(
             apply(&malformed, &mut data, &mut cursors, &approved, None),
-            Err(ERROR_SHAPE.to_owned())
+            Err("MCP_ARGUMENT: 工作台视图操作参数与 operation 不匹配".to_owned())
         );
         assert_eq!(AssistedViewSnapshot::capture(&data, cursors), approved);
 
@@ -596,13 +607,13 @@ mod tests {
         };
         assert_eq!(
             apply(&snapshot, &mut data, &mut cursors, &approved, None),
-            Err(ERROR_STALE.to_owned())
+            Err("MCP_STOP: 工作台视图已改变，需重新预览并审批".to_owned())
         );
         let unsupported = AssistedAction::SessionStatus {};
         let approved = AssistedViewSnapshot::capture(&data, cursors);
         assert_eq!(
             apply(&unsupported, &mut data, &mut cursors, &approved, None),
-            Err(ERROR_UNSUPPORTED.to_owned())
+            Err("MCP_ARGUMENT: 请求不是受限工作台视图操作".to_owned())
         );
     }
 
@@ -631,5 +642,41 @@ mod tests {
         assert!(json["rows"][0]["a"]["value"].is_null());
         assert!(json["rows"][0]["b"]["value"].is_null());
         assert!(json["rows"][0]["delta"].is_null());
+    }
+
+    #[test]
+    fn direct_and_protocol_cursor_commands_agree_at_boundaries() {
+        use openape_workbench::assisted_view::{CursorBounds, apply_view_action};
+        for time in [0, 9, 10, 11, 20, 21, u64::MAX] {
+            for stale in [false, true] {
+                let mut direct = workbench();
+                let mut remote = workbench();
+                let approved = AssistedViewSnapshot::capture(&direct, [None; 2]);
+                let mut left = [stale.then_some(1), None];
+                let mut right = left;
+                let local = apply_view_action(
+                    &mut direct,
+                    &mut left,
+                    &approved,
+                    &AssistedViewAction::SetCursors {
+                        a_us: Some(time),
+                        b_us: None,
+                    },
+                    CursorBounds::new(10, 20).expect("范围"),
+                )
+                .map(|change| snapshot_json(&change.snapshot))
+                .map_err(|e| e.to_string());
+                let protocol = apply(
+                    &timeline_action(TimelineOp::SetCursors, &[], Some(time), None),
+                    &mut remote,
+                    &mut right,
+                    &approved,
+                    Some((10, 20)),
+                );
+                assert_eq!(local, protocol);
+                assert_eq!(left, right);
+                assert_eq!(protocol.is_ok(), !stale && (10..=20).contains(&time));
+            }
+        }
     }
 }

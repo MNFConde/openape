@@ -4,6 +4,8 @@
 
 | 脚本 | 用途 | 门禁挂点 |
 |---|---|---|
+| [p10_guard.py](p10_guard.py) | `python3 -B script/p10_guard.py --base HEAD` 比较工作树（含未跟踪 Rust 源）和基准。CI 使用 PR 基线、推送前 SHA 或手动运行的父提交，保存 JSON。[负例](test_p10_guard.py) 含内存 SQLite 的真实建表、乱序与分页测试。双端 regression 的 cli-daemon 验具名成功回执。desktop-smoke 的 VerifyEditor 留存正常和缩小窗口的 PNG、DPI 与 UIA 矩形，VerifyAssist 补接管，自动调用 `--layout 文件.json`，依次尝试非商店 Python、离线 uv、py -3。 | P10.19 独立 CI 与手动实窗 |
+| [perf_capture.py](perf_capture.py) | 固定 Windows 主机的双版四档采集，使用 [矩阵](perf_fixed/matrix.py)、[ETW 进程](perf_fixed/timing.py)、[驻留计时](perf_fixed/switch.c) 和 [录制客户端源码](../crates/daemon/examples/rec26.rs)。完成后自动调用 perf_etw.py，详见下节。 | P10.19 固定机手动复测 |
 | [diagnostic_process.py](diagnostic_process.py) | 诊断执行器内部使用，Linux 独立会话及 Windows Job Object 监护子进程、超时清理、检查残留。 | M9-06 |
 | [test_diagnostic_process.py](test_diagnostic_process.py) | 验证进程监护与输出、失效和超时清理，检查不干扰无关进程。 | Python 单测入口 |
 | [diagnostics.py](diagnostics.py) | 通过 qualify.py diagnostics 在 release prepare 和打包后按 [独立预期清单](diagnostics_manifest.json) 校验夹具、注入点、禁止副作用和清理条件并执行软件诊断，gate 逐平台复算测试程序和原包清单摘要、用例和日志。 | M9-06 软件子集，非硬件证明 |
@@ -88,3 +90,9 @@ WSL 交叉 build 两种 D3D11 后端时，分别将 GPUI_SHADERS_DIR 指向相�
 
 
 - 2026-12-20 D-33 一次性探针：tmp/up-fxc.c 用 Windows D3DCompile 编译两组着色器，tmp/up-debug.ps1 定位启动失败。常规复跑和数据汇总见 GUI 复测。
+
+## P10.19 增量与固定机复测
+
+源检查遍历 crates 下各包 src 的 Rust 文件。新文件超过 800 行或旧超限文件再增长会失败。同名父模块拆出更小文件时，至少九成非空行须在父模块同步移除。按函数名对比分支记号数（条件、循环、逻辑运算、匹配臂、问号），从 20 起拒绝新增或增长。仅整函数为单层无守卫枚举映射且每臂只返回字面量或 ReadKind 静态变体的 capability() 时按表处理，穷尽性与 ID 仍由编译和能力门核验。连续 24 个含代码的归一化行重复次数增加、Result 字符串错误签名增加也会失败。这些是词法预警，可能受宏、同名函数或搬迁影响。完整行为依赖具名 Rust 回归。手动实窗须在目标缩放下分别运行，缩窗后恢复原尺寸，不能从一次截图推断跨屏通过。
+
+在受信的六物理核、每核两个逻辑处理器的 Windows x64 固定机，使用可启动 ETW 的 Python 3.11+，不要使用 -O。预先在 tmp/tools 放入受信的 release perf_udp.exe、rec26.exe 和 switch.exe。perf_udp 来自 sim-ecu 同名 example。录制端与模拟器随工作区构建，用 `cargo build --locked --release --target x86_64-pc-windows-gnu -p openape-daemon --example rec26 -p openape-sim-ecu --example perf_udp` 获取两个 examples 可执行文件。MinGW 可用 `gcc -O2 -municode script/perf_fixed/switch.c -ladvapi32 -lole32 -o tmp/tools/switch.exe`。两版须提供不同提交的原包与 SHA256SUMS。退出其他测量和编译进程后执行 `python -B script/perf_capture.py --base tmp/base/windows --current tmp/current/windows --tools tmp/tools --seconds 10 --out tmp/paired`，输出目录必须不存在。采集端使用宿主本地临时卷，保留输入摘要、绑核、启动失败和所有窗口。必要时用新目录复测 30 秒。按 perf_etw.py 原规则判定，CI 的负例与 Linux Criterion 不能替代本次固定机结果。

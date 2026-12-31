@@ -38,6 +38,33 @@ env:
   PYTHONIOENCODING: utf-8
 
 jobs:
+  p10-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: 增量门禁及负例
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python3 -B script/test_p10_guard.py
+          python3 -B script/test_perf_etw.py
+          base="$BEFORE"
+          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then base=HEAD^; fi
+          python3 -B script/p10_guard.py --base "$base" | tee p10-guard.json
+        shell: bash
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: p10-guard-${{ github.sha }}
+          path: p10-guard.json
+          if-no-files-found: error
+
   gui-spike:
     name: Windows 原型功能回归 ${{ matrix.gui }}
     strategy:
@@ -72,6 +99,7 @@ jobs:
           python script/check-markers.py
 
   lint:
+    needs: p10-guard
     name: 格式化与 clippy
     runs-on: ubuntu-latest
     steps:

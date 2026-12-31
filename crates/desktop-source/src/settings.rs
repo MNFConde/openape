@@ -4,7 +4,6 @@ use openape_proto::{
     control_client::ControlClient, project_loader_client::ProjectLoaderClient,
 };
 use std::{collections::HashMap, time::Duration};
-use tonic::transport::Endpoint;
 
 /// 仅由审批界面绑定本机资源的控制请求。
 #[derive(Clone, PartialEq, Eq)]
@@ -85,7 +84,7 @@ async fn run(
     port: u16,
     action: Action,
 ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
-    let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))?
+    let channel = crate::history::endpoint(format!("http://127.0.0.1:{port}"))?
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(10))
         .connect()
@@ -244,7 +243,7 @@ pub async fn access(port: u16) -> openape_workbench::Access {
 async fn interaction(
     port: u16,
 ) -> Result<p::interaction_client::InteractionClient<tonic::transport::Channel>, String> {
-    let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+    let channel = crate::history::endpoint(format!("http://127.0.0.1:{port}"))
         .map_err(|e| e.to_string())?
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(3))
@@ -300,8 +299,8 @@ pub struct EventDirectory {
 impl EventDirectory {
     /// 显式查询或切换后刷新，绝不自动重发切换请求。
     pub async fn fetch(port: u16, change: Option<(Self, usize, u32)>) -> Result<Self, String> {
-        let endpoint =
-            Endpoint::from_shared(format!("http://127.0.0.1:{port}")).map_err(|e| e.to_string())?;
+        let endpoint = crate::history::endpoint(format!("http://127.0.0.1:{port}"))
+            .map_err(|e| e.to_string())?;
         let channel = endpoint
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(10))

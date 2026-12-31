@@ -23,6 +23,7 @@ openape-format-elf = { path = "crates/format-elf" }
 openape-format-mf4 = { path = "crates/format-mf4" }
 openape-xcp-proto = { path = "crates/xcp-proto" }
 openape-proto = { path = "crates/proto" }
+openape-history = { path = "crates/history" }
 openape-bus = { path = "crates/bus" }
 openape-bus-socketcan = { path = "crates/bus-socketcan" }
 openape-bus-socketcand = { path = "crates/bus-socketcand" }
@@ -58,6 +59,7 @@ getrandom = "0.4"
 proptest = "1"
 prost = "0.14"
 roxmltree = "0.21"
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 # 配置事务的摘要（M9-02.06/10）：快照与有效配置都要按规范化文本校验完整性，
 # 非抗篡改的散列（FNV 之类）不能承担这一条。传递依树里已有它（tauri/wry 引入），

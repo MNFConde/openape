@@ -679,12 +679,9 @@ impl Intent {
             AssistedAction::ReplayAnalysis {} => {
                 "只读汇总当前回放的离线分析结果（不导出文件）".into()
             }
-            AssistedAction::OperationHistory {
-                follow_seconds: Some(n),
-            } => format!("持续共享协作摘要 {n} 秒 · 最近 32 条及后续事件 · 可随时停止"),
-            AssistedAction::OperationHistory {
-                follow_seconds: None,
-            } => "共享本次会话最近 32 条协作事件摘要（不含参数、路径或设备值）".into(),
+            AssistedAction::OperationHistory { follow_seconds } => {
+                crate::history::feed_summary(*follow_seconds)
+            }
             AssistedAction::WorkbenchPages { .. }
             | AssistedAction::WorkbenchSelection { .. }
             | AssistedAction::WorkbenchTimelineCursors { .. } => format!(
@@ -728,6 +725,9 @@ impl Intent {
             AssistedAction::DiagnosticsFaults {} => "主通道 · 共享最近故障脱敏摘要".into(),
             AssistedAction::ProjectCatalog {} => "主通道 · 共享工程目录脱敏摘要".into(),
             AssistedAction::DaqEventsQuery {} => "主通道 · 共享DAQ 事件脱敏摘要".into(),
+            AssistedAction::TaskHistory { before, task } => {
+                crate::history::query_summary(*before, task)
+            }
             AssistedAction::SessionStatus {} => "主通道 · 查询写权和标定目录".into(),
             AssistedAction::CalibrationBatchWrite { changes } => {
                 let details = changes
@@ -844,6 +844,7 @@ impl Intent {
             AssistedAction::WorkbenchLayoutExport {} => "workbench.layout_export",
             AssistedAction::ReplayReport {} => "replay.report",
             AssistedAction::ReplayAnalysis {} => "replay.analysis",
+            AssistedAction::TaskHistory { .. } => "session.task_history",
             AssistedAction::OperationHistory { .. } => "session.operation_history",
             AssistedAction::WorkbenchPages { .. } => "workbench.pages",
             AssistedAction::WorkbenchSelection { .. } => "workbench.selection",
@@ -1842,6 +1843,30 @@ impl Intent {
             .map(|_| "已共享本次批准的协作记录摘要".to_owned())
     }
 
+    /// 本次人工批准只允许一次只读请求。取消、断线或取数失败后不返回历史。
+    pub async fn share_tasks(
+        self,
+        port: u16,
+        mut stop: oneshot::Receiver<()>,
+    ) -> Result<String, tonic::Status> {
+        let result = async {
+            let AssistedAction::TaskHistory { before, task } = &self.action else {
+                return Err("MCP_ARGUMENT: 非任务查询".to_owned());
+            };
+            self.connected(&mut stop)?;
+            let events = crate::history::page(port, *before, task.clone())
+                .await
+                .map_err(|_| "MCP_UNKNOWN: 无法读取任务历史".to_owned())?;
+            self.connected(&mut stop)?;
+            serde_json::to_string(&events).map_err(|_| "MCP_UNKNOWN: 无法编码任务历史".to_owned())
+        }
+        .await;
+        self.reply(result)
+            .await
+            .map(|_| "已共享本次批准的任务页".to_owned())
+            .map_err(tonic::Status::aborted)
+    }
+
     /// 明确拒绝，不连接 daemon。
     pub async fn reject(self) -> Result<String, String> {
         self.reply(Err("MCP_DENIED: 人工拒绝或授权超时".into()))
@@ -1997,6 +2022,7 @@ impl Intent {
                 | "calibration.selection"
                 | "workbench.marker_preview"
                 | "session.operation_history"
+                | "session.task_history"
         ) || self.settings_request().is_some()
             || self.recording_operation().is_some()
             || self.is_view()
@@ -2111,41 +2137,12 @@ pub struct HistorySnapshot(String);
 impl HistorySnapshot {
     /// 固定审批前的水位，不能将审批期间新产生的事件附加到已批准范围。
     pub fn capture(safety: &openape_workbench::takeover::Safety) -> Self {
-        use openape_workbench::takeover::{AuditAction, Source};
         use serde_json::json;
         let audit = safety.audit();
         let start = audit.len().saturating_sub(32);
         let events = audit[start..].iter().map(|entry| {
-            let action = match entry.action {
-                AuditAction::Connected => "connected",
-                AuditAction::Disconnected => "disconnected",
-                AuditAction::Resynced => "resynced",
-                AuditAction::EventGap => "event_gap",
-                AuditAction::Observed => "observed",
-                AuditAction::IntentShown => "intent_shown",
-                AuditAction::Amended => "amended",
-                AuditAction::Confirmed => "confirmed",
-                AuditAction::Denied => "denied",
-                AuditAction::ConfirmationInvalidated => "confirmation_invalidated",
-                AuditAction::Promoted => "promoted",
-                AuditAction::StepStarted => "step_started",
-                AuditAction::StepFinished => "step_finished",
-                AuditAction::Paused => "paused",
-                AuditAction::Resumed => "resumed",
-                AuditAction::Cancelled => "cancelled",
-                AuditAction::StopRequested => "stop_requested",
-                AuditAction::EmergencyStopped => "emergency_stopped",
-                AuditAction::Stopped => "stopped",
-                AuditAction::RollbackStarted => "rollback_started",
-                AuditAction::RollbackFinished => "rollback_finished",
-                AuditAction::Reconciled => "reconciled",
-                AuditAction::UnknownResult => "unknown_result",
-                AuditAction::TakenOver => "taken_over",
-                AuditAction::AiAuthorized => "ai_authorized",
-            };
-            let source = match entry.actor.source {
-                Source::Ai => "ai", Source::Human => "human", Source::Script => "script", Source::System => "system",
-            };
+            let action=crate::history::action_name(entry.action);
+            let source=crate::history::source_name(entry.actor.source);
             json!({
                 "seq": entry.seq, "at_ms": entry.at_ms, "source": source, "action": action,
                 "task": entry.task.map(|id| id.get()), "operation": entry.operation.map(|id| id.get()),
@@ -2157,270 +2154,4 @@ impl HistorySnapshot {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn history_is_ordered_bounded_and_excludes_operator_text() {
-        let mut safety = openape_workbench::takeover::Safety::new();
-        for at in 0..20 {
-            safety.connect(at * 2);
-            safety.disconnect(at * 2 + 1);
-        }
-        let snapshot = HistorySnapshot::capture(&safety);
-        let last = safety.audit().last().expect("审计").seq;
-        safety.connect(99);
-        let json: serde_json::Value = serde_json::from_str(&snapshot.0).expect("摘要");
-        let events = json["events"].as_array().expect("事件");
-        assert_eq!(events.len(), 32);
-        assert_eq!(json["truncated"], true);
-        assert_eq!(json["last_seq"], last);
-        for (i, event) in events.iter().enumerate() {
-            assert_eq!(event["seq"], last - 31 + i as u64);
-            for key in [
-                "detail",
-                "summary",
-                "diagnostic",
-                "targets",
-                "result",
-                "name",
-            ] {
-                assert!(event.get(key).is_none());
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn pending_peer_detects_half_close_and_extra_bytes() -> std::io::Result<()> {
-        for extra in [false, true] {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-            let mut client = TcpStream::connect(listener.local_addr()?).await?;
-            client
-                .write_all(b"{\"name\":\"session_status\",\"arguments\":{}}\n")
-                .await?;
-            let intent = Intent::accept(listener)
-                .await
-                .map_err(std::io::Error::other)?;
-            assert!(intent.pending_peer_open());
-            if extra {
-                client.write_all(b"x").await?;
-            } else {
-                client.shutdown().await?;
-            }
-            timeout(Duration::from_secs(2), async {
-                while intent.pending_peer_open() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await?;
-            assert!(!intent.pending_peer_open());
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn expired_request_cannot_connect_to_daemon() -> Result<(), String> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut client = TcpStream::connect(listener.local_addr().map_err(|e| e.to_string())?)
-            .await
-            .map_err(|e| e.to_string())?;
-        client
-            .write_all(b"{\"name\":\"session_status\",\"arguments\":{}}\n")
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut intent = Intent::accept(listener).await?;
-        intent.received -= Duration::from_secs(31);
-        let (_stop, rx) = oneshot::channel();
-        assert!(matches!(intent.approve(0,rx).await,Err(e) if e.starts_with("MCP_EXPIRED")));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn config_check_summary_hides_inline_document_and_maps_capability() -> std::io::Result<()>
-    {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let address = listener.local_addr()?;
-        let action = serde_json::json!({
-            "name": "adapter_config_check",
-            "arguments": {
-                "toml": "schema_version = 2\npassword = \"TOPSECRET\"\n"
-            }
-        });
-        let mut client = TcpStream::connect(address).await?;
-        let line = format!("{action}\n");
-        client.write_all(line.as_bytes()).await?;
-        let intent = Intent::accept(listener)
-            .await
-            .map_err(std::io::Error::other)?;
-        assert_eq!(intent.capability(), "adapter.config_check");
-        let summary = intent.summary();
-        assert!(summary.contains("内联配置"));
-        assert!(!summary.contains("TOPSECRET"));
-        assert!(!summary.contains("schema_version"));
-        assert!(!summary.contains("password"));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn approved_connection_watch_detects_fin_and_extra_bytes() -> std::io::Result<()> {
-        for extra in [false, true] {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-            let mut client = TcpStream::connect(listener.local_addr()?).await?;
-            let (server, _) = listener.accept().await?;
-            let socket = server.into_std()?;
-            let (mut stop, watch) = watch_peer_control(&socket).map_err(std::io::Error::other)?;
-            assert!(
-                timeout(Duration::from_millis(20), &mut stop).await.is_err(),
-                "静默连接不得触发审批中断"
-            );
-            if extra {
-                client.write_all(b"x").await?;
-            } else {
-                client.shutdown().await?;
-            }
-            timeout(Duration::from_secs(2), &mut stop)
-                .await
-                .expect("监视任务应在限时内响应")
-                .expect("监视任务应发出停止信号");
-            assert!(watch.peer_lost());
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn descriptor_probe_consumes_frozen_memory_snapshot() -> std::io::Result<()> {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        let input = Arc::new(
-            crate::descriptor::DescriptorProbeInput::new(vec![
-                crate::descriptor::DescriptorFile::new(
-                    crate::portable::DependencyKind::A2l,
-                    include_bytes!("../../../fixtures/a2l/elf-export-golden.a2l").to_vec(),
-                )
-                .map_err(std::io::Error::other)?,
-                crate::descriptor::DescriptorFile::new(
-                    crate::portable::DependencyKind::Elf,
-                    include_bytes!("../../../fixtures/elf/test.elf").to_vec(),
-                )
-                .map_err(std::io::Error::other)?,
-            ])
-            .map_err(std::io::Error::other)?,
-        );
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let address = listener.local_addr()?;
-        let mut client = TcpStream::connect(address).await?;
-        client
-            .write_all(b"{\"name\":\"project_descriptor_probe\",\"arguments\":{}}\n")
-            .await?;
-        let intent = Intent::accept(listener)
-            .await
-            .map_err(std::io::Error::other)?;
-        assert_eq!(intent.capability(), "project.descriptor_probe");
-        let (_stop, rx) = oneshot::channel();
-        let (result, ()) = tokio::join!(intent.share_descriptor_probe(input, rx), async {
-            let mut reader = BufReader::new(&mut client);
-            let mut probe = String::new();
-            reader.read_line(&mut probe).await.expect("连接确认");
-            assert!(probe.starts_with("OPENAPE-CHECK "));
-            reader
-                .get_mut()
-                .write_all(probe.as_bytes())
-                .await
-                .expect("连接确认回执");
-        });
-        let text = result.map_err(std::io::Error::other)?;
-        assert!(text.contains("\"capability\":\"project.descriptor_probe\""));
-        assert!(text.contains("\"consistent\":true"));
-        assert!(!text.contains("fixtures"));
-        assert!(!text.contains("elf-export-golden"));
-        let mut wire = String::new();
-        client.read_to_string(&mut wire).await?;
-        assert_eq!(
-            serde_json::from_str::<Result<String, String>>(&wire).map_err(std::io::Error::other)?,
-            Ok(text)
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn memory_read_summary_maps_capability_and_read_kind() -> std::io::Result<()> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let address = listener.local_addr()?;
-        let action = serde_json::json!({
-            "name": "memory_read",
-            "arguments": {"address": "0X00001000", "len": 16}
-        });
-        let mut client = TcpStream::connect(address).await?;
-        client.write_all(format!("{action}\n").as_bytes()).await?;
-        let intent = Intent::accept(listener)
-            .await
-            .map_err(std::io::Error::other)?;
-        assert_eq!(intent.capability(), "memory.read");
-        assert_eq!(
-            intent.read_kind(),
-            Some(crate::assist_read::ReadKind::MemoryRead {
-                address: 0x1000,
-                len: 16,
-            })
-        );
-        let summary = intent.summary();
-        assert!(summary.contains("0x00001000"));
-        assert!(summary.contains("16 字节"));
-        assert!(summary.contains("不申请写权"));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn layout_export_consumes_only_sanitized_preview() -> std::io::Result<()> {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        let export = crate::project::ExportPreview {
-            purpose: crate::project::ExportPurpose::SignalProfile,
-            format_version: crate::portable::SIGNAL_PROFILE_FORMAT_VERSION,
-            package_version: crate::portable::SCHEMA_VERSION,
-            files: Vec::new(),
-            pages: Vec::new(),
-            active_page: 0,
-            channels: vec!["secret-channel".into()],
-            events: vec![7],
-            excluded: vec!["凭据".into()],
-            dropped_fields: vec!["secret-field".into()],
-        };
-        let preview = crate::layout_export::LayoutExportPreview::from_export(&export);
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let address = listener.local_addr()?;
-        let mut client = TcpStream::connect(address).await?;
-        client
-            .write_all(b"{\"name\":\"workbench_layout_export\",\"arguments\":{}}\n")
-            .await?;
-        let intent = Intent::accept(listener)
-            .await
-            .map_err(std::io::Error::other)?;
-        assert_eq!(intent.capability(), "workbench.layout_export");
-        let (_stop, rx) = oneshot::channel();
-        let (result, ()) = tokio::join!(intent.share_layout_export(preview, rx), async {
-            let mut reader = BufReader::new(&mut client);
-            let mut probe = String::new();
-            reader.read_line(&mut probe).await.expect("连接确认");
-            assert!(probe.starts_with("OPENAPE-CHECK "));
-            reader
-                .get_mut()
-                .write_all(probe.as_bytes())
-                .await
-                .expect("连接确认回执");
-        });
-        let text = result.map_err(std::io::Error::other)?;
-        assert!(text.contains("\"capability\":\"workbench.layout_export\""));
-        assert!(text.contains("\"export_performed\":false"));
-        assert!(text.contains("\"channels\":1"));
-        assert!(!text.contains("secret-channel"));
-        assert!(!text.contains("secret-field"));
-        assert!(!text.contains("凭据"));
-        let mut wire = String::new();
-        client.read_to_string(&mut wire).await?;
-        assert_eq!(
-            serde_json::from_str::<Result<String, String>>(&wire).map_err(std::io::Error::other)?,
-            Ok(text)
-        );
-        Ok(())
-    }
-}
+mod tests;

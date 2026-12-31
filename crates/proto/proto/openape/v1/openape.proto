@@ -817,3 +817,34 @@ message CheckedBatch {
   // 仅单项脚本意图使用。隔离试运行必须产生唯一匹配的意图。
   ScriptChange trial = 7;
 }
+
+// 跨重启控制面时间线。只读，最多返回 32 条，按 seq 降序。
+// before=0 从最新开始，否则为上一页最小序号（不包含）。空 task 不过滤。
+service TaskHistory {
+  rpc List(TaskQuery) returns (TaskPage);
+}
+message TaskQuery {
+  uint64 before = 1;
+  string task = 2;
+}
+message TaskPage {
+  repeated TaskEvent events = 1;
+  // 同状态目录曾拒收或丢失事件。仍返回已提交的记录供核查。
+  bool history_loss = 2;
+}
+message TaskEvent {
+  uint64 seq = 1;
+  string task = 2;
+  string parent = 3;
+  uint64 step = 4;
+  string request = 5;
+  string transaction = 6;
+  string method = 7;
+  string source = 8;
+  string phase = 9;
+  string summary = 10;
+  string diagnostic = 11;
+  uint64 elapsed_us = 12;
+  uint64 unix_ms = 13;
+  bool incomplete = 14;
+}

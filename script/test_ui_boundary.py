@@ -29,6 +29,19 @@ def metadata(*packages):
 
 
 class UiBoundaryRules(unittest.TestCase):
+    def test_core_cannot_reach_daemon_via_helper(self):
+        graph = metadata(package("openape-session", "helper"), package("helper", "openape-daemon"))
+        self.assertTrue(any("openape-session -> helper -> openape-daemon" in v for v in checker.check(graph)))
+
+    def test_application_clients_only_use_daemon_as_test_fixture(self):
+        for client in ("openape-cli","openape-desktop-source"):
+            fixture = package(client,"openape-daemon")
+            fixture["dependencies"][0]["kind"] = "dev"
+            self.assertFalse(checker.check(metadata(fixture)))
+            fixture["dependencies"][0]["kind"] = None
+            self.assertTrue(checker.check(metadata(fixture)))
+        self.assertTrue(checker.check(metadata(package("openape-ui-gpui","openape-cli"))))
+
     def test_current_desktop_layers_pass(self):
         data = metadata(
             package("openape-ui-gpui", "gpui-kit", "openape-desktop-source", "openape-workbench"),
