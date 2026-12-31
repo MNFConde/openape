@@ -188,6 +188,8 @@ pub struct AppState {
     pub(crate) config: tokio::sync::RwLock<crate::config::BootConfig>,
     /// 配置事务状态。锁序：先配置锁，后本锁。
     pub(crate) config_tx: tokio::sync::Mutex<ConfigTxState>,
+    // 同步驱动可能在 RPC 取消后仍未返回。探测槽随驱动线程释放。
+    pub(crate) probe_slot: std::sync::Arc<tokio::sync::Semaphore>,
     pub(crate) overrides: crate::config::CliOverrides,
     pub(crate) backend_explicit: bool,
     pub(crate) demo: bool,
@@ -280,6 +282,7 @@ impl AppState {
             paths: Default::default(),
             config: Default::default(),
             config_tx: tokio::sync::Mutex::new(ConfigTxState::new(instance.clone())),
+            probe_slot: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             overrides: Default::default(),
             backend_explicit: false,
             dbc: None,
@@ -352,6 +355,7 @@ impl AppState {
             paths: Default::default(),
             config: Default::default(),
             config_tx: tokio::sync::Mutex::new(ConfigTxState::new(instance.clone())),
+            probe_slot: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             overrides: Default::default(),
             backend_explicit: false,
             dbc: None,

@@ -9,13 +9,16 @@ use std::sync::Arc;
 
 use clap::Parser;
 use openape_cal_core::adapter::{ConfigRevision, DaemonInstanceId};
+use openape_cal_core::{Address, SourceMode, Symbol, Timestamp};
 use openape_daemon::service::{AppState, OpenApeService};
 use openape_diag::Metrics;
 use openape_proto::{
     self as p, adapter_config_server::AdapterConfig as _, configuration_server::Configuration as _,
+    write_lease_server::WriteLease as _, write_server::Write as _,
 };
 use openape_session::{
-    ConfigLedger, DeviceState, IntentKind, OperationId, SnapshotStore, TxOutcome,
+    AuditLog, AuditRecord, ConfigLedger, DeviceState, IntentKind, OperationId, SnapshotStore,
+    TxOutcome,
 };
 use tonic::{Code, Request};
 
@@ -724,6 +727,155 @@ async fn a_probe_takes_the_device_lock_briefly_and_never_preempts_an_active_link
         .into_inner();
     assert!(!bad.ok);
     assert_eq!(bad.device_lock, "released");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_probe_keeps_config_revision_write_lease_and_audit() {
+    let socket = Arc::new(
+        tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("模拟 ECU 端口"),
+    );
+    let addr = socket.local_addr().expect("模拟 ECU 地址");
+    let ecu = openape_sim_ecu::SimEcu::new(openape_sim_ecu::SimEcuConfig::default_ids());
+    let slave = tokio::spawn(openape_sim_ecu::serve_udp(
+        ecu,
+        socket,
+        Arc::new(Metrics::new()),
+        openape_xcp::eth::HeaderMode::Headerless,
+    ));
+
+    let dir = state_dir("probe-failure-guard");
+    let args = openape_daemon::boot::Args::parse_from([
+        "openaped",
+        "--state-dir",
+        dir.to_str().expect("状态目录"),
+    ]);
+    let state = openape_daemon::boot::build_state(&args, Arc::new(Metrics::new()))
+        .await
+        .expect("启动状态");
+    let service = OpenApeService::new(state);
+    service
+        .set_config(Request::new(p::ConfigDocument {
+            toml: format!("schema_version = 2\nxcp_udp = \"{addr}\"\ndaq_event = 0\n"),
+        }))
+        .await
+        .expect("设置 UDP 配置");
+    openape_proto::control_server::Control::connect_ecu(&service, Request::new(p::Empty {}))
+        .await
+        .expect("连接模拟 ECU");
+
+    let audit = AuditLog::open(&dir).expect("审计日志");
+    audit
+        .append(&AuditRecord {
+            at: Timestamp::from_unix_ms(1_709_210_096_789),
+            actor: "human:baseline".to_owned(),
+            symbol: Symbol::new("cal_kp").expect("合法符号"),
+            address: Address::new(0x1000),
+            before: vec![0x01, 0x02],
+            after: vec![0x03, 0x04],
+            mode: SourceMode::WithA2l,
+        })
+        .expect("预置基线审计");
+
+    let grant = service
+        .acquire(Request::new(p::ActorRequest {
+            kind: "human".to_owned(),
+            name: "alice".to_owned(),
+        }))
+        .await
+        .expect("申请写权")
+        .into_inner();
+    let before = service
+        .effective(Request::new(p::Empty {}))
+        .await
+        .expect("回读基线配置")
+        .into_inner();
+    let holder_before = service
+        .get_holder(Request::new(p::Empty {}))
+        .await
+        .expect("基线写权")
+        .into_inner();
+    let audit_before = service
+        .list_audit(Request::new(p::Empty {}))
+        .await
+        .expect("基线审计")
+        .into_inner();
+
+    let probed = service
+        .probe(Request::new(p::ConfigDocument {
+            toml: "schema_version = 2\nchannel = \"openape-no-such-can9\"\n".to_owned(),
+        }))
+        .await
+        .expect("探测调用")
+        .into_inner();
+    assert!(!probed.ok, "已建链时探测必须失败");
+    assert_eq!(probed.device_lock, "busy", "活动连接不能被探测抢占");
+    assert!(
+        probed.message.contains("不抢占活动连接"),
+        "{}",
+        probed.message
+    );
+
+    let after = service
+        .effective(Request::new(p::Empty {}))
+        .await
+        .expect("失败后配置回读")
+        .into_inner();
+    assert_eq!(
+        after.config_revision, before.config_revision,
+        "探测失败不得换代次"
+    );
+    assert_eq!(after.digest, before.digest, "探测失败不得替换配置摘要");
+    assert_eq!(after.toml, before.toml, "探测失败不得改写有效配置");
+
+    let holder_after = service
+        .get_holder(Request::new(p::Empty {}))
+        .await
+        .expect("失败后写权")
+        .into_inner();
+    assert_eq!(
+        holder_after.actor, holder_before.actor,
+        "探测失败不得释放或替换写权"
+    );
+    let denied = service
+        .acquire(Request::new(p::ActorRequest {
+            kind: "human".to_owned(),
+            name: "bob".to_owned(),
+        }))
+        .await
+        .expect_err("原写权仍应保留");
+    assert_eq!(denied.code(), Code::AlreadyExists, "原写权不得被探测清掉");
+
+    let audit_after = service
+        .list_audit(Request::new(p::Empty {}))
+        .await
+        .expect("失败后审计")
+        .into_inner();
+    assert_eq!(audit_after, audit_before, "探测失败不得追加或改写审计");
+
+    let mut release = Request::new(p::Empty {});
+    release
+        .metadata_mut()
+        .insert("x-openape-lease", grant.token.parse().expect("写权令牌"));
+    service.release(release).await.expect("原写权仍可释放");
+    assert!(
+        service
+            .get_holder(Request::new(p::Empty {}))
+            .await
+            .expect("释放后写权")
+            .into_inner()
+            .actor
+            .is_empty(),
+        "释放后写权应为空"
+    );
+
+    openape_proto::control_server::Control::disconnect(&service, Request::new(p::Empty {}))
+        .await
+        .expect("断开模拟 ECU");
+    slave.abort();
+    let _ = slave.await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

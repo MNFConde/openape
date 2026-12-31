@@ -2271,5 +2271,15 @@ async fn human_takeover_during_inflight_batch_records_committed_transaction() {
     harness.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_batch_rollback_audit_is_separate_and_redacts_tokens() {
+    interaction::failed_batch_rollback_audit_is_separate_and_redacts_tokens().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn journal_result_failure_keeps_later_takeover_quarantined() {
+    interaction::journal_result_failure_keeps_later_takeover_quarantined().await;
+}
+
 #[path = "transaction/interaction.rs"]
 mod interaction;

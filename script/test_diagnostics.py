@@ -344,9 +344,9 @@ class ManifestTests(unittest.TestCase):
             "software", "virtual-bus", "udp-sim-ecu",
             "native-fake", "udp-probe", "replay",
         ])
-        self.assertEqual(loaded["case_count"], 100)
-        self.assertEqual(loaded["platform_case_counts"], {"linux": 100, "windows": 100})
-        self.assertEqual(len(loaded["cases"]), 100)
+        self.assertEqual(loaded["case_count"], 118)
+        self.assertEqual(loaded["platform_case_counts"], {"linux": 118, "windows": 118})
+        self.assertEqual(len(loaded["cases"]), 118)
 
     def test_manifest_cases_have_unique_keys_complete_fields_and_recomputable_fixtures(self):
         manifest = self.manifest()
@@ -359,7 +359,7 @@ class ManifestTests(unittest.TestCase):
             for platform in case["platforms"]
         ]
         self.assertEqual(len(platform_keys), len(set(platform_keys)))
-        self.assertEqual(len(platform_keys), 200)
+        self.assertEqual(len(platform_keys), 236)
         self.assertIn("M5-30.03", {case["step"] for case in cases})
 
         for case in cases:
@@ -944,6 +944,34 @@ class PlanTests(unittest.TestCase):
 
 
 class RunTests(unittest.TestCase):
+    def test_listener_must_refuse_an_actual_connection(self):
+        with diagnostics.socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(64)
+            address = listener.getsockname()
+            with self.assertRaisesRegex(ValueError, "监听端口"):
+                diagnostics._check_listener_closed(address)
+            client, _ = listener.accept()
+            client.close()
+        self.assertEqual(diagnostics._check_listener_closed(address), 1)
+
+    def test_device_locks_must_be_reacquirable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder) / "openape-locks"
+            directory.mkdir()
+            path = directory / "64656d6f-61.lock"
+            with path.open("w+b") as stream:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream, fcntl.LOCK_EX)
+                with self.assertRaisesRegex(ValueError, "设备锁"):
+                    diagnostics._check_device_locks(folder)
+            self.assertEqual(diagnostics._check_device_locks(folder), 1)
+
+
     @staticmethod
     def run_fixtures():
         path = ROOT / "crates" / "script" / "tests" / "isolation.rs"
@@ -977,7 +1005,7 @@ class RunTests(unittest.TestCase):
             with (
                 patch.object(diagnostics, "plan", return_value=cases),
                 patch.object(diagnostics, "verify", return_value=1),
-                patch.object(diagnostics.subprocess, "run") as run,
+                patch.object(diagnostics, "_run_test") as run,
             ):
                 run.side_effect = self.fake_run
                 self.assertEqual(diagnostics.run(root, "linux", "a" * 40), 1)
@@ -996,17 +1024,17 @@ class RunTests(unittest.TestCase):
             self.assertEqual(rows[0]["observed"]["scope"], diagnostics.TEST_SCOPE)
             self.assertEqual(rows[0]["observed"]["passed"], 1)
             self.assertEqual(rows[0]["cleanup_receipt"], diagnostics.cleanup_receipt(
-                diagnostics.TEST_SCOPE, 0) | {"case_id": rows[0]["case_id"], "attachment_sha256": rows[0]["sha256"]})
+                diagnostics.TEST_SCOPE, 0, descendants=0, locks=0, listeners=0) | {"case_id": rows[0]["case_id"], "attachment_sha256": rows[0]["sha256"]})
 
     @staticmethod
-    def fake_run(command, **kwargs):
-        kwargs["stdout"].write((
+    def fake_run(binary, row, output, **kwargs):
+        output.write((
             "running 1 test\n"
             "test compile_failure_stays_local ... ok\n"
             "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
             "0 filtered out; finished in 0.00s\n"
         ).encode())
-        return SimpleNamespace(returncode=0)
+        return 0
 
     def test_run_fails_cleanly_when_isolated_tmpdir_cannot_be_removed(self):
         tmp = ROOT / "tmp"
@@ -1031,15 +1059,15 @@ class RunTests(unittest.TestCase):
             }]
             scratch = None
 
-            def locked_run(command, **kwargs):
+            def locked_run(*args, **kwargs):
                 nonlocal scratch
                 scratch = Path(kwargs["env"]["TMPDIR"])
-                return self.fake_run(command, **kwargs)
+                return self.fake_run(*args, **kwargs)
 
             with (
                 patch.object(diagnostics, "plan", return_value=cases),
                 patch.object(diagnostics, "verify", return_value=1),
-                patch.object(diagnostics.subprocess, "run", side_effect=locked_run),
+                patch.object(diagnostics, "_run_test", side_effect=locked_run),
                 patch.object(diagnostics.shutil, "rmtree", side_effect=OSError("locked")),
             ):
                 with self.assertRaisesRegex(ValueError, "清理失败"):
@@ -1070,7 +1098,7 @@ class RunTests(unittest.TestCase):
                 "fixtures": self.run_fixtures(),
             }
             with patch.object(diagnostics, "verify", return_value=1), \
-                    patch.object(diagnostics.subprocess, "run") as run:
+                    patch.object(diagnostics, "_run_test") as run:
                 commit.write_text("b" * 40, encoding="utf8")
                 with patch.object(diagnostics, "plan", return_value=[row]):
                     with self.assertRaises(ValueError):
@@ -1100,7 +1128,7 @@ class RunTests(unittest.TestCase):
             )
             row = {"target": diagnostics.GUIDE, "fixtures": guide["fixtures"]}
             with patch.object(diagnostics, "plan", return_value=[row]), \
-                    patch.object(diagnostics.subprocess, "run") as run:
+                    patch.object(diagnostics, "_run_test") as run:
                 with self.assertRaisesRegex(ValueError, "候选包夹具摘要"):
                     diagnostics.run(root, "linux", "a" * 40)
             run.assert_not_called()
@@ -1203,6 +1231,13 @@ class GuideTests(unittest.TestCase):
 
     def test_guide_executes_discovered_commands_and_reacquires(self):
         class FakeSocket:
+            def settimeout(self, seconds):
+                pass
+
+            def connect_ex(self, address):
+                import errno
+                return errno.ECONNREFUSED
+
             def __enter__(self):
                 return self
 
@@ -1255,12 +1290,12 @@ class GuideTests(unittest.TestCase):
             patch.object(diagnostics.subprocess, "Popen", return_value=FakeProcess()),
             patch.object(diagnostics.subprocess, "run", side_effect=fake_run),
         ):
-            drill.return_value = 0
+            drill.return_value = (0, 1, 0)
             payload, receipt = diagnostics.guide(self.package, "linux", "openaped")
 
         drill.assert_called_once_with(self.package, "linux", "openaped")
         self.assertEqual(json.loads(payload), diagnostics.SUMMARY)
-        self.assertEqual(receipt, diagnostics.cleanup_receipt(diagnostics.GUIDE_SCOPE, 0))
+        self.assertEqual(receipt, diagnostics.cleanup_receipt(diagnostics.GUIDE_SCOPE, 0, descendants=None, locks=0, listeners=2))
         self.assertEqual(discovered, [(self.package, "linux", "127.0.0.1:43210")])
         self.assertEqual(sessions, [self.commands, [self.commands[0], self.commands[-1]]])
 
@@ -1332,7 +1367,8 @@ class EvidenceTests(unittest.TestCase):
             row["cleanup_receipt"] = diagnostics.cleanup_receipt(
                 diagnostics.GUIDE_SCOPE if row["target"] == diagnostics.GUIDE
                 else diagnostics.TEST_SCOPE,
-                0,
+                0, descendants=None if row["target"] == diagnostics.GUIDE else 0,
+                    locks=0, listeners=2 if row["target"] == diagnostics.GUIDE else 0,
             )
             row.update(status="passed", elapsed=1, exit_code=0, sha256=self.sha256(path))
             row["cleanup_receipt"].update(case_id=row["case_id"], attachment_sha256=row["sha256"])
@@ -1503,6 +1539,10 @@ class EvidenceTests(unittest.TestCase):
                     self.verify()
 
         for label, mutate in (
+            ("fake_lock_count", lambda receipt: receipt.__setitem__("device_locks_reacquired", True)),
+            ("missing_observation", lambda receipt: receipt.__setitem__("observed_descendants", None)),
+            ("wrong_process_scope", lambda receipt: receipt.__setitem__("process_scope", "guide-children")),
+            ("unobserved_port", lambda receipt: receipt.__setitem__("listeners_closed", 1)),
             ("false_isolated", lambda receipt: receipt.__setitem__("isolated_tmpdir", False)),
             ("false_removed", lambda receipt: receipt.__setitem__("removed", False)),
             ("false_absent", lambda receipt: receipt.__setitem__("absent", False)),

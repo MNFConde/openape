@@ -56,6 +56,7 @@ ELAPSED_GRACE_SECONDS = 1
 CLEANUP_RECEIPT_KEYS = {
     "scope", "isolated_tmpdir", "entries_removed", "removed", "absent",
     "process_exited", "exit_code", "case_id", "attachment_sha256",
+    "process_scope", "observed_descendants", "device_locks_reacquired", "listeners_closed",
 }
 TEST_RESULT_PATTERN = re.compile(
     r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
@@ -257,6 +258,7 @@ def validate_manifest(document, root=ROOT):
     seen = set()
     used = set()
     fixture_formats = {}
+    fixture_digests = {}  # 仅在本次清单校验内复用同路径、同格式的实测摘要。
     observed_counts = {platform: 0 for platform in PLATFORMS}
     for index, case in enumerate(cases):
         label = f"cases[{index}]"
@@ -299,8 +301,10 @@ def validate_manifest(document, root=ROOT):
             require(previous_format is None or previous_format == entry["format"],
                     f"夹具格式冲突: {entry['path']}")
             fixture_formats[entry["path"]] = entry["format"]
-            path = _safe_file(root, entry["path"], fixture_label)
-            require(fixture_file_digest(path, entry["format"]) == entry["sha256"],
+            if previous_format is None:
+                path = _safe_file(root, entry["path"], fixture_label)
+                fixture_digests[entry["path"]] = fixture_file_digest(path, entry["format"])
+            require(fixture_digests[entry["path"]] == entry["sha256"],
                     f"夹具摘要不匹配: {entry['path']}")
         used.update(paths)
         require(isinstance(case["fixture_sha256"], str)
@@ -574,7 +578,77 @@ def _stop_process(proc, label):
     require(proc.poll() is not None, f"{label}仍在运行")
 
 
-def cleanup_receipt(scope, entries_removed):
+def _check_device_locks(scratch):
+    """只复核当前用例隔离目录中仍在的设备锁，拒绝跟随链接。"""
+    directory = Path(scratch) / "openape-locks"
+    require(not directory.is_symlink() and not getattr(directory, "is_junction", lambda: False)(),
+            "设备锁目录不能是链接")
+    if not directory.exists():
+        return 0
+    require(directory.is_dir(), "设备锁路径不是目录")
+    count = 0
+    for path in directory.glob("*.lock"):
+        require(not path.is_symlink() and path.is_file() and path.stat().st_nlink == 1,
+                "设备锁不是独立普通文件")
+        try:
+            with path.open("r+b") as stream:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(stream, fcntl.LOCK_UN)
+        except OSError as error:
+            raise ValueError("无法重新取得设备锁") from error
+        count += 1
+    return count
+
+
+def _check_listener_closed(address):
+    # 主动连接能区分已关闭的监听器和 TCP TIME_WAIT，不向端口发送业务请求。
+    import errno
+    # WSL 回环转发可能短暂保留旧监听，必须实测拒绝，超时不算成功。
+    deadline = time.monotonic() + 5
+    while True:
+        with socket.socket() as probe:
+            probe.settimeout(3)
+            code = probe.connect_ex(address)
+        if code in (errno.ECONNREFUSED, getattr(errno, "WSAECONNREFUSED", 10061)):
+            return 1
+        require(code == 0 and time.monotonic() < deadline, "诊断监听端口未确认关闭")
+        time.sleep(.1)
+
+
+def _scratch_env(path):
+    return dict(os.environ, TMPDIR=str(path), TMP=str(path), TEMP=str(path))
+
+
+def _run_test(binary, row, output, env):
+    from diagnostic_process import run_guarded
+    display = ["--show-output"] if "recovery" in row else []
+    result, tree = run_guarded(
+        [str(binary.resolve()), "--exact", row["expected"], "--color", "never", *display],
+        cwd=ROOT, env=env, timeout=CASE_TIMEOUT_SECONDS)
+    output.write(result.stdout.encode("utf8"))
+    require(tree["timed_out"] is False, f"诊断用例超时: {row['expected']}")
+    require(tree["guard_passed"] is True and tree["observation_complete"] is True
+            and tree["process_tree_exited"] is True
+            and tree["cleanup_attempted"] is False and not tree["errors"]
+            and tree["remaining_pids"] == [], "用例进程树未正常退出或观测不完整")
+    require(result.returncode == 0 and tree["returncode"] == 0,
+            f"诊断用例失败: {row['expected']} 退出码 {result.returncode}")
+    if tree["platform"] == "windows":
+        # Job 包含等待放行的包装器和实际测试程序，两者都不是测试的后代。
+        total = tree["job_total_processes"]
+        require(type(total) is int and total >= 2 and tree["job_active_processes"] == 0,
+                "Windows 诊断 Job 进程计数不符")
+        return total - 2
+    return len(tree["observed_descendant_pids"])
+
+
+def cleanup_receipt(scope, entries_removed, *, descendants, locks, listeners):
     require(scope in (TEST_SCOPE, GUIDE_SCOPE), "清理回执范围无效")
     require(type(entries_removed) is int and entries_removed >= 0, "清理条目计数无效")
     return {
@@ -584,6 +658,10 @@ def cleanup_receipt(scope, entries_removed):
         "removed": True,
         "absent": True,
         "process_exited": True,
+        "process_scope": "isolated-tree" if scope == TEST_SCOPE else "guide-children",
+        "observed_descendants": descendants,
+        "device_locks_reacquired": locks,
+        "listeners_closed": listeners,
         "exit_code": 0 if scope == TEST_SCOPE else None,
     }
 
@@ -600,10 +678,17 @@ def validate_cleanup_receipt(case, receipt, expected_hash):
     require(receipt["removed"] is True and receipt["absent"] is True,
             "清理回执未确认临时目录已移除")
     require(receipt["process_exited"] is True, "清理回执未确认进程退出")
+    for field in ("device_locks_reacquired", "listeners_closed"):
+        require(type(receipt[field]) is int and receipt[field] >= 0, f"清理回执 {field} 无效")
+    descendants = receipt["observed_descendants"]
     if scope == TEST_SCOPE:
+        require(receipt["process_scope"] == "isolated-tree" and type(descendants) is int
+                and descendants >= 0 and receipt["listeners_closed"] == 0, "测试进程观测不符")
         require(type(receipt["exit_code"]) is int and receipt["exit_code"] == 0,
                 "清理回执退出码不符")
     else:
+        require(receipt["process_scope"] == "guide-children" and descendants is None
+                and receipt["listeners_closed"] == 2, "指南监听或进程观测不符")
         # 指南由多个进程组成，daemon 由执行器显式终止，不虚构统一退出码。
         require(receipt["exit_code"] is None, "指南清理回执不应有统一退出码")
     return receipt
@@ -616,10 +701,9 @@ def guide(package, platform, daemon):
     addr = f"127.0.0.1:{address[1]}"
     cli = [package / executable(platform, "openape"), "--via-daemon=http://" + addr, "session"]
     commands = discover_guide(package, platform, addr)
-    with _isolated_scratch("openape-diag-guide-",
-                           directory=str(package.parent)) as (state, cleanup):
+    with _isolated_scratch("openape-diag-guide-") as (state, cleanup):
         proc = subprocess.Popen([daemon, "--listen", addr, "--state-dir", state],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                env=_scratch_env(state), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             _guide_wait_ready(proc, address, "诊断服务")
 
@@ -634,9 +718,13 @@ def guide(package, platform, daemon):
             require(again[0]["result"]["config_revision"] == 2 and again[1]["result"] == "exit")
         finally:
             _stop_process(proc, "诊断服务")
-    drill_entries = guide_write_drill(package, platform, daemon)
+        closed = _check_listener_closed(address)
+        locks = _check_device_locks(state)
+    drill_entries, drill_closed, drill_locks = guide_write_drill(package, platform, daemon)
     payload = json.dumps(dict(report, reacquired=True, demo_restored=True), sort_keys=True).encode()
-    return payload, cleanup_receipt(GUIDE_SCOPE, cleanup["entries_removed"] + drill_entries)
+    return payload, cleanup_receipt(GUIDE_SCOPE, cleanup["entries_removed"] + drill_entries,
+                                    descendants=None, locks=locks + drill_locks,
+                                    listeners=closed + drill_closed)
 
 
 def guide_write_drill(package, platform, daemon):
@@ -680,7 +768,7 @@ def guide_write_drill(package, platform, daemon):
 
     with _isolated_scratch("openape-guide-drill-") as (state, cleanup):
         proc = subprocess.Popen([daemon, "--demo", "--listen", addr, "--state-dir", state],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                env=_scratch_env(state), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         session = None
         try:
             _guide_wait_ready(proc, ("127.0.0.1", port), "指南演练 daemon ")
@@ -756,7 +844,9 @@ def guide_write_drill(package, platform, daemon):
                     _stop_process(session, "指南演练 session")
             finally:
                 _stop_process(proc, "指南演练 daemon")
-    return cleanup["entries_removed"]
+        closed = _check_listener_closed(("127.0.0.1", port))
+        locks = _check_device_locks(state)
+    return cleanup["entries_removed"], closed, locks
 
 
 def recovery_evidence(case, log):
@@ -849,24 +939,16 @@ def run(root, platform, commit):
             require(digest(binary) == row["input_sha256"], "测试夹具摘要与预期结果不匹配")
             # Windows 的 WSL 共享目录不支持系统文件锁。临时状态使用执行端本地卷。
             with _isolated_scratch("openape-diag-") as (scratch, cleanup):
-                display = ["--show-output"] if "recovery" in row else []
+                env = _scratch_env(scratch)
+                env.update(OPENAPE_TEST_DAEMON=str(daemon),
+                           OPENAPE_TEST_WORKER=str(worker),
+                           OPENAPE_TEST_SCRIPT_WORKER=str(worker),
+                           OPENAPE_TEST_CLI=str(package / executable(platform, "openape")))
                 with path.open("xb") as output:
-                    try:
-                        result = subprocess.run(
-                            [binary, "--exact", row["expected"], "--color", "never", *display],
-                            env=dict(os.environ, TMPDIR=str(scratch), TMP=str(scratch),
-                                     TEMP=str(scratch),
-                                     OPENAPE_TEST_DAEMON=str(daemon),
-                                     OPENAPE_TEST_WORKER=str(worker),
-                                     OPENAPE_TEST_SCRIPT_WORKER=str(worker),
-                                     OPENAPE_TEST_CLI=str(package / executable(platform, "openape"))),
-                            stdout=output, stderr=subprocess.STDOUT,
-                            timeout=CASE_TIMEOUT_SECONDS, check=False)
-                    except subprocess.TimeoutExpired as error:
-                        raise ValueError(f"诊断用例超时: {row['expected']}") from error
-                require(result.returncode == 0,
-                        f"诊断用例失败: {row['expected']} 退出码 {result.returncode}")
-            receipt = cleanup_receipt(TEST_SCOPE, cleanup["entries_removed"])
+                    descendants = _run_test(binary, row, output, env=env)
+                locks = _check_device_locks(scratch)
+            receipt = cleanup_receipt(TEST_SCOPE, cleanup["entries_removed"],
+                                      descendants=descendants, locks=locks, listeners=0)
         row["observed"] = observed_evidence(row, path.read_text(encoding="utf8"))
         row.update(status="passed", elapsed=time.monotonic() - start, exit_code=0, sha256=digest(path))
         row["cleanup_receipt"] = dict(receipt, case_id=row["case_id"], attachment_sha256=row["sha256"])

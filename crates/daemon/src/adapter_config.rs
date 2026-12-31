@@ -991,8 +991,21 @@ pub(crate) fn check_document(
     }
 }
 
-/// 只读探测：显式占设备锁，失败、取消、超时都释放，禁止抢占活动连接。
+/// 同步驱动不在 Tokio 线程上打开。超时或取消时，驱动返回前不复用探测槽。
 pub(crate) async fn probe_document(service: &OpenApeService, text: &str) -> proto::ConfigProbe {
+    let backend = service.state.backend;
+    probe_with(service, text, move |target| {
+        let bus = openape_assembly::backend::open(backend, target).map_err(|e| e.to_string())?;
+        Ok(bus.backend().to_owned())
+    })
+    .await
+}
+
+async fn probe_with(
+    service: &OpenApeService,
+    text: &str,
+    open: impl FnOnce(&str) -> Result<String, String> + Send + 'static,
+) -> proto::ConfigProbe {
     let candidate = match BootConfig::from_toml(text)
         .and_then(|parsed| parsed.with_overrides(&service.state.overrides))
     {
@@ -1006,22 +1019,6 @@ pub(crate) async fn probe_document(service: &OpenApeService, text: &str) -> prot
             };
         }
     };
-    let (linked, channel_in_use) = {
-        let link = service.state.link().await;
-        (
-            link.info().is_some() || link.session().is_some(),
-            link.channel().map(str::to_owned),
-        )
-    };
-    if linked {
-        return proto::ConfigProbe {
-            ok: false,
-            message: "本进程正在接管设备：探测不抢占活动连接".to_owned(),
-            channel: channel_in_use.unwrap_or_default(),
-            device_lock: "busy".to_owned(),
-            ..Default::default()
-        };
-    }
     let ConnectionConfig::Channel { channel } = candidate.connection().clone() else {
         return proto::ConfigProbe {
             ok: false,
@@ -1030,7 +1027,6 @@ pub(crate) async fn probe_document(service: &OpenApeService, text: &str) -> prot
             ..Default::default()
         };
     };
-    let backend = service.state.backend;
     let budget = Duration::from_millis(
         candidate
             .adapter()
@@ -1039,50 +1035,66 @@ pub(crate) async fn probe_document(service: &OpenApeService, text: &str) -> prot
             .unwrap_or(2_000),
     );
     let started = Instant::now();
+    let failed = |message: String, lock: &str| proto::ConfigProbe {
+        channel: channel.clone(),
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        message,
+        device_lock: lock.to_owned(),
+        ..Default::default()
+    };
+    let Ok(slot) = service.state.probe_slot.clone().try_acquire_owned() else {
+        return failed("已有探测未结束，禁止重复打开设备".into(), "busy");
+    };
     let target = channel.clone();
-    // 打开即占设备锁。成功、失败、取消或超时都在 `Arc` 掉出作用域时释放。
-    if let Err(status) = service.state.interaction.check() {
-        return proto::ConfigProbe {
-            ok: false,
-            message: status.message().to_owned(),
-            device_lock: "released".to_owned(),
-            ..Default::default()
-        };
+    let state = service.state.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // 使用有界的独立线程，使阻塞的厂商调用不会拖住运行时退出。
+    let launch = std::thread::Builder::new()
+        .name("openape-probe".into())
+        .spawn(move || {
+            let result = (|| {
+                let link = state
+                    .link
+                    .try_read()
+                    .map_err(|_| ("连接切换中，探测不抢占活动连接".to_owned(), "busy"))?;
+                if link.info().is_some() || link.session().is_some() {
+                    return Err(("本进程正在接管设备：探测不抢占活动连接".to_owned(), "busy"));
+                }
+                drop(link);
+                state
+                    .interaction
+                    .check()
+                    .map_err(|status| (status.message().to_owned(), "released"))?;
+                if tx.is_closed() || started.elapsed() >= budget {
+                    return Err(("探测发送前已取消或超时".to_owned(), "released"));
+                }
+                open(&target).map_err(|reason| (reason, "released"))
+            })();
+            drop(slot);
+            let _ = tx.send(result);
+        });
+    if let Err(error) = launch {
+        return failed(format!("无法启动探测：{error}"), "released");
     }
-    let opened = tokio::time::timeout(budget, async move {
-        openape_assembly::backend::open(backend, &target)
-    })
-    .await;
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    match opened {
-        Ok(Ok(bus)) => {
-            let backend_name = bus.backend().to_owned();
-            drop(bus);
-            proto::ConfigProbe {
-                ok: true,
-                message: "通道探测成功，设备锁已释放".to_owned(),
-                channel,
-                backend: backend_name,
-                elapsed_ms,
-                device_lock: "released".to_owned(),
-            }
-        }
-        Ok(Err(fault)) => proto::ConfigProbe {
-            ok: false,
-            message: fault.to_string(),
+    let remaining = budget.saturating_sub(started.elapsed());
+    match tokio::time::timeout(remaining, rx).await {
+        Ok(Ok(Ok(backend))) if started.elapsed() < budget => proto::ConfigProbe {
+            ok: true,
+            message: "通道探测成功，设备锁已释放".to_owned(),
             channel,
-            elapsed_ms,
+            backend,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             device_lock: "released".to_owned(),
-            ..Default::default()
         },
-        Err(_) => proto::ConfigProbe {
-            ok: false,
-            message: format!("探测超过 {} ms 未返回：设备锁已释放", budget.as_millis()),
-            channel,
-            elapsed_ms,
-            device_lock: "released".to_owned(),
-            ..Default::default()
-        },
+        Ok(Ok(Err((reason, lock)))) => failed(reason, lock),
+        Ok(Err(_)) => failed("探测线程异常退出，请核查设备状态".into(), "busy"),
+        _ => failed(
+            format!(
+                "探测超过 {} ms，驱动可能仍在收尾，请核查后再试",
+                budget.as_millis()
+            ),
+            "busy",
+        ),
     }
 }
 
@@ -1272,5 +1284,52 @@ impl proto::adapter_config_server::AdapterConfig for OpenApeService {
     ) -> Result<Response<proto::ConfigTransactionList>, Status> {
         let tx = self.state.config_tx.lock().await;
         Ok(Response::new(transactions_view(&tx)?))
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::{AppState, OpenApeService, probe_with};
+    use openape_assembly::DeviceLock;
+    use openape_diag::Metrics;
+    use std::{sync::Arc, time::Duration};
+
+    #[tokio::test]
+    async fn slow_open_times_out_without_releasing_the_slot_or_blocking_runtime()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let service = OpenApeService::new(Arc::new(AppState::idle(Arc::new(Metrics::new()))));
+        let text = "schema_version = 2\nchannel = \"probe0\"\n[adapter]\ntimeout_ms = 200\n";
+        let channel = format!("probe-timeout-{}", std::process::id());
+        let name = channel.clone();
+        let (finish, wait) = std::sync::mpsc::channel::<()>();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let slow = probe_with(&service, text, move |_| {
+            let _held = DeviceLock::acquire("test", &name).map_err(|e| e.to_string())?;
+            let _ = started.send(());
+            wait.recv_timeout(Duration::from_secs(4))
+                .map_err(|e| e.to_string())?;
+            Ok("late".into())
+        });
+        tokio::pin!(slow);
+        tokio::select! {
+            result=&mut slow => return Err(format!("驱动等待前已结束：{}",result.message).into()),
+            done=ready=>done?,
+        }
+        let result = slow.await;
+        assert!(
+            !result.ok && result.message.contains("200 ms"),
+            "{}",
+            result.message
+        );
+        assert_eq!(result.device_lock, "busy");
+        assert!(DeviceLock::acquire("test", &channel).is_err());
+        let duplicate = probe_with(&service, text, |_| panic!("重复打开设备")).await;
+        assert!(!duplicate.ok && duplicate.message.contains("已有探测"));
+        finish.send(())?;
+        let slot = tokio::time::timeout(Duration::from_secs(2), service.state.probe_slot.acquire())
+            .await??;
+        let _held = DeviceLock::acquire("test", &channel).map_err(|e| e.to_string())?;
+        drop(slot);
+        Ok(())
     }
 }

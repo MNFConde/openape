@@ -124,7 +124,8 @@ class CandidateGateTests(unittest.TestCase):
                 row["cleanup_receipt"] = diagnostics.cleanup_receipt(
                     diagnostics.GUIDE_SCOPE if row["target"] == diagnostics.GUIDE
                     else diagnostics.TEST_SCOPE,
-                    0,
+                    0, descendants=None if row["target"] == diagnostics.GUIDE else 0,
+                    locks=0, listeners=2 if row["target"] == diagnostics.GUIDE else 0,
                 )
                 row.update(status="passed", elapsed=1, exit_code=0,
                            sha256=self.sha256(path))

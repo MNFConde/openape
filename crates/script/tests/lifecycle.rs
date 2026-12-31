@@ -3,6 +3,9 @@
 // 集成测试里的 expect 是断言手段：失败即测试失败，不走生产那道门。
 #![allow(clippy::expect_used)]
 
+#[path = "lifecycle/m9_03_18.rs"]
+mod m9_03_18;
+
 use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1038,4 +1041,19 @@ fn rollback_initialization_failure_disables_for_review() {
     assert!(host.disabled().is_some());
     assert!(host.submit(BatchIn::empty(1, 0, 1, 1_000)).is_err());
     assert_eq!(host.pending_intents(), 0);
+}
+
+#[test]
+fn migration_failure_keeps_old_generation_and_does_not_run_warmup() {
+    m9_03_18::migration_failure_keeps_old_generation_and_does_not_run_warmup()
+}
+
+#[test]
+fn concurrent_swaps_from_the_same_generation_have_one_winner() {
+    m9_03_18::concurrent_swaps_from_the_same_generation_have_one_winner()
+}
+
+#[test]
+fn swap_drains_pending_batch_and_discards_its_late_output() {
+    m9_03_18::swap_drains_pending_batch_and_discards_its_late_output()
 }

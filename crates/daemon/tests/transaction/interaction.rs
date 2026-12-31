@@ -356,8 +356,7 @@ fn batched_receipts_keep_item_audit_request_summary_and_logs_token_free() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_batch_rollback_audit_is_separate_and_redacts_tokens() {
+pub(super) async fn failed_batch_rollback_audit_is_separate_and_redacts_tokens() {
     let scenario = SimScenario::new().with_fault(FaultPoint::once(
         CommandCode::Download,
         1,
@@ -410,6 +409,16 @@ async fn failed_batch_rollback_audit_is_separate_and_redacts_tokens() {
     assert!(!result.committed, "部分写失败不能误报已提交");
     assert!(result.unrestored.is_empty(), "两项都应恢复成功");
     assert_eq!(
+        downloads(&harness.trace),
+        vec![
+            (0x1000, vec![0xaa, 0xbb]),
+            (0x1002, vec![0xcc, 0xdd]),
+            (0x1002, vec![0x30, 0x40]),
+            (0x1000, vec![0x10, 0x20]),
+        ],
+        "失败路径必须恰好下发两次新值与两次逆序恢复"
+    );
+    assert_eq!(
         interactive_read_hex(&mut clients.reader, &interaction_token, "0x1000", 4).await,
         "10203040",
         "失败后两项应恢复原值"
@@ -460,8 +469,8 @@ async fn failed_batch_rollback_audit_is_separate_and_redacts_tokens() {
     assert_state_dir_omits_tokens(&harness.dir, &[&interaction_token, &lease_token]);
     harness.stop().await;
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn journal_result_failure_keeps_later_takeover_quarantined() {
+
+pub(super) async fn journal_result_failure_keeps_later_takeover_quarantined() {
     let mut ecu = SimEcu::new(SimEcuConfig::default_ids());
     ecu.poke(0x1000, &[0x10, 0x20]);
     let (harness, paused, release) = start_paused(ecu, "journal-failure-takeover").await;
@@ -529,11 +538,33 @@ async fn journal_result_failure_keeps_later_takeover_quarantined() {
         .expect("批写任务")
         .expect_err("写事务结果不可落盘时必须返回 DataLoss");
     assert_eq!(failure.code(), Code::DataLoss);
+    let expected_downloads = vec![(0x1000, vec![0xaa, 0xbb])];
     assert_eq!(
         downloads(&harness.trace),
-        vec![(0x1000, vec![0xaa, 0xbb])],
+        expected_downloads,
         "结果落盘失败不得触发重复下发"
     );
+    let device_calls_after_failure = harness.trace.lock().expect("读取 XCP 轨迹").len();
+    let audit_after_failure = clients
+        .writer
+        .list_audit(Request::new(p::Empty {}))
+        .await
+        .expect("隔离后仍可查询写审计")
+        .into_inner();
+    let pending_path = harness.dir.join("takeover.pending");
+    let takeover_audit_path = harness.dir.join("takeover.jsonl");
+    assert!(
+        !takeover_audit_path.exists(),
+        "结果落盘失败不得生成 takeover.jsonl"
+    );
+    let pending_text =
+        std::fs::read_to_string(&pending_path).expect("结果落盘失败应立即保留待核查登记");
+    let pending: serde_json::Value =
+        serde_json::from_str(&pending_text).expect("待核查登记应是严格 JSON");
+    assert_eq!(pending["reason"].as_str(), Some("batch_journal_failure"));
+    assert_eq!(pending["transaction"].as_str(), Some(tx_id.as_str()));
+    assert_eq!(pending["outcome"].as_str(), Some("unknown"));
+    assert_eq!(pending["requires_review"].as_bool(), Some(true));
 
     std::fs::remove_dir(&journal).expect("移除占位目录");
     std::fs::write(&journal, &original).expect("恢复未闭合写事务账本");
@@ -550,16 +581,69 @@ async fn journal_result_failure_keeps_later_takeover_quarantined() {
     .expect("独立接管不得挂起")
     .expect_err("未闭合批写后独立接管必须被拒");
     assert_eq!(rejected.code(), Code::FailedPrecondition);
-    let pending = std::fs::read_to_string(harness.dir.join("takeover.pending"))
-        .expect("接管被拒后应保留待核查登记");
+    let read_denied = clients
+        .reader
+        .read_memory(interactive(
+            p::ReadRequest {
+                address: "0x1000".into(),
+                len: 2,
+            },
+            &cli_grant.token,
+        ))
+        .await
+        .expect_err("结果落盘失败后旧会话主动读必须被阻断");
+    assert_eq!(read_denied.code(), Code::FailedPrecondition);
+    let write_denied = clients
+        .calibration_a
+        .write_batch(batch_request(
+            vec![raw_write("0x1000", "cc dd")],
+            &cli_grant.token,
+            &lease.token,
+            24,
+        ))
+        .await
+        .expect_err("结果落盘失败后旧会话主动写必须被阻断");
+    assert_eq!(write_denied.code(), Code::FailedPrecondition);
+    let heartbeat_denied = cli_interaction
+        .heartbeat(interactive(p::Empty {}, &cli_grant.token))
+        .await
+        .expect_err("结果落盘失败后旧会话心跳必须被阻断");
+    assert_eq!(heartbeat_denied.code(), Code::FailedPrecondition);
+    let health = clients
+        .reader
+        .health(Request::new(p::Empty {}))
+        .await
+        .expect("隔离后健康查询仍应可用")
+        .into_inner();
+    assert!(health.ok, "隔离不改变健康状态");
+    let audit_after_denials = clients
+        .writer
+        .list_audit(Request::new(p::Empty {}))
+        .await
+        .expect("隔离后写审计仍应可查询")
+        .into_inner();
+    assert_eq!(
+        audit_after_denials, audit_after_failure,
+        "阻断的主动操作不得追加写审计"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&pending_path).expect("读取待核查记录"),
+        pending_text,
+        "接管被拒与主动操作阻断不得改写待核查登记"
+    );
     assert!(
-        pending.contains(&tx_id),
-        "takeover.pending 应含事务号 {tx_id}"
+        !takeover_audit_path.exists(),
+        "失败闭锁期间不得生成 takeover.jsonl"
     );
     assert_eq!(
         downloads(&harness.trace),
-        vec![(0x1000, vec![0xaa, 0xbb])],
-        "接管被拒不得产生额外设备下发"
+        expected_downloads,
+        "接管被拒与主动操作阻断不得产生额外设备下发"
+    );
+    assert_eq!(
+        harness.trace.lock().expect("读取 XCP 轨迹").len(),
+        device_calls_after_failure,
+        "失败闭锁后不得新增任何设备调用"
     );
     harness.stop().await;
 }
