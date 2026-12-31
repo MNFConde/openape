@@ -3,6 +3,7 @@
 mod failure;
 pub use failure::EditorError;
 
+use crate::recording::{TimelineEvent, TimelineOutcome, TimelineSource};
 use openape_diag::ExecutionState;
 use openape_proto::{
     self as p, calibration_client::CalibrationClient,
@@ -227,10 +228,12 @@ pub struct Editor {
     pending_correlation: Option<String>,
     commits: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     timed_commits: Option<tokio::sync::mpsc::UnboundedSender<(Option<u64>, String)>>,
+    non_success_events: Option<tokio::sync::mpsc::UnboundedSender<TimelineEvent>>,
     port: u16,
     actor_kind: &'static str,
     actor_name: &'static str,
     token: Option<String>,
+    lease_seen: Option<(String, u64, std::time::Instant)>,
     drafts: HashMap<String, p::CalibrationValues>,
     metadata: HashMap<String, CalibrationMetadata>,
     staged: Vec<p::CalibrationValues>,
@@ -455,16 +458,27 @@ impl Editor {
         self
     }
 
+    /// 绑定失败及回滚事件接收端，不改变成功提交的元组通知。
+    pub fn with_non_success_events(
+        mut self,
+        events: tokio::sync::mpsc::UnboundedSender<TimelineEvent>,
+    ) -> Self {
+        self.non_success_events = Some(events);
+        self
+    }
+
     /// 创建指向本机 daemon 的编辑器。
     pub fn new(port: u16) -> Self {
         Self {
             port,
             commits: None,
             timed_commits: None,
+            non_success_events: None,
             pending_correlation: None,
             actor_kind: "human",
             actor_name: ACTOR_NAME,
             token: None,
+            lease_seen: None,
             drafts: HashMap::new(),
             metadata: HashMap::new(),
             staged: Vec::new(),
@@ -651,11 +665,13 @@ impl Editor {
     async fn inspect(&mut self) -> Result<String, EditorError> {
         let channel = self.channel().await?;
         let mut lease = WriteLeaseClient::new(channel.clone());
+        let started = std::time::Instant::now();
         let holder = lease
             .get_holder(Request::new(p::Empty {}))
             .await
             .map_err(classify_status)?
             .into_inner();
+        self.observe_holder(Some(&holder), started);
         let mut catalog = CatalogClient::new(channel);
         let items = catalog
             .list_characteristics(Request::new(p::Empty {}))
@@ -676,6 +692,7 @@ impl Editor {
 
     async fn request_lease(&mut self, channel: &Channel) -> Result<p::LeaseGrant, EditorError> {
         let mut client = WriteLeaseClient::new(channel.clone());
+        let started = std::time::Instant::now();
         let grant = client
             .acquire(Request::new(p::ActorRequest {
                 kind: self.actor_kind.to_owned(),
@@ -687,6 +704,7 @@ impl Editor {
         if grant.token.is_empty() {
             return Err("daemon 返回了空写权令牌".into());
         }
+        self.observe_holder(grant.holder.as_ref(), started);
         self.token = Some(grant.token.clone());
         Ok(grant)
     }
@@ -700,6 +718,7 @@ impl Editor {
             .await
             .map_err(classify_status)?;
         self.token = None;
+        self.lease_seen = None;
         self.clear_edits();
         Ok("已释放写权".to_owned())
     }
@@ -849,6 +868,14 @@ impl Editor {
                 render_commit(result, &metadata, &values)
             }
             Err(status) => {
+                if let Some(events) = &self.non_success_events {
+                    let _ = events.send(TimelineEvent {
+                        time_us: None,
+                        source: TimelineSource::Fault,
+                        outcome: TimelineOutcome::Failure,
+                        detail: format!("标定 RPC 返回 {}", status.code()),
+                    });
+                }
                 let (lease_expired, error) = parse_status(&status);
                 if lease_expired {
                     let (detail, diagnostic) = error.into_parts();
@@ -1094,6 +1121,46 @@ impl Editor {
         values: &[p::CalibrationValues],
     ) {
         if !result.committed
+            && let Some(events) = &self.non_success_events
+        {
+            let source = if self.actor_kind == MCP_ACTOR_KIND {
+                TimelineSource::Mcp
+            } else {
+                TimelineSource::Manual
+            };
+            let time_us = readback_us(metadata);
+            let _ = events.send(TimelineEvent {
+                time_us,
+                source,
+                outcome: TimelineOutcome::Failure,
+                detail: format!("{} · 批量标定未提交", self.actor_name),
+            });
+            let restored = metadata
+                .get_bin(p::RECOVERY_HEADER)
+                .and_then(|v| v.to_bytes().ok())
+                .filter(|bytes| valid_recovery(bytes, values.len()))
+                .map_or(0, |bytes| {
+                    bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .filter(|pair| pair[1] == 1)
+                        .count()
+                });
+            if restored > 0 || !result.unrestored.is_empty() {
+                let _ = events.send(TimelineEvent {
+                    time_us,
+                    source,
+                    outcome: TimelineOutcome::Rollback,
+                    detail: format!(
+                        "{} · 已回写核对 {restored} 项 · 未恢复 {} 项",
+                        self.actor_name,
+                        result.unrestored.len()
+                    ),
+                });
+            }
+        }
+        if !result.committed
             || result.written.len() != values.len()
             || (self.commits.is_none() && self.timed_commits.is_none())
         {
@@ -1159,16 +1226,31 @@ impl Editor {
         self.token.is_some()
     }
 
+    /// 最近确认的持有人与保守估算的剩余毫秒。仅供展示，授权仍由服务端逐次验证。
+    pub fn lease_observation(&self) -> Option<(&str, u64)> {
+        let (actor, remaining, started) = self.lease_seen.as_ref()?;
+        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Some((actor, remaining.saturating_sub(elapsed)))
+    }
+
+    fn observe_holder(&mut self, holder: Option<&p::LeaseHolder>, started: std::time::Instant) {
+        self.lease_seen = holder
+            .filter(|h| !h.actor.is_empty())
+            .map(|h| (h.actor.clone(), h.remaining_ms, started));
+    }
+
     fn shared_lease_handle(&self) -> Option<Self> {
         self.token.as_ref()?;
         Some(Self {
             pending_correlation: None,
             commits: None,
             timed_commits: None,
+            non_success_events: None,
             port: self.port,
             actor_kind: self.actor_kind,
             actor_name: self.actor_name,
             token: self.token.clone(),
+            lease_seen: self.lease_seen.clone(),
             drafts: HashMap::new(),
             metadata: HashMap::new(),
             staged: Vec::new(),
@@ -1619,6 +1701,18 @@ fn render_values(values: &p::CalibrationValues) -> String {
     }
 }
 
+fn valid_recovery(bytes: &[u8], count: usize) -> bool {
+    !bytes.is_empty()
+        && bytes.len() <= count * 2
+        && bytes.len().is_multiple_of(2)
+        && bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|pair| usize::from(pair[0]) < count && pair[1] <= 1)
+        && bytes.iter().step_by(2).is_sorted_by(|a, b| a > b)
+}
+
 fn render_commit(
     result: p::BatchWriteResult,
     metadata: &tonic::metadata::MetadataMap,
@@ -1676,18 +1770,7 @@ fn render_commit(
     lines.push(format!("未恢复: {unrestored}"));
     if let Some(raw) = metadata.get_bin(p::RECOVERY_HEADER) {
         match raw.to_bytes() {
-            Ok(bytes)
-                if !committed
-                    && !bytes.is_empty()
-                    && bytes.len() <= values.len() * 2
-                    && bytes.len().is_multiple_of(2)
-                    && bytes
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .all(|pair| usize::from(pair[0]) < values.len() && pair[1] <= 1)
-                    && bytes.iter().step_by(2).is_sorted_by(|a, b| a > b) =>
-            {
+            Ok(bytes) if !committed && valid_recovery(&bytes, values.len()) => {
                 for pair in bytes.as_chunks::<2>().0 {
                     let state = if pair[1] == 1 {
                         "已回写并核对"
@@ -1730,6 +1813,21 @@ fn render_commit(
 mod tests {
     use super::*;
     use openape_diag::Diagnostic;
+
+    #[test]
+    fn holder_observation_expires_without_granting_authority() {
+        let mut editor = Editor::new(1);
+        let now = std::time::Instant::now();
+        let holder = p::LeaseHolder {
+            actor: "other".into(),
+            remaining_ms: 500,
+        };
+        editor.observe_holder(Some(&holder), now - Duration::from_secs(1));
+        assert_eq!(editor.lease_observation(), Some(("other", 0)));
+        assert!(!editor.has_lease());
+        editor.observe_holder(Some(&p::LeaseHolder::default()), now);
+        assert_eq!(editor.lease_observation(), None);
+    }
 
     #[test]
     fn malformed_recovery_never_claims_a_restore() {
@@ -1949,7 +2047,12 @@ mod tests {
         let error = unsent.take_timeout_error();
         assert_eq!(unsent.staged_text(), "a = 5 6\nb = 7 8");
         assert!(error.text().contains("批次未发出"));
-        assert!(error.diagnostic().is_none());
+        let diagnostic = error.diagnostic().expect("发出前超时也应有明确诊断");
+        assert_eq!(diagnostic.execution(), ExecutionState::Rejected);
+        assert_eq!(
+            diagnostic.recovery(),
+            openape_diag::RecoveryState::NotRequired
+        );
     }
 
     fn values(symbol: &str, values: Vec<f64>) -> p::CalibrationValues {

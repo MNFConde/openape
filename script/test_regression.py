@@ -136,7 +136,9 @@ class MatrixTests(unittest.TestCase):
             worker = next(i for i, args in enumerate(commands)
                           if "openape-script" in args and "lifecycle" in args)
             intent = next(i for i, args in enumerate(commands) if "script_intent" in args)
+            desktop = next(i for i, args in enumerate(commands) if "assisted_script" in args)
             self.assertLess(worker, intent, platform)
+            self.assertLess(worker, desktop, platform)
 
     def test_clean_checkout_builds_web_before_daemon_stream(self):
         ids = [scenario.id for scenario in regression.required_scenarios("linux")]
@@ -168,6 +170,9 @@ class MatrixTests(unittest.TestCase):
             "cli-daemon": {
                 "openape-daemon": {"adapter", "config_tx", "script_intent"},
                 "openape-script": {"lifecycle"},
+                "openape-cli": {"assisted", "mcp_resources_prompts", "structured_diagnostics"},
+                "openape-desktop-source": {"assisted_script", "assisted_lease", "assisted_config",
+                                           "assisted_dual", "assisted_formats", "report"},
             },
             "udp-loopback": {
                 "openape-sim-ecu": {"deterministic_scenarios"},

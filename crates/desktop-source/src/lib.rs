@@ -2,7 +2,14 @@
 pub mod analysis;
 pub mod archive;
 pub mod assist;
+pub mod assist_dual;
+pub mod assist_formats;
+pub mod assist_lease;
+pub mod assist_package;
+pub mod assist_probe;
+pub mod assist_raw;
 pub mod assist_read;
+pub mod assist_transaction;
 mod assist_view;
 mod calibration_tools;
 pub mod descriptor;

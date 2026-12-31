@@ -139,7 +139,7 @@ pub(super) async fn check_config(
     render_config_check(reply)
 }
 
-fn bounded_identifier(sanitizer: &mut Sanitizer, raw: &str, max_chars: usize) -> String {
+pub(super) fn bounded_identifier(sanitizer: &mut Sanitizer, raw: &str, max_chars: usize) -> String {
     let text = sanitizer.text(raw, max_chars);
     let mut replaced = false;
     let output = text

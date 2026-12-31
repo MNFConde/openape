@@ -8,8 +8,11 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+clap.workspace = true
+toml.workspace = true
 async-trait.workspace = true
 openape-session.workspace = true
+openape-xcp-proto.workspace = true
 openape-bus.workspace = true
 openape-bus-zlg.workspace = true
 openape-cal-core.workspace = true

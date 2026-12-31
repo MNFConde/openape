@@ -1,5 +1,6 @@
 //! 桌面本机协作。一次监听只处理一个意图，授权不跨请求复用。
 use crate::editor::{Action, CalibrationSnapshot, Editor, EditorLease};
+use crate::recording::TimelineEvent;
 use openape_diag::{Diagnostic, ExecutionState, RecoveryState};
 use openape_proto::AssistedAction;
 use openape_workbench::takeover::{OperationId, Phase};
@@ -64,7 +65,10 @@ pub struct Intent {
     action: AssistedAction,
     commits: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     timed_commits: Option<tokio::sync::mpsc::UnboundedSender<(Option<u64>, String)>>,
+    non_success_events: Option<tokio::sync::mpsc::UnboundedSender<TimelineEvent>>,
     socket: std::net::TcpStream,
+    script: Option<(u16, openape_proto::ScriptVersion)>,
+    transaction: Option<(u16, crate::assist_transaction::ConfigTransactionBinding)>,
     received: tokio::time::Instant,
 }
 
@@ -86,7 +90,14 @@ impl Intent {
             AssistedAction::AdapterConfigTransactions {} => {
                 Some(ReadKind::AdapterConfigTransactions)
             }
+            AssistedAction::AdapterConfigExport {} => Some(ReadKind::AdapterConfigExport),
             AssistedAction::SessionHealth {} => Some(ReadKind::SessionHealth),
+            AssistedAction::RecordingSampleStream {} => Some(ReadKind::RecordingSampleStream),
+            AssistedAction::AdapterVersionedSubscription {} => {
+                Some(ReadKind::AdapterVersionedSubscription)
+            }
+            AssistedAction::TelemetryStreamValues {} => Some(ReadKind::TelemetryStreamValues),
+            AssistedAction::ObservationStreamMixed {} => Some(ReadKind::ObservationStreamMixed),
             AssistedAction::MemoryRead { address, len } => {
                 openape_proto::parse_memory_read_address(address)
                     .map(|address| ReadKind::MemoryRead { address, len: *len })
@@ -148,9 +159,132 @@ impl Intent {
             action,
             commits: None,
             timed_commits: None,
+            non_success_events: None,
             socket: socket.into_std().map_err(|e| e.to_string())?,
+            script: None,
+            transaction: None,
             received: tokio::time::Instant::now(),
         })
+    }
+
+    /// 仅在本地待确认面板显示，不写入协作历史，也不发送给订阅者。
+    pub fn review_detail(&self) -> Option<String> {
+        match &self.action {
+            AssistedAction::ScriptHostRuntime { source, .. }
+            | AssistedAction::ScriptIntentWrite { source, .. }
+                if !source.is_empty() =>
+            {
+                Some(
+                    source
+                        .lines()
+                        .enumerate()
+                        .map(|(index, line)| {
+                            let visible = line
+                                .chars()
+                                .flat_map(char::escape_debug)
+                                .collect::<String>();
+                            format!("{:04}  {visible}", index + 1)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            }
+            AssistedAction::ProjectA2lExport {
+                measurements,
+                characteristics,
+            } => Some(format!("观测 {measurements:?}\n标定 {characteristics:?}")),
+            _ => None,
+        }
+    }
+
+    /// 只有受控脚本意图写入归入脚本事件。
+    pub fn is_script_write(&self) -> bool {
+        matches!(self.action, AssistedAction::ScriptIntentWrite { .. })
+    }
+
+    /// 供人工审批逐项展示的原始字节差异，未经审批不申请任何写权。
+    pub fn raw_change(
+        &self,
+    ) -> Option<(
+        &openape_proto::CalibrationDatasetInput,
+        &openape_proto::CalibrationDatasetInput,
+    )> {
+        match &self.action {
+            AssistedAction::CalibrationRawWrite { expected, target }
+            | AssistedAction::CalibrationDatasetRestore { expected, target }
+            | AssistedAction::ScriptIntentWrite {
+                expected, target, ..
+            } => Some((expected, target)),
+            _ => None,
+        }
+    }
+    /// 是否请求应用本机草稿（true）或者回滚（false）。
+    pub fn config_operation(&self) -> Option<bool> {
+        match self.action {
+            AssistedAction::AdapterConfigApply { .. } => Some(true),
+            AssistedAction::AdapterConfigRollback { .. } => Some(false),
+            _ => None,
+        }
+    }
+
+    /// 邀请阶段只读冻结本机实例，不申请租约。
+    pub async fn bind_config(mut self, port: u16) -> Result<Self, String> {
+        if matches!(
+            self.action,
+            AssistedAction::ScriptHostRuntime { .. } | AssistedAction::ScriptIntentWrite { .. }
+        ) {
+            self.script = Some((port, crate::assist_lease::script_version(port).await?));
+        }
+        if let Some((expected, target)) = self.raw_change() {
+            crate::assist_raw::prepare(expected, target)?;
+        }
+        if self.config_operation().is_some() || self.raw_change().is_some() {
+            let binding =
+                crate::assist_transaction::ConfigTransactionBinding::capture(port).await?;
+            self.transaction = Some((port, binding));
+        }
+        Ok(self)
+    }
+
+    /// 按界面复核过的本地草稿执行一次事务，token 始终由客户端持有。
+    pub async fn commit_config(
+        self,
+        port: u16,
+        draft: Option<String>,
+        mut stop: oneshot::Receiver<()>,
+    ) -> Result<String, String> {
+        use crate::assist_transaction::{apply_config, rollback_config};
+        let result = async {
+            let (bound, binding) = self.transaction.as_ref().ok_or("MCP_STOP: 未绑定配置")?;
+            let (operation_id, revision) = match &self.action {
+                AssistedAction::AdapterConfigApply {
+                    operation_id,
+                    expected_revision,
+                }
+                | AssistedAction::AdapterConfigRollback {
+                    operation_id,
+                    expected_revision,
+                } => (operation_id, *expected_revision),
+                _ => return Err("MCP_ARGUMENT".to_owned()),
+            };
+            if *bound != port
+                || binding.expected_revision != revision
+                || self.config_operation() != Some(draft.is_some())
+            {
+                return Err("MCP_CONFIG_STALE: 审批绑定已失效".into());
+            }
+            self.connected(&mut stop)?;
+            let peer = &self;
+            let guard = move || async move { peer.confirm_peer(&mut stop).await.map(|_| true) };
+            match draft {
+                Some(text) => {
+                    apply_config(port, "ai", "mcp", operation_id, binding, &text, guard).await
+                }
+                None => rollback_config(port, "ai", "mcp", operation_id, binding, guard).await,
+            }
+        }
+        .await;
+        self.reply(result).await
     }
 
     /// 由已验证的参数生成，不能由调用方指定展示文案。
@@ -188,6 +322,133 @@ impl Intent {
                 group,
                 members,
             } => format!("工况 {page:?} · {operation} · 组 {group:?} · {members:?}"),
+            AssistedAction::RecordingLiveContinuous { operation } => {
+                format!("本机连续录制 · {operation}")
+            }
+            AssistedAction::RecordingSaveWindow { .. } => {
+                "人工批准后保存并重开当前单路窗口，不接受路径。".into()
+            }
+            AssistedAction::RecordingMultiTrack { .. } => {
+                "人工批准后保存并重开当前多路窗口，不接受路径。".into()
+            }
+            AssistedAction::RecordingPlaybackOpen { .. } => {
+                "人工批准后打开录制列表中已选录制的末段，不接受路径。".into()
+            }
+            AssistedAction::SessionChannelProbe { channel } => {
+                format!("人工批准后探测指定本机 CAN 通道，可能短暂打开设备，不解锁。 · {channel}")
+            }
+            AssistedAction::AdapterConfigProbe { channel } => {
+                format!("人工批准后按通道生成候选配置并探测设备锁，不应用配置。 · {channel}")
+            }
+            AssistedAction::AdapterConfigExport { .. } => {
+                "人工批准后共享有效配置 v2 文档，包含连接地址、回放路径和字段映射。".into()
+            }
+            AssistedAction::SessionConnect { .. } => {
+                "人工批准后按当前主通道配置连接 ECU，不重试。".into()
+            }
+            AssistedAction::SessionDisconnect { .. } => {
+                "人工批准后断开主通道，写权随之失效。".into()
+            }
+            AssistedAction::ProjectLoad { .. } => {
+                "人工批准后重载本机启动参数指定的工程，不接受路径。".into()
+            }
+            AssistedAction::ConfigurationReplace { .. } => {
+                "人工批准后整体应用桌面中人工编辑的配置草稿，不接受远程路径或文档。".into()
+            }
+            AssistedAction::CaptureSet {
+                event,
+                divider,
+                ids,
+            } => format!(
+                "人工批准后按事件、预分频和完整信号列表替换主通道采集。 · event={event:?} · divider={divider:?} · ids={ids:?}"
+            ),
+            AssistedAction::DaqEventsSwitch {
+                list,
+                expected,
+                event,
+            } => format!(
+                "人工批准后切换已查询列表的事件，绑定原事件和目录代次。 · list={list:?} · expected={expected:?} · event={event:?}"
+            ),
+            AssistedAction::ProjectA2lExport {
+                measurements,
+                characteristics,
+            } => format!(
+                "导出含符号和地址的 A2L · 观测 {} 项 · 标定 {} 项",
+                measurements.len(),
+                characteristics.len()
+            ),
+            AssistedAction::ProjectDbcImport { .. } => {
+                "人工批准后解析内联 DBC 并返回有界消息和信号清单。".into()
+            }
+            AssistedAction::ProjectCdfImport { .. } => {
+                "人工批准后解析内联 CDF 并按明确名称核对匹配项。".into()
+            }
+            AssistedAction::AdapterConfigApply {
+                operation_id,
+                expected_revision,
+            } => format!(
+                "应用人工编辑的适配配置草稿并复读有效配置。 事务 {operation_id} · 版本 {expected_revision}"
+            ),
+            AssistedAction::AdapterConfigRollback {
+                operation_id,
+                expected_revision,
+            } => format!(
+                "回滚最近一次适配配置并复读有效配置。 事务 {operation_id} · 版本 {expected_revision}"
+            ),
+            AssistedAction::WorkbenchCalibrationPanels {
+                operation,
+                sheet,
+                cells,
+            } => {
+                if operation == "undo" {
+                    "撤销主通道最近一批网格草稿，不写设备".into()
+                } else {
+                    format!("主通道 · 选中 {sheet} 的零基行列 {cells:?}")
+                }
+            }
+            AssistedAction::WorkbenchPortablePackage { .. } => {
+                "将人工选定的便携包导入指定空目录，不加载设备。".into()
+            }
+            AssistedAction::SessionInteractiveLease { .. } => {
+                "人工批准后一次申请、心跳确认并释放交互租约，不接管。".into()
+            }
+            AssistedAction::SessionWriteLease { .. } => {
+                "人工批准后一次申请、复核并释放主通道写权，不接管。".into()
+            }
+            AssistedAction::SessionDualChannel { .. } => {
+                "人工批准后分别查询本机 A/B 通道状态，不传入端口。".into()
+            }
+            AssistedAction::SessionEcuUnlock { .. } => {
+                "人工批准后使用主通道现有授权服务请求 ECU 解锁一次。".into()
+            }
+            AssistedAction::CalibrationPageSet { expected, target } => {
+                format!("主通道 · 切换标定页 {expected} → {target} 并回读")
+            }
+            AssistedAction::ScriptHostRuntime { operation, source } => format!(
+                "无写权 Lua · {operation} · 当前代次 {} · 候选 {} 字节 SHA-256 {}",
+                self.script.as_ref().map_or(0, |(_, v)| v.generation),
+                source.len(),
+                crate::portable::sha256_hex(source.as_bytes())
+            ),
+            AssistedAction::CalibrationRawWrite {
+                expected, target, ..
+            } => {
+                crate::assist_raw::describe(expected, target).unwrap_or_else(|_| "参数无效".into())
+            }
+            AssistedAction::CalibrationDatasetRestore {
+                expected, target, ..
+            } => {
+                crate::assist_raw::describe(expected, target).unwrap_or_else(|_| "参数无效".into())
+            }
+            AssistedAction::ScriptIntentWrite {
+                source,
+                expected,
+                target,
+            } => format!(
+                "Lua 单拍意图 · SHA-256 {} · {}",
+                crate::portable::sha256_hex(source.as_bytes()),
+                crate::assist_raw::describe(expected, target).unwrap_or_default()
+            ),
             AssistedAction::ExperimentPublish {} => "发布已预览的试验归档".into(),
             AssistedAction::ProjectPublish {} => "发布已预览的工程包".into(),
             AssistedAction::ProjectBindingPreview { .. } => {
@@ -234,6 +495,20 @@ impl Intent {
                 "主通道 · 只读预校验内联配置（不打开设备、不写入、不改变代次）".into()
             }
             AssistedAction::SessionHealth {} => "主通道 · 共享健康状态脱敏摘要".into(),
+            AssistedAction::RecordingSampleStream {} => {
+                "主通道 · 录制样本，共享DAQ 时间、PID 与帧长度，订阅最多 1 秒、8 帧".into()
+            }
+            AssistedAction::AdapterVersionedSubscription {} => {
+                "主通道 · 版本订阅，共享版本、代次、序号、信号物理值与缺口，订阅最多 1 秒、8 帧"
+                    .into()
+            }
+            AssistedAction::TelemetryStreamValues {} => {
+                "主通道 · 桌面观测，共享每帧最多 16 个信号物理值和帧摘要，订阅最多 1 秒、8 帧"
+                    .into()
+            }
+            AssistedAction::ObservationStreamMixed {} => {
+                "主通道 · 混合观测，共享DAQ 帧长度和 CAN 物理值，订阅最多 1 秒、8 帧".into()
+            }
             AssistedAction::DiagnosticsMetrics {} => "主通道 · 共享运行指标脱敏摘要".into(),
             AssistedAction::DiagnosticsFaults {} => "主通道 · 共享最近故障脱敏摘要".into(),
             AssistedAction::ProjectCatalog {} => "主通道 · 共享工程目录脱敏摘要".into(),
@@ -298,6 +573,15 @@ impl Intent {
         self
     }
 
+    /// 绑定桌面失败及回滚事件接收端。
+    pub fn with_non_success_events(
+        mut self,
+        tx: tokio::sync::mpsc::UnboundedSender<TimelineEvent>,
+    ) -> Self {
+        self.non_success_events = Some(tx);
+        self
+    }
+
     /// 清单中的稳定标识，取自已验证的请求类型。
     pub fn capability(&self) -> &'static str {
         match self.action {
@@ -309,6 +593,35 @@ impl Intent {
             AssistedAction::CalibrationPageDiff { .. } => "calibration.page_diff",
             AssistedAction::CalibrationDatasetDiff { .. } => "calibration.dataset_diff",
             AssistedAction::WorkbenchGroup { .. } => "workbench.group",
+            AssistedAction::RecordingLiveContinuous { .. } => "recording.live_continuous",
+            AssistedAction::RecordingSaveWindow { .. } => "recording.save_window",
+            AssistedAction::RecordingMultiTrack { .. } => "recording.multi_track",
+            AssistedAction::RecordingPlaybackOpen { .. } => "recording.playback_open",
+            AssistedAction::SessionChannelProbe { .. } => "session.channel.probe",
+            AssistedAction::AdapterConfigProbe { .. } => "adapter.config_probe",
+            AssistedAction::AdapterConfigExport { .. } => "adapter.config_export",
+            AssistedAction::SessionConnect { .. } => "session.connect",
+            AssistedAction::SessionDisconnect { .. } => "session.disconnect",
+            AssistedAction::ProjectLoad { .. } => "project.load",
+            AssistedAction::ConfigurationReplace { .. } => "configuration.replace",
+            AssistedAction::CaptureSet { .. } => "capture.set",
+            AssistedAction::DaqEventsSwitch { .. } => "daq.events.switch",
+            AssistedAction::ProjectA2lExport { .. } => "project.a2l_export",
+            AssistedAction::ProjectDbcImport { .. } => "project.dbc_import",
+            AssistedAction::ProjectCdfImport { .. } => "project.cdf_import",
+            AssistedAction::AdapterConfigApply { .. } => "adapter.config_apply",
+            AssistedAction::AdapterConfigRollback { .. } => "adapter.config_rollback",
+            AssistedAction::WorkbenchCalibrationPanels { .. } => "workbench.calibration_panels",
+            AssistedAction::WorkbenchPortablePackage { .. } => "workbench.portable_package",
+            AssistedAction::SessionInteractiveLease { .. } => "session.interactive_lease",
+            AssistedAction::SessionWriteLease { .. } => "session.write_lease",
+            AssistedAction::SessionDualChannel { .. } => "session.dual_channel",
+            AssistedAction::SessionEcuUnlock { .. } => "session.ecu_unlock",
+            AssistedAction::CalibrationPageSet { .. } => "calibration.page_set",
+            AssistedAction::ScriptHostRuntime { .. } => "script.host_runtime",
+            AssistedAction::CalibrationRawWrite { .. } => "calibration.raw_write",
+            AssistedAction::CalibrationDatasetRestore { .. } => "calibration.dataset_restore",
+            AssistedAction::ScriptIntentWrite { .. } => "script.intent_write",
             AssistedAction::ExperimentPublish {} => "experiment.publish",
             AssistedAction::ProjectPublish {} => "project.publish",
             AssistedAction::ProjectBindingPreview { .. } => "project.binding_preview",
@@ -348,6 +661,18 @@ impl Intent {
             AssistedAction::AdapterConfigCheck { .. } => "adapter.config_check",
             AssistedAction::SessionHealth {} => {
                 crate::assist_read::ReadKind::SessionHealth.capability()
+            }
+            AssistedAction::RecordingSampleStream {} => {
+                crate::assist_read::ReadKind::RecordingSampleStream.capability()
+            }
+            AssistedAction::AdapterVersionedSubscription {} => {
+                crate::assist_read::ReadKind::AdapterVersionedSubscription.capability()
+            }
+            AssistedAction::TelemetryStreamValues {} => {
+                crate::assist_read::ReadKind::TelemetryStreamValues.capability()
+            }
+            AssistedAction::ObservationStreamMixed {} => {
+                crate::assist_read::ReadKind::ObservationStreamMixed.capability()
             }
             AssistedAction::DiagnosticsMetrics {} => {
                 crate::assist_read::ReadKind::DiagnosticsMetrics.capability()
@@ -603,6 +928,105 @@ impl Intent {
         self.reply(result).await
     }
 
+    /// 桌面在请求到达和发出前均核对本机设置，路径与草稿不可由请求指定。
+    pub fn settings_request(&self) -> Option<crate::settings::ControlRequest> {
+        use crate::settings::{Action, ControlRequest as Control};
+        Some(match &self.action {
+            AssistedAction::SessionConnect {} => Control::Action(Action::Connect),
+            AssistedAction::SessionDisconnect {} => Control::Action(Action::Disconnect),
+            AssistedAction::ProjectLoad {} => Control::Action(Action::Load),
+            AssistedAction::ConfigurationReplace {} => Control::ApplyDraft,
+            AssistedAction::CaptureSet {
+                event,
+                divider,
+                ids,
+            } => Control::Action(Action::Capture {
+                event: *event,
+                divider: *divider,
+                ids: ids.clone(),
+            }),
+            AssistedAction::DaqEventsSwitch {
+                list,
+                expected,
+                event,
+            } => Control::Switch {
+                list: usize::from(*list),
+                expected: u32::from(*expected),
+                event: u32::from(*event),
+            },
+            _ => return None,
+        })
+    }
+
+    /// 只返回通过协议校验的本机录制动作，不接受目标路径。
+    pub fn recording_operation(&self) -> Option<&'static str> {
+        match &self.action {
+            AssistedAction::RecordingLiveContinuous { operation } => {
+                ["start", "pause", "resume", "stop"]
+                    .into_iter()
+                    .find(|op| *op == operation)
+            }
+            AssistedAction::RecordingSaveWindow {} => Some("single"),
+            AssistedAction::RecordingMultiTrack {} => Some("multi"),
+            AssistedAction::RecordingPlaybackOpen {} => Some("open"),
+            _ => None,
+        }
+    }
+
+    /// 在桌面线程最后核对连接和撤销状态，文件操作完成后再回复。
+    pub fn dispatch_desktop(
+        self,
+        mut stop: oneshot::Receiver<()>,
+        dispatch: impl FnOnce(oneshot::Sender<Result<String, String>>) -> Result<(), String>,
+    ) -> impl std::future::Future<Output = Result<String, String>> + Send + 'static {
+        let (tx, rx) = oneshot::channel();
+        let started = self.connected(&mut stop).and_then(|()| {
+            if self.recording_operation().is_none()
+                && self.settings_request().is_none()
+                && self.grid_request().is_none()
+            {
+                return Err("MCP_ARGUMENT: 非桌面请求".into());
+            }
+            dispatch(tx)
+        });
+        async move {
+            let result = match started {
+                Err(e) => Err(e),
+                Ok(()) => rx
+                    .await
+                    .unwrap_or_else(|_| Err("MCP_UNKNOWN: 请核对本机状态，勿重试".into())),
+            };
+            self.reply(result).await
+        }
+    }
+
+    /// 当前网格动作，撤销使用空表名和空选区。
+    pub fn grid_request(&self) -> Option<(&str, &[(usize, usize)])> {
+        match &self.action {
+            AssistedAction::WorkbenchCalibrationPanels { sheet, cells, .. } => Some((sheet, cells)),
+            _ => None,
+        }
+    }
+    /// 两个端口均来自工作台，调用方不能指定地址。
+    pub async fn query_dual(
+        self,
+        primary: u16,
+        secondary: u16,
+        mut stop: oneshot::Receiver<()>,
+    ) -> Result<String, String> {
+        let result = async {
+            if !matches!(self.action, AssistedAction::SessionDualChannel {}) {
+                return Err("MCP_ARGUMENT".into());
+            }
+            self.confirm_peer(&mut stop).await?;
+            let reply = crate::assist_dual::run(primary, secondary).await?;
+            self.connected(&mut stop)?;
+            Ok(reply)
+        }
+        .await;
+        self.reply(result).await
+    }
+
     /// 是否绑定当前工作台视图。
     pub fn is_view(&self) -> bool {
         matches!(
@@ -708,6 +1132,39 @@ impl Intent {
         async move { self.reply(result).await }
     }
 
+    /// 本地审批通过后仅导入冻结的便携包，回执不含源、目标路径。
+    pub async fn import_package(
+        self,
+        prepared: crate::assist_package::PreparedPortablePackageImport,
+        mut stop: oneshot::Receiver<()>,
+    ) -> Result<String, String> {
+        if !matches!(self.action, AssistedAction::WorkbenchPortablePackage {}) {
+            return self.reply(Err("MCP_ARGUMENT".into())).await;
+        }
+        let runtime = tokio::runtime::Handle::current();
+        let (intent, result) = tokio::task::spawn_blocking(move || {
+            let result = prepared
+                .import_guarded(|| runtime.block_on(self.confirm_peer(&mut stop)))
+                .map(|_| {
+                    format!(
+                        "便携包已导入 · SHA-256 {}",
+                        prepared.preview().package_sha256
+                    )
+                })
+                .map_err(|error| {
+                    if error.starts_with("MCP_STOP:") {
+                        error
+                    } else {
+                        "MCP_UNKNOWN: 导入未确认，请在桌面核对目标".into()
+                    }
+                });
+            (self, result)
+        })
+        .await
+        .map_err(|_| "MCP_UNKNOWN: 导入线程异常，请核查目标")?;
+        intent.reply(result).await
+    }
+
     /// 归档只接受本机冻结快照。材料复核后、发布前再次确认连接和接管状态。
     pub async fn publish_experiment(
         self,
@@ -773,7 +1230,10 @@ impl Intent {
 
     /// 是否为人工已冻结描述文件快照的只读探测请求。
     pub fn is_descriptor_probe(&self) -> bool {
-        matches!(self.action, AssistedAction::ProjectDescriptorProbe {})
+        matches!(
+            self.action,
+            AssistedAction::ProjectDescriptorProbe {} | AssistedAction::ProjectA2lExport { .. }
+        )
     }
 
     /// 是否为人工已选定导出目标并生成预览后的只读共享请求。
@@ -842,14 +1302,34 @@ impl Intent {
                 return Err("MCP_ARGUMENT: 意图不匹配".into());
             }
             self.confirm_peer(&mut stop).await?;
+            let action = self.action.clone();
             let summary = tokio::task::spawn_blocking(move || {
+                if let AssistedAction::ProjectA2lExport {
+                    measurements,
+                    characteristics,
+                } = action
+                {
+                    use openape_cal_core::Role;
+                    let roles = measurements
+                        .into_iter()
+                        .map(|s| (s, Role::Measurement))
+                        .chain(
+                            characteristics
+                                .into_iter()
+                                .map(|s| (s, Role::Characteristic)),
+                        )
+                        .collect::<Vec<_>>();
+                    return crate::assist_formats::export_a2l_from_elf(
+                        input.elf_bytes().ok_or("MCP_ARGUMENT: 需要已冻结的 ELF")?,
+                        &roles,
+                        None,
+                    );
+                }
                 crate::descriptor::probe_descriptors(input.as_ref())
+                    .map_err(|_| "MCP_READ_FAILED: 无法探测描述文件快照".to_owned())
             })
             .await
-            .map_err(|_| "MCP_READ_FAILED: 描述文件探测任务异常退出，请在桌面重新选择".to_owned())?
-            .map_err(|_| {
-                "MCP_READ_FAILED: 已选描述文件快照无法完成探测，请在桌面重新选择并核对".to_owned()
-            })?;
+            .map_err(|_| "MCP_READ_FAILED: 描述文件任务异常退出")??;
             self.connected(&mut stop)?;
             Ok(summary)
         }
@@ -921,13 +1401,22 @@ impl Intent {
         port: u16,
         mut stop: oneshot::Receiver<()>,
     ) -> Result<String, String> {
-        if let AssistedAction::AdapterConfigCheck { toml } = &self.action {
-            let toml = toml.clone();
+        if matches!(
+            &self.action,
+            AssistedAction::AdapterConfigCheck { .. }
+                | AssistedAction::AdapterConfigProbe { .. }
+                | AssistedAction::SessionChannelProbe { .. }
+        ) {
             let result = async {
                 self.confirm_peer(&mut stop).await?;
                 let json = tokio::select! {
                     _ = &mut stop => return Err("MCP_STOP: 查询已取消".into()),
-                    result = crate::assist_read::check_config(port, &toml) => result?,
+                    result = async { match &self.action {
+                        AssistedAction::AdapterConfigCheck{toml}=>crate::assist_read::check_config(port,toml).await,
+                        AssistedAction::SessionChannelProbe{channel}=>crate::assist_probe::probe_channel(port,channel).await,
+                        AssistedAction::AdapterConfigProbe{channel}=>crate::assist_probe::probe_config(port,&format!("schema_version = 2\nchannel = {channel:?}\n")).await,
+                        _=>Err("MCP_ARGUMENT".to_owned()),
+                    }} => result?,
                 };
                 self.connected(&mut stop)?;
                 Ok(json)
@@ -938,6 +1427,115 @@ impl Intent {
                 .reply(result)
                 .await
                 .map(|_| format!("已完成 · {summary}"));
+        }
+        if matches!(
+            self.action,
+            AssistedAction::ProjectCdfImport { .. } | AssistedAction::ProjectDbcImport { .. }
+        ) {
+            let result = async {
+                self.confirm_peer(&mut stop).await?;
+                let action = self.action.clone();
+                let output = tokio::task::spawn_blocking(move || match action {
+                    AssistedAction::ProjectCdfImport { text, names } => {
+                        crate::assist_formats::import_cdf(&text, &names)
+                    }
+                    AssistedAction::ProjectDbcImport { text } => {
+                        crate::assist_formats::import_dbc(&text)
+                    }
+                    _ => Err("MCP_ARGUMENT".into()),
+                })
+                .await
+                .map_err(|_| "MCP_READ_FAILED")??;
+                self.connected(&mut stop)?;
+                Ok(output)
+            }
+            .await;
+            return self
+                .reply(result)
+                .await
+                .map(|_| "已完成内联格式解析".into());
+        }
+        if matches!(
+            self.action,
+            AssistedAction::SessionInteractiveLease {} | AssistedAction::SessionWriteLease {}
+        ) {
+            let result = async {
+                self.confirm_peer(&mut stop).await?;
+                crate::assist_lease::run(
+                    port,
+                    matches!(self.action, AssistedAction::SessionWriteLease {}),
+                    || std::future::ready(self.connected(&mut stop)),
+                )
+                .await
+            }
+            .await;
+            return self.reply(result).await;
+        }
+        if matches!(
+            self.action,
+            AssistedAction::CalibrationPageSet { .. } | AssistedAction::SessionEcuUnlock {}
+        ) {
+            let result = async {
+                self.connected(&mut stop)?;
+                crate::assist_lease::device(port, &self.action, self.confirm_peer(&mut stop)).await
+            }
+            .await;
+            return self.reply(result).await;
+        }
+        if let AssistedAction::ScriptHostRuntime { operation, source } = &self.action {
+            let result = async {
+                let (bound, version) = self.script.as_ref().ok_or("MCP_STOP: 未冻结脚本身份")?;
+                if *bound != port {
+                    return Err("MCP_STOP: 主通道已变更".into());
+                }
+                self.connected(&mut stop)?;
+                crate::assist_lease::script_operation(
+                    port,
+                    version,
+                    operation,
+                    source,
+                    self.confirm_peer(&mut stop),
+                )
+                .await
+            }
+            .await;
+            return self.reply(result).await;
+        }
+        if let Some((expected, target)) = self.raw_change() {
+            let result = async {
+                self.connected(&mut stop)?;
+                let (bound, identity) =
+                    self.transaction.as_ref().ok_or("MCP_STOP: 缺少审批身份")?;
+                if *bound != port {
+                    return Err("MCP_STOP: 主通道已变化".into());
+                }
+                let trial = if let AssistedAction::ScriptIntentWrite { source, .. } = &self.action {
+                    Some((
+                        &self.script.as_ref().ok_or("MCP_STOP: 未绑定宿主")?.1,
+                        source.as_str(),
+                    ))
+                } else {
+                    None
+                };
+                let (reply, at) = crate::assist_lease::write_raw(
+                    port,
+                    identity,
+                    expected,
+                    target,
+                    trial,
+                    self.confirm_peer(&mut stop),
+                )
+                .await?;
+                if let Some(tx) = &self.commits {
+                    let _ = tx.send(reply.clone());
+                }
+                if let Some(tx) = &self.timed_commits {
+                    let _ = tx.send((at, reply.clone()));
+                }
+                Ok(reply)
+            }
+            .await;
+            return self.reply(result).await;
         }
         if let Some(kind) = self.read_kind() {
             let result = async {
@@ -1055,6 +1653,7 @@ impl Intent {
                         "MCP_EXPIRED:",
                         "MCP_ARGUMENT:",
                         "MCP_READ_FAILED:",
+                        "MCP_READ_TOO_LARGE:",
                     ]
                     .iter()
                     .any(|code| error.starts_with(code)) =>
@@ -1066,24 +1665,12 @@ impl Intent {
         let mut data = if !self.batch_changes().is_empty() && wire.is_err() && diagnostic.is_some()
         {
             let source = diagnostic.as_ref().ok_or("缺少批写诊断")?;
-            let mut public = Diagnostic::new(
-                source.code(),
-                source.severity(),
-                "批量标定未确认成功，核对桌面审计和逐项恢复记录",
-            )
-            .with_execution(source.execution())
-            .with_recovery(source.recovery())
-            .with_retry(openape_diag::RetryCondition::manual(
-                "核查后重新读取并人工批准，禁止自动重试",
-            ));
-            if let Some(target) = source.target()
-                && self.batch_changes().iter().any(|c| c.symbol == target.id())
-            {
-                public = public.with_target(openape_diag::Target::variable(target.id()));
-            }
-            if source.detail("lease_release") == Some("unconfirmed") {
-                public = public.with_unconfirmed_release();
-            }
+            let approved_symbols = self
+                .batch_changes()
+                .iter()
+                .map(|change| change.symbol.as_str())
+                .collect::<Vec<_>>();
+            let public = source.for_assisted_batch(&approved_symbols);
             if (matches!(
                 source.execution(),
                 ExecutionState::Partial | ExecutionState::Unknown
@@ -1189,7 +1776,9 @@ impl Intent {
                 | "calibration.selection"
                 | "workbench.marker_preview"
                 | "session.operation_history"
-        ) || self.is_view()
+        ) || self.settings_request().is_some()
+            || self.recording_operation().is_some()
+            || self.is_view()
             || self.is_calibration_tool()
             || self.is_report()
             || self.is_analysis()
@@ -1211,6 +1800,9 @@ impl Intent {
         if let Some(tx) = &self.timed_commits {
             editor = editor.with_timed_commits(tx.clone());
         }
+        if let Some(tx) = &self.non_success_events {
+            editor = editor.with_non_success_events(tx.clone());
+        }
         let scalar;
         let changes = match &self.action {
             AssistedAction::CalibrationBatchWrite { changes } => changes.as_slice(),
@@ -1227,7 +1819,8 @@ impl Intent {
                 }];
                 &scalar
             }
-            _ => return editor.run(Action::Inspect).await,
+            AssistedAction::SessionStatus {} => return editor.run(Action::Inspect).await,
+            _ => return Err("MCP_ARGUMENT".into()),
         };
         let mut capture = |error: crate::editor::EditorError| {
             let (text, detail) = error.into_parts();

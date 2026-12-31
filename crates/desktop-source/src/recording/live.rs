@@ -1,7 +1,7 @@
 //! 固定录制开始时的通道集合。后台保存可独立重开的分段，界面不等待磁盘。
 use super::{
-    Event as Mf4Event, Playback, create_capture_dir, save_tracks_with_units_and_events,
-    validate_track_id,
+    Event as Mf4Event, Playback, TimelineSource, create_capture_dir,
+    save_tracks_with_units_and_events, validate_track_id,
 };
 use openape_workbench::Event;
 use std::{collections::HashMap, path::PathBuf, sync::mpsc, thread};
@@ -21,7 +21,9 @@ enum RecordMessage {
         time_us: u64,
         label: String,
         detail: String,
+        source: TimelineSource,
     },
+    Event(Mf4Event),
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -219,10 +221,15 @@ impl Recorder {
                             time_us,
                             label,
                             detail,
+                            source,
                         } => {
-                            pending_events
-                                .push(Mf4Event::marker(time_us, label).with_comment(detail));
+                            pending_events.push(
+                                Mf4Event::marker(time_us, label)
+                                    .with_cause(source.mf4_cause())
+                                    .with_comment(detail),
+                            );
                         }
+                        RecordMessage::Event(event) => pending_events.push(event),
                     }
                 }
                 if pending != 0 || !pending_events.is_empty() {
@@ -242,6 +249,10 @@ impl Recorder {
             pause_log: PauseLog::new(ids.len()),
             latest_time_us: None,
         })
+    }
+    /// 绑定录制实例及固定选量，避免待审批的停止误作用于下一次录制。
+    pub fn identity(&self) -> (std::thread::ThreadId, &[String]) {
+        (self.task.thread().id(), &self.ids)
     }
     /// 暂停时仅计数。
     pub fn paused(&self) -> bool {
@@ -271,6 +282,17 @@ impl Recorder {
 
     /// 使用来源通道的采样时间，防止其它通道的更新把事件推向未来。
     pub fn mark_at(&mut self, time_us: u64, label: String, detail: String) -> Result<(), String> {
+        self.mark_at_with_source(time_us, label, detail, TimelineSource::Manual)
+    }
+
+    /// 使用显式来源登记成功标记，供桌面、MCP 与脚本提交共用。
+    pub fn mark_at_with_source(
+        &mut self,
+        time_us: u64,
+        label: String,
+        detail: String,
+        source: TimelineSource,
+    ) -> Result<(), String> {
         if self.latest_time_us.is_none() {
             return Err("尚未收到录制样本，无法对齐时间轴事件".into());
         }
@@ -288,7 +310,29 @@ impl Recorder {
                 time_us,
                 label,
                 detail,
+                source,
             })
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => "录制队列已满，时间轴事件未写入".to_owned(),
+                mpsc::TrySendError::Disconnected(_) => {
+                    "录制线程已退出，时间轴事件未写入".to_owned()
+                }
+            })
+    }
+
+    /// 将带有显式 MDF4 来源和结果类别的事件加入当前录制，不等待磁盘。
+    pub fn event_at(&mut self, event: Mf4Event) -> Result<(), String> {
+        if self.latest_time_us.is_none() {
+            return Err("尚未收到录制样本，无法对齐时间轴事件".into());
+        }
+        if event.name.contains('\0') || event.comment.contains('\0') {
+            return Err("事件名或注释不能包含 NUL".into());
+        }
+        if i64::try_from(event.timestamp_us).is_err() {
+            return Err("事件时间超出 MF4 时间基范围".into());
+        }
+        self.tx
+            .try_send(RecordMessage::Event(event))
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => "录制队列已满，时间轴事件未写入".to_owned(),
                 mpsc::TrySendError::Disconnected(_) => {
@@ -445,6 +489,42 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "等待录制目录超时");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn explicit_timeline_event_keeps_source_and_outcome_in_recording() {
+        let root = test_root("explicit-event");
+        let mut recorder = Recorder::start(root.clone(), &["a".into()]).expect("start recorder");
+        recorder.observe(&value_event("a", 42, 1.0));
+        let event = Mf4Event::marker(42, "回滚")
+            .with_cause(openape_format_mf4::EVENT_CAUSE_ERROR)
+            .with_comment("设备写入失败，批次已恢复");
+        recorder
+            .event_at(event.clone())
+            .expect("enqueue explicit event");
+        let completed = recorder.finish().expect("finish recording");
+        assert_eq!(completed.last[0].events().expect("read event"), [event]);
+        std::fs::remove_dir_all(root).expect("remove test recording");
+    }
+
+    #[test]
+    fn continuous_mark_keeps_original_timeline_source() {
+        let root = test_root("source-mark");
+        let mut recorder = Recorder::start(root.clone(), &["a".into()]).expect("start recorder");
+        recorder.observe(&value_event("a", 42, 1.0));
+        recorder
+            .mark_at_with_source(
+                42,
+                "1".into(),
+                "脚本写入回读".into(),
+                TimelineSource::Script,
+            )
+            .expect("enqueue script mark");
+        let completed = recorder.finish().expect("finish recording");
+        let events = completed.last[0].events().expect("read event");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].cause, TimelineSource::Script.mf4_cause());
+        std::fs::remove_dir_all(root).expect("remove test recording");
     }
 
     #[test]

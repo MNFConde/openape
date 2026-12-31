@@ -8,6 +8,9 @@
 pub mod adapter;
 mod adapter_config;
 pub mod boot;
+// 保留 daemon 公开类型的定义路径，同时与工程导入共用同一份解析源码。
+// 两个 crate 之间仅交换配置文本，不交换这些名义类型。
+#[path = "../../assembly/src/config.rs"]
 pub mod config;
 mod configuration;
 mod control;

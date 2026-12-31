@@ -30,8 +30,10 @@ use crate::service::{AppState, OpenApeService};
 /// 按域拆分的 gRPC service 路径前缀。网关按这些前缀授予只读、可写与可录制权限。
 ///
 /// 不按前缀 strip 路由：gRPC 的路径就是方法全名，剥掉前缀服务端就认不出了。
-const GRPC_PREFIXES: [&str; 18] = [
+const GRPC_PREFIXES: [&str; 20] = [
     "/openape.v1.Interaction",
+    "/openape.v1.ScriptRuntime",
+    "/openape.v1.CheckedCalibration",
     "/openape.v1.Session",
     "/openape.v1.Write",
     "/openape.v1.Calibration",
@@ -60,6 +62,12 @@ pub fn build_router(state: Arc<AppState>, static_dir: &Path) -> Router {
         .add_service(proto::interaction_server::InteractionServer::new(
             service.clone(),
         ))
+        .add_service(proto::script_runtime_server::ScriptRuntimeServer::new(
+            service.clone(),
+        ))
+        .add_service(
+            proto::checked_calibration_server::CheckedCalibrationServer::new(service.clone()),
+        )
         .add_service(proto::write_server::WriteServer::new(service.clone()))
         .add_service(proto::recording_server::RecordingServer::new(
             service.clone(),

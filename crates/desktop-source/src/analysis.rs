@@ -79,12 +79,28 @@ impl Series {
             return None;
         }
         let count = values.len();
-        let mean = values.iter().sum::<f64>() / count as f64;
-        let variance = values
-            .iter()
-            .map(|value| (value - mean) * (value - mean))
-            .sum::<f64>()
-            / count as f64;
+        // Normalize before summing so finite values near f64::MAX do not
+        // overflow merely because several samples share the same magnitude.
+        let scale = values.iter().map(|value| value.abs()).fold(0.0, f64::max);
+        let mean_scaled = if scale == 0.0 {
+            0.0
+        } else {
+            values.iter().map(|value| value / scale).sum::<f64>() / count as f64
+        };
+        let variance_scaled = if scale == 0.0 {
+            0.0
+        } else {
+            values
+                .iter()
+                .map(|value| {
+                    let delta = value / scale - mean_scaled;
+                    delta * delta
+                })
+                .sum::<f64>()
+                / count as f64
+        };
+        let mean = mean_scaled * scale;
+        let std_dev = variance_scaled.sqrt() * scale;
         values.sort_by(f64::total_cmp);
         Some(Stats {
             count,
@@ -92,7 +108,7 @@ impl Series {
             min: values[0],
             max: values[count - 1],
             mean,
-            std_dev: variance.sqrt(),
+            std_dev,
             median: quantile_sorted(&values, 0.5),
         })
     }
@@ -637,7 +653,8 @@ impl Heatmap {
     pub fn stats(&self) -> Option<GridStats> {
         let total = self.x_axis.len() * self.y_axis.len();
         let mut valid = 0usize;
-        let mut sum = 0.0f64;
+        let mut scale = 0.0f64;
+        let mut normalized_sum = 0.0f64;
         let mut min = f64::INFINITY;
         let mut max = f64::NEG_INFINITY;
         for value in self.values.iter().flatten().flatten().copied() {
@@ -645,7 +662,17 @@ impl Heatmap {
                 continue;
             }
             valid += 1;
-            sum += value;
+            // Recompute the normalized sum when a larger magnitude arrives;
+            // this keeps the accumulator bounded without losing prior cells.
+            if value.abs() > scale {
+                if scale > 0.0 {
+                    normalized_sum *= scale / value.abs();
+                }
+                scale = value.abs();
+            }
+            if scale > 0.0 {
+                normalized_sum += value / scale;
+            }
             min = min.min(value);
             max = max.max(value);
         }
@@ -659,7 +686,7 @@ impl Heatmap {
             coverage: valid as f64 / total as f64,
             min,
             max,
-            mean: sum / valid as f64,
+            mean: (normalized_sum / valid as f64) * scale,
         })
     }
 
@@ -1432,14 +1459,16 @@ fn quantile_sorted(sorted: &[f64], probability: f64) -> f64 {
     let lower = position.floor() as usize;
     let upper = position.ceil() as usize;
     let weight = position - lower as f64;
-    sorted[lower] + (sorted[upper] - sorted[lower]) * weight
+    sorted[lower] * (1.0 - weight) + sorted[upper] * weight
 }
 
 fn bin_edges(min: f64, max: f64, bins: usize) -> Vec<f64> {
-    let span = max - min;
-    if span > 0.0 {
+    if max > min {
         (0..=bins)
-            .map(|index| min + span * (index as f64 / bins as f64))
+            .map(|index| {
+                let t = index as f64 / bins as f64;
+                min * (1.0 - t) + max * t
+            })
             .collect()
     } else {
         (0..=bins).map(|index| min + index as f64).collect()
@@ -1448,11 +1477,16 @@ fn bin_edges(min: f64, max: f64, bins: usize) -> Vec<f64> {
 
 fn bin_index(value: f64, edges: &[f64], bins: usize) -> usize {
     let first = edges[0];
-    let width = (edges[bins] - first) / bins as f64;
+    let last = edges[bins];
+    let scale = first.abs().max(last.abs()).max(value.abs());
+    if scale == 0.0 || last <= first {
+        return 0;
+    }
+    let width = (last / scale - first / scale) / bins as f64;
     if width <= 0.0 {
         return 0;
     }
-    let index = ((value - first) / width).floor();
+    let index = ((value / scale - first / scale) / width).floor();
     if !index.is_finite() || index <= 0.0 {
         return 0;
     }
@@ -3091,6 +3125,41 @@ mod tests {
         assert_eq!(empty_summary.last_time_us, None);
         assert!(empty_summary.stats.is_none());
         assert_eq!(empty.coverage(), None);
+    }
+
+    #[test]
+    fn finite_extreme_samples_keep_stats_histogram_and_grid_mean_finite() {
+        let extreme = f64::MAX;
+        let series = Series::new(
+            "xcp:extreme",
+            "V",
+            vec![(0, extreme), (1, extreme), (2, -extreme)],
+        );
+        let stats = series.stats().expect("finite samples have statistics");
+        assert!(stats.mean.is_finite());
+        assert!(stats.std_dev.is_finite());
+        assert!((stats.mean - extreme / 3.0).abs() <= extreme * 1e-15);
+
+        let histogram = histogram(&series, 2).expect("finite range has histogram bins");
+        assert_eq!(histogram.bins.iter().map(|bin| bin.count).sum::<usize>(), 3);
+        assert!(
+            histogram
+                .bins
+                .iter()
+                .all(|bin| bin.lower.is_finite() && bin.upper.is_finite())
+        );
+
+        let map = Heatmap::new(
+            "xcp:extreme-map",
+            "V",
+            "rpm",
+            "%",
+            vec![0.0, 1.0],
+            vec![0.0],
+            vec![vec![Some(extreme), Some(extreme)]],
+        )
+        .expect("finite map");
+        assert_eq!(map.stats().expect("grid stats").mean, extreme);
     }
 
     #[test]

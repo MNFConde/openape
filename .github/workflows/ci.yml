@@ -90,8 +90,9 @@ jobs:
         run: |
           python3 -B script/check-ui-boundary.py
           python3 -B script/test_ui_boundary.py
-      - name: 验证能力清单与 MCP 工具契约
+      - name: 能力门禁正例与破坏性负例
         run: |
+          set -euo pipefail
           cargo build --locked -p openape-cli
           python3 -B script/check-capabilities.py --openape target/debug/openape
           python3 -B script/test_check_capabilities.py

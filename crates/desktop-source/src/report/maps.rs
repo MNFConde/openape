@@ -187,25 +187,27 @@ fn time_axis(times: &BTreeSet<i64>, max_bins: usize) -> Option<TimeAxis> {
 }
 
 fn bin_means(points: &[(i64, f64)], axis: &TimeAxis) -> Vec<Option<f64>> {
-    let mut sums = vec![0.0f64; axis.values.len()];
+    let mut means = vec![0.0f64; axis.values.len()];
     let mut counts = vec![0usize; axis.values.len()];
     for &(time, value) in points {
         if !value.is_finite() {
             continue;
         }
         let index = axis.index(time);
-        sums[index] += value;
-        counts[index] += 1;
+        let count = counts[index] + 1;
+        // Weighted incremental mean avoids overflowing a sum of finite values.
+        let mean = means[index];
+        means[index] = if mean.is_sign_positive() == value.is_sign_positive() {
+            mean + (value - mean) / count as f64
+        } else {
+            mean * (counts[index] as f64 / count as f64) + value / count as f64
+        };
+        counts[index] = count;
     }
-    sums.into_iter()
+    means
+        .into_iter()
         .zip(counts)
-        .map(|(sum, count)| {
-            if count == 0 {
-                None
-            } else {
-                Some(sum / count as f64)
-            }
-        })
+        .map(|(mean, count)| if count == 0 { None } else { Some(mean) })
         .collect()
 }
 
@@ -338,5 +340,33 @@ mod tests {
         assert!(before_map.x_axis.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(before_map.values, after_map.values);
         assert!(before_map.values.iter().flatten().all(Option::is_some));
+    }
+
+    #[test]
+    fn comparison_bucket_mean_stays_finite_for_extreme_samples() {
+        let before = AlignedSeries {
+            recording: "track-001".to_owned(),
+            source: 0,
+            id: "xcp:torque".to_owned(),
+            unit: "Nm".to_owned(),
+            points: vec![(0, f64::MAX), (1, f64::MAX)],
+        };
+        let after = AlignedSeries {
+            recording: "track-002".to_owned(),
+            source: 1,
+            id: before.id.clone(),
+            unit: before.unit.clone(),
+            points: vec![(0, f64::MAX), (1, f64::MAX)],
+        };
+
+        let (before_map, after_map) = comparison_maps(&before, &after, 1).expect("comparison maps");
+        assert_eq!(before_map.values, vec![vec![Some(f64::MAX)]]);
+        assert_eq!(after_map.values, vec![vec![Some(f64::MAX)]]);
+        assert_eq!(
+            compare_maps(&before_map, &after_map, 0.0)
+                .expect("comparison")
+                .changed,
+            0
+        );
     }
 }

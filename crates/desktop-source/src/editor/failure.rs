@@ -3,7 +3,10 @@
 //! 所有本地预检、RPC 状态和写批响应都先在这里转成 [`Diagnostic`]，旧接口再
 //! 从同一错误的兼容文本取值，避免 GUI、CLI 与 MCP 各自从字符串猜语义。
 
-use openape_diag::{DetailLevel, Diagnostic, DiagnosticValue, Domain, FaultCode, Severity, Target};
+use openape_diag::{
+    DetailLevel, Diagnostic, DiagnosticValue, Domain, ExecutionState, FaultCode, RecoveryState,
+    RetryCondition, Severity, Target,
+};
 use openape_proto as p;
 
 const MAX_PUBLIC_ID_BYTES: usize = 160;
@@ -220,11 +223,27 @@ pub(super) fn unknown_write_error(reference: &str) -> EditorError {
 }
 
 pub(super) fn before_send_timeout_error() -> EditorError {
-    EditorError::plain("提交前检查超时，批次未发出；本地草稿已保留，请核对状态后再提交")
+    let text = "提交前检查超时，批次未发出；本地草稿已保留，请核对状态后再提交";
+    let diagnostic = Diagnostic::new(XCP_TIMEOUT_CODE, Severity::Error, text)
+        .with_target(Target::session("write_batch").with_field("preflight"))
+        .with_execution(ExecutionState::Rejected)
+        .with_recovery(RecoveryState::NotRequired)
+        .with_retry(RetryCondition::after_condition("重新完成提交前检查"));
+    EditorError::from_diagnostic(text, diagnostic)
 }
 
 pub(super) fn operation_timeout_error() -> EditorError {
-    EditorError::plain("daemon 操作超时，请核对状态后再决定是否重试")
+    let text = "daemon 操作超时，请核对状态后再决定是否重试";
+    EditorError::from_diagnostic(
+        text,
+        Diagnostic::timeout(
+            XCP_TIMEOUT_CODE,
+            Severity::Error,
+            text,
+            Some(Target::session("daemon_operation")),
+            "请求是否生效尚未确认",
+        ),
+    )
 }
 
 pub(super) fn rollback_failure_diagnostic(
@@ -351,6 +370,37 @@ mod tests {
         assert!(!diagnostic.auto_retry_allowed());
         assert_eq!(diagnostic.target().map(Target::id), Some("abc-7"));
         assert_eq!(diagnostic.detail("batch_no"), Some("abc-7"));
+    }
+
+    #[test]
+    fn before_send_timeout_is_structured_as_rejected_and_safe_to_recheck() {
+        let error = before_send_timeout_error();
+        let diagnostic = error.diagnostic().expect("提交前超时应带结构化诊断");
+        assert_eq!(diagnostic.code().get(), 2001);
+        assert_eq!(diagnostic.execution(), ExecutionState::Rejected);
+        assert_eq!(diagnostic.recovery(), RecoveryState::NotRequired);
+        assert_eq!(diagnostic.retry().kind(), "after_condition");
+        assert!(!diagnostic.auto_retry_allowed());
+        assert_eq!(
+            diagnostic.target().and_then(Target::field),
+            Some("preflight")
+        );
+        assert!(error.text().contains("批次未发出"));
+    }
+
+    #[test]
+    fn daemon_operation_timeout_is_unknown_and_requires_verification() {
+        let error = operation_timeout_error();
+        let diagnostic = error.diagnostic().expect("daemon 超时应带结构化诊断");
+        assert_eq!(diagnostic.code().get(), 2001);
+        assert_eq!(diagnostic.execution(), ExecutionState::Unknown);
+        assert_eq!(diagnostic.recovery(), RecoveryState::Unknown);
+        assert_eq!(diagnostic.retry().kind(), "after_verification");
+        assert!(!diagnostic.auto_retry_allowed());
+        assert_eq!(
+            diagnostic.target().map(Target::id),
+            Some("daemon_operation")
+        );
     }
 
     #[test]

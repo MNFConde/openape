@@ -4744,6 +4744,7 @@ name = "openape-assembly"
 version = "0.5.0"
 dependencies = [
  "async-trait",
+ "clap",
  "openape-bus",
  "openape-bus-socketcan",
  "openape-bus-zlg",
@@ -4753,8 +4754,10 @@ dependencies = [
  "openape-format-elf",
  "openape-proto",
  "openape-session",
+ "openape-xcp-proto",
  "thiserror 2.0.21",
  "tokio",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -4906,6 +4909,8 @@ dependencies = [
  "openape-daemon",
  "openape-diag",
  "openape-format-a2l",
+ "openape-format-cdf",
+ "openape-format-dbc",
  "openape-format-elf",
  "openape-format-mf4",
  "openape-proto",

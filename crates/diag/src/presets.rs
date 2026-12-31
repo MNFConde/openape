@@ -10,6 +10,88 @@ use crate::{
 };
 
 impl Diagnostic {
+    /// 只向协作端投影本次批准的批写符号、索引字段和数值诊断。
+    /// 自由文本、任意详情与未批准符号均不进入结果。
+    pub fn for_assisted_batch(&self, approved_symbols: &[&str]) -> Self {
+        let approved_symbols = approved_symbols
+            .iter()
+            .copied()
+            .filter(|symbol| safe_batch_symbol(symbol))
+            .collect::<Vec<_>>();
+        let code = self.code();
+        let severity = self.severity();
+        let approved_target = self.target().filter(|target| {
+            target.kind() == crate::ObjectKind::Variable && approved_symbols.contains(&target.id())
+        });
+        let target = approved_target.map(|target| {
+            let mut projected = Target::variable(target.id());
+            if let Some(field) = target.field().filter(|field| safe_batch_field(field)) {
+                projected = projected.with_field(field);
+            }
+            projected
+        });
+        let mut projected = if self.recovery() == RecoveryState::Failed
+            && self.execution() == ExecutionState::Partial
+        {
+            let unrestored = self
+                .detail("unrestored")
+                .unwrap_or_default()
+                .split(", ")
+                .map(|entry| entry.split_once(" @ ").map_or(entry, |(symbol, _)| symbol))
+                .filter(|symbol| approved_symbols.contains(symbol))
+                .collect::<Vec<_>>();
+            Self::rollback_failed(
+                code,
+                severity,
+                "批量写入未完全恢复",
+                target.clone(),
+                unrestored,
+                [],
+            )
+        } else if self.execution() == ExecutionState::Unknown {
+            Self::timeout(
+                code,
+                severity,
+                "批量写入结果未知",
+                target.clone(),
+                "未取得确定回执",
+            )
+        } else if code == FaultCode::from_const(Domain::Session, 21) {
+            Self::lease_expired(
+                code,
+                severity,
+                "写权已到期",
+                Target::session("lease").with_field("token"),
+                "lease_expired",
+            )
+        } else if code == FaultCode::from_const(Domain::Session, 15) && approved_target.is_some() {
+            let target = target.unwrap_or_else(|| Target::session("approved_batch"));
+            Self::out_of_range(
+                code,
+                severity,
+                "批量标定值超出量程",
+                target,
+                public_numeric(self.expected()).unwrap_or_else(|| "对象定义的有效范围".into()),
+                public_numeric(self.actual()).unwrap_or_else(|| "请在桌面核对".into()),
+            )
+        } else {
+            Self::new(code, severity, "批量标定请求失败")
+                .with_retry(RetryCondition::manual("请在桌面核对后重新批准"))
+        }
+        .with_execution(self.execution())
+        .with_recovery(self.recovery());
+
+        if self.detail("lease_release") == Some("unconfirmed") {
+            projected = projected.with_unconfirmed_release();
+        }
+        if !approved_symbols.is_empty() {
+            let listed = approved_symbols.join(", ");
+            projected =
+                projected.with_detail(DetailLevel::Summary, "approved_symbols", move || listed);
+        }
+        projected
+    }
+
     /// 只向协作端投影已批准的标量和可公开的故障字段。
     /// 不复制驱动文本、地址、自由格式详情或核查凭据。
     pub fn for_assisted_scalar(&self, symbol: &str) -> Self {
@@ -195,6 +277,24 @@ impl Diagnostic {
     }
 }
 
+fn safe_batch_field(field: &str) -> bool {
+    field.len() <= 64
+        && field.starts_with("values[")
+        && field.ends_with(']')
+        && field[7..field.len() - 1]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+        && field.len() > 8
+}
+
+fn safe_batch_symbol(symbol: &str) -> bool {
+    !symbol.is_empty()
+        && symbol.len() <= 64
+        && symbol
+            .chars()
+            .all(|character| character.is_alphanumeric() || "_.".contains(character))
+}
+
 fn public_numeric(value: Option<&DiagnosticValue>) -> Option<DiagnosticValue> {
     let value = value?;
     let valid = match value {
@@ -254,13 +354,70 @@ mod tests {
             [Cause::new("token=secret")],
         );
         let view = diagnostic.for_assisted_scalar("cal_kp");
-        let wire = serde_json::to_string(&view).unwrap();
+        let wire = serde_json::to_string(&view).expect("诊断可序列化");
         assert!(
             !wire.contains("0xdeadbeef") && !wire.contains("secret") && !wire.contains("private")
         );
         assert_eq!(view.recovery(), RecoveryState::Failed);
         assert_eq!(view.execution(), ExecutionState::Partial);
         assert!(!view.auto_retry_allowed());
+    }
+
+    #[test]
+    fn assisted_batch_keeps_approved_numeric_context_and_filters_private_data() {
+        let diagnostic = Diagnostic::out_of_range(
+            code(Domain::Session, 15),
+            Severity::Error,
+            "/private/path token=hidden 0xDEADBEEF",
+            Target::variable("cal.limit")
+                .with_field("values[1]")
+                .with_source(crate::SourceLocation::new(9, 2, 0)),
+            DiagnosticValue::range(0.0, 100.0),
+            DiagnosticValue::Number(125.0),
+        )
+        .with_detail(DetailLevel::Summary, "check_code", || "secret-check".into())
+        .with_detail(DetailLevel::Summary, "approved", || {
+            "cal.limit,other".into()
+        });
+        let view = diagnostic.for_assisted_batch(&["cal.limit"]);
+        let wire = serde_json::to_string(&view).expect("诊断可序列化");
+        assert_eq!(view.target().map(Target::id), Some("cal.limit"));
+        assert_eq!(view.target().and_then(Target::field), Some("values[1]"));
+        assert_eq!(view.expected(), Some(&DiagnosticValue::range(0.0, 100.0)));
+        assert_eq!(view.actual(), Some(&DiagnosticValue::Number(125.0)));
+        assert_eq!(view.execution(), ExecutionState::Rejected);
+        assert_eq!(view.recovery(), RecoveryState::NotRequired);
+        assert_eq!(view.detail("approved_symbols"), Some("cal.limit"));
+        assert!(wire.contains("cal.limit") && wire.contains("values[1]"));
+        assert!(wire.contains("125.0") && wire.contains("100.0"));
+        let unrelated = diagnostic.for_assisted_batch(&["cal.other"]);
+        assert!(unrelated.actual().is_none() && unrelated.expected().is_none());
+        for private in ["/private", "hidden", "DEADBEEF", "secret-check", "other"] {
+            assert!(!wire.contains(private), "泄漏了 {private}");
+        }
+    }
+
+    #[test]
+    fn assisted_batch_rollback_lists_only_approved_symbols() {
+        let diagnostic = Diagnostic::rollback_failed(
+            code(Domain::Session, 13),
+            Severity::Error,
+            "private rollback detail",
+            Some(Target::variable("cal.limit").with_field("/tmp/token")),
+            ["cal.limit @ 0x0000DEAD", "not-approved", "0xDEAD"],
+            [Cause::new("private cause")],
+        );
+        let view = diagnostic.for_assisted_batch(&["cal.limit", "cal.other"]);
+        let wire = serde_json::to_string(&view).expect("诊断可序列化");
+        assert_eq!(view.target().map(Target::id), Some("cal.limit"));
+        assert_eq!(view.target().and_then(Target::field), None);
+        assert_eq!(view.detail("unrestored"), Some("cal.limit"));
+        assert_eq!(view.execution(), ExecutionState::Partial);
+        assert_eq!(view.recovery(), RecoveryState::Failed);
+        assert!(!wire.contains("not-approved"));
+        for private in ["private", "0xDEAD", "/tmp", "token"] {
+            assert!(!wire.contains(private), "泄漏了 {private}");
+        }
     }
 
     #[test]

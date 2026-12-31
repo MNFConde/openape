@@ -773,3 +773,47 @@ message EventSwitch {
   string name = 3;
   bytes layout_token = 4;
 }
+
+// 运行中的无写权脚本。网关须单独授权变更方法。
+service ScriptRuntime {
+  rpc Inspect(Empty) returns (ScriptVersion);
+  rpc Change(ScriptChange) returns (ScriptReceipt);
+}
+message ScriptVersion {
+  string instance = 1;
+  uint64 generation = 2;
+  uint64 revision = 3;
+  optional uint64 epoch = 4;
+  string source_digest = 5;
+  string artifact_digest = 6;
+  string mapping_digest = 7;
+}
+message ScriptChange {
+  ScriptVersion expected = 1;
+  string operation = 2;
+  string source = 3;
+}
+message ScriptReceipt {
+  ScriptVersion current = 1;
+  uint64 batches = 2;
+  uint64 rejected_intents = 3;
+  uint64 trial_outputs = 4;
+  uint64 trial_intents = 5;
+  // 唯一试运行意图的地址和目标字节摘要，非单项时为空。
+  string trial_intent_digest = 6;
+}
+
+// 审批绑定与原值全部必填。单独方法确保旧服务无法忽略写前条件。
+service CheckedCalibration {
+  rpc WriteBatch(CheckedBatch) returns (BatchWriteResult);
+}
+message CheckedBatch {
+  string instance = 1;
+  uint64 revision = 2;
+  uint64 epoch = 3;
+  string mode = 4;
+  repeated bytes originals = 5;
+  repeated WriteRequest writes = 6;
+  // 仅单项脚本意图使用。隔离试运行必须产生唯一匹配的意图。
+  ScriptChange trial = 7;
+}

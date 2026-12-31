@@ -119,6 +119,13 @@ impl DescriptorProbeInput {
     }
 
     /// 快照必须至少包含一份且不含重复类别，所有摘要与大小在解析前复核。
+    pub(crate) fn elf_bytes(&self) -> Option<&[u8]> {
+        self.files
+            .iter()
+            .find(|file| file.kind == DependencyKind::Elf)
+            .map(|file| file.bytes.as_slice())
+    }
+    /// 复核文件类型与摘要。
     pub fn validate(&self) -> Result<(), String> {
         if self.files.is_empty() || self.files.len() > 2 {
             return Err("descriptor_snapshot_invalid".into());

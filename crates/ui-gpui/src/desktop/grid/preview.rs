@@ -134,6 +134,7 @@ pub(super) fn render(
     sheet_index: usize,
     sheet: &Sheet,
     active: Option<Cell>,
+    preview_3d: bool,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -180,8 +181,13 @@ pub(super) fn render(
             (title, legend)
         }
         Scene::Heatmap(heat) => {
+            let view = if preview_3d {
+                "三维视图"
+            } else {
+                "热力图"
+            };
             let mut title = format!(
-                "{} · 热力图 · {}×{} · 单位 {} · 已选 {} 格",
+                "{} · {view} · {}×{} · 单位 {} · 已选 {} 格",
                 sheet.name,
                 heat.rows,
                 heat.cols,
@@ -259,7 +265,12 @@ pub(super) fn render(
                 )
                 .child(legend),
         )
-        .child(div().flex_1().min_h_0().child(scene_canvas(scene, colors)))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(scene_canvas(scene, colors, preview_3d)),
+        )
         .into_any_element()
 }
 
@@ -426,16 +437,153 @@ fn preview_cell(raw: &str, metadata: &CalibrationMetadata) -> PreviewCell {
     }
 }
 
-fn scene_canvas(scene: Scene, colors: PreviewColors) -> AnyElement {
+fn scene_canvas(scene: Scene, colors: PreviewColors, preview_3d: bool) -> AnyElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, cx| match &scene {
             Scene::Curve(curve) => paint_curve(bounds, curve, colors, window, cx),
+            Scene::Heatmap(heat) if preview_3d => paint_surface(bounds, heat, colors, window),
             Scene::Heatmap(heat) => paint_heatmap(bounds, heat, colors, window, cx),
         },
     )
     .size_full()
     .into_any_element()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SurfacePoint {
+    x: f32,
+    y: f32,
+}
+
+fn surface_point(
+    row: usize,
+    col: usize,
+    rows: usize,
+    cols: usize,
+    height: f32,
+    width: f32,
+    canvas_height: f32,
+) -> SurfacePoint {
+    let row_axis = if rows <= 1 {
+        0.0
+    } else {
+        row as f32 / (rows - 1) as f32
+    };
+    let col_axis = if cols <= 1 {
+        0.0
+    } else {
+        col as f32 / (cols - 1) as f32
+    };
+    SurfacePoint {
+        x: width * (0.5 + (col_axis - row_axis) * 0.38),
+        y: canvas_height * (0.56 + (col_axis + row_axis - 1.0) * 0.20 - height * 0.36),
+    }
+}
+
+fn valid_surface_edges(samples: &[PreviewCell], rows: usize, cols: usize) -> Vec<(usize, usize)> {
+    let mut edges = Vec::new();
+    for row in 0..rows {
+        for col in 0..cols {
+            let index = row * cols + col;
+            if samples.get(index).is_none_or(|cell| cell.value.is_none()) {
+                continue;
+            }
+            if col + 1 < cols
+                && samples
+                    .get(index + 1)
+                    .is_some_and(|cell| cell.value.is_some())
+            {
+                edges.push((index, index + 1));
+            }
+            if row + 1 < rows
+                && samples
+                    .get(index + cols)
+                    .is_some_and(|cell| cell.value.is_some())
+            {
+                edges.push((index, index + cols));
+            }
+        }
+    }
+    edges
+}
+
+fn paint_surface(
+    bounds: Bounds<Pixels>,
+    scene: &HeatmapScene,
+    colors: PreviewColors,
+    window: &mut Window,
+) {
+    let width = bounds.size.width.as_f32();
+    let height = bounds.size.height.as_f32();
+    let rows = scene.sample_rows.max(1);
+    let cols = scene.sample_cols.max(1);
+    let normalized = scene
+        .samples
+        .iter()
+        .map(|cell| {
+            cell.value
+                .and_then(|value| normalize(value, scene.min, scene.max))
+        })
+        .collect::<Vec<_>>();
+
+    let mut meshes: [PathBuilder; 5] = std::array::from_fn(|_| PathBuilder::stroke(px(1.0)));
+    for (from, to) in valid_surface_edges(&scene.samples, rows, cols) {
+        let from_row = from / cols;
+        let from_col = from % cols;
+        let to_row = to / cols;
+        let to_col = to % cols;
+        let a = surface_point(
+            from_row,
+            from_col,
+            rows,
+            cols,
+            normalized[from].unwrap_or(0.5),
+            width,
+            height,
+        );
+        let b = surface_point(
+            to_row,
+            to_col,
+            rows,
+            cols,
+            normalized[to].unwrap_or(0.5),
+            width,
+            height,
+        );
+        let level = ((normalized[from].unwrap_or(0.5) + normalized[to].unwrap_or(0.5)) * 2.0)
+            .round() as usize;
+        let mesh = &mut meshes[level.min(4)];
+        mesh.move_to(point(bounds.left() + px(a.x), bounds.top() + px(a.y)));
+        mesh.line_to(point(bounds.left() + px(b.x), bounds.top() + px(b.y)));
+    }
+    for (level, mesh) in meshes.into_iter().enumerate() {
+        if let Ok(path) = mesh.build() {
+            window.paint_path(path, heat_color(level as f32 / 4.0, colors.dark));
+        }
+    }
+
+    for (index, value) in normalized.iter().enumerate() {
+        let Some(value) = value else { continue };
+        let projected = surface_point(
+            index / cols,
+            index % cols,
+            rows,
+            cols,
+            *value,
+            width,
+            height,
+        );
+        paint_dot(
+            window,
+            point(
+                bounds.left() + px(projected.x),
+                bounds.top() + px(projected.y),
+            ),
+            heat_color(*value, colors.dark),
+            2.4,
+        );
+    }
 }
 
 fn curve_plot(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
@@ -905,6 +1053,7 @@ mod tests {
         PreviewCell, PreviewKind, SelectedRegion, curve_band, curve_domain, curve_scene,
         curve_selected_runs, heat_cell_rect, heat_color, heat_selected_runs, heatmap_scene,
         invalid_label, merge_cols, normalize, preview_cell, preview_kind, sample_position,
+        surface_point, valid_surface_edges,
     };
     use gpui::{Bounds, point, px, size};
     use openape_desktop_source::editor::CalibrationMetadata;
@@ -1039,6 +1188,33 @@ mod tests {
         );
         assert_eq!(sample_position(100, 64, 63), 99);
         assert_eq!(sample_position(1, 1, 0), 0);
+    }
+
+    #[test]
+    fn projected_surface_uses_height_and_skips_edges_touching_missing_values() {
+        let low = surface_point(0, 0, 2, 2, 0.0, 100.0, 100.0);
+        let high = surface_point(0, 0, 2, 2, 1.0, 100.0, 100.0);
+        assert!(high.y < low.y);
+
+        let samples = [
+            PreviewCell {
+                value: Some(1.0),
+                invalid: false,
+            },
+            PreviewCell {
+                value: None,
+                invalid: true,
+            },
+            PreviewCell {
+                value: Some(3.0),
+                invalid: false,
+            },
+            PreviewCell {
+                value: Some(4.0),
+                invalid: false,
+            },
+        ];
+        assert_eq!(valid_surface_edges(&samples, 2, 2), vec![(0, 2), (2, 3)]);
     }
 
     #[test]

@@ -423,6 +423,10 @@ async fn inspect_and_human_lease_stay_on_loopback_without_takeover() {
     assert!(inspected.contains("human:alice@session"));
     assert!(inspected.contains("cal_kp"));
     assert!(inspected.contains("比例增益"));
+    assert!(matches!(
+        editor.lease_observation(),
+        Some(("human:alice@session", 1..=12_345))
+    ));
 
     let acquired = call(&mut editor, Action::Acquire)
         .await
@@ -433,6 +437,7 @@ async fn inspect_and_human_lease_stay_on_loopback_without_takeover() {
         .await
         .expect("释放写权应成功");
     assert_eq!(released, "已释放写权");
+    assert_eq!(editor.lease_observation(), None);
 
     let state = harness.mock.snapshot();
     assert_eq!(

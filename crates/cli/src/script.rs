@@ -15,6 +15,9 @@ use openape_script::{
     ScriptHost, SignalIn, engine, vectors,
 };
 
+/// 供人工审批/MCP 接入层调用的本机 Lua 协作执行 API。
+pub mod collaboration;
+
 mod mcp;
 
 const MAX_LOCAL_PROBE_SOURCE_CHARS: usize = 262_144;
@@ -423,7 +426,40 @@ fn call_tool(request: &serde_json::Value) -> Result<String, ToolFailure> {
         | "adapter_config_effective"
         | "adapter_config_transactions"
         | "adapter_config_check"
+        | "recording_live_continuous"
+        | "recording_save_window"
+        | "recording_multi_track"
+        | "recording_playback_open"
+        | "session_channel_probe"
+        | "adapter_config_probe"
+        | "adapter_config_export"
+        | "session_connect"
+        | "session_disconnect"
+        | "project_load"
+        | "configuration_replace"
+        | "capture_set"
+        | "daq_events_switch"
+        | "project_a2l_export"
+        | "project_dbc_import"
+        | "project_cdf_import"
+        | "adapter_config_apply"
+        | "adapter_config_rollback"
+        | "workbench_calibration_panels"
+        | "workbench_portable_package"
+        | "session_interactive_lease"
+        | "session_write_lease"
+        | "session_dual_channel"
+        | "session_ecu_unlock"
+        | "calibration_page_set"
+        | "script_host_runtime"
+        | "calibration_raw_write"
+        | "calibration_dataset_restore"
+        | "script_intent_write"
         | "session_health"
+        | "recording_sample_stream"
+        | "adapter_versioned_subscription"
+        | "telemetry_stream_values"
+        | "observation_stream_mixed"
         | "diagnostics_metrics"
         | "diagnostics_faults"
         | "project_catalog"

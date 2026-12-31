@@ -6,6 +6,7 @@ use openape_workbench::{Workbench, WorkspaceView};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
     num::NonZeroUsize,
     path::Path,
 };
@@ -144,6 +145,7 @@ impl Layout {
     /// 从工程恢复分页，旧工程默认单页。
     pub fn parse(config: &str) -> Result<Self, String> {
         let mut table = toml::from_str::<toml::Table>(config).map_err(|e| e.to_string())?;
+        validate_config_schema_version(&table, "工程配置")?;
         let mut model = Workbench::new(NonZeroUsize::MIN);
         if let Some(value) = table.remove("workbench") {
             let layout: Self = value
@@ -826,6 +828,22 @@ fn validate_channels(channels: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_config_schema_version(table: &toml::Table, label: &str) -> Result<(), String> {
+    let schema_version = table
+        .get("schema_version")
+        .and_then(toml::Value::as_integer)
+        .ok_or_else(|| format!("{label}缺少整数 schema_version"))?;
+    if schema_version < 1 {
+        return Err(format!("不支持的工程配置版本 {schema_version}"));
+    }
+    if schema_version > i64::from(CONFIG_SCHEMA_VERSION) {
+        return Err(format!(
+            "工程配置版本 {schema_version} 高于当前支持版本 {CONFIG_SCHEMA_VERSION}，请升级软件"
+        ));
+    }
+    Ok(())
+}
+
 fn daq_event(table: &toml::Table) -> Result<Option<u16>, String> {
     match table.get("daq_event") {
         None => Ok(None),
@@ -1067,18 +1085,7 @@ fn parse_profile_layout(config: &str) -> Result<(SignalProfile, Layout), String>
             return Err(format!("信号配置包含越界字段：{key}"));
         }
     }
-    let schema_version = table
-        .get("schema_version")
-        .and_then(toml::Value::as_integer)
-        .ok_or("信号配置缺少整数 schema_version")?;
-    if schema_version < 1 {
-        return Err(format!("不支持的工程配置版本 {schema_version}"));
-    }
-    if schema_version > i64::from(CONFIG_SCHEMA_VERSION) {
-        return Err(format!(
-            "工程配置版本 {schema_version} 高于当前支持版本 {CONFIG_SCHEMA_VERSION}，请升级软件"
-        ));
-    }
+    validate_config_schema_version(&table, "信号配置")?;
     let meta_value = table
         .remove(SIGNAL_PROFILE_SECTION)
         .ok_or("信号配置缺少 signal_profile 表")?;
@@ -1145,6 +1152,8 @@ fn parse_project_package(
     match contents.purpose {
         ExportPurpose::FullMigration => {
             let layout = Layout::parse(&contents.config)?;
+            openape_assembly::config::BootConfig::from_toml(&contents.config)
+                .map_err(|error| format!("工程运行配置无效：{error}"))?;
             super::portable::dependency_config(contents, None)?;
             Ok((layout, None))
         }
@@ -1156,7 +1165,10 @@ fn parse_project_package(
 }
 
 fn read_project(package: &Path) -> Result<ImportedProject, String> {
-    let contents = PortableProject::read(package)?;
+    parse_import(PortableProject::read(package)?)
+}
+
+pub(crate) fn parse_import(contents: PortableProject) -> Result<ImportedProject, String> {
     let (layout, signal) = parse_project_package(&contents)?;
     Ok(ImportedProject {
         purpose: contents.purpose,
@@ -1167,11 +1179,37 @@ fn read_project(package: &Path) -> Result<ImportedProject, String> {
     })
 }
 
-/// 读取便携包并导入到不存在或空的工程目录；失败保持目标不变并清理临时目录。
-pub fn import_project(package: &Path, empty_project: &Path) -> Result<ImportedProject, String> {
+fn ensure_empty_import_target(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(format!("目标工程 {} 必须是真实目录", path.display()));
+            }
+            let mut entries = fs::read_dir(path)
+                .map_err(|error| format!("无法检查目标工程 {}：{error}", path.display()))?;
+            if entries.next().is_some() {
+                return Err(format!("仅允许导入空工程：{} 非空", path.display()));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("无法检查目标工程 {}：{error}", path.display())),
+    }
+}
+
+fn read_and_import_project(
+    package: &Path,
+    empty_project: &Path,
+) -> Result<ImportedProject, String> {
     let imported = read_project(package)?;
     imported.package.materialize(empty_project)?;
     Ok(imported)
+}
+
+/// 读取便携包并导入到不存在或空的工程目录；失败保持目标不变并清理临时目录。
+pub fn import_project(package: &Path, empty_project: &Path) -> Result<ImportedProject, String> {
+    ensure_empty_import_target(empty_project)?;
+    read_and_import_project(package, empty_project)
 }
 
 /// 只读校验便携包并按显式映射生成绑定预览；不导入、不写盘、不访问设备。
@@ -1202,8 +1240,9 @@ pub fn import_project_remapped(
     local: &LocalCatalog,
     remap: &DeviceRemap,
 ) -> Result<ImportedProject, String> {
+    ensure_empty_import_target(empty_project)?;
     if remap.is_empty() {
-        return import_project(package, empty_project);
+        return read_and_import_project(package, empty_project);
     }
     let mut imported = read_project(package)?;
     let remapped = imported.remap(local, remap)?;

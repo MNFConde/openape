@@ -1036,6 +1036,18 @@ async fn replayed_failed_batch_keeps_receipt_order_and_device_calls() {
         .get(p::TRANSACTION_HEADER)
         .expect("失败批次号")
         .clone();
+    let payload = first
+        .metadata()
+        .get_bin(openape_diag::DIAGNOSTIC_PAYLOAD_HEADER)
+        .expect("批写失败须附诊断")
+        .to_bytes()
+        .expect("诊断载荷");
+    let diagnostic: openape_diag::Diagnostic = serde_json::from_slice(&payload).expect("共享诊断");
+    assert_eq!(
+        diagnostic.recovery(),
+        openape_diag::RecoveryState::Completed
+    );
+    assert_eq!(diagnostic.detail("batch_no"), batch_id.to_str().ok());
     let recovery = first
         .metadata()
         .get_bin(p::RECOVERY_HEADER)
@@ -1093,6 +1105,16 @@ async fn replayed_failed_batch_keeps_receipt_order_and_device_calls() {
             .as_ref(),
         recovery.as_slice(),
         "失败重放须保持恢复顺序与结果"
+    );
+    assert_eq!(
+        replay
+            .metadata()
+            .get_bin(openape_diag::DIAGNOSTIC_PAYLOAD_HEADER)
+            .expect("重放诊断")
+            .to_bytes()
+            .expect("诊断载荷"),
+        payload,
+        "重放不得丢失初次诊断"
     );
     assert_eq!(replay.into_inner(), first, "失败重放须返回一致结果");
     assert_eq!(

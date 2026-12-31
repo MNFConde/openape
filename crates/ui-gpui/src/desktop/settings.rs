@@ -14,7 +14,7 @@ use openape_desktop_source::{
         PreparedExport, import_project, import_project_remapped, prepare_export,
         preview_project_bindings,
     },
-    settings::{Action, EventDirectory, Snapshot as ProjectSnapshot, execute},
+    settings::{Action, ControlRequest, EventDirectory, Snapshot as ProjectSnapshot, execute},
 };
 use openape_workbench::AccessScope;
 use std::{path::PathBuf, sync::Arc};
@@ -74,7 +74,26 @@ pub(super) struct DescriptorApprovalSnapshot {
     pub(super) input: Arc<DescriptorProbeInput>,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct ApprovedControl {
+    revision: u64,
+    port: u16,
+    action: ControlRequest,
+    directory: EventDirectory,
+    applied: Option<String>,
+}
+impl ApprovedControl {
+    pub(super) fn draft(&self) -> Option<&str> {
+        if let ControlRequest::Action(Action::Configure(text)) = &self.action {
+            Some(text)
+        } else {
+            None
+        }
+    }
+}
+
 pub(super) struct Settings {
+    revision: u64,
     model: Entity<WorkspaceModel>,
     document: Entity<TextareaState>,
     applied_config: Option<String>,
@@ -132,6 +151,7 @@ impl Settings {
         let remap_objects_observer = cx.observe(&remap_objects, |_, _, cx| cx.notify());
         let applied_config = (!config.trim().is_empty()).then_some(config);
         let mut panel = Self {
+            revision: 0,
             model,
             document,
             applied_config,
@@ -648,6 +668,19 @@ impl Settings {
             });
         })
         .detach();
+    }
+
+    pub(super) fn assist_import_paths(&self, cx: &App) -> Option<(PathBuf, PathBuf)> {
+        let file = PathBuf::from(self.package.read(cx).value().trim());
+        let target = PathBuf::from(self.import_folder.read(cx).value().trim());
+        let project = PathBuf::from(self.folder.read(cx).value().trim());
+        (!self.busy()
+            && file.is_absolute()
+            && target.is_absolute()
+            && target != project
+            && self.remap_channels.read(cx).value().trim().is_empty()
+            && self.remap_objects.read(cx).value().trim().is_empty())
+        .then_some((file, target))
     }
 
     fn import_package(&mut self, cx: &mut Context<Self>) {
@@ -1227,6 +1260,162 @@ impl Settings {
             .into_any_element()
     }
 
+    pub(super) fn transaction_snapshot(
+        &self,
+        apply: bool,
+        cx: &App,
+    ) -> Result<ApprovedControl, String> {
+        self.control_snapshot(
+            if apply {
+                ControlRequest::ApplyDraft
+            } else {
+                ControlRequest::Action(Action::Inspect)
+            },
+            cx,
+        )
+    }
+
+    pub(super) fn control_snapshot(
+        &self,
+        request: ControlRequest,
+        cx: &App,
+    ) -> Result<ApprovedControl, String> {
+        let model = self.model.read(cx);
+        if self.busy()
+            || !model.access.allows(AccessScope::Device)
+            || model.recording_uses_channel(cx)
+            || model.saving
+        {
+            return Err("MCP_STOP: 设置忙、录制中或当前主通道不可操作".into());
+        }
+        let action = match request {
+            ControlRequest::ApplyDraft => {
+                let draft = self.draft_text(cx);
+                if draft.trim().is_empty() || !self.is_dirty(cx) || draft.len() > 65536 {
+                    return Err("MCP_STOP: 需要人工准备尚未应用的配置草稿（最多 64 KiB）".into());
+                }
+                ControlRequest::Action(Action::Configure(draft))
+            }
+            ControlRequest::Switch {
+                list,
+                expected,
+                event,
+            } => {
+                if self.directory.lists.get(list) != Some(&expected)
+                    || !self.directory.options.iter().any(|(id, _, _)| *id == event)
+                {
+                    return Err("MCP_CONFLICT: 请先查询并核对本机 DAQ 事件".into());
+                }
+                ControlRequest::Switch {
+                    list,
+                    expected,
+                    event,
+                }
+            }
+            ControlRequest::Action(Action::Capture { ref ids, .. })
+                if ids
+                    .iter()
+                    .any(|id| !model.snapshot.signals.contains_key(id)) =>
+            {
+                return Err("MCP_CONFLICT: 观测量不在当前工程".into());
+            }
+            other => other,
+        };
+        Ok(ApprovedControl {
+            port: model.port,
+            revision: self.revision,
+            action,
+            directory: self.directory.clone(),
+            applied: self.applied_config.clone(),
+        })
+    }
+
+    pub(super) fn dispatch_control(
+        &mut self,
+        request: ControlRequest,
+        approved: ApprovedControl,
+        receipt: super::assist::RecordingReply,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.control_snapshot(request, cx)? != approved {
+            return Err("MCP_STOP: 设置已变化，请重新审批".into());
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.pending = Pending::Request;
+        self.message = "人工已批准主通道操作，等待回执…".into();
+        cx.notify();
+        let port = approved.port;
+        let restart = self.model.read(cx).restart.clone();
+        let mut restart = restart;
+        restart.borrow_and_update();
+        let submitted = match &approved.action {
+            ControlRequest::Action(Action::Configure(text)) => Some(text.clone()),
+            _ => None,
+        };
+        let subscribe = matches!(
+            approved.action,
+            ControlRequest::Action(Action::Connect | Action::Capture { .. })
+        );
+        let task = tokio::spawn(async move {
+            match approved.action {
+                ControlRequest::Action(action) => {
+                    execute(port, action).await.map(|v| (Some(v), None))
+                }
+                ControlRequest::Switch { list, event, .. } => {
+                    EventDirectory::fetch(port, Some((approved.directory, list, event)))
+                        .await
+                        .and_then(|dir| {
+                            if dir.lists.get(list) != Some(&event) {
+                                return Err("目标事件回读不一致".into());
+                            }
+                            Ok((None, Some(dir)))
+                        })
+                }
+                ControlRequest::ApplyDraft => Err("缺少审批文档".into()),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = this.update(cx, |panel, cx| {
+                panel.pending = Pending::None;
+                let result = match outcome {
+                    Ok((snapshot, directory)) if matches!(restart.has_changed(), Ok(false)) => {
+                        panel.directory = directory.unwrap_or_default();
+                        panel.list = 0;
+                        if let Some(document) = submitted {
+                            panel.applied_config = Some(document);
+                            panel.config_issue = None;
+                        }
+                        if let Some(snapshot) = snapshot {
+                            panel.message = snapshot.summary.clone();
+                            panel.model.update(cx, |model, cx| {
+                                model.install_snapshot(snapshot, cx);
+                                if subscribe {
+                                    model.subscribe(cx);
+                                }
+                                cx.notify();
+                            });
+                        } else {
+                            panel.message = "DAQ 事件切换已回读".into();
+                        }
+                        Ok("主通道操作已收到成功回执".to_owned())
+                    }
+                    other => {
+                        panel.directory = EventDirectory::default();
+                        panel.message = other
+                            .err()
+                            .unwrap_or_else(|| "连接已更换，结果待核对".into());
+                        Err("MCP_UNKNOWN: 主通道操作未确认，先刷新核对，不自动重试".to_owned())
+                    }
+                };
+                let _ = receipt.send(result);
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
+    }
+
     fn send(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() {
             return;
@@ -1241,6 +1430,7 @@ impl Settings {
             cx.notify();
             return;
         }
+        self.revision = self.revision.wrapping_add(1);
         let changes_connection = !matches!(action, Action::Inspect);
         if changes_connection && self.model.read(cx).recording_uses_channel(cx) {
             self.message = "请先停止包含本通道的录制，再修改连接与采集配置。".into();
@@ -1321,6 +1511,7 @@ impl Settings {
             cx.notify();
             return;
         }
+        self.revision = self.revision.wrapping_add(1);
         let change = target.map(|id| (self.directory.clone(), self.list, id));
         let port = self.model.read(cx).port;
         self.pending = Pending::Events;

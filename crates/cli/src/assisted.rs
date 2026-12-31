@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-pub(crate) fn tools() -> [Value; 37] {
+pub(crate) fn tools() -> [Value; 70] {
     [
         json!({"name":"marker_preview","description":"请求人工确认，在当前图表定位指定编号和微秒时刻的标记。仅调整视图。","inputSchema":{"type":"object","properties":{"number":{"type":"integer","minimum":0},"time_us":{"type":"integer","minimum":0}},"required":["number","time_us"],"additionalProperties":false}}),
         json!({"name":"workbench_group","description":"人工批准后操作当前页分组。assign 覆盖该组成员，其他操作 members 须为空。图表显隐 group 须为空。","inputSchema":{"type": "object", "properties": {"page": {"type": "string", "minLength": 1, "maxLength": 64}, "operation": {"type": "string", "enum": ["create", "remove", "collapse", "expand", "share", "split", "assign", "sort", "hide_chart", "show_chart"]}, "group": {"type": "string", "maxLength": 64}, "members": {"type": "array", "items": {"type": "string"}, "maxItems": 32, "uniqueItems": true}}, "required": ["page", "operation", "group", "members"], "additionalProperties": false}}),
@@ -27,6 +27,39 @@ pub(crate) fn tools() -> [Value; 37] {
         json!({"name":"adapter_config_effective","description":"逐次人工批准后查询主通道适配有效值，只返回有界脱敏 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"adapter_config_transactions","description":"逐次人工批准后查询主通道配置事务，只返回有界脱敏 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"adapter_config_check","description":"逐次人工批准后向主通道 dry-run 校验内联配置 TOML，不开设备、不写入或改变代次，只返回有界脱敏 JSON。","inputSchema":{"type":"object","properties":{"toml":{"type":"string","minLength":1,"maxLength":65536}},"required":["toml"],"additionalProperties":false}}),
+        json!({"name":"recording_sample_stream","description":"人工逐次批准后只读查询主通道 · 录制样本，共享DAQ 时间、PID 与帧长度，订阅最多 1 秒、8 帧，不返回载荷字节。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"adapter_versioned_subscription","description":"人工逐次批准后只读查询主通道 · 版本订阅，共享版本、代次、序号、信号物理值与缺口，订阅最多 1 秒、8 帧，不返回载荷字节。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"telemetry_stream_values","description":"人工逐次批准后只读查询主通道 · 桌面观测，共享每帧最多 16 个信号物理值和帧摘要，订阅最多 1 秒、8 帧，不返回载荷字节。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"observation_stream_mixed","description":"人工逐次批准后只读查询主通道 · 混合观测，共享DAQ 帧长度和 CAN 物理值，订阅最多 1 秒、8 帧，不返回载荷字节。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"recording_live_continuous","description":"人工批准后按显式动作开始、暂停、恢复或停止本机连续录制。","inputSchema":{"type":"object","properties":{"operation":{"type":"string","enum":["start","pause","resume","stop"]}},"additionalProperties":false,"required":["operation"]}}),
+        json!({"name":"recording_save_window","description":"人工批准后保存并重开当前单路窗口，不接受路径。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"recording_multi_track","description":"人工批准后保存并重开当前多路窗口，不接受路径。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"recording_playback_open","description":"人工批准后打开录制列表中已选录制的末段，不接受路径。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"session_channel_probe","description":"人工批准后探测指定本机 CAN 通道，可能短暂打开设备，不解锁。","inputSchema":{"type":"object","properties":{"channel":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.:-]+$"}},"additionalProperties":false,"required":["channel"]}}),
+        json!({"name":"adapter_config_probe","description":"人工批准后按通道生成候选配置并探测设备锁，不应用配置。","inputSchema":{"type":"object","properties":{"channel":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.:-]+$"}},"additionalProperties":false,"required":["channel"]}}),
+        json!({"name":"adapter_config_export","description":"人工批准后共享有效配置 v2 文档，包含连接地址、回放路径和字段映射。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"session_connect","description":"人工批准后按当前主通道配置连接 ECU，不重试。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"session_disconnect","description":"人工批准后断开主通道，写权随之失效。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"project_load","description":"人工批准后重载本机启动参数指定的工程，不接受路径。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"configuration_replace","description":"人工批准后整体应用桌面中人工编辑的配置草稿，不接受远程路径或文档。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"capture_set","description":"人工批准后按事件、预分频和完整信号列表替换主通道采集。","inputSchema":{"type":"object","properties":{"event":{"type":"integer","minimum":0,"maximum":65535},"divider":{"type":"integer","minimum":1,"maximum":255},"ids":{"type":"array","minItems":1,"maxItems":128,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":128}}},"additionalProperties":false,"required":["event","divider","ids"]}}),
+        json!({"name":"daq_events_switch","description":"人工批准后切换已查询列表的事件，绑定原事件和目录代次。","inputSchema":{"type":"object","properties":{"list":{"type":"integer","minimum":0,"maximum":65535},"expected":{"type":"integer","minimum":0,"maximum":65535},"event":{"type":"integer","minimum":0,"maximum":65535}},"additionalProperties":false,"required":["list","expected","event"]}}),
+        json!({"name":"project_a2l_export","description":"人工批准后从冻结 ELF 导出含符号和地址的 A2L，须列出全部角色。","inputSchema":{"type":"object","properties":{"measurements":{"type":"array","maxItems":2048,"items":{"type":"string","minLength":1,"maxLength":256}},"characteristics":{"type":"array","maxItems":2048,"items":{"type":"string","minLength":1,"maxLength":256}}},"additionalProperties":false,"required":["measurements","characteristics"]}}),
+        json!({"name":"project_dbc_import","description":"人工批准后解析内联 DBC 并返回有界消息和信号清单。","inputSchema":{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":65536}},"additionalProperties":false,"required":["text"]}}),
+        json!({"name":"project_cdf_import","description":"人工批准后解析内联 CDF 并按明确名称核对匹配项。","inputSchema":{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":65536},"names":{"type":"array","maxItems":256,"items":{"type":"string","minLength":1,"maxLength":128}}},"additionalProperties":false,"required":["text","names"]}}),
+        json!({"name":"adapter_config_apply","description":"应用人工编辑的适配配置草稿并复读有效配置。","inputSchema":{"type":"object","properties":{"operation_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]+$"},"expected_revision":{"type":"integer","minimum":0}},"additionalProperties":false,"required":["operation_id","expected_revision"]}}),
+        json!({"name":"adapter_config_rollback","description":"回滚最近一次适配配置并复读有效配置。","inputSchema":{"type":"object","properties":{"operation_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]+$"},"expected_revision":{"type":"integer","minimum":0}},"additionalProperties":false,"required":["operation_id","expected_revision"]}}),
+        json!({"name":"workbench_calibration_panels","description":"在主通道标定网格选择单表零基单元格，或撤销最近一批本地编辑。","inputSchema":{"type":"object","properties":{"operation":{"type":"string","enum":["select","undo"]},"sheet":{"type":"string","maxLength":256},"cells":{"type":"array","maxItems":256,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0,"maximum":65535}}}},"additionalProperties":false,"required":["operation","sheet","cells"]}}),
+        json!({"name":"workbench_portable_package","description":"将人工选定的便携包导入指定空目录，不加载设备。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"session_interactive_lease","description":"人工批准后一次申请、心跳确认并释放交互租约，不接管。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"session_write_lease","description":"人工批准后一次申请、复核并释放主通道写权，不接管。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"session_dual_channel","description":"人工批准后分别查询本机 A/B 通道状态，不传入端口。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"session_ecu_unlock","description":"人工批准后使用主通道现有授权服务请求 ECU 解锁一次。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"calibration_page_set","description":"按预期当前页切换主通道标定页并回读。","inputSchema":{"type":"object","properties":{"expected":{"type":"integer","minimum":0,"maximum":255},"target":{"type":"integer","minimum":0,"maximum":255}},"additionalProperties":false,"required":["expected","target"]}}),
+        json!({"name":"script_host_runtime","description":"核查、隔离试运行、部署或回退无写权 Lua 宿主，部署前执行隔离样例。","inputSchema":{"type":"object","properties":{"operation":{"type":"string","enum":["inspect","trial","deploy","rollback"]},"source":{"type":"string","maxLength":65536}},"additionalProperties":false,"required":["operation","source"]}}),
+        json!({"name":"calibration_raw_write","description":"人工核对单个标定符号、地址和前后字节，独占复核后写入。","inputSchema":{"type":"object","properties":{"expected":{"type":"object","properties":{"mode":{"type":"string","enum":["elf_only","with_a2l"]},"entries":{"type":"array","minItems":1,"maxItems":1,"items":{"type":"object","properties":{"symbol":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.]{1,64}$"},"address":{"type":"string","minLength":3,"maxLength":10,"pattern":"^0[xX][0-9a-fA-F]{1,8}$"},"raw_hex":{"type":"string","minLength":2,"maxLength":64,"pattern":"^[0-9a-fA-F]+$"}},"required":["symbol","address","raw_hex"],"additionalProperties":false}}},"required":["mode","entries"],"additionalProperties":false},"target":{"type":"object","properties":{"mode":{"type":"string","enum":["elf_only","with_a2l"]},"entries":{"type":"array","minItems":1,"maxItems":1,"items":{"type":"object","properties":{"symbol":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.]{1,64}$"},"address":{"type":"string","minLength":3,"maxLength":10,"pattern":"^0[xX][0-9a-fA-F]{1,8}$"},"raw_hex":{"type":"string","minLength":2,"maxLength":64,"pattern":"^[0-9a-fA-F]+$"}},"required":["symbol","address","raw_hex"],"additionalProperties":false}}},"required":["mode","entries"],"additionalProperties":false}},"additionalProperties":false,"required":["expected","target"]}}),
+        json!({"name":"calibration_dataset_restore","description":"按已批准的符号和原始字节批量恢复同模式快照。","inputSchema":{"type":"object","properties":{"expected":{"type":"object","properties":{"mode":{"type":"string","enum":["elf_only","with_a2l"]},"entries":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"symbol":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.]{1,64}$"},"address":{"type":"string","minLength":3,"maxLength":10,"pattern":"^0[xX][0-9a-fA-F]{1,8}$"},"raw_hex":{"type":"string","minLength":2,"maxLength":64,"pattern":"^[0-9a-fA-F]+$"}},"required":["symbol","address","raw_hex"],"additionalProperties":false}}},"required":["mode","entries"],"additionalProperties":false},"target":{"type":"object","properties":{"mode":{"type":"string","enum":["elf_only","with_a2l"]},"entries":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"symbol":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.]{1,64}$"},"address":{"type":"string","minLength":3,"maxLength":10,"pattern":"^0[xX][0-9a-fA-F]{1,8}$"},"raw_hex":{"type":"string","minLength":2,"maxLength":64,"pattern":"^[0-9a-fA-F]+$"}},"required":["symbol","address","raw_hex"],"additionalProperties":false}}},"required":["mode","entries"],"additionalProperties":false}},"additionalProperties":false,"required":["expected","target"]}}),
+        json!({"name":"script_intent_write","description":"隔离运行 Lua 一拍，仅当唯一意图与人工批准的标定地址和字节一致时写入。","inputSchema":{"type":"object","properties":{"expected":{"type":"object","properties":{"mode":{"type":"string","enum":["elf_only","with_a2l"]},"entries":{"type":"array","minItems":1,"maxItems":1,"items":{"type":"object","properties":{"symbol":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.]{1,64}$"},"address":{"type":"string","minLength":3,"maxLength":10,"pattern":"^0[xX][0-9a-fA-F]{1,8}$"},"raw_hex":{"type":"string","minLength":2,"maxLength":64,"pattern":"^[0-9a-fA-F]+$"}},"required":["symbol","address","raw_hex"],"additionalProperties":false}}},"required":["mode","entries"],"additionalProperties":false},"target":{"type":"object","properties":{"mode":{"type":"string","enum":["elf_only","with_a2l"]},"entries":{"type":"array","minItems":1,"maxItems":1,"items":{"type":"object","properties":{"symbol":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.]{1,64}$"},"address":{"type":"string","minLength":3,"maxLength":10,"pattern":"^0[xX][0-9a-fA-F]{1,8}$"},"raw_hex":{"type":"string","minLength":2,"maxLength":64,"pattern":"^[0-9a-fA-F]+$"}},"required":["symbol","address","raw_hex"],"additionalProperties":false}}},"required":["mode","entries"],"additionalProperties":false},"source":{"type":"string","minLength":1,"maxLength":65536}},"additionalProperties":false,"required":["expected","target","source"]}}),
         json!({"name":"session_health","description":"人工批准后共享主通道健康状态脱敏摘要，返回版本化 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"diagnostics_metrics","description":"人工批准后共享主通道运行指标脱敏摘要，返回版本化 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"diagnostics_faults","description":"人工批准后共享主通道最近故障脱敏摘要，返回版本化 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
@@ -74,6 +107,22 @@ fn has_fixed_arguments(name: &str) -> bool {
         name,
         "calibration_batch_write"
             | "adapter_config_check"
+            | "project_a2l_export"
+            | "project_dbc_import"
+            | "project_cdf_import"
+            | "adapter_config_apply"
+            | "adapter_config_rollback"
+            | "workbench_calibration_panels"
+            | "workbench_portable_package"
+            | "session_interactive_lease"
+            | "session_write_lease"
+            | "session_dual_channel"
+            | "session_ecu_unlock"
+            | "calibration_page_set"
+            | "script_host_runtime"
+            | "calibration_raw_write"
+            | "calibration_dataset_restore"
+            | "script_intent_write"
             | "project_descriptor_probe"
             | "workbench_layout_export"
             | "calibration_read_values"
@@ -202,7 +251,40 @@ fn exchange(
             | AssistedAction::ProjectBindingPreview { .. }
             | AssistedAction::ProjectDescriptorProbe {}
             | AssistedAction::WorkbenchLayoutExport {}
+            | AssistedAction::RecordingLiveContinuous { .. }
+            | AssistedAction::RecordingSaveWindow { .. }
+            | AssistedAction::RecordingMultiTrack { .. }
+            | AssistedAction::RecordingPlaybackOpen { .. }
+            | AssistedAction::SessionChannelProbe { .. }
+            | AssistedAction::AdapterConfigProbe { .. }
+            | AssistedAction::AdapterConfigExport { .. }
+            | AssistedAction::SessionConnect { .. }
+            | AssistedAction::SessionDisconnect { .. }
+            | AssistedAction::ProjectLoad { .. }
+            | AssistedAction::ConfigurationReplace { .. }
+            | AssistedAction::CaptureSet { .. }
+            | AssistedAction::DaqEventsSwitch { .. }
+            | AssistedAction::ProjectA2lExport { .. }
+            | AssistedAction::ProjectDbcImport { .. }
+            | AssistedAction::ProjectCdfImport { .. }
+            | AssistedAction::AdapterConfigApply { .. }
+            | AssistedAction::AdapterConfigRollback { .. }
+            | AssistedAction::WorkbenchCalibrationPanels { .. }
+            | AssistedAction::WorkbenchPortablePackage { .. }
+            | AssistedAction::SessionInteractiveLease { .. }
+            | AssistedAction::SessionWriteLease { .. }
+            | AssistedAction::SessionDualChannel { .. }
+            | AssistedAction::SessionEcuUnlock { .. }
+            | AssistedAction::CalibrationPageSet { .. }
+            | AssistedAction::ScriptHostRuntime { .. }
+            | AssistedAction::CalibrationRawWrite { .. }
+            | AssistedAction::CalibrationDatasetRestore { .. }
+            | AssistedAction::ScriptIntentWrite { .. }
             | AssistedAction::SessionHealth {}
+            | AssistedAction::RecordingSampleStream {}
+            | AssistedAction::AdapterVersionedSubscription {}
+            | AssistedAction::TelemetryStreamValues {}
+            | AssistedAction::ObservationStreamMixed {}
             | AssistedAction::DiagnosticsMetrics {}
             | AssistedAction::DiagnosticsFaults {}
             | AssistedAction::ProjectCatalog {}

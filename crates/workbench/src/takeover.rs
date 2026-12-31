@@ -168,6 +168,8 @@ pub enum StepKind {
     Read,
     /// 写入设备。
     Write,
+    /// 改变连接、采集或配置，需审批且未知结果须人工核对。
+    Control,
     /// 临时切换设备标定页，必须恢复并回读原页。
     PageSwitch,
 }
@@ -365,11 +367,12 @@ impl Intent {
                 }
             }
             OperationClass::Query => {
-                if self
-                    .steps
-                    .iter()
-                    .any(|step| matches!(step.kind, StepKind::Write | StepKind::PageSwitch))
-                {
+                if self.steps.iter().any(|step| {
+                    matches!(
+                        step.kind,
+                        StepKind::Write | StepKind::PageSwitch | StepKind::Control
+                    )
+                }) {
                     return Err(SafetyError::InvalidIntent(
                         "查询操作不能包含写入步骤".into(),
                     ));
@@ -1851,7 +1854,7 @@ impl Safety {
         }
         if matches!(
             self.operations[index].intent.steps[next].kind,
-            StepKind::Write | StepKind::PageSwitch
+            StepKind::Write | StepKind::PageSwitch | StepKind::Control
         ) {
             self.operations[index].device_write_started = true;
         }

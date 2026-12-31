@@ -21,6 +21,77 @@ pub const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 pub const MAX_MF4_BYTES: u64 = 512 << 20;
 static CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// 来源登记明确的桌面时间轴事件；`Success` 专用于完整回读成功的标定提交。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineEvent {
+    /// 事件的采集相对微秒时间；缺失时不写入录制。
+    pub time_us: Option<u64>,
+    /// 产生事件的真实入口或故障来源。
+    pub source: TimelineSource,
+    /// 事件结果类别。
+    pub outcome: TimelineOutcome,
+    /// 上游提供的事件详情。
+    pub detail: String,
+}
+
+/// 桌面时间轴事件的来源分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineSource {
+    /// 人工桌面操作。
+    Manual,
+    /// 由人工审批的 MCP 工具操作。
+    Mcp,
+    /// Lua 脚本操作。
+    Script,
+    /// 设备或传输故障。
+    Fault,
+}
+
+impl TimelineSource {
+    /// 返回对应的标准 MF4 事件原因，供实时录制与窗口保存共用。
+    pub const fn mf4_cause(self) -> u8 {
+        match self {
+            Self::Manual => openape_format_mf4::EVENT_CAUSE_USER,
+            Self::Mcp => openape_format_mf4::EVENT_CAUSE_TOOL,
+            Self::Script => openape_format_mf4::EVENT_CAUSE_SCRIPT,
+            Self::Fault => openape_format_mf4::EVENT_CAUSE_ERROR,
+        }
+    }
+}
+
+/// 桌面时间轴事件的结果分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineOutcome {
+    /// 完整标定批次已回读成功。
+    Success,
+    /// 操作失败。
+    Failure,
+    /// 失败后执行了回滚。
+    Rollback,
+}
+
+impl TimelineEvent {
+    /// 返回界面与 MF4 使用的标签；只有成功结果可带成功编号。
+    pub fn label(&self, success_number: Option<u64>) -> String {
+        match (self.outcome, success_number) {
+            (TimelineOutcome::Success, Some(number)) => number.to_string(),
+            (TimelineOutcome::Success, None) => "标定成功".to_owned(),
+            (TimelineOutcome::Failure, _) => "失败".to_owned(),
+            (TimelineOutcome::Rollback, _) => "回滚".to_owned(),
+        }
+    }
+
+    /// 转成标准 MF4 事件；没有可信采集时间时不创建事件。
+    pub fn to_mf4_event(&self, success_number: Option<u64>) -> Option<Event> {
+        let time_us = self.time_us?;
+        Some(
+            Event::marker(time_us, self.label(success_number))
+                .with_cause(self.source.mf4_cause())
+                .with_comment(self.detail.clone()),
+        )
+    }
+}
+
 type BoxError = Box<dyn std::error::Error>;
 
 #[derive(Serialize, Deserialize)]
@@ -460,6 +531,110 @@ mod tests {
             && haystack
                 .windows(needle.len())
                 .any(|window| window == needle)
+    }
+
+    #[test]
+    fn timeline_event_preserves_real_source_and_never_invents_time() {
+        let success = TimelineEvent {
+            time_us: Some(123),
+            source: TimelineSource::Script,
+            outcome: TimelineOutcome::Success,
+            detail: "批次回读完成".to_owned(),
+        };
+        let event = success.to_mf4_event(Some(7)).expect("成功回读有采集时标");
+        assert_eq!(event.timestamp_us, 123);
+        assert_eq!(event.name, "7");
+        assert_eq!(event.cause, openape_format_mf4::EVENT_CAUSE_SCRIPT);
+        assert_eq!(event.comment, "批次回读完成");
+
+        for (source, expected) in [
+            (TimelineSource::Manual, openape_format_mf4::EVENT_CAUSE_USER),
+            (TimelineSource::Mcp, openape_format_mf4::EVENT_CAUSE_TOOL),
+            (
+                TimelineSource::Script,
+                openape_format_mf4::EVENT_CAUSE_SCRIPT,
+            ),
+            (TimelineSource::Fault, openape_format_mf4::EVENT_CAUSE_ERROR),
+        ] {
+            let failure = TimelineEvent {
+                time_us: Some(456),
+                source,
+                outcome: TimelineOutcome::Rollback,
+                detail: "设备返回写入失败，已回滚".to_owned(),
+            };
+            let event = failure.to_mf4_event(None).expect("故障有明确采集时标");
+            assert_eq!(event.name, "回滚");
+            assert_eq!(event.cause, expected);
+        }
+
+        let failure = TimelineEvent {
+            time_us: Some(456),
+            source: TimelineSource::Fault,
+            outcome: TimelineOutcome::Rollback,
+            detail: "设备返回写入失败，已回滚".to_owned(),
+        };
+        assert!(
+            TimelineEvent {
+                time_us: None,
+                ..failure
+            }
+            .to_mf4_event(None)
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn window_save_preserves_non_success_event_causes() -> Result<(), BoxError> {
+        let root = test_root("window-event-causes");
+        let events = [
+            TimelineEvent {
+                time_us: Some(100),
+                source: TimelineSource::Manual,
+                outcome: TimelineOutcome::Failure,
+                detail: "人工提交失败".to_owned(),
+            }
+            .to_mf4_event(None)
+            .expect("人工事件有采集时标"),
+            TimelineEvent {
+                time_us: Some(200),
+                source: TimelineSource::Mcp,
+                outcome: TimelineOutcome::Failure,
+                detail: "MCP 提交失败".to_owned(),
+            }
+            .to_mf4_event(None)
+            .expect("MCP 事件有采集时标"),
+            TimelineEvent {
+                time_us: Some(300),
+                source: TimelineSource::Script,
+                outcome: TimelineOutcome::Rollback,
+                detail: "脚本回滚".to_owned(),
+            }
+            .to_mf4_event(None)
+            .expect("脚本事件有采集时标"),
+            TimelineEvent {
+                time_us: Some(400),
+                source: TimelineSource::Fault,
+                outcome: TimelineOutcome::Rollback,
+                detail: "设备故障".to_owned(),
+            }
+            .to_mf4_event(None)
+            .expect("故障事件有采集时标"),
+        ];
+        let saved =
+            save_window_with_events(&root, "xcp:rpm", &[(0, 1.0), (500, 2.0)], "rpm", &events)?;
+        let reopened = saved.events()?;
+        assert_eq!(reopened, events);
+        assert_eq!(
+            reopened.iter().map(|event| event.cause).collect::<Vec<_>>(),
+            [
+                openape_format_mf4::EVENT_CAUSE_USER,
+                openape_format_mf4::EVENT_CAUSE_TOOL,
+                openape_format_mf4::EVENT_CAUSE_SCRIPT,
+                openape_format_mf4::EVENT_CAUSE_ERROR,
+            ]
+        );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     fn test_root(name: &str) -> PathBuf {

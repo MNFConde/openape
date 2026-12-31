@@ -178,18 +178,10 @@ pub struct Args {
 /// 描述文件装配在 `assembly` 里：daemon 与 CLI 共用同一次解析的结果。
 pub use openape_assembly::descriptors::{LoadedVariables, load_variables};
 
-impl DtoHeader {
-    /// 对应的档案。选哪一个只在这一处决定，泵与总线都不再分支。
-    pub fn profile(self) -> &'static openape_xcp_proto::dto_profile::DtoProfile {
-        use openape_xcp_proto::dto_profile as profiles;
-        match self {
-            Self::Standard => &profiles::STANDARD,
-            Self::Xcplite => &profiles::XCPLITE,
-        }
-    }
+trait DaqSpec {
+    fn spec(&self, signals: Vec<DaqSignal>) -> Option<DaqListSpec>;
 }
-
-impl DaqOptions {
+impl DaqSpec for DaqOptions {
     /// 拼一条 DAQ list：预分频固定 1（要抽稀时另说，现在没有需求）。
     fn spec(&self, signals: Vec<DaqSignal>) -> Option<DaqListSpec> {
         DaqListSpec::new(self.event, 1, signals)

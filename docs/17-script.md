@@ -668,3 +668,17 @@ Linux 原生档首轮内核计数增加 1，脚本档均为 0。Windows 无内�
 ScriptHandle 在批间激活候选，只保留一个上一版回退点。配置或连接变更会清除旧回退点。脚本报告的 generation 用于跟踪脚本版本，config_generation 用于核对设备配置，unconfirmed_review 表示存在未确认写入。接口仅用于宿主内受控调用，尚未向外部 RPC、桌面或 MCP 开放换版。候选的样例、预热和性能准入仍需另验。
 
 Linux 与 Windows 回环 UDP 的真实 worker 实测，旧版写入 AABB，修改文件不触发执行，显式换版后写入 CCDD，显式回退后再次写入 AABB，三次分别核对审计。无效候选不产生设备指令，交互独占、待核查接管均拒绝换版。见 tmp/t74.log 与 tmp/w74b.log。补充更正，缺口测试改为 24 路、每正常批执行六百万次 Lua 循环，降低原先 160 路下读回超时的干扰，仍以真实覆盖、暂停后停止提交和零设备命令判定。
+
+## 2026-12-31 脚本运行态控制面更正
+
+追加更正前文“接口仅用于宿主内受控调用，尚未向外部 RPC、桌面或 MCP 开放换版”的旧状态。daemon 现注册 `/openape.v1.ScriptRuntime`，本机 `openape mcp` 的 assisted 工具以 `script_host_runtime` 接入同一控制面，网关对新增服务的默认拒绝和逐方法授权见 [13-deployment.md](13-deployment.md#2026-12-31-脚本运行态网关更正)。这些入口只操作无写权脚本运行态，不向 Lua 增加写入能力。
+
+`ScriptRuntime/Inspect` 只对已挂载、已启动且有编译制品的脚本宿主返回 `ScriptVersion`，并拒绝配置了 `--script-lease` 的宿主。版本绑定脚本实例、脚本代次、配置版本、连接 epoch 以及源、制品和映射摘要。`ScriptRuntime/Change` 沿用相同无写权前提，另要求有效 `x-openape-lease`、经过 daemon 交互独占门，并核对请求 `expected` 与当前版本完全一致。`trial` 和 `deploy` 只接收非空有界的内联 Lua 源码，不接受路径，assisted 入口的 `inspect` 与 `rollback` 要求 `source` 为空。请求所带的写租约只服务此次控制 RPC 的验权，不会改写成脚本宿主写权，也不会暴露给 Lua 或 worker。
+
+`trial` 在独立真实 worker 中以空输入批运行一拍，回执只给出 `trial_outputs` 和 `trial_intents`。脚本输出中的意图仍是预览，不进入正式意图队列，不执行设备写入，不产生设备写审计，活动 `ScriptVersion` 保持不变，控制 RPC 成功不能视为已部署。`deploy` 通过身份、配置与映射代次、交互接管、未确认意图、候选预热和状态迁移检查后，在批间激活候选。成功时脚本代次递增并只保留一个上一成功版本回退点，候选失败时恢复旧版继续服务，旧版无法恢复时停用待核查。配置或连接变化会清除回退点。`rollback` 校验当次 `expected`，无回退点、暂停、停用、配置未对齐或存在未确认意图时拒绝，必要时停用待核查，成功回退同样递增代次且只执行一次。
+
+`script_host_runtime` 按逐次人工审批执行。审批前由 `Inspect` 冻结脚本实例、代次、配置版本、epoch 和摘要，审批后身份变化即冲突。`inspect` 仅复核身份未变，`trial`、`deploy`、`rollback` 临时取得并释放写租约，再调用 `Change` 并核对回执中的实例、代次和部署源摘要。超时、断连、回执不符或其他结果不明场景按未知处理，先核对 `Inspect`、运行报告与审计，禁止自动重发。该工具只面向本机主通道，只收内联源码，不新增文件部署路径。OS 级隔离缺口仍见[第十二节](#十二未完成与残留风险如实登记)，本节只记录控制面与安全边界，不构成验收结论。
+
+补充更正（2026-12-31）。单拍仅产生一条意图时，控制回执另含 `trial_intent_digest`。独立授权的 `CheckedCalibration/WriteBatch` 可内嵌此次试运行，要求唯一意图的地址和字节与批准的单项完全匹配，再核查实例、配置、连接、工程模式、原值与写权，走正式批写、回读、失败恢复及审计。直接调用 `ScriptRuntime/Change` 的试运行不会触发设备写入。空输入批不能证明真实采集流下的时序或性能。
+
+MCP 可读取 `openape://definitions/tools` 核对当前输入契约，以及 `openape://logs/session` 核对本进程最近 64 条请求结果。后者不记录参数、原始输出、路径或未登记工具名。常用提示 `script_trial`、`script_deploy`、`script_rollback` 只生成流程说明。实际操作使用 `script_host_runtime`，例如 `{"operation":"inspect","source":""}`。核查、试运行、部署和回退分次审批，回退时源码同样为空。

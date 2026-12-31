@@ -87,6 +87,10 @@ impl GlobalShortcut {
 
 struct WorkspaceModel {
     commits: tokio::sync::mpsc::UnboundedSender<(Option<u64>, String)>,
+    mcp_commits: tokio::sync::mpsc::UnboundedSender<(Option<u64>, String)>,
+    script_commits: tokio::sync::mpsc::UnboundedSender<(Option<u64>, String)>,
+    non_success_events:
+        tokio::sync::mpsc::UnboundedSender<openape_desktop_source::recording::TimelineEvent>,
     markers: Vec<Marker>,
     live_markers: Vec<Marker>,
     mark_number: u64,
@@ -122,9 +126,27 @@ impl WorkspaceModel {
         channel: channels::Channel,
         cx: &mut Context<Self>,
     ) -> Self {
-        let commits = markers::subscribe(&channel, cx);
+        let commits = markers::subscribe(
+            &channel,
+            openape_desktop_source::recording::TimelineSource::Manual,
+            cx,
+        );
+        let mcp_commits = markers::subscribe(
+            &channel,
+            openape_desktop_source::recording::TimelineSource::Mcp,
+            cx,
+        );
+        let script_commits = markers::subscribe(
+            &channel,
+            openape_desktop_source::recording::TimelineSource::Script,
+            cx,
+        );
+        let non_success_events = markers::subscribe_non_success(&channel, cx);
         let mut model = Self {
             commits,
+            mcp_commits,
+            script_commits,
+            non_success_events,
             markers: Vec::new(),
             live_markers: Vec::new(),
             mark_number: 0,
@@ -250,6 +272,9 @@ impl WorkspaceModel {
     }
 
     fn finish_recording(&mut self, cx: &mut Context<Self>) {
+        self.finish_with_reply(None, cx);
+    }
+    fn finish_with_reply(&mut self, reply: Option<assist::RecordingReply>, cx: &mut Context<Self>) {
         let Some(rec) = self.recording.take() else {
             return;
         };
@@ -260,6 +285,18 @@ impl WorkspaceModel {
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = this.update(cx, |m, cx| {
                 m.saving = false;
+                let receipt = result
+                    .as_ref()
+                    .map(|done| {
+                        format!(
+                            "已结束录制 · 接收 {} 写入 {} 暂停 {} 丢弃 {}",
+                            done.counts.received,
+                            done.counts.written,
+                            done.counts.paused,
+                            done.counts.dropped
+                        )
+                    })
+                    .map_err(|_| "MCP_RECORDING: 停止后校验失败，请核对已保存分段".to_owned());
                 m.notice = match result {
                     Ok(done) => {
                         let c = done.counts;
@@ -277,6 +314,9 @@ impl WorkspaceModel {
                     }
                     Err(e) => format!("录制未完成 · {e}"),
                 };
+                if let Some(tx) = reply {
+                    let _ = tx.send(receipt);
+                }
                 cx.notify();
             });
         })
@@ -366,6 +406,13 @@ impl WorkspaceModel {
     }
 
     fn capture_window(&mut self, cx: &mut Context<Self>) {
+        self.capture_with_reply(None, cx);
+    }
+    fn capture_with_reply(
+        &mut self,
+        reply: Option<assist::RecordingReply>,
+        cx: &mut Context<Self>,
+    ) {
         if self.playback.is_none() && self.recording_blocked(cx) {
             return;
         }
@@ -405,7 +452,11 @@ impl WorkspaceModel {
         let units = self.recording_units();
         let marks=self.markers.iter().filter(|mark|tracks.iter().any(|(_,points)|{
             matches!((points.first(),points.last()),(Some((lo,_)),Some((hi,_))) if (*lo..=*hi).contains(&mark.time_us))
-        })).map(|mark|openape_desktop_source::recording::Event::marker(mark.time_us,mark.number.to_string()).with_comment(mark.detail.clone())).collect::<Vec<_>>();
+        })).map(|mark| {
+            openape_desktop_source::recording::Event::marker(mark.time_us, mark.label.clone())
+                .with_cause(mark.cause)
+                .with_comment(mark.detail.clone())
+        }).collect::<Vec<_>>();
         let task = tokio::task::spawn_blocking(move || {
             let root = recording_root()?;
             if let [(id, points)] = tracks.as_slice() {
@@ -428,6 +479,10 @@ impl WorkspaceModel {
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = this.update(cx, |model, cx| {
                 model.saving = false;
+                let receipt = result
+                    .as_ref()
+                    .map(|tracks| format!("已保存并重开 {} 路", tracks.len()))
+                    .map_err(|_| "MCP_RECORDING: 保存或重开失败，请核对本地文件".to_owned());
                 match result {
                     Ok(playback) => {
                         model.notice = format!(
@@ -441,6 +496,9 @@ impl WorkspaceModel {
                         model.set_replay(playback, cx);
                     }
                     Err(e) => model.notice = format!("录制重开失败 · {e}"),
+                }
+                if let Some(tx) = reply {
+                    let _ = tx.send(receipt);
                 }
                 cx.notify();
             });
@@ -574,6 +632,7 @@ struct Workspace {
     layout: layout::Controller,
     native_window: calibration_window::State,
     view: WorkspaceView,
+    chart_focus: bool,
     state_dir: Option<PathBuf>,
     layout_ready: bool,
     main_placement: layout::NativePlacement,
@@ -761,6 +820,7 @@ impl Workspace {
             layout: workspace_layout,
             native_window,
             view: WorkspaceView::Observation,
+            chart_focus: false,
             state_dir,
             layout_ready: false,
             main_placement: layout::NativePlacement::default(),
@@ -795,6 +855,7 @@ impl Workspace {
         self.form.update(cx, |form, cx| {
             form.set_dedicated(view == WorkspaceView::Calibration, window, cx)
         });
+        self.chart_focus = false;
         self.view = view;
         self.model.update(cx, |model, _| model.data.view = view);
         window.refresh();
@@ -808,6 +869,8 @@ impl Workspace {
             return;
         }
         if self.view == view {
+            self.chart_focus = false;
+            cx.notify();
             return;
         }
         self.apply_view(view, window, cx);
@@ -1274,6 +1337,8 @@ impl Render for Workspace {
                 )
                 .child(div().flex_1().min_h_0().child(below))
                 .into_any_element()
+        } else if self.chart_focus && self.view == WorkspaceView::Observation {
+            self.curve.clone().into_any_element()
         } else {
             self.area.clone().into_any_element()
         };
@@ -1381,6 +1446,25 @@ impl Render for Workspace {
                                         })),
                                 )
                             })
+                            .when(
+                                self.view == WorkspaceView::Observation && !chart_hidden,
+                                |row| {
+                                    row.child(
+                                        Button::new("view-chart-focus")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(if self.chart_focus {
+                                                "恢复列表"
+                                            } else {
+                                                "仅图表"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.chart_focus = !this.chart_focus;
+                                                cx.notify();
+                                            })),
+                                    )
+                                },
+                            )
                             .child(
                                 Button::new("view-chart")
                                     .xsmall()
@@ -1391,6 +1475,7 @@ impl Render for Workspace {
                                         "隐藏图表"
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
+                                        this.chart_focus = false;
                                         if this.view == WorkspaceView::Calibration {
                                             this.set_view(WorkspaceView::Mixed, window, cx);
                                         }

@@ -150,6 +150,144 @@ pub struct BatchChange {
     deny_unknown_fields
 )]
 pub enum AssistedAction {
+    /// 人工批准后按显式动作开始、暂停、恢复或停止本机连续录制。
+    RecordingLiveContinuous {
+        /// 明确动作。
+        operation: String,
+    },
+    /// 人工批准后保存并重开当前单路窗口，不接受路径。
+    RecordingSaveWindow {},
+    /// 人工批准后保存并重开当前多路窗口，不接受路径。
+    RecordingMultiTrack {},
+    /// 人工批准后打开录制列表中已选录制的末段，不接受路径。
+    RecordingPlaybackOpen {},
+    /// 人工批准后探测指定本机 CAN 通道，可能短暂打开设备，不解锁。
+    SessionChannelProbe {
+        /// 本机通道名。
+        channel: String,
+    },
+    /// 人工批准后按通道生成候选配置并探测设备锁，不应用配置。
+    AdapterConfigProbe {
+        /// 本机通道名。
+        channel: String,
+    },
+    /// 人工批准后共享有效配置 v2 文档，包含连接地址、回放路径和字段映射。
+    AdapterConfigExport {},
+    /// 人工批准后按当前主通道配置连接 ECU，不重试。
+    SessionConnect {},
+    /// 人工批准后断开主通道，写权随之失效。
+    SessionDisconnect {},
+    /// 人工批准后重载本机启动参数指定的工程，不接受路径。
+    ProjectLoad {},
+    /// 人工批准后整体应用桌面中人工编辑的配置草稿，不接受远程路径或文档。
+    ConfigurationReplace {},
+    /// 人工批准后按事件、预分频和完整信号列表替换主通道采集。
+    CaptureSet {
+        /// 目标事件。
+        event: u16,
+        /// 事件预分频。
+        divider: u8,
+        /// 工程观测量列表。
+        ids: Vec<String>,
+    },
+    /// 人工批准后切换已查询列表的事件，绑定原事件和目录代次。
+    DaqEventsSwitch {
+        /// 列表下标。
+        list: u16,
+        /// 原事件。
+        expected: u16,
+        /// 目标事件。
+        event: u16,
+    },
+    /// 人工批准后从冻结 ELF 导出含符号和地址的 A2L，须列出全部角色。
+    ProjectA2lExport {
+        /// 变量名列表。
+        measurements: Vec<String>,
+        /// 变量名列表。
+        characteristics: Vec<String>,
+    },
+    /// 人工批准后解析内联 DBC 并返回有界消息和信号清单。
+    ProjectDbcImport {
+        /// 内联文本。
+        text: String,
+    },
+    /// 人工批准后解析内联 CDF 并按明确名称核对匹配项。
+    ProjectCdfImport {
+        /// 内联文本。
+        text: String,
+        /// 变量名列表。
+        names: Vec<String>,
+    },
+    /// 应用人工编辑的适配配置草稿并复读有效配置。
+    AdapterConfigApply {
+        /// 唯一操作编号。
+        operation_id: String,
+        /// 人工核对的当前配置版本。
+        expected_revision: u64,
+    },
+    /// 回滚最近一次适配配置并复读有效配置。
+    AdapterConfigRollback {
+        /// 唯一操作编号。
+        operation_id: String,
+        /// 人工核对的当前配置版本。
+        expected_revision: u64,
+    },
+    /// 在主通道标定网格选择单表零基单元格，或撤销最近一批本地编辑。
+    WorkbenchCalibrationPanels {
+        /// 本地动作。
+        operation: String,
+        /// 选择时的表名，撤销传空。
+        sheet: String,
+        /// 行列对，撤销传空。
+        cells: Vec<(usize, usize)>,
+    },
+    /// 将人工选定的便携包导入指定空目录，不加载设备。
+    WorkbenchPortablePackage {},
+    /// 人工批准后一次申请、心跳确认并释放交互租约，不接管。
+    SessionInteractiveLease {},
+    /// 人工批准后一次申请、复核并释放主通道写权，不接管。
+    SessionWriteLease {},
+    /// 人工批准后分别查询本机 A/B 通道状态，不传入端口。
+    SessionDualChannel {},
+    /// 人工批准后使用主通道现有授权服务请求 ECU 解锁一次。
+    SessionEcuUnlock {},
+    /// 按预期当前页切换主通道标定页并回读。
+    CalibrationPageSet {
+        /// 标定页编号。
+        expected: u8,
+        /// 标定页编号。
+        target: u8,
+    },
+    /// 核查、隔离试运行、部署或回退无写权 Lua 宿主，部署前执行隔离样例。
+    ScriptHostRuntime {
+        /// 动作。
+        operation: String,
+        /// 试运行或部署用内联 Lua，核查与回退传空。
+        source: String,
+    },
+    /// 人工核对单个标定符号、地址和前后字节，独占复核后写入。
+    CalibrationRawWrite {
+        /// 内联数据集。
+        expected: CalibrationDatasetInput,
+        /// 内联数据集。
+        target: CalibrationDatasetInput,
+    },
+    /// 按已批准的符号和原始字节批量恢复同模式快照。
+    CalibrationDatasetRestore {
+        /// 内联数据集。
+        expected: CalibrationDatasetInput,
+        /// 内联数据集。
+        target: CalibrationDatasetInput,
+    },
+    /// 隔离运行 Lua 一拍，仅当唯一意图与人工批准的标定地址和字节一致时写入。
+    ScriptIntentWrite {
+        /// 内联数据集。
+        expected: CalibrationDatasetInput,
+        /// 内联数据集。
+        target: CalibrationDatasetInput,
+        /// 内联 Lua 候选。
+        source: String,
+    },
     /// 在当前桌面图表中定位已存在的标记。不更改录制、采集或标定。
     MarkerPreview {
         /// 标记编号。
@@ -203,6 +341,14 @@ pub enum AssistedAction {
     DiagnosticsMetrics {},
     /// 只读查询主通道健康状态。
     SessionHealth {},
+    /// 主通道 · 录制样本，共享DAQ 时间、PID 与帧长度，订阅最多 1 秒、8 帧。
+    RecordingSampleStream {},
+    /// 主通道 · 版本订阅，共享版本、代次、序号、信号物理值与缺口，订阅最多 1 秒、8 帧。
+    AdapterVersionedSubscription {},
+    /// 主通道 · 桌面观测，共享每帧最多 16 个信号物理值和帧摘要，订阅最多 1 秒、8 帧。
+    TelemetryStreamValues {},
+    /// 主通道 · 混合观测，共享DAQ 帧长度和 CAN 物理值，订阅最多 1 秒、8 帧。
+    ObservationStreamMixed {},
     /// 人工确认后按受限地址和长度读取主通道原始内存；不申请写权。
     MemoryRead {
         /// `0x` 加 1～8 位十六进制 32 位地址。
@@ -372,8 +518,127 @@ pub fn validate_view_action(action: &AssistedAction) -> Result<(), String> {
     };
 
     match action {
+        AssistedAction::AdapterConfigApply { operation_id, .. }
+        | AssistedAction::AdapterConfigRollback { operation_id, .. }
+            if operation_id.is_empty()
+                || operation_id.len() > 64
+                || !operation_id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)) =>
+        {
+            return Err("MCP_ARGUMENT: 无效事务编号".into());
+        }
+        AssistedAction::ProjectA2lExport {
+            measurements,
+            characteristics,
+        } => {
+            let count = measurements.len() + characteristics.len();
+            let mut seen = std::collections::HashSet::new();
+            if !(1..=2048).contains(&count)
+                || measurements.iter().chain(characteristics).any(|s| {
+                    s.is_empty()
+                        || s.trim() != s
+                        || s.len() > 256
+                        || s.chars().any(char::is_control)
+                        || !seen.insert(s)
+                })
+            {
+                return Err("MCP_ARGUMENT: A2L 角色清单无效".into());
+            }
+        }
+        AssistedAction::ProjectCdfImport { text, .. }
+        | AssistedAction::ProjectDbcImport { text } => {
+            validate_config_check_input(text)
+                .map_err(|_| "MCP_ARGUMENT: 格式文本无效或超过 64 KiB")?;
+            if let AssistedAction::ProjectCdfImport { names, .. } = action {
+                let mut seen = std::collections::HashSet::new();
+                if names.len() > 256
+                    || names.iter().any(|s| {
+                        s.is_empty()
+                            || s.trim() != s
+                            || s.len() > 128
+                            || s.chars().any(char::is_control)
+                            || !seen.insert(s)
+                    })
+                {
+                    return Err("MCP_ARGUMENT: CDF 变量清单无效".into());
+                }
+            }
+        }
+        AssistedAction::WorkbenchCalibrationPanels {
+            operation,
+            sheet,
+            cells,
+        } => {
+            let valid = match operation.as_str() {
+                "select" => {
+                    !sheet.is_empty()
+                        && sheet.trim() == sheet
+                        && sheet.len() <= 256
+                        && !sheet.chars().any(char::is_control)
+                        && (1..=256).contains(&cells.len())
+                        && cells.iter().all(|&(row, col)| row <= 65535 && col <= 65535)
+                }
+                "undo" => sheet.is_empty() && cells.is_empty(),
+                _ => false,
+            };
+            if !valid {
+                return Err("MCP_ARGUMENT: 网格选择或撤销参数无效".into());
+            }
+        }
+        AssistedAction::CalibrationPageSet { expected, target } if expected == target => {
+            return Err("MCP_ARGUMENT: 目标页与原页相同".into());
+        }
+        AssistedAction::ScriptHostRuntime { operation, source } => {
+            let valid = match operation.as_str() {
+                "inspect" | "rollback" => source.is_empty(),
+                "trial" | "deploy" => {
+                    validate_config_check_input(source).is_ok() && !source.trim().is_empty()
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err("MCP_ARGUMENT: 脚本动作或内联源码无效".into());
+            }
+        }
         AssistedAction::AdapterConfigCheck { toml } => {
             validate_config_check_input(toml)?;
+        }
+        AssistedAction::AdapterConfigProbe { channel }
+        | AssistedAction::SessionChannelProbe { channel }
+            if channel.is_empty()
+                || channel.len() > 64
+                || matches!(channel.as_str(), "." | "..")
+                || !channel
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)) =>
+        {
+            return Err("MCP_ARGUMENT: 本地通道名无效".into());
+        }
+        AssistedAction::CaptureSet { divider, ids, .. } => {
+            let mut unique = std::collections::HashSet::new();
+            if *divider == 0
+                || ids.is_empty()
+                || ids.len() > 128
+                || ids.iter().any(|id| {
+                    id.is_empty()
+                        || id.len() > 128
+                        || id.chars().any(|c| c.is_whitespace() || c.is_control())
+                        || !unique.insert(id)
+                })
+            {
+                return Err(
+                    "MCP_ARGUMENT: 采集列表须含 1 至 128 个不同的有效 ID，预分频非零".into(),
+                );
+            }
+        }
+        AssistedAction::DaqEventsSwitch {
+            expected, event, ..
+        } if expected == event => return Err("MCP_ARGUMENT: 事件未变化".into()),
+        AssistedAction::RecordingLiveContinuous { operation }
+            if !matches!(operation.as_str(), "start" | "pause" | "resume" | "stop") =>
+        {
+            return Err("MCP_ARGUMENT: 录制动作无效".into());
         }
         AssistedAction::MemoryRead { address, len } => {
             let Some(address) = parse_memory_read_address(address) else {
@@ -562,6 +827,24 @@ pub fn validate_view_action(action: &AssistedAction) -> Result<(), String> {
             }
         }
         AssistedAction::CalibrationPageDiff { .. } => {}
+        AssistedAction::CalibrationRawWrite { expected, target }
+        | AssistedAction::CalibrationDatasetRestore { expected, target }
+        | AssistedAction::ScriptIntentWrite {
+            expected, target, ..
+        } => {
+            validate_calibration_dataset(expected)?;
+            validate_calibration_dataset(target)?;
+            if expected.mode != target.mode
+                || expected.entries.len() != target.entries.len()
+                || (!matches!(action, AssistedAction::CalibrationDatasetRestore { .. })
+                    && expected.entries.len() != 1)
+            {
+                return Err("MCP_ARGUMENT: 目标模式或条目数不匹配".into());
+            }
+            if let AssistedAction::ScriptIntentWrite { source, .. } = action {
+                validate_config_check_input(source).map_err(|_| "MCP_ARGUMENT: Lua 源码无效")?;
+            }
+        }
         AssistedAction::CalibrationDatasetDiff { left, right } => {
             validate_calibration_dataset(left)?;
             validate_calibration_dataset(right)?;

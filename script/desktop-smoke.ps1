@@ -1654,11 +1654,16 @@ function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$State
         @{ Click = '观测'; Expect = '隐藏图表'; Name = 'observation' },
         @{ Click = '隐藏图表'; Expect = '显示图表'; Name = 'list' },
         @{ Click = '显示图表'; Expect = '隐藏图表'; Name = 'chart' },
+        @{ Click = '仅图表'; Expect = '恢复列表'; Name = 'chart-only' },
+        @{ Click = '恢复列表'; Expect = '分组与共轴'; Name = 'combined' },
         @{ Click = '分组与共轴'; Expect = '新建组'; Name = 'groups' }
     )) {
         Click-UiaLabel $UiRecord $DaemonRecord $Window $step.Click
         [void](Wait-UiaElement $UiRecord $DaemonRecord $Window $step.Expect)
         [void](FrameColors $Window "$Prefix.$($step.Name).png")
+        if ($step.Name -eq 'chart-only' -and (Find-UiaElement $Window '分组与共轴')) {
+            throw 'Chart-only view did not release the selection panel'
+        }
         if ($step.Name -eq 'calibration') {
             [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '筛选标定量')
             Key-EditorWindow $UiRecord $DaemonRecord $Window 115
@@ -1682,6 +1687,12 @@ function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$State
     [void](Wait-UiaText $UiRecord $DaemonRecord $Window '图表已隐藏 ·')
     Click-UiaLabel $UiRecord $DaemonRecord $Window '开始录制'
     [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '停止录制')
+    $chartCounterPattern = '界面累计绘制 ([0-9]+) 降采样 ([0-9]+)'
+    $counterStart = Wait-UiaTextMatch $UiRecord $DaemonRecord $Window $chartCounterPattern 'chart work counters'
+    $counterBase = [regex]::Match($counterStart.Text, $chartCounterPattern)
+    if ([int64]$counterBase.Groups[1].Value -le 0 -or [int64]$counterBase.Groups[2].Value -le 0) {
+        throw 'Chart work counters never advanced before hiding the chart'
+    }
     $hiddenBefore = Invoke-OpenApeJson $cliPath $restarted.Port 'metrics'
     Click-UiaLabel $UiRecord $DaemonRecord $Window '分组与共轴'
     [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '新建组')
@@ -1722,6 +1733,11 @@ function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$State
     [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '折叠')
     Key-EditorWindow $UiRecord $DaemonRecord $Window 27
     [void](Wait-UiaText $UiRecord $DaemonRecord $Window '动力 · 2 路')
+    $counterEnd = Wait-UiaTextMatch $UiRecord $DaemonRecord $Window $chartCounterPattern 'chart work counters after group changes'
+    if ([regex]::Match($counterEnd.Text, $chartCounterPattern).Value -cne $counterBase.Value) {
+        throw "Hidden chart still working: $($counterBase.Value) to $($counterEnd.Text)"
+    }
+    Log -Level PASS -Message "Hidden chart counters stayed fixed: $($counterBase.Value)"
     $hiddenAfter = Invoke-OpenApeJson $cliPath $restarted.Port 'metrics'
     if ([int64](JsonField $hiddenAfter 'daq_frames_total') -le [int64](JsonField $hiddenBefore 'daq_frames_total')) {
         throw 'DAQ stopped while the chart was hidden and groups were edited'
@@ -1911,6 +1927,13 @@ function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$State
     [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map 行 1 列 1，原始 1，暂存 88')
     [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map 行 1 列 1：1 → 88')
     [void](FrameColors $Window "$Prefix.map-preview.png")
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '三维'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map · 三维视图 · 4×3 · 单位 - · 已选 12 格')
+    [void](FrameColors $Window "$Prefix.map-surface.png")
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '三维'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map · 热力图 · 4×3 · 单位 - · 已选 12 格')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map 行 1 列 1，原始 1，暂存 88')
+
     $beforeExpiry = @(Read-Audit $auditPath)
     if ($beforeExpiry.Count -ne 1) { throw "Expected one prior audit before lease expiry, got $($beforeExpiry.Count)" }
 
@@ -2029,17 +2052,6 @@ function Verify-Advanced([string]$UiPath, [string]$CliPath, [string]$Prefix) {
         $firstRowY = [int][Math]::Round(242.0 * $scale)
         $secondRowY = [int][Math]::Round(274.0 * $scale)
         $pauseX = [int][Math]::Round(476.0 * $scale)
-        $previousX = [int][Math]::Round(47.0 * $scale)
-        $nextX = [int][Math]::Round(213.0 * $scale)
-        $newPageX = [int][Math]::Round(298.0 * $scale)
-        $copyPageX = [int][Math]::Round(490.0 * $scale)
-        $movePageX = [int][Math]::Round(595.0 * $scale)
-        $shareX = [int][Math]::Round(1226.0 * $scale)
-        $firstShareY = [int][Math]::Round(310.0 * $scale)
-        $secondShareY = [int][Math]::Round(604.0 * $scale)
-        $unshareX = [int][Math]::Round(707.0 * $scale)
-        $unshareY = [int][Math]::Round(326.0 * $scale)
-
         Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $rowX $firstRowY
         Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $rowX $secondRowY
         Start-Sleep -Milliseconds 700
@@ -2088,12 +2100,12 @@ function Verify-Advanced([string]$UiPath, [string]$CliPath, [string]$Prefix) {
         Assert-CurveSeparation $resumedPalette 'VerifyAdvanced resumed curves'
         Log -Level PASS -Message "VerifyAdvanced preview resumed and updated: frames $($afterPause.Frames)->$($afterResume.Frames); screenshots $resumedOne, $resumedTwo"
 
-        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $shareX $firstShareY
+        Click-UiaLabel $advanced.Ui $advanced.Daemon $advanced.Window '加入共轴'
         $sharedOnePath = "$Prefix.advanced-shared-one.png"
         Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $sharedOnePath
         $sharedOnePalette = Assert-CurvePalette $sharedOnePath @(0, 1) 'VerifyAdvanced one shared curve'
         Assert-CurveSeparation $sharedOnePalette 'VerifyAdvanced one shared curve'
-        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $shareX $secondShareY
+        Click-UiaLabel $advanced.Ui $advanced.Daemon $advanced.Window '加入共轴'
         $sharedPath = "$Prefix.advanced-shared.png"
         Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $sharedPath
         $sharedPalette = Assert-CurvePalette $sharedPath @(0, 1) 'VerifyAdvanced shared curves'
@@ -2102,13 +2114,13 @@ function Verify-Advanced([string]$UiPath, [string]$CliPath, [string]$Prefix) {
         if ((Get-FileHash $sharedPath).Hash -eq (Get-FileHash $sharedOnePath).Hash) { throw 'VerifyAdvanced adding second curve to shared axis had no visual effect' }
         Log -Level PASS -Message "VerifyAdvanced shared both curves: overlap y=$($sharedPalette.MinY[0])..$($sharedPalette.MaxY[0]); screenshots $sharedOnePath, $sharedPath"
 
-        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $unshareX $unshareY
+        Click-UiaLabel $advanced.Ui $advanced.Daemon $advanced.Window '移出共轴'
         $unsharedOnePath = "$Prefix.advanced-unshared-one.png"
         Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $unsharedOnePath
         $unsharedOnePalette = Assert-CurvePalette $unsharedOnePath @(0, 1) 'VerifyAdvanced one unshared curve'
         Assert-CurveSeparation $unsharedOnePalette 'VerifyAdvanced one unshared curve'
         if ((Get-FileHash $unsharedOnePath).Hash -eq (Get-FileHash $sharedPath).Hash) { throw 'VerifyAdvanced first unshare had no visual effect' }
-        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $unshareX $unshareY
+        Click-UiaLabel $advanced.Ui $advanced.Daemon $advanced.Window '移出共轴'
         $unsharedPath = "$Prefix.advanced-unshared.png"
         Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $unsharedPath
         $unsharedPalette = Assert-CurvePalette $unsharedPath @(0, 1) 'VerifyAdvanced unshared curves'
@@ -2119,39 +2131,39 @@ function Verify-Advanced([string]$UiPath, [string]$CliPath, [string]$Prefix) {
         if ((Get-FileHash $unsharedPath).Hash -eq (Get-FileHash $unsharedOnePath).Hash) { throw 'VerifyAdvanced second unshare had no visual effect' }
         Log -Level PASS -Message "VerifyAdvanced exited shared axis back to independent lanes; screenshots $unsharedOnePath, $unsharedPath"
 
-        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $newPageX $toolbarY
+        Click-UiaLabel $advanced.Ui $advanced.Daemon $advanced.Window '+ 新建工况'
         $newPagePath = "$Prefix.advanced-page2-empty.png"
         Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $newPagePath
         $newPagePalette = Get-CurvePaletteHits $newPagePath
         if ($newPagePalette.Total -ne 0) { throw "VerifyAdvanced new page should be empty, found $($newPagePalette.Total) curve pixels" }
         Log -Level PASS -Message "VerifyAdvanced created empty page 2; screenshot $newPagePath"
 
-        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $previousX $toolbarY
+        Click-UiaLabel $advanced.Ui $advanced.Daemon $advanced.Window '上一页'
         $copySourcePath = "$Prefix.advanced-copy-source.png"
         Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $copySourcePath
         $copySourcePalette = Assert-CurvePalette $copySourcePath @(0, 1) 'VerifyAdvanced copy source page'
         Assert-CurveSeparation $copySourcePalette 'VerifyAdvanced copy source page'
-        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $copyPageX $toolbarY
+        Click-UiaLabel $advanced.Ui $advanced.Daemon $advanced.Window '复制到下一页'
         $copyDestPath = "$Prefix.advanced-copy-page2.png"
         Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $copyDestPath
         $copyDestPalette = Assert-CurvePalette $copyDestPath @(0, 1) 'VerifyAdvanced copy target page'
         Assert-CurveSeparation $copyDestPalette 'VerifyAdvanced copy target page'
-        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $previousX $toolbarY
+        Click-UiaLabel $advanced.Ui $advanced.Daemon $advanced.Window '上一页'
         $copyRetainedPath = "$Prefix.advanced-copy-retained.png"
         Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $copyRetainedPath
         $copyRetainedPalette = Assert-CurvePalette $copyRetainedPath @(0, 1) 'VerifyAdvanced copy source retained'
         Assert-CurveSeparation $copyRetainedPalette 'VerifyAdvanced copy source retained'
-        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $movePageX $toolbarY
+        Click-UiaLabel $advanced.Ui $advanced.Daemon $advanced.Window '移到下一页'
         $moveDestPath = "$Prefix.advanced-move-page2.png"
         Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $moveDestPath
         $moveDestPalette = Assert-CurvePalette $moveDestPath @(0, 1) 'VerifyAdvanced move target page'
         Assert-CurveSeparation $moveDestPalette 'VerifyAdvanced move target page'
-        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $previousX $toolbarY
+        Click-UiaLabel $advanced.Ui $advanced.Daemon $advanced.Window '上一页'
         $moveSourcePath = "$Prefix.advanced-move-source-empty.png"
         Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $moveSourcePath
         $moveSourcePalette = Get-CurvePaletteHits $moveSourcePath
         if ($moveSourcePalette.Total -ne 0) { throw "VerifyAdvanced move should empty the source page, found $($moveSourcePalette.Total) curve pixels" }
-        Click-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $nextX $toolbarY
+        Click-UiaLabel $advanced.Ui $advanced.Daemon $advanced.Window '下一页'
         $finalLivePath = "$Prefix.advanced-live-before-save.png"
         Capture-AdvancedWindow $advanced.Ui $advanced.Daemon $advanced.Window $finalLivePath
         $finalLivePalette = Assert-CurvePalette $finalLivePath @(0, 1) 'VerifyAdvanced final live page'
@@ -2491,8 +2503,13 @@ function Assert-TimelinePausedCapture([string]$Root, [int64]$MarkerUs, [string]$
     if ($events.Count -ne 3 -or $events[0].Name -cne '录制暂停' -or $events[1].Name -cne '3' -or $events[2].Name -cne '录制恢复') {
         throw "Paused capture expected 录制暂停, 3, 录制恢复 events; got $(@($events | ForEach-Object { $_.Name }) -join ',')"
     }
-    foreach ($event in $events) {
-        if ($event.EventType -ne 6 -or $event.Cause -ne 2) { throw "Paused capture event $($event.Name) is not a tool marker" }
+    # MF4 EVBLOCK 的暂停、恢复来自人工操作，中间的标定来自经批准的 MCP。
+    $expectedCauses = @(4, 2, 4)
+    for ($index = 0; $index -lt $events.Count; $index++) {
+        $event = $events[$index]
+        if ($event.EventType -ne 6 -or $event.Cause -ne $expectedCauses[$index]) {
+            throw "Paused capture event $($event.Name) has type=$($event.EventType), cause=$($event.Cause), expected marker cause=$($expectedCauses[$index])"
+        }
     }
     if ($events[0].TimestampUs -ge $MarkerUs -or $MarkerUs -ge $events[2].TimestampUs -or $events[1].TimestampUs -ne $MarkerUs) {
         throw "Paused capture marker time is not in the pause gap: pause=$($events[0].TimestampUs) marker=$MarkerUs event=$($events[1].TimestampUs) resume=$($events[2].TimestampUs)"
@@ -2584,6 +2601,169 @@ function Invoke-TimelineTool($Session, [string]$CliPath, [string]$Prefix, [strin
     }
     if ($response.IsError) { throw "Timeline $Tool rejected: $($response.Text)" }
     return ($response.Text | ConvertFrom-Json -ErrorAction Stop)
+}
+
+function Invoke-TimelineTextTool($Session, [string]$CliPath, [string]$Prefix, [string]$Name, [string]$Tool, [hashtable]$Arguments) {
+    $approval = Start-ArchiveMcpApproval $Session.Ui $Session.Daemon $Session.Window $CliPath $Prefix $Name $Tool $Arguments
+    try {
+        $response = Complete-ArchiveMcpApproval $Session.Ui $Session.Daemon $Session.Window $approval
+    } finally {
+        Stop-ArchiveMcpAttempt $approval
+    }
+    if ($response.IsError) { throw "Timeline $Tool rejected: $($response.Text)" }
+    if ([string]::IsNullOrWhiteSpace($response.Text)) { throw "Timeline $Tool returned empty text" }
+    return [string]$response.Text
+}
+
+function Assert-TimelineAuditUnchanged([string]$AuditPath, [string]$ExpectedHash, [int]$ExpectedCount, [string]$Phase) {
+    $entries = @(Read-Audit $AuditPath)
+    if ($entries.Count -ne $ExpectedCount) {
+        throw "$Phase changed the write audit count: $($entries.Count) entries, expected $ExpectedCount"
+    }
+    $actual = (Get-FileHash -LiteralPath $AuditPath -Algorithm SHA256).Hash
+    if ($actual -cne $ExpectedHash) { throw "$Phase changed the write audit: $ExpectedHash -> $actual" }
+}
+
+function Get-New-TimelineCapture([string]$Root, [string[]]$Before, [string]$Phase) {
+    $captures = @(Get-ChildItem -LiteralPath $Root -Directory -Filter 'capture-*' -ErrorAction SilentlyContinue |
+        Where-Object { $Before -cnotcontains $_.Name })
+    if ($captures.Count -ne 1) { throw "$Phase expected one new capture directory, found $($captures.Count)" }
+    return $captures[0].FullName
+}
+
+function Assert-TimelineMf4Samples([string]$Path, [string]$ExpectedId, [string]$Phase) {
+    $track = Read-Mf4Track $Path $ExpectedId
+    if ($track.Samples -le 0) { throw "$Phase has no samples for $ExpectedId in $Path" }
+    $lastTime = [double]0
+    for ($index = 0; $index -lt $track.Samples; $index++) {
+        $time = [double]$track.Times[$index]; $value = [double]$track.Values[$index]
+        if ([double]::IsNaN($time) -or [double]::IsInfinity($time) -or [double]::IsNaN($value) -or [double]::IsInfinity($value)) {
+            throw "$Phase contains a non-finite sample for $ExpectedId at row $index in $Path"
+        }
+        if ($index -gt 0 -and $time -lt $lastTime) {
+            throw "$Phase time moved backwards for $ExpectedId at row $index in $Path"
+        }
+        $lastTime = $time
+    }
+    return $track
+}
+
+function Assert-TimelineLiveCapture([string]$CaptureDir, [int64]$ExpectedReceived, [int64]$ExpectedPaused, [int64]$ExpectedWritten, [string]$Phase) {
+    if (-not (Test-Path -LiteralPath $CaptureDir -PathType Container)) { throw "$Phase missing capture directory $CaptureDir" }
+    if (Test-Path -LiteralPath (Join-Path $CaptureDir 'incomplete')) { throw "$Phase retained the incomplete marker" }
+    $entries = @(Get-ChildItem -LiteralPath $CaptureDir -Force)
+    $segments = @(Get-ChildItem -LiteralPath $CaptureDir -Directory -Filter 'capture-*' -ErrorAction SilentlyContinue)
+    $names = @($entries | ForEach-Object { $_.Name })
+    if ($entries.Count -ne 3 -or $segments.Count -ne 1 -or $names -cnotcontains 'pauses.json' -or $names -cnotcontains 'counts.json') {
+        throw "$Phase expected one segment, pauses.json and counts.json; found $($names -join ',')"
+    }
+    $countsPath = Join-Path $CaptureDir 'counts.json'
+    try { $counts = [IO.File]::ReadAllText($countsPath) | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw "$Phase invalid counts.json: $($_.Exception.Message)" }
+    Assert-JsonKeys $counts @('received', 'paused', 'dropped', 'written') "$Phase counts.json"
+    $received = [int64](JsonField $counts 'received')
+    $paused = [int64](JsonField $counts 'paused')
+    $dropped = [int64](JsonField $counts 'dropped')
+    $written = [int64](JsonField $counts 'written')
+    if ($received -ne $ExpectedReceived -or $paused -ne $ExpectedPaused -or $written -ne $ExpectedWritten) {
+        throw "$Phase counts mismatch: received=$received/$ExpectedReceived paused=$paused/$ExpectedPaused written=$written/$ExpectedWritten"
+    }
+    if ($dropped -ne 0 -or $written -le 0 -or $paused -le 0 -or $received -ne ($paused + $written)) {
+        throw "$Phase invalid sample accounting: received=$received paused=$paused written=$written dropped=$dropped"
+    }
+    $manifest = Assert-AdvancedManifest $segments[0].FullName
+    $tracks = @()
+    for ($index = 0; $index -lt 2; $index++) {
+        $track = Assert-TimelineMf4Samples (Join-Path $segments[0].FullName $manifest.Tracks[$index].Path) $manifest.Tracks[$index].Id $Phase
+        $tracks += [pscustomobject]@{ Id = $manifest.Tracks[$index].Id; Track = $track }
+    }
+    $samples = [int64]($tracks[0].Track.Samples + $tracks[1].Track.Samples)
+    if ($samples -ne $written) { throw "$Phase MF4 sample total $samples differs from written $written" }
+    $pausesPath = Join-Path $CaptureDir 'pauses.json'
+    try { $pauses = [IO.File]::ReadAllText($pausesPath) | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw "$Phase invalid pauses.json: $($_.Exception.Message)" }
+    Assert-JsonKeys $pauses @('schema_version', 'channels') "$Phase pauses.json"
+    if ((JsonField $pauses 'schema_version') -cne '1') { throw "$Phase pauses.json schema_version is not 1" }
+    $channels = @(JsonProperty $pauses 'channels')
+    if ($channels.Count -ne 2) { throw "$Phase pauses.json expected 2 channels, got $($channels.Count)" }
+    foreach ($item in $tracks) {
+        $matching = @($channels | Where-Object { (JsonField $_ 'id') -ceq $item.Id })
+        if ($matching.Count -ne 1) { throw "$Phase pauses.json channel mismatch for $($item.Id)" }
+        Assert-JsonKeys $matching[0] @('id', 'pauses') "$Phase pauses.json $($item.Id)"
+        $intervals = @(JsonProperty $matching[0] 'pauses')
+        if ($intervals.Count -ne 1) { throw "$Phase pauses.json expected one interval for $($item.Id), got $($intervals.Count)" }
+        Assert-JsonKeys $intervals[0] @('paused_us', 'resumed_us') "$Phase pauses.json $($item.Id) interval"
+        if ([string]::IsNullOrEmpty((JsonField $intervals[0] 'resumed_us'))) { throw "$Phase pauses.json has an unresolved pause for $($item.Id)" }
+        $pausedUs = [int64](JsonField $intervals[0] 'paused_us')
+        $resumedUs = [int64](JsonField $intervals[0] 'resumed_us')
+        if ($pausedUs -ge $resumedUs -or ($resumedUs - $pausedUs) -lt 100000) {
+            throw "$Phase pauses.json interval did not record a meaningful pause gap for $($item.Id): $pausedUs..$resumedUs"
+        }
+        $times = @()
+        for ($row = 0; $row -lt $item.Track.Samples; $row++) {
+            $times += [int64]([Math]::Round([double]$item.Track.Times[$row] * 1000000.0, [MidpointRounding]::AwayFromZero))
+        }
+        $pre = @($times | Where-Object { $_ -lt $pausedUs })
+        $post = @($times | Where-Object { $_ -ge $resumedUs })
+        $middle = @($times | Where-Object { $_ -gt $pausedUs -and $_ -lt $resumedUs })
+        if (-not $pre.Count -or -not $post.Count -or $middle.Count -ne 0) {
+            throw "$Phase MF4 $($item.Id) did not preserve pre-pause, paused gap and resumed samples"
+        }
+        if ([int64]$post[0] -ne $resumedUs) {
+            throw "$Phase MF4 $($item.Id) resumed at $($post[0]) but pauses.json says $resumedUs"
+        }
+    }
+    return [pscustomobject]@{ Samples = $samples; Paused = $paused; Written = $written }
+}
+
+function Assert-TimelineMultiTrackCapture([string]$CaptureDir, [string]$Phase) {
+    if (-not (Test-Path -LiteralPath $CaptureDir -PathType Container)) { throw "$Phase missing capture directory $CaptureDir" }
+    $files = @(Get-ChildItem -LiteralPath $CaptureDir -Force)
+    $names = @($files | ForEach-Object { $_.Name })
+    if ($files.Count -ne 3 -or $names -cnotcontains 'manifest.json' -or $names -cnotcontains 'track-0.mf4' -or $names -cnotcontains 'track-1.mf4') {
+        throw "$Phase expected manifest.json, track-0.mf4 and track-1.mf4; found $($names -join ',')"
+    }
+    $manifest = Assert-AdvancedManifest $CaptureDir
+    $flags = Assert-AdvancedMf4 (Join-Path $CaptureDir $manifest.Tracks[0].Path) $manifest.Tracks[0].Id 100.0 1000.0
+    $rpm = Assert-AdvancedMf4 (Join-Path $CaptureDir $manifest.Tracks[1].Path) $manifest.Tracks[1].Id 800.0 6000.0
+    return [pscustomobject]@{ Samples = [int64]($flags.Samples + $rpm.Samples); Flags = $flags; Rpm = $rpm }
+}
+
+function Assert-TimelineWindowCapture([string]$CaptureDir, [string]$ExpectedId, [double]$MinimumValue, [double]$MaximumValue, [string]$Phase) {
+    if (-not (Test-Path -LiteralPath $CaptureDir -PathType Container)) { throw "$Phase missing capture directory $CaptureDir" }
+    $files = @(Get-ChildItem -LiteralPath $CaptureDir -Force)
+    if ($files.Count -ne 1 -or $files[0].Name -cne 'window.mf4') {
+        throw "$Phase expected only window.mf4, found $(@($files | ForEach-Object { $_.Name }) -join ',')"
+    }
+    return (Assert-AdvancedMf4 (Join-Path $CaptureDir 'window.mf4') $ExpectedId $MinimumValue $MaximumValue)
+}
+
+function Assert-TimelineDaqFrame($Frame, [string]$Phase) {
+    Assert-JsonKeys $Frame @('kind', 'timestamp_us', 'pid', 'bytes') $Phase
+    if ((JsonField $Frame 'kind') -cne 'daq') { throw "$Phase frame kind is not daq" }
+    Assert-JsonInteger (JsonProperty $Frame 'timestamp_us') "$Phase timestamp_us" 0
+    Assert-JsonInteger (JsonProperty $Frame 'pid') "$Phase pid" 0
+    Assert-JsonInteger (JsonProperty $Frame 'bytes') "$Phase payload length" 1
+}
+
+function Assert-TimelineStreamEnvelope($Envelope, [string]$Capability, [string]$Phase) {
+    Assert-JsonKeys $Envelope @('schema_version', 'capability', 'truncated', 'redacted', 'data') "$Phase envelope"
+    if ((JsonField $Envelope 'schema_version') -cne '1') { throw "$Phase schema_version is not 1" }
+    if ((JsonField $Envelope 'capability') -cne $Capability) { throw "$Phase capability mismatch" }
+    $truncated = JsonProperty $Envelope 'truncated'; $redacted = JsonProperty $Envelope 'redacted'
+    if ($truncated -isnot [bool] -or $truncated) { throw "$Phase marked the stream truncated" }
+    if ($redacted -isnot [bool] -or $redacted) { throw "$Phase marked the stream redacted" }
+    $data = JsonProperty $Envelope 'data'
+    Assert-JsonKeys $data @('end', 'frames') "$Phase data"
+    $end = JsonField $data 'end'
+    if (@('limit', 'deadline', 'eof') -cnotcontains $end) { throw "$Phase returned an unexpected stream end: $end" }
+    $frames = @(JsonProperty $data 'frames')
+    if ($frames.Count -lt 1 -or $frames.Count -gt 8) { throw "$Phase returned $($frames.Count) frames, expected 1..8" }
+    if ($end -ceq 'limit' -and $frames.Count -ne 8) { throw "$Phase reached limit with $($frames.Count) frames, expected 8" }
+    if (($Envelope | ConvertTo-Json -Depth 16 -Compress) -match 'payload|instance_id') {
+        throw "$Phase leaked payload or instance_id"
+    }
+    return $frames
 }
 
 function Verify-Timeline([string]$UiPath, [string]$CliPath, [string]$Prefix) {
@@ -2814,6 +2994,158 @@ function Verify-Timeline([string]$UiPath, [string]$CliPath, [string]$Prefix) {
             $entries[3].actor -notlike 'ai:mcp@*' -or $entries[4].actor -ne $entries[3].actor -or
             -not $entries[3].transaction -or $entries[4].transaction -ne $entries[3].transaction) { throw 'Mixed batch audit mismatch' }
         Log -Level PASS -Message "Two authorized items generated one event #4 at $batchUs µs and two audit entries"
+
+        $auditBeforeRecordingMcp = (Get-FileHash -LiteralPath $auditPath -Algorithm SHA256).Hash
+        Assert-TimelineAuditUnchanged $auditPath $auditBeforeRecordingMcp 5 'VerifyTimeline recording MCP baseline'
+
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '收起列表')
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '打开末段')
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '单段重开')
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '已选 2 路')
+        $playbackOpenText = Invoke-TimelineTextTool $timeline $CliPath $Prefix 'mcp-playback-open' 'recording_playback_open' @{}
+        if ($playbackOpenText -cne '已重开录制 · 2 路') { throw "Unexpected recording_playback_open receipt: $playbackOpenText" }
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '单段回放 · 2 路' 20)
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\AMF4 回放 · 2 路 · Ctrl 拖动 A，Alt 拖动 B\z' 'MCP playback open title' 20)
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\A标定标记 1 个 · 可前后跳转预览\z' 'MCP playback open exposes marker #3' 15)
+        Wait-UiaEnabledState $timeline.Ui $timeline.Daemon $timeline.Window '下一标记' $true | Out-Null
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '下一标记'
+        [void](Assert-TimelinePlaybackGapMarker $timeline.Ui $timeline.Daemon $timeline.Window 3 $thirdUs '3.5' '4.5' $capture.FlagsPreSampleUs $capture.RpmPreSampleUs 'MCP playback open')
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '取消预览'
+        Assert-TimelineAuditUnchanged $auditPath $auditBeforeRecordingMcp 5 'recording_playback_open'
+        Log -Level PASS -Message 'VerifyTimeline recording_playback_open reopened the selected expanded recording last segment with marker #3 gap samples'
+
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '返回实时  F6'
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '录制窗口  F6')
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\A标定标记 4 个 · 可前后跳转预览\z' 'live markers after MCP playback open' 15)
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '已选 2 路')
+
+        $capturesBeforeMcpLive = @(Get-ChildItem -LiteralPath $recordingRoot -Directory -Filter 'capture-*' |
+            ForEach-Object { $_.Name })
+        $liveStartText = Invoke-TimelineTextTool $timeline $CliPath $Prefix 'mcp-live-start' 'recording_live_continuous' @{operation='start'}
+        if ($liveStartText -cne '已启动连续录制') { throw "Unexpected recording_live_continuous start receipt: $liveStartText" }
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '停止录制')
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '暂停录制')
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '录制中 · 2 路')
+        $liveStartFrames = (Get-AdvancedMetrics $CliPath $timeline.Port 'VerifyTimeline MCP live start').Frames
+        [void](Wait-TimelineFramesAdvance $CliPath $timeline.Port $liveStartFrames 20 'VerifyTimeline MCP live start reception')
+
+        $livePauseText = Invoke-TimelineTextTool $timeline $CliPath $Prefix 'mcp-live-pause' 'recording_live_continuous' @{operation='pause'}
+        if ($livePauseText -cne '录制已暂停，仍在接收') { throw "Unexpected recording_live_continuous pause receipt: $livePauseText" }
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '继续录制')
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '录制已暂停，仍在接收')
+        $livePausedFrames = (Get-AdvancedMetrics $CliPath $timeline.Port 'VerifyTimeline MCP live pause').Frames
+        [void](Wait-TimelineFramesAdvance $CliPath $timeline.Port $livePausedFrames 20 'VerifyTimeline MCP live pause reception')
+
+        $liveResumeText = Invoke-TimelineTextTool $timeline $CliPath $Prefix 'mcp-live-resume' 'recording_live_continuous' @{operation='resume'}
+        if ($liveResumeText -cne '录制中') { throw "Unexpected recording_live_continuous resume receipt: $liveResumeText" }
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '暂停录制')
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\A录制中\z' 'MCP live resume status' 8)
+        $liveResumedFrames = (Get-AdvancedMetrics $CliPath $timeline.Port 'VerifyTimeline MCP live resume').Frames
+        [void](Wait-TimelineFramesAdvance $CliPath $timeline.Port $liveResumedFrames 20 'VerifyTimeline MCP live resume reception')
+
+        $liveStopText = Invoke-TimelineTextTool $timeline $CliPath $Prefix 'mcp-live-stop' 'recording_live_continuous' @{operation='stop'}
+        $liveStopMatch = [regex]::Match($liveStopText, '\A已结束录制 · 接收 (?<received>[0-9]+) 写入 (?<written>[0-9]+) 暂停 (?<paused>[0-9]+) 丢弃 (?<dropped>[0-9]+)\z')
+        if (-not $liveStopMatch.Success) { throw "Unexpected recording_live_continuous stop receipt: $liveStopText" }
+        $liveReceived = [int64]$liveStopMatch.Groups['received'].Value
+        $liveWritten = [int64]$liveStopMatch.Groups['written'].Value
+        $livePaused = [int64]$liveStopMatch.Groups['paused'].Value
+        $liveDropped = [int64]$liveStopMatch.Groups['dropped'].Value
+        if ($liveReceived -le 0 -or $liveWritten -le 0 -or $livePaused -le 0 -or $liveDropped -ne 0 -or
+            $liveReceived -ne ($liveWritten + $livePaused + $liveDropped)) {
+            throw "Invalid recording_live_continuous stop counts: $liveStopText"
+        }
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window ("末段回放 · 接收 $liveReceived 写入 $liveWritten 暂停 $livePaused 丢弃 0 ·") 30)
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '返回实时  F6')
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\AMF4 回放 · 2 路 · Ctrl 拖动 A，Alt 拖动 B\z' 'MCP live stop playback title' 15)
+        $liveCaptureDir = Get-New-TimelineCapture $recordingRoot $capturesBeforeMcpLive 'recording_live_continuous'
+        $liveCapture = Assert-TimelineLiveCapture $liveCaptureDir $liveReceived $livePaused $liveWritten 'VerifyTimeline MCP live capture'
+        Assert-TimelineAuditUnchanged $auditPath $auditBeforeRecordingMcp 5 'recording_live_continuous'
+        Log -Level PASS -Message "VerifyTimeline recording_live_continuous start/pause/resume/stop wrote $($liveCapture.Samples) samples with $($liveCapture.Paused) paused and zero dropped; audit unchanged"
+
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '返回实时  F6'
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '录制窗口  F6')
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\A标定标记 4 个 · 可前后跳转预览\z' 'live markers after MCP live recording' 15)
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '已选 2 路')
+
+        $capturesBeforeMulti = @(Get-ChildItem -LiteralPath $recordingRoot -Directory -Filter 'capture-*' |
+            ForEach-Object { $_.Name })
+        $multiText = Invoke-TimelineTextTool $timeline $CliPath $Prefix 'mcp-multi-track' 'recording_multi_track' @{}
+        if ($multiText -cne '已保存并重开 2 路') { throw "Unexpected recording_multi_track receipt: $multiText" }
+        $multiNotice = Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\A已重开 (?<points>[0-9]+) 点 · .+\z' 'MCP multi-track reopened notice' 20
+        $multiPoints = [int64]([regex]::Match($multiNotice.Text, '\A已重开 (?<points>[0-9]+) 点 · .+\z').Groups['points'].Value)
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\AMF4 回放 · 2 路 · Ctrl 拖动 A，Alt 拖动 B\z' 'MCP multi-track playback title' 20)
+        $multiCaptureDir = Get-New-TimelineCapture $recordingRoot $capturesBeforeMulti 'recording_multi_track'
+        $multiCapture = Assert-TimelineMultiTrackCapture $multiCaptureDir 'VerifyTimeline MCP multi-track capture'
+        if ($multiPoints -ne $multiCapture.Samples) { throw "MCP multi-track UI points $multiPoints differ from MF4 samples $($multiCapture.Samples)" }
+        Assert-TimelineAuditUnchanged $auditPath $auditBeforeRecordingMcp 5 'recording_multi_track'
+        Log -Level PASS -Message "VerifyTimeline recording_multi_track saved and reopened $($multiCapture.Samples) samples across two tracks; audit unchanged"
+
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '返回实时  F6'
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '录制窗口  F6')
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\A标定标记 4 个 · 可前后跳转预览\z' 'live markers after MCP multi-track save' 15)
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '已选 2 路')
+        # 先用唯一“清空”按钮归零再选回一路，避免同名信号命中表格或曲线卡片的不确定性。
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '清空'
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '已选 0 路')
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window 'xcp:obs_flags'
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '已选 1 路')
+        $singleWindowFrames = (Get-AdvancedMetrics $CliPath $timeline.Port 'VerifyTimeline before MCP single window').Frames
+        [void](Wait-TimelineFramesAdvance $CliPath $timeline.Port $singleWindowFrames 30 'VerifyTimeline MCP single window samples')
+
+        $capturesBeforeWindow = @(Get-ChildItem -LiteralPath $recordingRoot -Directory -Filter 'capture-*' |
+            ForEach-Object { $_.Name })
+        $windowText = Invoke-TimelineTextTool $timeline $CliPath $Prefix 'mcp-save-window' 'recording_save_window' @{}
+        if ($windowText -cne '已保存并重开 1 路') { throw "Unexpected recording_save_window receipt: $windowText" }
+        $windowNotice = Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\A已重开 (?<points>[0-9]+) 点 · .+\z' 'MCP single window reopened notice' 20
+        $windowPoints = [int64]([regex]::Match($windowNotice.Text, '\A已重开 (?<points>[0-9]+) 点 · .+\z').Groups['points'].Value)
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\AMF4 回放 · 1 路 · Ctrl 拖动 A，Alt 拖动 B\z' 'MCP single window playback title' 20)
+        $windowCaptureDir = Get-New-TimelineCapture $recordingRoot $capturesBeforeWindow 'recording_save_window'
+        $windowTrack = Assert-TimelineWindowCapture $windowCaptureDir 'xcp:obs_flags' 100.0 1000.0 'VerifyTimeline MCP single window capture'
+        if ($windowPoints -ne $windowTrack.Samples) { throw "MCP single window UI points $windowPoints differ from MF4 samples $($windowTrack.Samples)" }
+        Assert-TimelineAuditUnchanged $auditPath $auditBeforeRecordingMcp 5 'recording_save_window'
+        Log -Level PASS -Message "VerifyTimeline recording_save_window saved and reopened $($windowTrack.Samples) flagged samples after clearing to one channel; audit unchanged"
+
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '返回实时  F6'
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '录制窗口  F6')
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\A标定标记 4 个 · 可前后跳转预览\z' 'live markers after MCP single window save' 15)
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '已选 1 路')
+
+        $sampleStream = Invoke-TimelineTool $timeline $CliPath $Prefix 'mcp-recording-sample-stream' 'recording_sample_stream' @{}
+        $sampleFrames = @(Assert-TimelineStreamEnvelope $sampleStream 'recording.sample_stream' 'recording_sample_stream')
+        $lastSampleTimestamp = [int64](-1)
+        foreach ($frame in $sampleFrames) {
+            Assert-TimelineDaqFrame $frame 'recording_sample_stream frame'
+            $timestamp = [int64](JsonField $frame 'timestamp_us')
+            if ($timestamp -lt $lastSampleTimestamp) { throw 'recording_sample_stream timestamps moved backwards' }
+            $lastSampleTimestamp = $timestamp
+        }
+
+        $telemetryStream = Invoke-TimelineTool $timeline $CliPath $Prefix 'mcp-telemetry-stream' 'telemetry_stream_values' @{}
+        $telemetryFrames = @(Assert-TimelineStreamEnvelope $telemetryStream 'telemetry.stream_values' 'telemetry_stream_values')
+        $lastTelemetryTimestamp = [int64](-1)
+        $seenFlags = $false; $seenRpm = $false
+        foreach ($frame in $telemetryFrames) {
+            Assert-JsonKeys $frame @('frame', 'values') 'telemetry_stream_values frame'
+            $source = JsonProperty $frame 'frame'
+            Assert-TimelineDaqFrame $source 'telemetry_stream_values source'
+            $timestamp = [int64](JsonField $source 'timestamp_us')
+            if ($timestamp -lt $lastTelemetryTimestamp) { throw 'telemetry_stream_values timestamps moved backwards' }
+            $lastTelemetryTimestamp = $timestamp
+            $values = @(JsonProperty $frame 'values')
+            if ($values.Count -lt 1 -or $values.Count -gt 16) { throw "telemetry_stream_values returned $($values.Count) signal values, expected 1..16" }
+            foreach ($value in $values) {
+                Assert-JsonKeys $value @('id', 'physical') 'telemetry_stream_values value'
+                $id = JsonProperty $value 'id'
+                Assert-JsonString $id 'telemetry_stream_values id'
+                if ([string]::IsNullOrWhiteSpace([string]$id)) { throw 'telemetry_stream_values returned an empty id' }
+                Assert-JsonNumber (JsonProperty $value 'physical') 'telemetry_stream_values physical'
+                if ([string]$id -ceq 'xcp:obs_flags') { $seenFlags = $true }
+                if ([string]$id -ceq 'xcp:obs_rpm') { $seenRpm = $true }
+            }
+        }
+        if (-not $seenFlags -or -not $seenRpm) { throw 'telemetry_stream_values did not include both selected DAQ signals' }
+        Assert-TimelineAuditUnchanged $auditPath $auditBeforeRecordingMcp 5 'recording sample and telemetry streams'
+        Log -Level PASS -Message "VerifyTimeline recording_sample_stream returned $($sampleFrames.Count) DAQ frames and telemetry_stream_values returned $($telemetryFrames.Count) bounded frames with both signals; audit unchanged"
     } finally {
         if ($null -ne $timeline) { Stop-VerifiedUi $timeline }
     }

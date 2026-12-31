@@ -53,6 +53,17 @@ pub enum DtoHeader {
 }
 
 impl DtoHeader {
+    /// 对应的档案。选哪一个只在这一处决定，泵与总线都不再分支。
+    pub fn profile(self) -> &'static openape_xcp_proto::dto_profile::DtoProfile {
+        use openape_xcp_proto::dto_profile as profiles;
+        match self {
+            Self::Standard => &profiles::STANDARD,
+            Self::Xcplite => &profiles::XCPLITE,
+        }
+    }
+}
+
+impl DtoHeader {
     /// 配置与诊断用的稳定名字。规范文本与工具输出都按它写，只有这一处。
     pub const fn label(self) -> &'static str {
         match self {
@@ -203,7 +214,8 @@ impl Default for BootConfig {
 }
 
 impl BootConfig {
-    pub(crate) fn global_ctr(&self) -> bool {
+    /// 是否显式启用跨包全局 CTR。
+    pub fn global_ctr(&self) -> bool {
         self.global_ctr
     }
 

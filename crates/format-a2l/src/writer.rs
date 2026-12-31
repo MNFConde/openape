@@ -266,8 +266,10 @@ fn write_loose_variable(
             )
             .ok();
             writeln!(out, "      ECU_ADDRESS {address:#010X}").ok();
-            if let Some(&first) = variable.dims().first() {
-                writeln!(out, "      ARRAY_SIZE {first}").ok();
+            if !variable.dims().is_empty() {
+                let quick_first: Vec<String> =
+                    variable.dims().iter().rev().map(u32::to_string).collect();
+                writeln!(out, "      MATRIX_DIM {}", quick_first.join(" ")).ok();
             }
             out.push_str("    /end MEASUREMENT\n");
         }

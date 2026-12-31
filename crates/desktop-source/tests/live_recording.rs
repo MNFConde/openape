@@ -4,7 +4,7 @@
 use openape_desktop_source::recording::{
     Event as RecordingEvent, live::Recorder, open_playback, read_events, reopen_tracks,
 };
-use openape_format_mf4::{EVENT_CAUSE_TOOL, EVENT_TYPE_MARKER};
+use openape_format_mf4::{EVENT_CAUSE_USER, EVENT_TYPE_MARKER};
 use openape_workbench::{Event, Point, Raw};
 use std::{
     env, fs,
@@ -351,28 +351,28 @@ fn marks_use_recording_time_base_and_round_trip_in_mf4() {
         RecordingEvent {
             timestamp_us: 10,
             event_type: EVENT_TYPE_MARKER,
-            cause: EVENT_CAUSE_TOOL,
+            cause: EVENT_CAUSE_USER,
             name: "1".into(),
             comment: "来源通道回读".into(),
         },
         RecordingEvent {
             timestamp_us: 12,
             event_type: EVENT_TYPE_MARKER,
-            cause: EVENT_CAUSE_TOOL,
+            cause: EVENT_CAUSE_USER,
             name: "手动".into(),
             comment: "写回成功".into(),
         },
         RecordingEvent {
             timestamp_us: 19,
             event_type: EVENT_TYPE_MARKER,
-            cause: EVENT_CAUSE_TOOL,
+            cause: EVENT_CAUSE_USER,
             name: "2".into(),
             comment: "采样间回读".into(),
         },
         RecordingEvent {
             timestamp_us: 30,
             event_type: EVENT_TYPE_MARKER,
-            cause: EVENT_CAUSE_TOOL,
+            cause: EVENT_CAUSE_USER,
             name: "脚本".into(),
             comment: String::new(),
         },
@@ -434,35 +434,35 @@ fn marks_during_pause_follow_time_base_and_record_data_gap() {
         RecordingEvent {
             timestamp_us: 5,
             event_type: EVENT_TYPE_MARKER,
-            cause: EVENT_CAUSE_TOOL,
+            cause: EVENT_CAUSE_USER,
             name: "暂停前".into(),
             comment: String::new(),
         },
         RecordingEvent {
             timestamp_us: 5,
             event_type: EVENT_TYPE_MARKER,
-            cause: EVENT_CAUSE_TOOL,
+            cause: EVENT_CAUSE_USER,
             name: "暂停起点".into(),
             comment: "沿用暂停前基准".into(),
         },
         RecordingEvent {
             timestamp_us: 10,
             event_type: EVENT_TYPE_MARKER,
-            cause: EVENT_CAUSE_TOOL,
+            cause: EVENT_CAUSE_USER,
             name: "录制暂停".into(),
             comment: String::new(),
         },
         RecordingEvent {
             timestamp_us: 10,
             event_type: EVENT_TYPE_MARKER,
-            cause: EVENT_CAUSE_TOOL,
+            cause: EVENT_CAUSE_USER,
             name: "暂停中".into(),
             comment: "暂停样本推进基准".into(),
         },
         RecordingEvent {
             timestamp_us: 20,
             event_type: EVENT_TYPE_MARKER,
-            cause: EVENT_CAUSE_TOOL,
+            cause: EVENT_CAUSE_USER,
             name: "录制恢复".into(),
             comment: String::new(),
         },
@@ -476,6 +476,7 @@ from asammdf import MDF
 with MDF(sys.argv[1]) as m:
     rpm = m.get("xcp:rpm")
     assert rpm.unit == "rpm"
+    assert [e.cause for e in m.events] == [4] * 5
     assert list(rpm.samples) == [1.0, 4.0]
     assert [round(t*1e6) for t in rpm.timestamps] == [5, 20]
     assert [(e.name,round(e.value*1e6)) for e in m.events] == [

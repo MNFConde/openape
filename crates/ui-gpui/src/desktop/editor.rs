@@ -35,6 +35,7 @@ pub(super) struct Form {
     filter: Entity<InputState>,
     comparisons: bool,
     sides: [Entity<InputState>; 2],
+    _lease_clock: Option<Task<()>>,
     _filter_events: Subscription,
     _names_events: Subscription,
     dedicated: bool,
@@ -49,6 +50,66 @@ pub(super) struct Form {
 struct AvailableCalibration {
     symbol: String,
     label: String,
+}
+
+/// 可供 MCP 审批的本机编辑器状态；仅包含人工草稿与本地网格预览。
+///
+/// 不包含设备地址、写权凭据或任何可执行写入动作。执行端应在用户确认后
+/// 重新捕获快照并要求完全匹配，避免审批期间编辑器内容发生变化。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct AssistLocalSnapshot {
+    pub(super) calibration: CalibrationSnapshot,
+    pub(super) selection: String,
+    pub(super) grid_text: Option<String>,
+    pub(super) grid_preview: Option<String>,
+    pub(super) grid_state: Option<String>,
+    pub(super) draft_text: String,
+    pub(super) staged_uncommitted: bool,
+}
+
+impl AssistLocalSnapshot {
+    pub(super) fn matches(&self, current: &Self) -> bool {
+        self == current
+    }
+}
+
+fn has_uncommitted_local_edits(editor_staged: bool, grid_preview: Option<&str>) -> bool {
+    editor_staged || grid_preview.is_some_and(|preview| preview != "（无暂存修改）")
+}
+
+fn lease_status(observation: Option<(&str, u64)>) -> String {
+    match observation {
+        Some((holder, remaining_ms)) => {
+            format!("最近确认的写权持有人：{holder} · 预计剩余 {remaining_ms} ms · 到期需复查")
+        }
+        None => "尚无已确认的写权观测 · 查询写权后显示持有人与剩余期限 · 到期需复查".into(),
+    }
+}
+
+fn calibration_diff(editor: Option<&Editor>, grid: Option<&super::grid::Grid>, cx: &App) -> String {
+    let mut sections = Vec::new();
+    if let Some(editor) = editor {
+        let staged = editor.staged_text();
+        if !staged.is_empty() {
+            sections.push(
+                editor
+                    .preview_detailed(&staged)
+                    .map(|preview| format!("批次差异\n{preview}"))
+                    .unwrap_or_else(|error| format!("批次差异暂不可用：{}", error.into_report())),
+            );
+        }
+    }
+    if let Some(grid) = grid {
+        let preview = grid.preview_changes(cx);
+        if preview != "（无暂存修改）" {
+            sections.push(format!("网格草稿差异\n{preview}"));
+        }
+    }
+    if sections.is_empty() {
+        "（无暂存修改）".into()
+    } else {
+        sections.join("\n\n")
+    }
 }
 
 impl Form {
@@ -77,12 +138,15 @@ impl Form {
             comparisons: false,
             sides: ["参考页号或左侧数据集 JSON", "工作页号或右侧数据集 JSON"]
                 .map(|title| cx.new(|cx| InputState::new(window, cx).placeholder(title))),
+            _lease_clock: None,
             _filter_events: filter_events,
             _names_events: names_events,
             dedicated: false,
             catalog_offset: 0,
             editor: Some(
-                Editor::new(model.read(cx).port).with_timed_commits(model.read(cx).commits.clone()),
+                Editor::new(model.read(cx).port)
+                    .with_timed_commits(model.read(cx).commits.clone())
+                    .with_non_success_events(model.read(cx).non_success_events.clone()),
             ),
             model,
             names,
@@ -262,6 +326,7 @@ impl Form {
                             };
                         }
                         this.editor = Some(editor);
+                        this.refresh_lease_clock(cx);
                     }
                     Err(e) => this.report = format!("操作结果未知，需重新连接并核对审计。{e}"),
                 }
@@ -269,6 +334,36 @@ impl Form {
             });
         })
         .detach();
+    }
+
+    fn refresh_lease_clock(&mut self, cx: &mut Context<Self>) {
+        self._lease_clock = None;
+        let Some((_, remaining)) = self.editor.as_ref().and_then(Editor::lease_observation) else {
+            return;
+        };
+        if remaining == 0 {
+            return;
+        }
+        // 只刷新界面，既不查询也不续租。新观测替换旧任务，过期后停止。
+        self._lease_clock = Some(cx.spawn(async move |this, cx| {
+            let mut delay = remaining;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(delay.min(1000)))
+                    .await;
+                let Ok(Some(left)) = this.update(cx, |form, cx| {
+                    let (_, left) = form.editor.as_ref()?.lease_observation()?;
+                    cx.notify();
+                    Some(left)
+                }) else {
+                    break;
+                };
+                if left == 0 {
+                    break;
+                }
+                delay = left;
+            }
+        }));
     }
 
     pub(super) fn selection_input(&self, cx: &App) -> String {
@@ -280,6 +375,87 @@ impl Form {
             .as_ref()
             .map(Editor::snapshot)
             .ok_or_else(|| "MCP_STOP: 标定编辑器忙，需等待当前操作".into())
+    }
+
+    /// 捕获本地人工编辑器的审批状态。只读取 GPUI 草稿和 Editor 快照，不触达设备。
+    pub(super) fn assist_local_snapshot(&self, cx: &App) -> Result<AssistLocalSnapshot, String> {
+        if self.confirmation.is_some() {
+            return Err("MCP_STOP: 当前编辑器已有待确认写入，请先取消或完成人工确认".into());
+        }
+        let calibration = self
+            .editor
+            .as_ref()
+            .map(Editor::snapshot)
+            .ok_or_else(|| "MCP_STOP: 标定编辑器忙，需等待当前操作".to_owned())?;
+        let grid_text = self.grid.as_ref().map(|grid| grid.text(cx)).transpose()?;
+        let grid_preview = self.grid.as_ref().map(|grid| grid.preview_changes(cx));
+        let grid_state = self.grid.as_ref().map(super::grid::Grid::assist_state);
+        Ok(AssistLocalSnapshot {
+            staged_uncommitted: has_uncommitted_local_edits(
+                !calibration.staged_is_empty(),
+                grid_preview.as_deref(),
+            ),
+            calibration,
+            selection: self.selection_input(cx),
+            grid_text,
+            grid_preview,
+            grid_state,
+            draft_text: self.draft.read(cx).value().to_string(),
+        })
+    }
+
+    /// 在给定本地审批快照仍完全匹配时设置单表单元格选区；最多 256 格、零基坐标。
+    /// 仅变更桌面选区，不触达设备。成功后调用方应重新捕获快照供后续操作审批。
+    pub(super) fn assist_select_grid_cells(
+        &mut self,
+        expected: &AssistLocalSnapshot,
+        sheet: &str,
+        cells: &[(usize, usize)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        self.verify_assist_local_snapshot(expected, cx)?;
+        let grid = self
+            .grid
+            .as_ref()
+            .ok_or_else(|| "MCP_STOP: 当前没有打开的标定网格".to_owned())?;
+        let result = grid.assist_select_cells(sheet, cells)?;
+        cx.notify();
+        window.refresh();
+        Ok(result)
+    }
+
+    /// 在给定本地审批快照仍完全匹配时撤销最近一批网格草稿，不提交设备。
+    pub(super) fn assist_undo_grid(
+        &mut self,
+        expected: &AssistLocalSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        self.verify_assist_local_snapshot(expected, cx)?;
+        let grid = self
+            .grid
+            .as_ref()
+            .ok_or_else(|| "MCP_STOP: 当前没有打开的标定网格".to_owned())?;
+        let result = grid.assist_undo(window, cx)?;
+        cx.notify();
+        window.refresh();
+        Ok(result)
+    }
+
+    fn verify_assist_local_snapshot(
+        &self,
+        expected: &AssistLocalSnapshot,
+        cx: &App,
+    ) -> Result<(), String> {
+        if self.confirmation.is_some() {
+            return Err("MCP_STOP: 当前编辑器已有待确认写入，请先取消或完成人工确认".into());
+        }
+        let current = self.assist_local_snapshot(cx)?;
+        if !expected.matches(&current) {
+            return Err("MCP_STOP: 本地编辑器状态已变化，请重新捕获并审批快照".into());
+        }
+        Ok(())
     }
 
     pub(super) fn assist_calibration_selection(&self, cx: &App) -> Result<Vec<String>, String> {
@@ -540,6 +716,7 @@ impl Form {
 impl Render for Form {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let device_allowed = self.model.read(cx).access.allows(AccessScope::Device);
+        let lease_text = lease_status(self.editor.as_ref().and_then(Editor::lease_observation));
         let mut root = v_flex()
             .gap_2()
             .text_sm()
@@ -566,6 +743,17 @@ impl Render for Form {
                             .on_click(
                                 cx.listener(|this, _, w, cx| this.run(Action::Release, w, cx)),
                             ),
+                    )
+                    .child(
+                        div()
+                            .id("calibration-lease-status")
+                            .role(gpui::accesskit::Role::Label)
+                            .aria_value(lease_text.clone())
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(lease_text),
                     ),
             )
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
@@ -786,12 +974,34 @@ impl Render for Form {
                             }),
                         )),
                 );
-        h_flex()
+        let diff = calibration_diff(self.editor.as_ref(), self.grid.as_ref(), cx);
+        v_flex()
             .w_full()
-            .items_start()
             .gap_3()
-            .child(sidebar)
-            .child(div().flex_1().min_w_0().child(editor))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap_3()
+                    .child(sidebar)
+                    .child(div().flex_1().min_w_0().child(editor)),
+            )
+            .child(
+                v_flex()
+                    .id("calibration-diff-list")
+                    .w_full()
+                    .gap_1()
+                    .child("差异清单")
+                    .child(
+                        div()
+                            .id("calibration-diff-content")
+                            .role(gpui::accesskit::Role::Label)
+                            .aria_value(diff.clone())
+                            .h(px(96.))
+                            .overflow_y_scroll()
+                            .child(diff),
+                    ),
+            )
             .into_any_element()
     }
 }
@@ -872,7 +1082,7 @@ fn parse_available(text: &str) -> Vec<AvailableCalibration> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccessScope, Action, action_scope};
+    use super::{AccessScope, Action, action_scope, has_uncommitted_local_edits, lease_status};
     use openape_workbench::Access;
 
     #[test]
@@ -895,5 +1105,25 @@ mod tests {
             }
         }
         assert!(Access::Free.allows(AccessScope::Device));
+    }
+
+    #[test]
+    fn local_snapshot_marks_editor_and_grid_edits_without_device_actions() {
+        assert!(!has_uncommitted_local_edits(false, None));
+        assert!(!has_uncommitted_local_edits(false, Some("（无暂存修改）")));
+        assert!(has_uncommitted_local_edits(true, None));
+        assert!(has_uncommitted_local_edits(false, Some("行 1 列 1：1 → 2")));
+    }
+
+    #[test]
+    fn lease_status_uses_only_confirmed_holder_and_remaining_time() {
+        assert_eq!(
+            lease_status(Some(("desktop:alice", 12_345))),
+            "最近确认的写权持有人：desktop:alice · 预计剩余 12345 ms · 到期需复查"
+        );
+        assert_eq!(
+            lease_status(None),
+            "尚无已确认的写权观测 · 查询写权后显示持有人与剩余期限 · 到期需复查"
+        );
     }
 }

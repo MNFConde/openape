@@ -1869,7 +1869,7 @@ fn paint_comparison(comparison: &Comparison, painter: &mut impl Painter) {
     paint_title(
         painter,
         &format!(
-            "Calibration Comparison: {} -> {}",
+            "Recording Mean Comparison: {} -> {}",
             comparison.before_id, comparison.after_id
         ),
     );
@@ -2300,7 +2300,7 @@ mod tests {
             painter
                 .texts
                 .iter()
-                .any(|text| text.contains("Calibration Comparison: before -> after"))
+                .any(|text| text.contains("Recording Mean Comparison: before -> after"))
         );
         assert!(painter.texts.iter().any(|text| text.contains("Compared 6")));
     }

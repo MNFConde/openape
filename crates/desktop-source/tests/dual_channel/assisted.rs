@@ -936,3 +936,265 @@ async fn approved_batch_checks_every_baseline_and_emits_one_event() {
     );
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn stream_snapshots_require_approval_and_release_subscriptions() {
+    use p::AssistedAction::*;
+    use tokio::io::AsyncReadExt;
+    let demo = DemoHarness::start("stream-snapshots").await;
+    let replay = DemoHarness::configured("mixed-snapshots", |args| {
+        args.demo = false;
+        let path = args.state_dir.as_ref().expect("状态目录").join("mixed.asc");
+        let mut log = String::from("Begin Triggerblock\n0.000000 1 Tx 111 1 00\n");
+        for i in 1..=80 {
+            log.push_str(&format!(
+                "{:.6} 1 Rx 100 8 10 27 50 00 00 00 00 00\n",
+                f64::from(i) / 40.
+            ));
+        }
+        log.push_str("End TriggerBlock\n");
+        std::fs::write(&path, log).expect("回放");
+        args.replay = Some(path);
+        args.dbc = Some(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/dbc/typical.dbc"
+            )
+            .into(),
+        );
+    })
+    .await;
+    for (action, id) in [
+        (ObservationStreamMixed {}, "observation.stream_mixed"),
+        (TelemetryStreamValues {}, "telemetry.stream_values"),
+        (RecordingSampleStream {}, "recording.sample_stream"),
+        (
+            AdapterVersionedSubscription {},
+            "adapter.versioned_subscription",
+        ),
+    ] {
+        let daemon = if matches!(
+            action,
+            ObservationStreamMixed {} | AdapterVersionedSubscription {}
+        ) {
+            &replay
+        } else {
+            &demo
+        };
+        let (intent, _client) = file_or_device_request(action.clone()).await;
+        assert!(intent.reject().await.is_err());
+        let (intent, mut client) = file_or_device_request(action).await;
+        assert!(intent.summary().contains("8 帧"));
+        let (_stop, rx) = oneshot::channel();
+        let (result, ()) = tokio::join!(intent.approve(daemon.port, rx), acknowledge(&mut client));
+        result.expect(id);
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).await.expect("回执");
+        let json = serde_json::from_str::<Result<String, String>>(wire.trim())
+            .expect("解码")
+            .expect("短订阅");
+        let data: serde_json::Value = serde_json::from_str(&json).expect("信封");
+        assert_eq!(data["capability"], id);
+        assert!((1..=8).contains(&data["data"]["frames"].as_array().expect("帧").len()));
+        assert!(!json.contains("payload") && !json.contains("instance_id"));
+    }
+    assert!(audits(demo.port).await.is_empty());
+}
+
+#[tokio::test]
+async fn recording_commands_decline_stale_or_cancelled_approval() {
+    use p::AssistedAction::*;
+    for (action, expected) in [
+        (
+            RecordingLiveContinuous {
+                operation: "pause".into(),
+            },
+            "pause",
+        ),
+        (RecordingSaveWindow {}, "single"),
+        (RecordingMultiTrack {}, "multi"),
+        (RecordingPlaybackOpen {}, "open"),
+    ] {
+        let (intent, mut client) = file_or_device_request(action.clone()).await;
+        let (_tx, rx) = oneshot::channel();
+        let (approved, ()) = tokio::join!(intent.prepare_view(rx), acknowledge(&mut client));
+        let (intent, rx) = approved.expect("批准");
+        assert_eq!(intent.recording_operation(), Some(expected));
+        let failure = intent
+            .dispatch_desktop(rx, |_| Err("MCP_STOP: 选量已变".into()))
+            .await
+            .expect_err("不可执行");
+        assert!(failure.starts_with("MCP_STOP"));
+        let (intent, _client) = file_or_device_request(action).await;
+        let (tx, rx) = oneshot::channel();
+        tx.send(()).expect("撤销");
+        let mut dispatched = false;
+        let result = intent
+            .dispatch_desktop(rx, |_| {
+                dispatched = true;
+                Ok(())
+            })
+            .await;
+        assert!(result.is_err() && !dispatched);
+    }
+    assert!(
+        p::validate_view_action(&RecordingLiveContinuous {
+            operation: "toggle".into()
+        })
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn probe_approval_is_scoped_and_export_reparses() {
+    use p::AssistedAction::*;
+    use tokio::io::AsyncReadExt;
+    let demo = DemoHarness::start("approved-probe").await;
+    for action in [
+        SessionChannelProbe {
+            channel: "demo".into(),
+        },
+        AdapterConfigProbe {
+            channel: "demo".into(),
+        },
+        AdapterConfigExport {},
+    ] {
+        let (intent, mut client) = file_or_device_request(action).await;
+        let id = intent.capability();
+        let (_stop, rx) = oneshot::channel();
+        let (result, ()) = tokio::join!(intent.approve(demo.port, rx), acknowledge(&mut client));
+        result.expect(id);
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).await.expect("回执");
+        let json = serde_json::from_str::<Result<String, String>>(wire.trim())
+            .expect("回执")
+            .expect("成功");
+        let reply: serde_json::Value = serde_json::from_str(&json).expect("信封");
+        assert_eq!(reply["capability"], id);
+        if id == "adapter.config_export" {
+            openape_assembly::config::BootConfig::from_toml(
+                reply["data"]["toml"].as_str().expect("配置"),
+            )
+            .expect("可重读");
+        }
+    }
+    assert!(audits(demo.port).await.is_empty());
+}
+
+#[tokio::test]
+async fn settings_require_a_live_bound_single_approval() {
+    use p::AssistedAction::*;
+    for action in [
+        SessionConnect {},
+        SessionDisconnect {},
+        ProjectLoad {},
+        ConfigurationReplace {},
+        CaptureSet {
+            event: 0,
+            divider: 1,
+            ids: vec!["xcp:obs_rpm".into()],
+        },
+        DaqEventsSwitch {
+            list: 0,
+            expected: 0,
+            event: 1,
+        },
+    ] {
+        let (intent, mut client) = file_or_device_request(action).await;
+        assert!(intent.settings_request().is_some());
+        let (tx, rx) = oneshot::channel();
+        let (approved, ()) = tokio::join!(intent.prepare_view(rx), acknowledge(&mut client));
+        let (intent, rx) = approved.expect("确认");
+        tx.send(()).expect("接管");
+        let mut sent = false;
+        assert!(
+            intent
+                .dispatch_desktop(rx, |_| {
+                    sent = true;
+                    Ok(())
+                })
+                .await
+                .is_err()
+        );
+        assert!(!sent);
+    }
+    for ids in [vec![], vec!["a".into(), "a".into()], vec!["a\nb".into()]] {
+        assert!(
+            p::validate_view_action(&CaptureSet {
+                event: 0,
+                divider: 1,
+                ids
+            })
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn device_commands_stop_before_acquiring_a_lease_on_cancellation() {
+    for action in [
+        p::AssistedAction::CalibrationPageSet {
+            expected: 0,
+            target: 1,
+        },
+        p::AssistedAction::SessionEcuUnlock {},
+    ] {
+        let (intent, _peer) = file_or_device_request(action).await;
+        let (stop, rx) = oneshot::channel();
+        stop.send(()).expect("撤回");
+        assert!(
+            intent
+                .approve(1, rx)
+                .await
+                .expect_err("未联系服务")
+                .starts_with("MCP_STOP")
+        );
+    }
+}
+
+#[tokio::test]
+async fn page_switch_checks_baseline_and_approval_before_changing_demo() {
+    let daemon = DemoHarness::start("page-mcp").await;
+    let mut writer =
+        p::write_client::WriteClient::connect(format!("http://127.0.0.1:{}", daemon.port))
+            .await
+            .expect("连接");
+    let before = writer
+        .get_cal_page(p::Empty {})
+        .await
+        .expect("当前页")
+        .into_inner()
+        .page as u8;
+    let target = 1 - before;
+    let (intent, _client) = file_or_device_request(p::AssistedAction::CalibrationPageSet {
+        expected: target,
+        target: before,
+    })
+    .await;
+    let (_stop, rx) = oneshot::channel();
+    assert!(
+        intent
+            .approve(daemon.port, rx)
+            .await
+            .expect_err("错误原页")
+            .starts_with("MCP_CONFLICT")
+    );
+    for (expected, target) in [(before, target), (target, before)] {
+        let (intent, mut client) =
+            file_or_device_request(p::AssistedAction::CalibrationPageSet { expected, target })
+                .await;
+        let (_stop, rx) = oneshot::channel();
+        let (result, ()) = tokio::join!(intent.approve(daemon.port, rx), acknowledge(&mut client));
+        result.expect("切换并回读");
+        assert_eq!(
+            writer
+                .get_cal_page(p::Empty {})
+                .await
+                .expect("复核")
+                .into_inner()
+                .page,
+            u32::from(target)
+        );
+    }
+    daemon.stop().await;
+}

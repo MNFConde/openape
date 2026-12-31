@@ -41,13 +41,17 @@ struct DemoHarness {
 
 impl DemoHarness {
     async fn start(name: &str) -> Self {
+        Self::configured(name, |_| {}).await
+    }
+    async fn configured(name: &str, configure: impl FnOnce(&mut boot::Args)) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "openape-desktop-source-dual-{}-{name}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("创建演示状态目录");
-        let args = demo_args(&dir);
+        let mut args = demo_args(&dir);
+        configure(&mut args);
         let metrics = Arc::new(Metrics::new());
         let prepared = boot::prepare(&args, Arc::clone(&metrics))
             .await
@@ -1338,6 +1342,8 @@ async fn named_event_switch_changes_only_target_cadence_and_keeps_recording() {
 mod assisted;
 #[path = "dual_channel/calibration_readonly.rs"]
 mod calibration_readonly;
+#[path = "dual_channel/raw.rs"]
+mod raw;
 #[path = "dual_channel/refs.rs"]
 mod refs;
 #[path = "dual_channel/staging.rs"]

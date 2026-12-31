@@ -16,6 +16,8 @@ ASSISTED_REGISTRY = Path("crates/cli/src/assisted.rs")
 ACTION_REGISTRY = Path("crates/proto/src/lib.rs")
 ACTION_CAPABILITY_REGISTRY = Path("crates/desktop-source/src/assist.rs")
 READ_KIND_REGISTRY = Path("crates/desktop-source/src/assist_read.rs")
+SHARED_UI_REGISTRY = Path("crates/ui-gpui/src/desktop/assist.rs")
+HISTORY_REGISTRY = Path("crates/desktop-source/src/assist.rs")
 
 ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$")
 TOOL_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -36,6 +38,22 @@ FIRST_TOOLS = ("session_status", "calibration_write")
 FIRST_TOOL_HUMAN_ENTRY = "crates/desktop-source/src/editor.rs"
 FIRST_TOOL_HUMAN_SYMBOL = "Editor::run"
 ASSISTED_HUMAN_KINDS = frozenset({"desktop-source", "desktop-ui"})
+MIN_CAPABILITIES = 82
+MIN_IMPLEMENTED_TOOLS = 77
+MAX_EXEMPT_CAPABILITIES = 5
+MIN_PARTIAL_EVENT_CHAINS = 77
+SHARED_EVENT_ACTIONS = {
+    "confirm": "Confirmed",
+    "reject": "Denied",
+    "finish_step": "StepFinished",
+    "disconnect": "Disconnected",
+}
+SHARED_EVENT_VALUES = {
+    "confirm": "confirmed",
+    "reject": "denied",
+    "finish_step": "step_finished",
+    "disconnect": "disconnected",
+}
 TEST_ATTRIBUTE = re.compile(
     r"^#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*(?:test|rstest|test_case)\b",
     re.DOTALL,
@@ -534,6 +552,55 @@ def _action_capability_map(text, read_capabilities):
     return result
 
 
+def _shared_event_chain(root):
+    """Read the shared UI calls and their business-audit serialization map."""
+    ui_path = _resolve(root, SHARED_UI_REGISTRY.as_posix())
+    history_path = _resolve(root, HISTORY_REGISTRY.as_posix())
+    if ui_path is None or not ui_path.is_file():
+        raise ValueError(f"找不到共享 UI 事件入口 {SHARED_UI_REGISTRY.as_posix()}")
+    if history_path is None or not history_path.is_file():
+        raise ValueError(f"找不到共享审计映射 {HISTORY_REGISTRY.as_posix()}")
+
+    ui_masked = _mask_rust(ui_path.read_text(encoding="utf-8"), mask_strings=True)
+    ui_masked = ui_masked.split("#[cfg(test)]", 1)[0]
+    ui_calls = {
+        method: bool(re.search(rf"\bsafety\s*\.\s*{method}\s*\(", ui_masked))
+        for method in SHARED_EVENT_ACTIONS
+    }
+    history_text = history_path.read_text(encoding="utf-8")
+    history_body = _rust_function_body(history_text, "capture")
+    mapped = {}
+    for pattern, expression, _ in _match_arms(history_body, "entry.action"):
+        variants = re.findall(
+            r"\bAuditAction\s*::\s*([A-Z][A-Za-z0-9_]*)", pattern
+        )
+        value = _rust_string_value(expression)
+        if len(variants) == 1 and value is not None:
+            mapped[variants[0]] = value
+    return {
+        "ui_calls": ui_calls,
+        "audit_mapping": {
+            method: mapped.get(action)
+            for method, action in SHARED_EVENT_ACTIONS.items()
+        },
+    }
+
+
+def _validate_shared_event_chain(root, errors):
+    try:
+        chain = _shared_event_chain(root)
+    except (OSError, UnicodeError, ValueError) as exc:
+        errors.append(f"共享 UI 事件链无法读取: {exc}")
+        return
+    for method, action in SHARED_EVENT_ACTIONS.items():
+        if chain["ui_calls"].get(method) is not True:
+            errors.append(f"共享 UI 事件链缺少 Safety::{method} 调用")
+        if chain["audit_mapping"].get(method) != SHARED_EVENT_VALUES[method]:
+            errors.append(
+                f"共享 UI 事件链 AuditAction::{action} 业务映射无效"
+            )
+
+
 def load_registry(root):
     root = Path(root)
     script_path = _resolve(root, SCRIPT_REGISTRY.as_posix())
@@ -699,7 +766,7 @@ def _validate_entry(root, entry, label, errors):
         errors.append(f"{label}: 入口必须是对象")
         return
     kind = entry.get("kind")
-    if kind not in HUMAN_KINDS:
+    if not isinstance(kind, str) or kind not in HUMAN_KINDS:
         errors.append(f"{label}: 未知入口类型 {kind!r}")
     path = _resolve(root, entry.get("entry"))
     if path is None or not path.is_file():
@@ -776,7 +843,7 @@ def _validate_events(events, label, errors):
         errors.append(f"{label}: operation_events 必须是对象")
         return
     status = events.get("status")
-    if status not in EVENT_STATUSES:
+    if not isinstance(status, str) or status not in EVENT_STATUSES:
         errors.append(f"{label}: operation_events.status 无效 {status!r}")
     if not _non_empty(events.get("current")):
         errors.append(f"{label}: operation_events.current 不能为空")
@@ -903,7 +970,7 @@ def _validate_capability(root, cap, seen_ids, declared_tools, errors):
         errors.append(f"{label}: mcp 必须是对象")
         return
     status = mcp.get("status")
-    if status not in MCP_STATUSES:
+    if not isinstance(status, str) or status not in MCP_STATUSES:
         errors.append(f"{label}: mcp.status 无效 {status!r}")
         return
     tool = mcp.get("tool")
@@ -911,6 +978,9 @@ def _validate_capability(root, cap, seen_ids, declared_tools, errors):
         if not isinstance(tool, str) or not TOOL_PATTERN.fullmatch(tool):
             errors.append(f"{label}: 已实现 MCP 工具名无效 {tool!r}")
             return
+        events = cap.get("operation_events")
+        if isinstance(events, dict) and events.get("status") == "gap":
+            errors.append(f"{label}: 已实现 MCP 工具缺少操作事件")
         if not isinstance(human, list) or not human:
             errors.append(f"{label}: 已实现 MCP 工具必须有对应人工入口")
         if tool in FIRST_TOOLS:
@@ -972,6 +1042,8 @@ def _validate_capability(root, cap, seen_ids, declared_tools, errors):
         reason = mcp.get("reason")
         if not _non_empty(reason):
             errors.append(f"{label}: mcp.reason 不能为空")
+        if status == "gap":
+            errors.append(f"{label}: 不允许新增未豁免 MCP 缺口")
         if status == "gap" and mcp.get("gap") != "P10.14":
             errors.append(f"{label}: MCP 缺口必须登记为 P10.14")
         if status == "exempt":
@@ -1062,7 +1134,9 @@ def _check_registry_capability_policy(registry, capabilities, errors):
             errors.append(f"能力 {cap_id}: 桌面协作 MCP 工具 {tool} 必须要求人工确认")
         human = cap.get("human")
         if not isinstance(human, list) or not any(
-            isinstance(entry, dict) and entry.get("kind") in ASSISTED_HUMAN_KINDS
+            isinstance(entry, dict)
+            and isinstance(entry.get("kind"), str)
+            and entry.get("kind") in ASSISTED_HUMAN_KINDS
             for entry in human
         ):
             errors.append(
@@ -1082,11 +1156,48 @@ def check(root, data, tools, registry=None):
     if not isinstance(capabilities, list) or not capabilities:
         errors.append("capabilities 必须是非空列表")
         capabilities = []
+    if len(capabilities) < MIN_CAPABILITIES:
+        errors.append(
+            f"能力覆盖低于已验基线 {MIN_CAPABILITIES}: 当前 {len(capabilities)}"
+        )
+    implemented_count = sum(
+        isinstance(cap, dict)
+        and isinstance(cap.get("mcp"), dict)
+        and cap["mcp"].get("status") == "implemented"
+        for cap in capabilities
+    )
+    exempt_count = sum(
+        isinstance(cap, dict)
+        and isinstance(cap.get("mcp"), dict)
+        and cap["mcp"].get("status") == "exempt"
+        for cap in capabilities
+    )
+    if implemented_count < MIN_IMPLEMENTED_TOOLS:
+        errors.append(
+            f"已实现 MCP 工具低于已验基线 {MIN_IMPLEMENTED_TOOLS}: 当前 {implemented_count}"
+        )
+    if exempt_count > MAX_EXEMPT_CAPABILITIES:
+        errors.append(
+            f"纯视觉豁免超过上限 {MAX_EXEMPT_CAPABILITIES}: 当前 {exempt_count}"
+        )
+    partial_event_count = sum(
+        isinstance(cap, dict)
+        and isinstance(cap.get("operation_events"), dict)
+        and cap["operation_events"].get("status") in ("partial", "present")
+        for cap in capabilities
+    )
+    if partial_event_count < MIN_PARTIAL_EVENT_CHAINS:
+        errors.append(
+            "operation_events.partial 低于已验基线 "
+            f"{MIN_PARTIAL_EVENT_CHAINS}: 当前 {partial_event_count}"
+        )
 
     seen_ids = set()
     declared_tools = {}
     for cap in capabilities:
         _validate_capability(root, cap, seen_ids, declared_tools, errors)
+
+    _validate_shared_event_chain(root, errors)
 
     actual_tools = _parse_tools(tools, errors)
     for tool, meta in declared_tools.items():

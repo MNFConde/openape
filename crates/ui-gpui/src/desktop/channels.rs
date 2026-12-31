@@ -1,5 +1,6 @@
 //! 每个端口只有一个订阅。标定租约和写命令跟随端口，只有只读投影汇入同一表格。
 use super::*;
+use openape_desktop_source::recording::{TimelineEvent, TimelineOutcome, TimelineSource};
 use openape_workbench::{AccessScope, Event};
 
 #[derive(Clone)]
@@ -30,6 +31,23 @@ pub(super) fn secondary_port(primary: u16) -> Result<Option<u16>, String> {
         .filter(|&p| p != 0 && p != primary)
         .ok_or_else(|| "第二通道端口无效或与主通道重复，已禁用 B".to_owned())?;
     Ok(Some(port))
+}
+
+fn recent_time_index(channel: &Channel) -> usize {
+    channel.identity().map_or(0, |(_, index)| index)
+}
+
+fn stream_failure_event(event: &Event, recent_time: Option<u64>) -> Option<TimelineEvent> {
+    let Event::Failed(_) = event else {
+        return None;
+    };
+    let time_us = recent_time?;
+    Some(TimelineEvent {
+        time_us: Some(time_us),
+        source: TimelineSource::Fault,
+        outcome: TimelineOutcome::Failure,
+        detail: "订阅连接失败".to_owned(),
+    })
 }
 
 impl WorkspaceModel {
@@ -173,7 +191,7 @@ impl WorkspaceModel {
                     .update(cx, |model, cx| {
                         for event in events.drain(..) {
                             if let Some(event) = event {
-                                model.receive(&channel, event);
+                                model.receive(&channel, event, cx);
                             } else {
                                 model.data.mark_stream_break(
                                     channel.identity().map_or("", |(prefix, _)| prefix),
@@ -196,10 +214,14 @@ impl WorkspaceModel {
         });
         self._stream = Some(stream);
     }
-    fn receive(&mut self, channel: &Channel, mut event: Event) {
+    fn receive(&mut self, channel: &Channel, mut event: Event, cx: &mut Context<Self>) {
+        let time_index = recent_time_index(channel);
         if matches!(&event, Event::End | Event::Failed(_)) {
             self.data
                 .mark_stream_break(channel.identity().map_or("", |(prefix, _)| prefix));
+        }
+        if let Some(failure) = stream_failure_event(&event, self.recent_time[time_index]) {
+            self.send_stream_failure(channel, failure, cx);
         }
         if let Some((prefix, index)) = channel.identity() {
             match &mut event {
@@ -221,11 +243,60 @@ impl WorkspaceModel {
             }
         }
         if let Event::Value(_, p) = &event {
-            self.recent_time[channel.identity().map_or(0, |(_, i)| i)] = Some(p.time_us);
+            self.recent_time[time_index] = Some(p.time_us);
         }
         if let Some(rec) = self.recording.as_mut() {
             rec.observe(&event);
         }
         self.data.apply(event);
+    }
+
+    fn send_stream_failure(
+        &mut self,
+        channel: &Channel,
+        failure: TimelineEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match channel {
+            Channel::Secondary(_) => {
+                if let Some(secondary) = self.secondary.as_ref() {
+                    secondary.update(cx, |secondary, _| {
+                        let _ = secondary.non_success_events.send(failure);
+                    });
+                }
+            }
+            Channel::Single | Channel::Primary => {
+                let _ = self.non_success_events.send(failure);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Channel, Event, TimelineOutcome, TimelineSource, recent_time_index, stream_failure_event,
+    };
+
+    #[test]
+    fn stream_failure_uses_recent_time_without_exposing_reason() {
+        let event = Event::Failed("/home/alice/daemon.log · token=secret".into());
+        let failure = stream_failure_event(&event, Some(420)).expect("最近采样时间可靠");
+        assert_eq!(failure.time_us, Some(420));
+        assert_eq!(failure.source, TimelineSource::Fault);
+        assert_eq!(failure.outcome, TimelineOutcome::Failure);
+        assert_eq!(failure.detail, "订阅连接失败");
+        assert!(!failure.detail.contains("alice"));
+        assert!(!failure.detail.contains("secret"));
+        assert!(stream_failure_event(&event, None).is_none());
+        assert!(stream_failure_event(&Event::DaqReceived, Some(420)).is_none());
+    }
+
+    #[test]
+    fn stream_failure_uses_its_own_channel_time_slot() {
+        assert_eq!(Channel::Single.identity(), None);
+        assert_eq!(Channel::Primary.identity(), Some(("A/", 0)));
+        assert_eq!(recent_time_index(&Channel::Single), 0);
+        assert_eq!(recent_time_index(&Channel::Primary), 0);
     }
 }

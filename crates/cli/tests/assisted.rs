@@ -768,3 +768,98 @@ fn workbench_layout_export_rejects_targets_and_uses_check_handshake() {
     assert_eq!(rows[4]["result"]["isError"], false);
     assert_eq!(rows[4]["result"]["content"][0]["text"], payload);
 }
+
+#[test]
+fn script_lifecycle_uses_one_approval_per_action_and_never_retries_denial() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("桌面监听");
+    listener.set_nonblocking(true).expect("限时接入");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_openape"))
+        .arg("mcp")
+        .env(
+            "OPENAPE_ASSIST_PORT",
+            listener.local_addr().expect("端口").port().to_string(),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("MCP");
+    let mut input = child.stdin.take().expect("stdin");
+    let candidate = "-- private-candidate\nfunction step() return {},{} end";
+    for (id, operation) in ["inspect", "trial", "deploy", "rollback", "deploy"]
+        .into_iter()
+        .enumerate()
+    {
+        let source = if matches!(operation, "deploy" | "trial") {
+            candidate
+        } else {
+            ""
+        };
+        let args = json!({"operation":operation, "source":source});
+        let params = json!({"name":"script_host_runtime", "arguments":args});
+        writeln!(
+            input,
+            "{}",
+            json!({"id":id,"method":"tools/call","params":params})
+        )
+        .expect("调用");
+        let started = std::time::Instant::now();
+        let mut socket = loop {
+            if let Ok((stream, _)) = listener.accept() {
+                break stream;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "缺少审批请求");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        socket.set_nonblocking(false).expect("阻塞读取");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("限时");
+        let mut line = String::new();
+        BufReader::new(&socket).read_line(&mut line).expect("申请");
+        assert_eq!(serde_json::from_str::<Value>(&line).expect("参数"), params);
+        let probe = "OPENAPE-CHECK 0123456789abcdef";
+        writeln!(socket, "{probe}").expect("确认连接");
+        line.clear();
+        BufReader::new(&socket)
+            .read_line(&mut line)
+            .expect("确认回执");
+        assert_eq!(line, format!("{probe}\n"));
+        let response = if id == 4 {
+            json!({"Err":"MCP_DENIED"})
+        } else {
+            json!({"Ok":operation})
+        };
+        writeln!(socket, "{response}").expect("桌面回执");
+    }
+    for (id, args) in [
+        json!({"operation":"rollback","source":candidate}),
+        json!({"operation":"deploy","source":""}),
+        json!({"operation":"trial","source":candidate,"approved":true}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        writeln!(input,"{}",json!({"id":id+5,"method":"tools/call","params":{"name":"script_host_runtime","arguments":args}})).expect("无效调用");
+    }
+    drop(input);
+    drop(listener);
+    let output = child.wait_with_output().expect("退出");
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("private-candidate"));
+    let rows: Vec<Value> = output
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(&line.expect("行")).expect("JSON"))
+        .collect();
+    assert_eq!(rows.len(), 8);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["id"], i);
+        assert_eq!(row["result"]["isError"], i >= 4);
+        if i >= 4 {
+            assert_eq!(
+                row["result"]["structuredContent"]["mcp_code"],
+                if i == 4 { "MCP_DENIED" } else { "MCP_ARGUMENT" }
+            );
+        }
+    }
+}

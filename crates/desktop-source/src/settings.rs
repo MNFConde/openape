@@ -6,8 +6,26 @@ use openape_proto::{
 use std::{collections::HashMap, time::Duration};
 use tonic::transport::Endpoint;
 
+/// 仅由审批界面绑定本机资源的控制请求。
+#[derive(Clone, PartialEq, Eq)]
+pub enum ControlRequest {
+    /// 直接操作。
+    Action(Action),
+    /// 复用本机草稿，协议不接收文档。
+    ApplyDraft,
+    /// 仅允许切换人工事先查询过的事件目录。
+    Switch {
+        /// 列表序号。
+        list: usize,
+        /// 原事件。
+        expected: u32,
+        /// 新事件。
+        event: u32,
+    },
+}
+
 /// 桌面操作，不暴露协议类型。
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Action {
     /// 只读刷新。
     Inspect,
@@ -270,7 +288,7 @@ pub async fn return_to_manual(port: u16, owner: String) -> Result<(), String> {
 }
 
 /// 事件切换只使用查询得到的同代列表和名称。
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct EventDirectory {
     /// 当前列表绑定的事件号。
     pub lists: Vec<u32>,

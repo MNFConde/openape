@@ -230,20 +230,41 @@ impl ReportRecording {
 
 /// 多轨重复记录同一标记时只显示一次。
 pub fn replay_markers(paths: &[PathBuf]) -> Result<Vec<(u64, u64, String)>, String> {
+    replay_markers_with_cause(paths).map(|markers| {
+        markers
+            .into_iter()
+            .map(|(time_us, number, detail, _)| (time_us, number, detail))
+            .collect()
+    })
+}
+
+/// 回放标记并保留 MF4 中的事件来源原因。
+pub fn replay_markers_with_cause(paths: &[PathBuf]) -> Result<Vec<(u64, u64, String, u8)>, String> {
     let mut events = std::collections::BTreeMap::new();
     for path in paths {
         let reader = openape_format_mf4::Reader::open(path).map_err(|e| e.to_string())?;
         for event in reader.events().map_err(|e| e.to_string())? {
-            if let Ok(number) = event.name.parse::<u64>() {
-                events
-                    .entry((number, event.comment))
-                    .or_insert(event.timestamp_us);
-            }
+            let (number, detail) = match event.name.parse::<u64>() {
+                Ok(0) => continue,
+                Ok(number) => (number, event.comment),
+                Err(_) if event.name == "失败" || event.name == "回滚" => {
+                    (0, format!("{} · {}", event.name, event.comment))
+                }
+                Err(_) => continue,
+            };
+            events
+                .entry((
+                    number,
+                    detail,
+                    event.cause,
+                    (number == 0).then_some(event.timestamp_us),
+                ))
+                .or_insert(event.timestamp_us);
         }
     }
     let mut result = events
         .into_iter()
-        .map(|((number, detail), time)| (time, number, detail))
+        .map(|((number, detail, cause, _), time)| (time, number, detail, cause))
         .collect::<Vec<_>>();
     result.sort_unstable();
     Ok(result)
@@ -1303,6 +1324,54 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(exported, expected);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn replay_markers_preserves_cause_and_legacy_signature()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "openape-report-marker-causes-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        std::fs::create_dir(&root)?;
+        let causes = [
+            openape_format_mf4::EVENT_CAUSE_USER,
+            openape_format_mf4::EVENT_CAUSE_TOOL,
+            openape_format_mf4::EVENT_CAUSE_ERROR,
+            openape_format_mf4::EVENT_CAUSE_SCRIPT,
+        ];
+        let events = causes
+            .into_iter()
+            .enumerate()
+            .map(|(index, cause)| {
+                Event::marker((index as u64 + 1) * 100, (index + 1).to_string())
+                    .with_cause(cause)
+                    .with_comment("source")
+            })
+            .collect::<Vec<_>>();
+        let track = save_window_with_events(
+            &root,
+            "xcp:rpm",
+            &[(0, 1000.), (1000, 2000.)],
+            "rpm",
+            &events,
+        )?;
+
+        let replayed = replay_markers_with_cause(std::slice::from_ref(&track.path))?;
+        assert_eq!(
+            replayed.iter().map(|item| item.3).collect::<Vec<_>>(),
+            causes
+        );
+        assert_eq!(
+            replay_markers(std::slice::from_ref(&track.path))?,
+            replayed
+                .iter()
+                .map(|(time, number, detail, _)| (*time, *number, detail.clone()))
+                .collect::<Vec<_>>()
+        );
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

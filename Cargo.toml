@@ -18,6 +18,7 @@ openape-diag = { path = "crates/diag" }
 openape-cal-core = { path = "crates/cal-core" }
 openape-format-a2l = { path = "crates/format-a2l" }
 openape-format-dbc = { path = "crates/format-dbc" }
+openape-format-cdf = { path = "crates/format-cdf" }
 openape-format-elf = { path = "crates/format-elf" }
 openape-format-mf4 = { path = "crates/format-mf4" }
 openape-xcp-proto = { path = "crates/xcp-proto" }

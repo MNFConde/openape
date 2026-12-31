@@ -25,6 +25,7 @@ const ROWS: usize = 12;
 const COLS: usize = 8;
 const PREVIEW_LIMIT: usize = 160;
 const HISTORY_LIMIT: usize = 32;
+const ASSIST_SELECTION_LIMIT: usize = 256;
 
 pub(super) struct Grid {
     data: Rc<GridData>,
@@ -144,6 +145,7 @@ struct Sheet {
     visible: RefCell<BTreeMap<usize, VisibleCell>>,
     selection: Rc<RefCell<SelectionState>>,
     preview: std::cell::Cell<bool>,
+    preview_3d: std::cell::Cell<bool>,
 }
 
 struct VisibleCell {
@@ -235,6 +237,16 @@ impl SelectionState {
         self.dragging = false;
         self.focus = Some(cell);
         self.anchor = Some(cell);
+    }
+
+    fn select_cells(&mut self, cells: &[Cell]) {
+        self.clear();
+        for (index, cell) in cells.iter().copied().enumerate() {
+            let _ = self.begin(cell, index != 0, false);
+            self.finish();
+        }
+        self.anchor = cells.first().copied();
+        self.focus = cells.last().copied();
     }
 
     fn select_row(&mut self, row: usize, ctrl: bool, shift: bool) -> bool {
@@ -364,6 +376,7 @@ impl Sheet {
             visible: RefCell::default(),
             selection: Rc::new(RefCell::new(SelectionState::new(rows, width))),
             preview: std::cell::Cell::new(false),
+            preview_3d: std::cell::Cell::new(false),
         })
     }
 
@@ -935,6 +948,84 @@ impl GridData {
         self.history.borrow_mut().complete(redo, changes);
     }
 
+    fn assist_select_cells(
+        &self,
+        sheet_name: &str,
+        coords: &[(usize, usize)],
+    ) -> Result<String, String> {
+        let sheet_index = self
+            .sheets
+            .iter()
+            .position(|sheet| sheet.name == sheet_name)
+            .ok_or_else(|| format!("MCP_STOP: 未找到标定表 {sheet_name:?}"))?;
+        let sheet = &self.sheets[sheet_index];
+        let cells = validate_assist_cells(sheet.rows, sheet.width, coords)?;
+        for (index, other) in self.sheets.iter().enumerate() {
+            if index != sheet_index {
+                other.selection.borrow_mut().clear();
+            }
+        }
+        sheet.selection.borrow_mut().select_cells(&cells);
+        if let Some(cell) = cells.last().copied() {
+            *self.active_sheet.borrow_mut() = Some(sheet_index);
+            *self.active_cell.borrow_mut() = Some(cell);
+        }
+        let label = format!("{} 格", cells.len());
+        self.set_notice(format!(
+            "MCP 本地选择：{}（{label}），未写入设备",
+            sheet.name
+        ));
+        Ok(format!("{}: {label}", sheet.name))
+    }
+
+    fn assist_state(&self) -> String {
+        use std::hash::{Hash as _, Hasher as _};
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut selected = 0usize;
+        for (sheet_index, sheet) in self.sheets.iter().enumerate() {
+            sheet_index.hash(&mut hasher);
+            sheet.name.hash(&mut hasher);
+            for cell in sheet.selection.borrow().selection.cells() {
+                cell.row.hash(&mut hasher);
+                cell.col.hash(&mut hasher);
+                selected = selected.saturating_add(1);
+            }
+        }
+        if let Some((sheet, cell)) = self.active() {
+            sheet.hash(&mut hasher);
+            cell.row.hash(&mut hasher);
+            cell.col.hash(&mut hasher);
+        }
+        let history = self.history.borrow();
+        for (redo, stack) in [(false, &history.undo), (true, &history.redo)] {
+            redo.hash(&mut hasher);
+            stack.len().hash(&mut hasher);
+            for batch in stack {
+                batch.len().hash(&mut hasher);
+                for change in batch {
+                    change.sheet.hash(&mut hasher);
+                    change.index.hash(&mut hasher);
+                    change.before.hash(&mut hasher);
+                    change.after.hash(&mut hasher);
+                }
+            }
+        }
+        format!("selection={selected}:{:016x}", hasher.finish())
+    }
+
+    fn assist_undo(&self, window: &mut Window, cx: &mut App) -> Result<String, String> {
+        if self.history.borrow().undo.is_empty() {
+            return Err("MCP_STOP: 没有可撤销的本地网格批量修改".into());
+        }
+        let before = self.history.borrow().undo.len();
+        self.replay(false, window, cx);
+        if self.history.borrow().undo.len() == before {
+            return Err("MCP_STOP: 当前值已手工改动，撤销已拒绝且草稿未覆盖".into());
+        }
+        Ok("已撤销一批本地网格修改，未写入设备".into())
+    }
+
     fn copy_table(&self, cx: &mut App) -> Result<String, String> {
         let sheet = &self.sheets[self.paste_sheet()?];
         let cells: Vec<_> = sheet.selection.borrow().selection.cells().collect();
@@ -1153,6 +1244,36 @@ impl GridData {
     }
 }
 
+fn validate_assist_cells(
+    rows: usize,
+    cols: usize,
+    coords: &[(usize, usize)],
+) -> Result<Vec<Cell>, String> {
+    if coords.is_empty() {
+        return Err("MCP_STOP: 至少选择一个单元格".into());
+    }
+    if coords.len() > ASSIST_SELECTION_LIMIT {
+        return Err(format!(
+            "MCP_STOP: 单次最多选择 {ASSIST_SELECTION_LIMIT} 格"
+        ));
+    }
+    let mut cells = Vec::with_capacity(coords.len());
+    for &(row, col) in coords {
+        if row >= rows || col >= cols {
+            return Err(format!(
+                "MCP_STOP: 单元格越界（行 {}，列 {}；表为 {rows}×{cols}，坐标从 0 开始）",
+                row.saturating_add(1),
+                col.saturating_add(1)
+            ));
+        }
+        let cell = Cell::new(row, col);
+        if !cells.contains(&cell) {
+            cells.push(cell);
+        }
+    }
+    Ok(cells)
+}
+
 fn parse_table(text: &str) -> Result<Vec<Vec<String>>, TableError> {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let body = normalized.strip_suffix('\n').unwrap_or(&normalized);
@@ -1324,6 +1445,26 @@ impl Grid {
         } else {
             format!("{items} 项，共 {total} 格；{staged} 项叠加暂存修改")
         }
+    }
+
+    /// 返回选区与本地撤销栈摘要，供本地协作审批快照比对使用。
+    pub(super) fn assist_state(&self) -> String {
+        self.data.assist_state()
+    }
+
+    /// 选择同一标定表内最多 256 格。坐标从 0 开始，非法输入不会改变当前选区。
+    /// 此接口只更新桌面本地选区，不读写 ECU。
+    pub(super) fn assist_select_cells(
+        &self,
+        sheet_name: &str,
+        coords: &[(usize, usize)],
+    ) -> Result<String, String> {
+        self.data.assist_select_cells(sheet_name, coords)
+    }
+
+    /// 撤销最近一批网格本地修改；发现当前值与撤销基线冲突时保持草稿并报错。
+    pub(super) fn assist_undo(&self, window: &mut Window, cx: &mut App) -> Result<String, String> {
+        self.data.assist_undo(window, cx)
     }
 
     pub fn preview_changes(&self, cx: &App) -> String {
@@ -1765,6 +1906,24 @@ impl Grid {
                     sheet.set_preview_enabled(!sheet.preview_enabled());
                     window.refresh();
                 }));
+                if kind == preview::PreviewKind::Heatmap && sheet.preview_enabled() {
+                    let is_3d = sheet.preview_3d.get();
+                    let mode_button = Button::new(("grid-preview-3d", sheet_index))
+                        .xsmall()
+                        .label("三维")
+                        .toggled(is_3d);
+                    let mode_button = if is_3d {
+                        mode_button.primary()
+                    } else {
+                        mode_button.ghost()
+                    };
+                    let mode_data = self.data.clone();
+                    heading = heading.child(mode_button.on_click(move |_, window, _| {
+                        let sheet = &mode_data.sheets[sheet_index];
+                        sheet.preview_3d.set(!sheet.preview_3d.get());
+                        window.refresh();
+                    }));
+                }
             }
             let all_data = self.data.clone();
             let all_selection = sheet.selection.clone();
@@ -1821,7 +1980,13 @@ impl Grid {
                 } else {
                     None
                 };
-                grid = grid.child(preview::render(sheet_index, sheet, active, cx));
+                grid = grid.child(preview::render(
+                    sheet_index,
+                    sheet,
+                    active,
+                    sheet.preview_3d.get(),
+                    cx,
+                ));
             }
             let mut columns = h_flex().gap_1().items_center().child(
                 div()
@@ -2747,5 +2912,48 @@ mod tests {
             detail,
             "完整维度 1（1 行 × 1 列，共 1 格，维度校验通过） ｜ 单位 - ｜ 量程 - ｜ 原始 -"
         );
+    }
+
+    #[test]
+    fn assist_cell_selection_is_bounded_deduplicated_and_rejects_invalid_input() {
+        use super::{ASSIST_SELECTION_LIMIT, validate_assist_cells};
+
+        assert!(validate_assist_cells(4, 5, &[]).is_err());
+        assert!(validate_assist_cells(4, 5, &[(4, 0)]).is_err());
+        assert!(validate_assist_cells(4, 5, &[(0, 5)]).is_err());
+
+        let cells =
+            validate_assist_cells(4, 5, &[(1, 2), (0, 0), (1, 2)]).expect("有效且重复坐标应规范化");
+        assert_eq!(
+            cells,
+            [Cell::new(1, 2), Cell::new(0, 0)],
+            "保持用户给定次序并去重"
+        );
+
+        let maximum = (0..ASSIST_SELECTION_LIMIT)
+            .map(|index| (index / 16, index % 16))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            validate_assist_cells(16, 16, &maximum).unwrap().len(),
+            ASSIST_SELECTION_LIMIT
+        );
+        let over_limit = (0..=ASSIST_SELECTION_LIMIT)
+            .map(|index| (index / 16, index % 16))
+            .collect::<Vec<_>>();
+        assert!(
+            validate_assist_cells(1, 1, &over_limit)
+                .expect_err("超过上限应拒绝")
+                .contains("最多选择")
+        );
+    }
+
+    #[test]
+    fn assist_cell_selection_keeps_sparse_cells_without_expanding_a_rectangle() {
+        use super::validate_assist_cells;
+
+        let cells = validate_assist_cells(5, 5, &[(0, 0), (4, 4)]).expect("有效格");
+        let mut state = SelectionState::new(5, 5);
+        state.select_cells(&cells);
+        assert_eq!(selected_cells(&state), [(0, 0), (4, 4)]);
     }
 }

@@ -449,6 +449,7 @@ mod production {
     use openape_daemon::server;
     use openape_proto as p;
     use openape_proto::interaction_client::InteractionClient;
+    use openape_proto::script_runtime_client::ScriptRuntimeClient;
     use openape_proto::session_client::SessionClient;
     use openape_proto::write_client::WriteClient;
     use openape_proto::write_lease_client::WriteLeaseClient;
@@ -1043,6 +1044,464 @@ end
             "最终报告应指向实际脚本：{}",
             final_report["script"]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn checked_inline_swap_rejects_stale_and_invalid_candidates_and_rolls_back() {
+        let harness = Harness::start(
+            "script-inline-checked",
+            Duration::from_millis(10),
+            vec![boot::SampleSpec {
+                address: 0x3000,
+                len: 2,
+            }],
+        )
+        .await;
+        let (handle, report_path) =
+            harness.attach_script("inline-live.lua", SWAP_STATUS, false, 5_000, None);
+        let before = wait_for_report(handle.as_ref(), "checked 换版前脚本运行", |report| {
+            number(report, "/batches") >= 2 && report["consistent"].as_bool() == Some(true)
+        })
+        .await;
+        let initial_identity = handle
+            .inline_identity()
+            .await
+            .expect("无写权脚本应可读取审批身份");
+        let commands = harness.commands();
+
+        let inline_source = SWAP_STATUS.replace("swap_status", "inline_status");
+        match handle
+            .swap_inline_checked(&initial_identity, &inline_source, &WarmupPlan::default())
+            .await
+        {
+            SwapOutcome::Switched {
+                generation,
+                carried_state,
+            } => {
+                assert!(!carried_state);
+                assert!(generation > initial_identity.script_generation);
+            }
+            other => panic!("有效身份应允许内联切换：{other:?}"),
+        }
+        let active_identity = handle
+            .inline_identity()
+            .await
+            .expect("切换后应能读取新身份");
+        assert_ne!(active_identity, initial_identity);
+
+        let stale = handle
+            .swap_inline_checked(
+                &initial_identity,
+                &SWAP_STATUS.replace("swap_status", "stale_status"),
+                &WarmupPlan::default(),
+            )
+            .await;
+        match stale {
+            SwapOutcome::Rejected { error } => {
+                assert_eq!(error.code(), Code::StaleGeneration, "{error}");
+            }
+            other => panic!("旧身份必须拒绝换版：{other:?}"),
+        }
+
+        let invalid = handle
+            .swap_inline_checked(
+                &active_identity,
+                "function step(state, batch)\n  return {}, {}\n",
+                &WarmupPlan::default(),
+            )
+            .await;
+        match invalid {
+            SwapOutcome::Rejected { error } => {
+                assert_eq!(error.code(), Code::SyntaxError, "{error}");
+            }
+            other => panic!("非法源码必须拒绝：{other:?}"),
+        }
+        assert_eq!(
+            handle.inline_identity().await.expect("拒绝后身份仍可读"),
+            active_identity,
+            "非法源码不得改变活动脚本身份"
+        );
+
+        match handle.rollback_checked(&active_identity).await {
+            SwapOutcome::RolledBack { .. } => {}
+            other => panic!("当前身份应允许回退：{other:?}"),
+        }
+        let restored_identity = handle.inline_identity().await.expect("回退后应能读取身份");
+        assert!(restored_identity.script_generation > active_identity.script_generation);
+        assert_eq!(
+            restored_identity.source_digest,
+            initial_identity.source_digest
+        );
+        assert_eq!(
+            restored_identity.artifact_digest,
+            initial_identity.artifact_digest
+        );
+
+        let after = wait_for_report(handle.as_ref(), "回退后脚本继续运行", |report| {
+            number(report, "/batches") > number(&before, "/batches")
+                && report["consistent"].as_bool() == Some(true)
+        })
+        .await;
+        assert_eq!(number(&after, "/intents/executed"), 0);
+        assert_eq!(harness.commands(), commands, "无事务候选不得触碰 ECU");
+        assert!(harness.audit().await.is_empty());
+        let _ = shutdown_and_read_report(handle.as_ref(), &report_path).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn grpc_script_runtime_trial_deploy_and_rollback_are_guarded() {
+        let harness = Harness::start(
+            "script-runtime-rpc",
+            Duration::from_millis(10),
+            vec![boot::SampleSpec {
+                address: 0x3000,
+                len: 2,
+            }],
+        )
+        .await;
+        let target = harness.writable_target();
+        let (handle, report_path) =
+            harness.attach_script("rpc-live.lua", SWAP_STATUS, false, 5_000, None);
+        let before = wait_for_report(handle.as_ref(), "RPC 操作前脚本运行", |report| {
+            number(report, "/batches") >= 2 && report["consistent"].as_bool() == Some(true)
+        })
+        .await;
+        let mut client = ScriptRuntimeClient::connect(harness.url.clone())
+            .await
+            .expect("连接脚本运行时服务");
+        let initial = client
+            .inspect(Request::new(p::Empty {}))
+            .await
+            .expect("Inspect 当前脚本身份")
+            .into_inner();
+        let (token, _) = harness.lease("script-runtime-rpc").await;
+        let trial_source = SWAP_B.replace("__TARGET__", &format!("0x{target:x}"));
+
+        // 缺少写权租约必须在任何脚本操作前拒绝。
+        let missing_lease = client
+            .change(Request::new(p::ScriptChange {
+                expected: Some(initial.clone()),
+                operation: "trial".to_owned(),
+                source: trial_source.clone(),
+            }))
+            .await
+            .expect_err("无租约 trial 必须拒绝");
+        assert_eq!(missing_lease.code(), tonic::Code::PermissionDenied);
+
+        let mut trial_request = Request::new(p::ScriptChange {
+            expected: Some(initial.clone()),
+            operation: "trial".to_owned(),
+            source: trial_source,
+        });
+        trial_request
+            .metadata_mut()
+            .insert("x-openape-lease", token.parse().expect("写权租约元数据"));
+        let trial = client
+            .change(trial_request)
+            .await
+            .expect("合法 trial 应成功")
+            .into_inner();
+        assert_eq!(trial.trial_outputs, 1, "trial 应返回候选输出计数");
+        assert_eq!(trial.trial_intents, 1, "trial 应返回候选意图计数");
+        assert_eq!(trial.current.as_ref(), Some(&initial));
+        assert_eq!(
+            client
+                .inspect(Request::new(p::Empty {}))
+                .await
+                .expect("trial 后 Inspect")
+                .into_inner(),
+            initial,
+            "trial 不得替换活动脚本身份"
+        );
+        let after_trial =
+            wait_for_report(handle.as_ref(), "trial 后原脚本继续运行", |report| {
+                number(report, "/batches") > number(&before, "/batches")
+                    && report["consistent"].as_bool() == Some(true)
+            })
+            .await;
+        assert!(
+            after_trial["script"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("rpc-live.lua")),
+            "trial 不得改变运行中的脚本：{after_trial}"
+        );
+        assert_eq!(
+            harness.read_target(target).await,
+            "0000",
+            "trial 意图不得写入 ECU"
+        );
+        assert!(harness.audit().await.is_empty(), "trial 不得写入设备审计");
+
+        let deployed_source = SWAP_STATUS.replace("swap_status", "rpc_deployed");
+        let mut deploy_request = Request::new(p::ScriptChange {
+            expected: Some(initial.clone()),
+            operation: "deploy".to_owned(),
+            source: deployed_source,
+        });
+        deploy_request
+            .metadata_mut()
+            .insert("x-openape-lease", token.parse().expect("写权租约元数据"));
+        let deployed = client
+            .change(deploy_request)
+            .await
+            .expect("合法 deploy 应成功")
+            .into_inner()
+            .current
+            .expect("deploy 回执应携带当前身份");
+        assert!(deployed.generation > initial.generation);
+        assert_ne!(deployed.source_digest, initial.source_digest);
+
+        let mut stale_request = Request::new(p::ScriptChange {
+            expected: Some(initial.clone()),
+            operation: "rollback".to_owned(),
+            source: String::new(),
+        });
+        stale_request
+            .metadata_mut()
+            .insert("x-openape-lease", token.parse().expect("写权租约元数据"));
+        let stale = client
+            .change(stale_request)
+            .await
+            .expect_err("陈旧身份 rollback 必须拒绝");
+        assert_eq!(stale.code(), tonic::Code::Aborted);
+
+        let mut rollback_request = Request::new(p::ScriptChange {
+            expected: Some(deployed.clone()),
+            operation: "rollback".to_owned(),
+            source: String::new(),
+        });
+        rollback_request
+            .metadata_mut()
+            .insert("x-openape-lease", token.parse().expect("写权租约元数据"));
+        let restored = client
+            .change(rollback_request)
+            .await
+            .expect("当前身份 rollback 应成功")
+            .into_inner()
+            .current
+            .expect("rollback 回执应携带当前身份");
+        assert!(restored.generation > deployed.generation);
+        assert_eq!(restored.source_digest, initial.source_digest);
+        assert_eq!(
+            client
+                .inspect(Request::new(p::Empty {}))
+                .await
+                .expect("rollback 后 Inspect")
+                .into_inner(),
+            restored,
+            "rollback 后 Inspect 应与回执身份一致"
+        );
+        assert_eq!(
+            harness.read_target(target).await,
+            "0000",
+            "无写候选不得改 ECU"
+        );
+        assert!(harness.audit().await.is_empty(), "无写候选不得产生设备审计");
+
+        let _ = shutdown_and_read_report(handle.as_ref(), &report_path).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn checked_calibration_trial_writes_only_the_approved_unique_intent() {
+        let harness = Harness::start(
+            "checked-calibration-script-trial",
+            Duration::from_millis(10),
+            vec![boot::SampleSpec {
+                address: 0x3000,
+                len: 2,
+            }],
+        )
+        .await;
+        let target = harness.writable_target();
+        let (handle, report_path) =
+            harness.attach_script("checked-trial-live.lua", SWAP_STATUS, false, 5_000, None);
+        let _ = wait_for_report(
+            handle.as_ref(),
+            "核对式批写 trial 前脚本运行",
+            |report| {
+                number(report, "/batches") >= 2 && report["consistent"].as_bool() == Some(true)
+            },
+        )
+        .await;
+
+        let mut runtime = ScriptRuntimeClient::connect(harness.url.clone())
+            .await
+            .expect("连接脚本运行时服务");
+        let initial = runtime
+            .inspect(Request::new(p::Empty {}))
+            .await
+            .expect("读取当前脚本身份")
+            .into_inner();
+        let trial_source = SWAP_B.replace("__TARGET__", &format!("0x{target:x}"));
+        let tree = harness.state.tree().cloned().expect("变量树已加载");
+        let variable = tree
+            .iter()
+            .find(|variable| u64::from(variable.address().get()) == target)
+            .expect("找到试写目标");
+        let symbol = variable.symbol().to_string();
+        let mut adapter = p::adapter_client::AdapterClient::connect(harness.url.clone())
+            .await
+            .expect("连接适配能力服务");
+        let capabilities = adapter
+            .query_capabilities(Request::new(p::Empty {}))
+            .await
+            .expect("读取实例与连接代次")
+            .into_inner();
+        let (token, holder) = harness.lease("checked-trial-human").await;
+        let baseline = harness.commands();
+
+        let checked_request = |write: p::WriteRequest, source: String| p::CheckedBatch {
+            instance: capabilities.instance_id.clone(),
+            revision: u64::from(capabilities.config_revision),
+            epoch: capabilities.connection_epoch,
+            mode: "elf_only".to_owned(),
+            originals: vec![vec![0, 0]],
+            writes: vec![write],
+            trial: Some(p::ScriptChange {
+                expected: Some(initial.clone()),
+                operation: "trial".to_owned(),
+                source,
+            }),
+        };
+        let write = |address: u64, bytes: &str| p::WriteRequest {
+            address: format!("0x{address:x}"),
+            len: 2,
+            data_hex: bytes.to_owned(),
+            symbol: symbol.clone(),
+            actor: String::new(),
+            value: None,
+        };
+
+        // 没有写权时，即使唯一意图完全匹配也必须拒绝。
+        let mut checked =
+            p::checked_calibration_client::CheckedCalibrationClient::connect(harness.url.clone())
+                .await
+                .expect("连接核对式标定服务");
+        let denied = checked
+            .write_batch(Request::new(checked_request(
+                write(target, "CCDD"),
+                trial_source.clone(),
+            )))
+            .await
+            .expect_err("无写权不得试运行或写入");
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+
+        // 地址、目标字节或意图数量任一不符都在设备写入前中止。
+        let multiple = format!(
+            r#"
+state_version = 1
+function init(config) return {{}} end
+function step(state, batch)
+  return {{}}, {{
+    {{ id = batch.batch_no, address = 0x{target:x}, data = "\xCC\xDD" }},
+    {{ id = batch.batch_no + 1, address = 0x{target:x}, data = "\xEE\xFF" }}
+  }}
+end
+"#
+        );
+        for (label, request) in [
+            (
+                "人工声明错误地址",
+                checked_request(write(target + 2, "CCDD"), trial_source.clone()),
+            ),
+            (
+                "人工声明错误字节",
+                checked_request(write(target, "EEFF"), trial_source.clone()),
+            ),
+            (
+                "脚本产生多个意图",
+                checked_request(write(target, "CCDD"), multiple),
+            ),
+        ] {
+            let mut request = Request::new(request);
+            request
+                .metadata_mut()
+                .insert("x-openape-lease", token.parse().expect("写权租约元数据"));
+            let error = checked
+                .write_batch(request)
+                .await
+                .expect_err("与审批不符的 trial 不得写入");
+            assert_eq!(error.code(), tonic::Code::Aborted, "{label}: {error}");
+            assert!(harness.audit().await.is_empty(), "{label} 不得留下审计");
+        }
+        assert_eq!(harness.commands(), baseline, "拒绝路径不得触碰 ECU");
+        assert_eq!(
+            harness.read_target(target).await,
+            "0000",
+            "拒绝路径不得改值"
+        );
+
+        let mut request = Request::new(checked_request(write(target, "CCDD"), trial_source));
+        request
+            .metadata_mut()
+            .insert("x-openape-lease", token.parse().expect("写权租约元数据"));
+        let result = checked
+            .write_batch(request)
+            .await
+            .expect("匹配的唯一 trial 经原值与写权核验后写入")
+            .into_inner();
+        assert!(result.committed, "核对式批写应提交：{result:?}");
+        assert!(result.unrestored.is_empty(), "不应有未恢复项目：{result:?}");
+        assert_eq!(result.written.len(), 1);
+        assert_eq!(compact_hex(&result.written[0].before_hex), "0000");
+        assert_eq!(compact_hex(&result.written[0].after_hex), "ccdd");
+        assert_eq!(harness.read_target(target).await, "ccdd");
+        let audit = harness.audit().await;
+        assert_eq!(audit.len(), 1, "一次获批写入应留下且只留下单条审计");
+        assert_eq!(audit[0].actor, holder, "审计归属取写权持有者");
+        assert_eq!(audit[0].symbol, symbol);
+        assert_eq!(audit[0].address, format!("0x{target:08x}"));
+        assert_eq!(compact_hex(&audit[0].before_hex), "0000");
+        assert_eq!(compact_hex(&audit[0].after_hex), "ccdd");
+        assert!(harness.commands() >= baseline + 3, "应执行读-写-回读");
+
+        let _ = shutdown_and_read_report(handle.as_ref(), &report_path).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn checked_inline_operations_reject_script_with_write_lease() {
+        let harness = Harness::start(
+            "script-inline-leased",
+            Duration::from_millis(10),
+            vec![boot::SampleSpec {
+                address: 0x3000,
+                len: 2,
+            }],
+        )
+        .await;
+        let (token, _) = harness.lease("inline-lease").await;
+        let (handle, report_path) =
+            harness.attach_script("inline-leased.lua", SWAP_STATUS, false, 5_000, Some(token));
+        let _ = wait_for_report(handle.as_ref(), "带写权脚本运行", |report| {
+            number(report, "/batches") >= 2 && report["consistent"].as_bool() == Some(true)
+        })
+        .await;
+
+        match handle.inline_identity().await {
+            Err(error) => assert_eq!(error.code(), Code::Busy, "{error}"),
+            Ok(identity) => panic!("带写权脚本不得签发内联审批身份：{identity:?}"),
+        }
+        // 传入占位身份：带写权脚本必须在候选生效前拒绝 checked 操作。
+        let identity = script::InlineScriptIdentity {
+            script_generation: 0,
+            config_generation: 0,
+            source_digest: String::new(),
+            artifact_digest: String::new(),
+            mapping_digest: String::new(),
+            epoch: None,
+        };
+        match handle
+            .swap_inline_checked(&identity, SWAP_STATUS, &WarmupPlan::default())
+            .await
+        {
+            SwapOutcome::Rejected { error } => assert_eq!(error.code(), Code::Busy, "{error}"),
+            other => panic!("带写权脚本必须拒绝 checked 换版：{other:?}"),
+        }
+        match handle.rollback_checked(&identity).await {
+            SwapOutcome::Rejected { .. } => {}
+            other => panic!("带写权脚本必须拒绝 checked 回退：{other:?}"),
+        }
+        let _ = shutdown_and_read_report(handle.as_ref(), &report_path).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

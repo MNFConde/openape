@@ -15,6 +15,7 @@
 
 pub mod backend;
 pub mod capabilities;
+pub mod config;
 mod lock;
 pub use lock::DeviceLock;
 pub mod descriptors;

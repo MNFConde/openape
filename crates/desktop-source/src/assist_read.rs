@@ -2,13 +2,14 @@
 //!
 //! 本模块只连接固定回环地址 `127.0.0.1:{port}`，不接受 URL、主机名或文件路径。
 //! 调用方必须已完成人工批准并核对断连/接管状态，再把有限的 [`ReadKind`] 交给
-//! [`read`]。`memory_read` 仅发送受限地址和长度的 `ReadRequest`，其余调用发送
+//! [`read`]。`memory_read` 仅发送受限地址和长度的 `ReadRequest`，流查询使用固定订阅参数，其他无参调用发送
 //! `Empty`，均不申请写权或交互租约。
 //!
 //! 成功结果使用固定白名单字段的 JSON 信封，并对自由文本、路径、凭据样式文本做
 //! 稳定脱敏与截断。协议错误只返回固定错误码，不透传原始 gRPC 状态消息。
 
 mod extra;
+mod snapshots;
 use openape_proto as p;
 use serde::Serialize;
 use std::time::Duration;
@@ -73,8 +74,18 @@ const SENSITIVE_KEYS: &[&str] = &[
 /// 人工批准后可执行的固定只读查询。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadKind {
-    /// `Session/Health`。
+    /// 人工明确授权后导出有效文档，包含连接信息。
+    AdapterConfigExport,
+    /// 健康状态。
     SessionHealth,
+    /// 主通道 · 录制样本，共享DAQ 时间、PID 与帧长度，订阅最多 1 秒、8 帧。
+    RecordingSampleStream,
+    /// 主通道 · 版本订阅，共享版本、代次、序号、信号物理值与缺口，订阅最多 1 秒、8 帧。
+    AdapterVersionedSubscription,
+    /// 主通道 · 桌面观测，共享每帧最多 16 个信号物理值和帧摘要，订阅最多 1 秒、8 帧。
+    TelemetryStreamValues,
+    /// 主通道 · 混合观测，共享DAQ 帧长度和 CAN 物理值，订阅最多 1 秒、8 帧。
+    ObservationStreamMixed,
     /// 配置事务。
     AdapterConfigTransactions,
     /// 适配有效值。
@@ -121,7 +132,12 @@ impl ReadKind {
             Self::ConfigurationRead => "configuration.read",
             Self::AdapterConfigEffective => "adapter.config_effective",
             Self::AdapterConfigTransactions => "adapter.config_transactions",
+            Self::AdapterConfigExport => "adapter.config_export",
             Self::SessionHealth => "session.health",
+            Self::RecordingSampleStream => "recording.sample_stream",
+            Self::AdapterVersionedSubscription => "adapter.versioned_subscription",
+            Self::TelemetryStreamValues => "telemetry.stream_values",
+            Self::ObservationStreamMixed => "observation.stream_mixed",
             Self::DiagnosticsMetrics => "diagnostics.metrics",
             Self::DiagnosticsFaults => "diagnostics.faults",
             Self::ProjectCatalog => "project.catalog",
@@ -146,6 +162,9 @@ pub async fn read(port: u16, kind: ReadKind) -> Result<String, String> {
         )
     {
         return Err(ERR_ARGUMENT.to_owned());
+    }
+    if kind == ReadKind::AdapterConfigExport {
+        return crate::assist_probe::export_config(port).await;
     }
     tokio::time::timeout(OVERALL_TIMEOUT, read_inner(port, kind))
         .await
@@ -227,6 +246,10 @@ async fn read_inner(port: u16, kind: ReadKind) -> Result<String, String> {
                 .into_inner();
             render_events(reply)
         }
+        ReadKind::ObservationStreamMixed
+        | ReadKind::TelemetryStreamValues
+        | ReadKind::AdapterVersionedSubscription
+        | ReadKind::RecordingSampleStream => snapshots::read(channel, kind).await,
         other => extra::read(channel, other).await,
     }
 }

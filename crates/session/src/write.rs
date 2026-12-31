@@ -186,7 +186,30 @@ impl Session {
         context: &WriteContext,
         recovered: &mut Vec<(usize, bool)>,
     ) -> Result<(Vec<Written>, Instant), BatchFailure> {
+        self.write_batch_with_originals(writes, context, recovered, None, &mut None)
+            .await
+    }
+
+    /// 带审批基线的批写。写前读不符时只恢复此前已尝试的项，不覆盖外部改值。
+    pub async fn write_batch_with_originals(
+        &mut self,
+        writes: &[(Variable, Vec<u8>)],
+        context: &WriteContext,
+        recovered: &mut Vec<(usize, bool)>,
+        expected: Option<&[Vec<u8>]>,
+        first_fault: &mut Option<Fault>,
+    ) -> Result<(Vec<Written>, Instant), BatchFailure> {
+        *first_fault = None;
         recovered.clear();
+        if expected.is_some_and(|items| {
+            items.len() != writes.len()
+                || items
+                    .iter()
+                    .zip(writes)
+                    .any(|(old, (_, new))| old.len() != new.len())
+        }) {
+            return Err(BatchFailure::new("审批原值与批次不匹配"));
+        }
         if writes.is_empty() || writes.len() > 256 {
             return Err(BatchFailure::new("批次须包含 1 至 256 项"));
         }
@@ -206,17 +229,24 @@ impl Session {
                     target.address()
                 )));
             }
-            check_range(target, value).map_err(BatchFailure::new)?;
+            check_range(target, value).map_err(|fault| {
+                let failure = BatchFailure::new(&fault);
+                *first_fault = Some(fault);
+                failure
+            })?;
             spans.push((start, end));
         }
         let mut completed = Vec::new();
         let mut last_verified = None;
         let mut originals = Vec::new();
-        for (target, value) in writes {
+        for (index, (target, value)) in writes.iter().enumerate() {
             let address = target.address();
             let result: Result<(Written, Instant), Fault> = async {
                 let len = target.byte_len().ok_or_else(|| write_fault("长度无效"))?;
                 let before = self.read(address, len).await?;
+                if expected.is_some_and(|items| items[index] != before) {
+                    return Err(write_fault("标定原值已变化"));
+                }
                 originals.push((target, len, before.clone()));
                 let written = self
                     .write_checked(target, value, context, Some(before))
@@ -231,6 +261,7 @@ impl Session {
                 }
                 Err(err) => {
                     let mut failure = BatchFailure::new(format!("{address}: {err}"));
+                    *first_fault = Some(err);
                     for (index, (item, len, bytes)) in originals.into_iter().enumerate().rev() {
                         let addr = item.address();
                         let restored = async {
@@ -699,6 +730,57 @@ mod tests {
             vec![0xFF, 0xF4, 0xF6, 0xF0, 0xF4, 0xF4],
             "建链后应依次写前读、SET_MTA、DOWNLOAD、内置校验和写后读"
         );
+    }
+
+    #[tokio::test]
+    async fn batch_external_change_preserves_conflicting_item_and_restores_prior_write() {
+        let dir = tempdir();
+        let context = WriteContext::open(&dir, "cli:alice", SourceMode::WithA2l).expect("上下文");
+        let mut replies = write_dialog(&[1], &[2]);
+        replies.extend([
+            ok(vec![9]),
+            ok(vec![2]),
+            ok(vec![]),
+            ok(vec![]),
+            ok(vec![1]),
+            ok(vec![1]),
+        ]);
+        let bus = Arc::new(ScriptedBus::new(replies));
+        let mut session =
+            Session::open_with_bus(SessionConfig::new("fake0"), bus.clone()).expect("会话");
+        session.connect(0).await.expect("建链");
+        let writes = [
+            (
+                Variable::new(symbol("a"), Address::new(0x1000), ElemType::U8),
+                vec![2],
+            ),
+            (
+                Variable::new(symbol("b"), Address::new(0x1001), ElemType::U8),
+                vec![4],
+            ),
+        ];
+        let mut recovered = Vec::new();
+        let err = session
+            .write_batch_with_originals(
+                &writes,
+                &context,
+                &mut recovered,
+                Some(&[vec![1], vec![3]]),
+                &mut None,
+            )
+            .await
+            .expect_err("第二项已被外部修改");
+        assert!(err.failure.contains("原值已变化"));
+        assert!(err.unrestored.is_empty());
+        assert_eq!(recovered, [(0, true)]);
+        assert_eq!(
+            bus.sent_commands().iter().filter(|&&op| op == 0xf0).count(),
+            2
+        );
+        let records = context.audit().records().expect("审计");
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|record| record.symbol == symbol("a")));
+        assert_eq!(records[1].after, [1]);
     }
 
     #[tokio::test]

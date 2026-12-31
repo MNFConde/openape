@@ -820,7 +820,7 @@ impl ExperimentArchive {
                 }
                 write_new(&target, &payload.bytes)?;
                 if payload.role == Role::Recording {
-                    recordings.push(summarize_mf4(&target, &payload.path)?);
+                    recordings.push(summarize_mf4(&target, &payload.path, self.kind)?);
                 }
                 let sha256 = sha256_hex(&payload.bytes);
                 checksums.insert(payload.path.clone(), sha256.clone());
@@ -1579,7 +1579,7 @@ fn read_archive(dir: &Path) -> Result<(ExperimentArchive, Verification), String>
             continue;
         }
         let file_path = join_relative(dir, &entry.path);
-        match summarize_mf4(&file_path, &entry.path) {
+        match summarize_mf4(&file_path, &entry.path, manifest.kind) {
             Ok(summary) => match recording_manifest.get(entry.path.as_str()) {
                 Some(expected) if **expected == summary => recordings.push(summary),
                 Some(expected) => push_tampered(
@@ -1774,7 +1774,11 @@ fn validate_project<'a>(
     Ok(())
 }
 
-fn summarize_mf4(path: &Path, logical_path: &str) -> BoxResult<RecordingSummary> {
+fn summarize_mf4(
+    path: &Path,
+    logical_path: &str,
+    kind: ArchiveKind,
+) -> BoxResult<RecordingSummary> {
     let reader =
         Reader::open(path).map_err(|error| format!("无法重开 MF4 {}：{error}", path.display()))?;
     let mut channels = Vec::new();
@@ -1795,10 +1799,12 @@ fn summarize_mf4(path: &Path, logical_path: &str) -> BoxResult<RecordingSummary>
     {
         return Err(format!("MF4 时间倒退：{}", path.display()));
     }
-    if rows
-        .iter()
-        .any(|row| row.values.iter().any(|value| !value.is_finite()))
-    {
+    if rows.iter().any(|row| {
+        row.values.iter().any(|value| {
+            // 只有离线报告按缺测统计 NaN。完整试验必须仍可逐点复现。
+            value.is_infinite() || (value.is_nan() && kind != ArchiveKind::ReplayReport)
+        })
+    }) {
         return Err(format!("MF4 含非有限值：{}", path.display()));
     }
     Ok(RecordingSummary {
@@ -2935,6 +2941,28 @@ mod tests {
             .with_vin("VIN12345678901234")
             .with_device_serial("SER-999")
             .with_operator("alice")
+    }
+
+    #[test]
+    fn only_replay_reports_accept_nan_as_missing_and_neither_accepts_infinity() {
+        let root = temp_dir("missing-samples");
+        for (name, value) in [
+            ("nan.mf4", f64::NAN),
+            ("inf.mf4", f64::INFINITY),
+            ("neg.mf4", f64::NEG_INFINITY),
+        ] {
+            let path = root.join(name);
+            let mut writer =
+                Writer::create_with_units(&path, &[ChannelSpec::new("rpm")], &["rpm"]).unwrap();
+            writer.write_row(0., &[value]).unwrap();
+            writer.finish().unwrap();
+            assert_eq!(
+                summarize_mf4(&path, name, ArchiveKind::ReplayReport).is_ok(),
+                value.is_nan()
+            );
+            assert!(summarize_mf4(&path, name, ArchiveKind::ReproducibleExperiment).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn sample_mf4(root: &Path) -> Vec<u8> {

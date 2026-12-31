@@ -7,7 +7,7 @@ use openape_desktop_source::{
     subscribe,
 };
 use openape_diag::{Fault, Metrics, Snapshot};
-use openape_format_mf4::{EVENT_CAUSE_TOOL, EVENT_TYPE_MARKER};
+use openape_format_mf4::{EVENT_CAUSE_USER, EVENT_TYPE_MARKER};
 use openape_sim_ecu::{SimEcu, SimEcuConfig, serve_udp};
 use openape_workbench::{Event, Point, Workbench};
 use openape_xcp::eth::HeaderMode;
@@ -915,7 +915,7 @@ async fn real_udp_preview_and_recording_pauses_preserve_capture_script_and_count
     assert_eq!(actual_markers, expected_markers);
     for event in &markers {
         assert_eq!(event.event_type, EVENT_TYPE_MARKER);
-        assert_eq!(event.cause, EVENT_CAUSE_TOOL);
+        assert_eq!(event.cause, EVENT_CAUSE_USER);
     }
 
     for id in SELECTED {

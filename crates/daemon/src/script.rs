@@ -31,6 +31,11 @@ use openape_script::{
 use openape_session::EventReader;
 use tokio::task::JoinHandle;
 
+mod inline;
+mod rpc;
+use inline::Candidate;
+pub use inline::InlineScriptIdentity;
+
 use crate::service::{AppState, OpenApeService};
 
 /// 一批脚本输入的载荷单元上限（帧 + DTO + 信号）。到顶就冲批，不无限攒。
@@ -199,6 +204,10 @@ impl ScriptHandle {
     /// 使用调用方明确提供的隔离样例验证候选。样例不会进入采集、写权或审计链。
     /// 保留与普通换版相同的编译、接管、配置代次和未确认意图守卫。
     pub async fn swap_with_warmup(&self, path: &Path, warmup: &WarmupPlan) -> SwapOutcome {
+        self.swap_candidate(Candidate::Path(path), warmup).await
+    }
+
+    async fn swap_candidate(&self, candidate: Candidate<'_>, warmup: &WarmupPlan) -> SwapOutcome {
         let Ok(_change) = self.version_change.clone().try_lock_owned() else {
             return SwapOutcome::Rejected {
                 error: ScriptError::new(Phase::Host, Code::Busy, "已有脚本换版或回退在进行"),
@@ -266,16 +275,33 @@ impl ScriptHandle {
                     .await;
             }
         };
-        let candidate = path.to_owned();
+        let (path, source, expected_identity) = match candidate {
+            Candidate::Path(path) => (path.to_owned(), None, None),
+            Candidate::Inline(source, identity) => {
+                let inner = self.inner.lock().await;
+                if let Err(error) = inline::check(&inner, &application, identity) {
+                    return SwapOutcome::Rejected { error };
+                }
+                (
+                    PathBuf::from("inline.lua"),
+                    Some(source.to_owned()),
+                    Some(identity),
+                )
+            }
+        };
+        let candidate = path.clone();
         let (_change, candidate_result) = match tokio::task::spawn_blocking(move || {
             let compile = || {
-                let source = std::fs::read_to_string(&candidate).map_err(|error| {
-                    ScriptError::new(
-                        Phase::Load,
-                        Code::CompileFailed,
-                        format!("读不了 {}：{error}", candidate.display()),
-                    )
-                })?;
+                let source = match source {
+                    Some(text) => text,
+                    None => std::fs::read_to_string(&candidate).map_err(|error| {
+                        ScriptError::new(
+                            Phase::Load,
+                            Code::CompileFailed,
+                            format!("读不了 {}：{error}", candidate.display()),
+                        )
+                    })?,
+                };
                 compile_candidate(&options, state_dir.as_deref(), &source, &mapping)
             };
             (_change, compile())
@@ -309,6 +335,11 @@ impl ScriptHandle {
         if *self.cancel.borrow() {
             let error = ScriptError::new(Phase::Host, Code::Busy, "脚本正在收工，不能切换");
             inner.report_error(&error);
+            return SwapOutcome::Rejected { error };
+        }
+        if let Some(identity) = expected_identity
+            && let Err(error) = inline::check(&inner, &application, identity)
+        {
             return SwapOutcome::Rejected { error };
         }
         let current_generation = generation_of(&application).await;
@@ -396,6 +427,10 @@ impl ScriptHandle {
 
     /// 显式回退到上一次成功切换前的版本；只回退一次，不会自动触发。
     pub async fn rollback(&self) -> SwapOutcome {
+        self.rollback_expected(None).await
+    }
+
+    async fn rollback_expected(&self, expected: Option<&InlineScriptIdentity>) -> SwapOutcome {
         let Ok(_change) = self.version_change.clone().try_lock_owned() else {
             return SwapOutcome::Rejected {
                 error: ScriptError::new(Phase::Host, Code::Busy, "已有脚本换版或回退在进行"),
@@ -446,6 +481,11 @@ impl ScriptHandle {
             )
             .advice("等待下一批采集完成后再重新发起显式回退");
             inner.report_error(&error);
+            return SwapOutcome::Rejected { error };
+        }
+        if let Some(identity) = expected
+            && let Err(error) = inline::check(&inner, &application, identity)
+        {
             return SwapOutcome::Rejected { error };
         }
         let Some(previous) = inner.rollback.clone() else {

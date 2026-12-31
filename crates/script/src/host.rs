@@ -599,6 +599,11 @@ impl ScriptHost {
         self.epoch
     }
 
+    /// 当前已提交的脚本代次。
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// 广播读者发生覆盖时，连续的本地批号也不能证明脚本状态连续。
     pub fn input_gap(&mut self) {
         if self.config.stateful && !self.paused {

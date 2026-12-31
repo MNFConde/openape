@@ -136,6 +136,36 @@ fn entry_names(dir: &Path) -> Vec<String> {
     names
 }
 
+fn snapshot_tree(root: &Path) -> Vec<(String, Vec<u8>)> {
+    fn visit(base: &Path, directory: &Path, entries: &mut Vec<(String, Vec<u8>)>) {
+        let mut paths: Vec<PathBuf> = fs::read_dir(directory)
+            .expect("读取目录")
+            .map(|entry| entry.expect("读取目录项").path())
+            .collect();
+        paths.sort();
+        for path in paths {
+            let relative = path
+                .strip_prefix(base)
+                .expect("相对路径")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let metadata = fs::symlink_metadata(&path).expect("读取目录项元数据");
+            if metadata.file_type().is_dir() {
+                entries.push((format!("{relative}/"), Vec::new()));
+                visit(base, &path, entries);
+            } else if metadata.file_type().is_file() {
+                entries.push((relative, fs::read(&path).expect("读取文件内容")));
+            } else {
+                entries.push((relative, b"<special>".to_vec()));
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    visit(root, root, &mut entries);
+    entries
+}
+
 fn assert_no_temporary_items(root: &Path) {
     let leftovers: Vec<String> = entry_names(root)
         .into_iter()
@@ -1353,6 +1383,199 @@ fn import_rejects_unsafe_targets_and_damaged_packages_without_writing_empty_proj
     assert!(error.contains("截断"), "{error}");
     assert!(entry_names(&target).is_empty());
     assert_no_temporary_items(root.path());
+}
+
+#[test]
+fn both_package_purposes_import_empty_targets_and_preserve_non_empty_state_before_decode() {
+    let root = TempDir::new("both-import");
+    let source = source_tree(root.path());
+    let layout = openape_desktop_source::project::Layout::capture(&sample_workbench());
+    let packages = [
+        (
+            "full",
+            prepare_export(
+                SOURCE_CONFIG,
+                &layout,
+                &source,
+                ExportPurpose::FullMigration,
+            )
+            .expect("准备完整迁移")
+            .package,
+        ),
+        (
+            "signal",
+            prepare_export(
+                SOURCE_CONFIG,
+                &layout,
+                &source,
+                ExportPurpose::SignalProfile,
+            )
+            .expect("准备共享配置")
+            .package,
+        ),
+    ];
+
+    for (label, package) in packages {
+        let package_path = root.path().join(format!("{label}.openape"));
+        package.export(&package_path).expect("导出待导入包");
+
+        let absent = root.path().join(format!("absent-{label}"));
+        let imported_absent = import_project(&package_path, &absent).expect("导入到不存在的空工程");
+        assert_eq!(imported_absent.purpose, package.purpose);
+        let absent_tree = snapshot_tree(&absent);
+        assert!(!absent_tree.is_empty());
+
+        let empty = root.path().join(format!("empty-{label}"));
+        fs::create_dir(&empty).expect("创建已有空工程目录");
+        let imported_empty = import_project(&package_path, &empty).expect("导入到已有空工程目录");
+        assert_eq!(imported_empty, imported_absent);
+        assert_eq!(snapshot_tree(&empty), absent_tree);
+
+        let mut damaged_bytes = fs::read(&package_path).expect("读取待破坏包");
+        damaged_bytes.pop().expect("包字节非空");
+        let damaged = root.path().join(format!("damaged-{label}.openape"));
+        fs::write(&damaged, damaged_bytes).expect("写入截断包");
+
+        let before = snapshot_tree(&empty);
+        let error = import_project(&damaged, &empty).expect_err("非空目标必须先于包解码拒绝");
+        assert!(error.contains("非空"), "{label}: {error}");
+        assert_eq!(snapshot_tree(&empty), before);
+
+        let remap = DeviceRemap::parse("A=本地", "").expect("非空重映射");
+        let error = import_project_remapped(&damaged, &empty, &LocalCatalog::default(), &remap)
+            .expect_err("重映射入口也必须先拒绝非空目标");
+        assert!(error.contains("非空"), "{label}: {error}");
+        assert_eq!(snapshot_tree(&empty), before);
+
+        let untouched = root.path().join(format!("untouched-{label}"));
+        let error = import_project(&damaged, &untouched).expect_err("截断包必须拒绝");
+        assert!(error.contains("截断"), "{label}: {error}");
+        assert!(!untouched.exists());
+    }
+    assert_no_temporary_items(root.path());
+}
+
+#[test]
+fn invalid_package_configs_preserve_absent_and_empty_targets_for_both_purposes() {
+    let root = TempDir::new("invalid-both-import");
+    let source = source_tree(root.path());
+    let layout = openape_desktop_source::project::Layout::capture(&sample_workbench());
+    let full = prepare_export(
+        SOURCE_CONFIG,
+        &layout,
+        &source,
+        ExportPurpose::FullMigration,
+    )
+    .expect("准备完整迁移")
+    .package;
+    let signal = prepare_export(
+        SOURCE_CONFIG,
+        &layout,
+        &source,
+        ExportPurpose::SignalProfile,
+    )
+    .expect("准备共享配置")
+    .package;
+    let without_schema = |config: &str| {
+        config
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("schema_version"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let future = |config: &str| config.replace("schema_version = 2", "schema_version = 3");
+    let full_missing_dependency = full
+        .config
+        .replace("dependencies/ecu.a2l", "dependencies/missing.a2l");
+    let signal_out_of_bounds = format!("token = \"hidden\"\n{}", signal.config);
+
+    let cases = [
+        (
+            "conflicting-sources",
+            ExportPurpose::FullMigration,
+            format!("xcp_udp = '127.0.0.1:5555'\n{}", full.config),
+            full.files.clone(),
+            "多个连接来源",
+        ),
+        (
+            "full-future",
+            ExportPurpose::FullMigration,
+            future(&full.config),
+            full.files.clone(),
+            "高于",
+        ),
+        (
+            "full-missing-version",
+            ExportPurpose::FullMigration,
+            without_schema(&full.config),
+            full.files.clone(),
+            "schema_version",
+        ),
+        (
+            "full-missing-dependency",
+            ExportPurpose::FullMigration,
+            full_missing_dependency,
+            full.files.clone(),
+            "不在便携包内",
+        ),
+        (
+            "signal-future",
+            ExportPurpose::SignalProfile,
+            future(&signal.config),
+            Vec::new(),
+            "高于",
+        ),
+        (
+            "signal-missing-version",
+            ExportPurpose::SignalProfile,
+            without_schema(&signal.config),
+            Vec::new(),
+            "schema_version",
+        ),
+        (
+            "signal-out-of-bounds",
+            ExportPurpose::SignalProfile,
+            signal_out_of_bounds,
+            Vec::new(),
+            "越界字段",
+        ),
+    ];
+
+    for (name, purpose, config, files, expected) in cases {
+        let package = PortableProject::new_for(purpose, config, files).expect("构造待测异常包");
+        let package_path = root.path().join(format!("{name}.openape"));
+        package.export(&package_path).expect("导出待测异常包");
+
+        let empty = root.path().join(format!("empty-{name}"));
+        fs::create_dir(&empty).expect("创建空目标");
+        let error = import_project(&package_path, &empty).expect_err("异常包必须拒绝");
+        assert!(error.contains(expected), "{name}: {error}");
+        assert!(snapshot_tree(&empty).is_empty(), "{name} 空目录被修改");
+
+        let absent = root.path().join(format!("absent-{name}"));
+        let error = import_project(&package_path, &absent).expect_err("异常包必须拒绝");
+        assert!(error.contains(expected), "{name}: {error}");
+        assert!(!absent.exists(), "{name} 不存在的目标被创建");
+    }
+    assert_no_temporary_items(root.path());
+}
+
+#[test]
+fn legacy_v1_full_migration_import_restores_default_layout() {
+    let root = TempDir::new("legacy-v1-import");
+    let package = PortableProject::new("schema_version = 1\nchannel = \"vcan0\"\n", Vec::new())
+        .expect("构造兼容旧工程包");
+    let package_path = root.path().join("legacy.openape");
+    package.export(&package_path).expect("写入旧工程包");
+
+    let target = root.path().join("imported");
+    let imported = import_project(&package_path, &target).expect("导入旧工程");
+    assert_eq!(imported.package.config, package.config);
+    assert_eq!(
+        imported.layout,
+        openape_desktop_source::project::Layout::parse(&package.config)
+            .expect("解析旧工程默认布局")
+    );
 }
 
 fn remap_object(id: &str, kind: &str) -> LocalObject {

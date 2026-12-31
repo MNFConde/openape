@@ -77,6 +77,81 @@ class CapabilityGateTests(unittest.TestCase):
                 self.assertEqual(mcp.get("exemption"), "pure_visual", cap["id"])
                 self.assertTrue(mcp.get("reason", "").strip(), cap["id"])
 
+    def test_coverage_baselines_reject_tool_removal_and_event_regression(self):
+        data = copy.deepcopy(self.data)
+        for cap in data["capabilities"]:
+            if cap.get("mcp", {}).get("status") == "implemented":
+                cap["mcp"]["status"] = "gap"
+                cap["mcp"].pop("tool", None)
+        errors = checker.check(ROOT, data, [], registry=registry_for())
+        self.assertTrue(any("已实现 MCP 工具低于已验基线" in item for item in errors), errors)
+
+        data = copy.deepcopy(self.data)
+        partial = next(
+            cap for cap in data["capabilities"]
+            if cap["operation_events"]["status"] == "partial"
+        )
+        partial["operation_events"].update(
+            status="gap", gap="P10.14", owner="P10.14", note="测试回退"
+        )
+        self.assertViolation("operation_events.partial 低于已验基线", data=data)
+
+    def test_shared_event_chain_requires_real_ui_calls_and_business_mapping(self):
+        self.assertEqual(
+            checker._shared_event_chain(ROOT),
+            {
+                "ui_calls": {
+                    "confirm": True,
+                    "reject": True,
+                    "finish_step": True,
+                    "disconnect": True,
+                },
+                "audit_mapping": {
+                    "confirm": "confirmed",
+                    "reject": "denied",
+                    "finish_step": "step_finished",
+                    "disconnect": "disconnected",
+                },
+            },
+        )
+
+        ui_rel = checker.SHARED_UI_REGISTRY
+        history_rel = checker.HISTORY_REGISTRY
+        ui_source = (ROOT / ui_rel).read_text(encoding="utf-8")
+        history_source = (ROOT / history_rel).read_text(encoding="utf-8")
+        (ROOT / "tmp").mkdir(exist_ok=True)
+        cases = (
+            ("ui", "safety.confirm(", "safety.confirmed("),
+            ("ui", "safety.reject(", "safety.rejected("),
+            ("ui", "safety.finish_step(", "safety.finish("),
+            ("ui", "safety.disconnect(", "safety.close("),
+            ("history", "AuditAction::Confirmed => \"confirmed\"", "AuditAction::Confirmed => \"other\""),
+            ("history", "AuditAction::Denied => \"denied\"", "AuditAction::Denied => \"other\""),
+            ("history", "AuditAction::StepFinished => \"step_finished\"", "AuditAction::StepFinished => \"other\""),
+            ("history", "AuditAction::Disconnected => \"disconnected\"", "AuditAction::Disconnected => \"other\""),
+        )
+        for source_kind, original, replacement in cases:
+            with self.subTest(source_kind=source_kind, original=original):
+                with tempfile.TemporaryDirectory(
+                    dir=ROOT / "tmp", prefix="check-shared-events-"
+                ) as temp:
+                    fixture = Path(temp)
+                    (fixture / ui_rel).parent.mkdir(parents=True, exist_ok=True)
+                    (fixture / history_rel).parent.mkdir(parents=True, exist_ok=True)
+                    (fixture / ui_rel).write_text(
+                        ui_source.replace(original, replacement)
+                        if source_kind == "ui" else ui_source,
+                        encoding="utf-8",
+                    )
+                    (fixture / history_rel).write_text(
+                        history_source.replace(original, replacement)
+                        if source_kind == "history" else history_source,
+                        encoding="utf-8",
+                    )
+                    errors = []
+                    checker._validate_shared_event_chain(fixture, errors)
+                    self.assertTrue(errors, "伪造或移除事件结构必须被拒绝")
+
     def test_protocol_cli_and_runtime_registries_match_capabilities(self):
         registry = registry_for()
         self.assertEqual(
@@ -1031,6 +1106,83 @@ class CapabilityGateTests(unittest.TestCase):
             self.assertIn("VIOLATION:", out.getvalue())
             self.assertIn("contract.errors 须为非空字符串列表", out.getvalue())
             self.assertIn("operation_events 必须是对象", out.getvalue())
+
+    def test_main_fails_closed_for_human_event_and_contract_breaks(self):
+        (ROOT / "tmp").mkdir(exist_ok=True)
+
+        def break_human_symbol(data):
+            by_id(data, "session.channels.list")["human"][0]["symbol"] = (
+                "NoSuchHumanEntry"
+            )
+
+        def break_human_kind(data):
+            by_id(data, "session.channels.list")["human"][0]["kind"] = [
+                "desktop-ui"
+            ]
+
+        def break_event_status(data):
+            by_id(data, "workbench.group")["operation_events"]["status"] = [
+                "present"
+            ]
+
+        def break_mcp_contract(data):
+            by_id(data, "session.status")["mcp"]["contract"]["input_schema"][
+                "additionalProperties"
+            ] = True
+
+        cases = (
+            (
+                "人工入口符号",
+                break_human_symbol,
+                "找不到符号 NoSuchHumanEntry",
+            ),
+            (
+                "人工入口类型",
+                break_human_kind,
+                "未知入口类型",
+            ),
+            (
+                "操作事件",
+                break_event_status,
+                "operation_events.status 无效",
+            ),
+            (
+                "MCP 契约",
+                break_mcp_contract,
+                "session_status 必须禁用额外参数",
+            ),
+        )
+        with tempfile.TemporaryDirectory(
+            dir=ROOT / "tmp", prefix="check-capabilities-adversarial-"
+        ) as temp:
+            capabilities = Path(temp) / "capabilities.json"
+            tools = Path(temp) / "tools.json"
+            tools.write_text(
+                json.dumps({"result": {"tools": self.tools}}), encoding="utf-8"
+            )
+            for label, mutate, expected in cases:
+                with self.subTest(label=label):
+                    data = copy.deepcopy(self.data)
+                    mutate(data)
+                    capabilities.write_text(
+                        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+                    )
+                    with redirect_stdout(io.StringIO()) as out, redirect_stderr(
+                        io.StringIO()
+                    ):
+                        code = checker.main(
+                            [
+                                "--root",
+                                str(ROOT),
+                                "--capabilities",
+                                str(capabilities),
+                                "--tools-json",
+                                str(tools),
+                            ]
+                        )
+                    self.assertEqual(code, 1, f"{label}: {out.getvalue()}")
+                    self.assertIn("VIOLATION:", out.getvalue())
+                    self.assertIn(expected, out.getvalue())
 
 
 if __name__ == "__main__":

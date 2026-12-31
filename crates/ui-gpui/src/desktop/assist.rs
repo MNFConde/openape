@@ -73,7 +73,11 @@ fn assist_intent(
 ) -> takeover::Intent {
     let write = matches!(
         capability,
-        "calibration.scalar_write" | "calibration.batch_write"
+        "calibration.scalar_write"
+            | "calibration.batch_write"
+            | "calibration.raw_write"
+            | "calibration.dataset_restore"
+            | "script.intent_write"
     );
     let targets = if let Some((symbol, expected, value)) = change {
         parameters.push(Parameter::new("symbol", symbol));
@@ -101,10 +105,48 @@ fn assist_intent(
         vec![Step::new("审批后载入各页标定选量", StepKind::Local)]
     } else if capability == "workbench.marker_preview" {
         vec![Step::new("人工确认后定位当前图表标记", StepKind::Local)]
+    } else if matches!(
+        capability,
+        "recording.live_continuous"
+            | "recording.save_window"
+            | "recording.multi_track"
+            | "recording.playback_open"
+    ) {
+        vec![Step::new("按审批快照操作本机录制", StepKind::Local)]
+    } else if matches!(
+        capability,
+        "session.connect"
+            | "session.disconnect"
+            | "project.load"
+            | "capture.set"
+            | "calibration.page_set"
+            | "session.ecu_unlock"
+            | "session.write_lease"
+            | "session.interactive_lease"
+            | "script.host_runtime"
+            | "adapter.config_apply"
+            | "adapter.config_rollback"
+            | "configuration.replace"
+            | "daq.events.switch"
+    ) {
+        vec![Step::new(
+            "按审批内容变更主通道，未确认时禁止重试",
+            StepKind::Control,
+        )]
+    } else if matches!(
+        capability,
+        "workbench.calibration_panels" | "workbench.portable_package"
+    ) {
+        vec![Step::new(
+            "人工确认后操作本机网格或导入工程",
+            StepKind::Local,
+        )]
     } else if capability == "workbench.group" {
         vec![Step::new("人工确认后调整当前工况视图", StepKind::Local)]
     } else if capability == "project.binding_preview" {
         vec![Step::new("人工确认后共享只读绑定预览", StepKind::Local)]
+    } else if capability == "project.a2l_export" {
+        vec![Step::new("共享 ELF 符号及地址并导出 A2L", StepKind::Local)]
     } else if capability == "project.descriptor_probe" {
         vec![Step::new(
             "人工确认后探测已选描述文件内存快照",
@@ -186,8 +228,70 @@ struct CalibrationContext {
     selected: Vec<String>,
 }
 
+pub(super) type RecordingReply = oneshot::Sender<Result<String, String>>;
+#[derive(PartialEq, Eq)]
+struct RecordingApproval {
+    instance: Option<std::thread::ThreadId>,
+    signals: Vec<String>,
+    segment: Option<PathBuf>,
+    generation: u64,
+}
+impl RecordingApproval {
+    fn capture(
+        model: &WorkspaceModel,
+        curve: &super::curve::CurvePanel,
+        op: &str,
+        cx: &App,
+    ) -> Result<Self, String> {
+        if model.saving || model.playback.is_some() {
+            return Err("请先完成保存并退出回放".into());
+        }
+        let current = model.recording.as_ref();
+        let allowed = match op {
+            "pause" => current.is_some_and(|r| !r.paused() && !r.finished()),
+            "resume" => current.is_some_and(|r| r.paused() && !r.finished()),
+            "stop" => current.is_some(),
+            "open" => current.is_none() && curve.approved_segment().is_some(),
+            "start" | "single" | "multi" => {
+                current.is_none()
+                    && !model.recording_blocked(cx)
+                    && match op {
+                        "single" => model.selected().len() == 1,
+                        "multi" => model.selected().len() > 1,
+                        _ => !model.selected().is_empty(),
+                    }
+            }
+            _ => false,
+        };
+        if !allowed {
+            return Err("录制状态、选量或权限不符合请求，请核对后重新申请".into());
+        }
+        let (instance, signals) = match current {
+            Some(rec) => {
+                let (id, ids) = rec.identity();
+                (Some(id), ids.to_vec())
+            }
+            None if op == "open" => (None, Vec::new()),
+            None => (None, model.selected().to_vec()),
+        };
+        Ok(Self {
+            instance,
+            signals,
+            segment: if op == "open" {
+                curve.approved_segment()
+            } else {
+                None
+            },
+            generation: model.replay_generation,
+        })
+    }
+}
 #[derive(Default)]
 pub(super) struct Panel {
+    grid: Option<editor::AssistLocalSnapshot>,
+    package: Option<openape_desktop_source::assist_package::PreparedPortablePackageImport>,
+    control: Option<super::settings::ApprovedControl>,
+    recording: Option<RecordingApproval>,
     pub(super) diagnostics_open: bool,
     reading: bool,
     diagnostics_result: String,
@@ -341,6 +445,7 @@ impl Workspace {
             && panel.stop.is_none()
         {
             for (kind, title) in [
+                (ReadKind::AdapterConfigExport, "导出配置（含连接信息）"),
                 (ReadKind::SessionHealth, "健康状态"),
                 (ReadKind::DiagnosticsMetrics, "运行指标"),
                 (ReadKind::DiagnosticsFaults, "最近故障"),
@@ -354,6 +459,10 @@ impl Workspace {
                 (ReadKind::CalibrationAuditList, "写入审计摘要"),
                 (ReadKind::SessionReport, "会话参数"),
                 (ReadKind::SessionChannelsList, "通道列表"),
+                (ReadKind::RecordingSampleStream, "录制样本取样"),
+                (ReadKind::AdapterVersionedSubscription, "版本订阅取样"),
+                (ReadKind::TelemetryStreamValues, "桌面观测取样"),
+                (ReadKind::ObservationStreamMixed, "混合观测取样"),
             ] {
                 row = row.child(
                     Button::new(kind.capability())
@@ -397,6 +506,8 @@ impl Workspace {
             return;
         }
         panel.history_snapshot = None;
+        panel.recording = None;
+        panel.control = None;
         panel.view_snapshot = None;
         panel.marker_context = None;
         panel.report = None;
@@ -467,7 +578,30 @@ impl Workspace {
             });
         }));
         panel.label = format!("等待一条本机请求 · {port}");
-        let task = tokio::spawn(Intent::listen(port));
+        let daemon_port = self.model.read(cx).port;
+        panel.grid = None;
+        panel.package = None;
+        let paths = self.settings.read(cx).assist_import_paths(cx);
+        let task = tokio::spawn(async move {
+            let intent = Intent::listen(port).await?.bind_config(daemon_port).await?;
+            let package = if intent.capability() == "workbench.portable_package" {
+                if let Some((source, target)) = paths {
+                    tokio::task::spawn_blocking(move || {
+                        openape_desktop_source::assist_package::prepare_portable_package_import(
+                            &source, &target,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Ok::<_, String>((intent, package))
+        });
         panel.waiting = Some(task.abort_handle());
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -479,7 +613,7 @@ impl Workspace {
                 }
                 panel.waiting = None;
                 match result {
-                    Ok(Ok(intent)) => {
+                    Ok(Ok((intent,package))) => {
                         let summary = intent.summary();
                         let capability = intent.capability();
                         if capability == "session.operation_history" {
@@ -493,6 +627,20 @@ impl Workspace {
                         let mut calibration = None;
                         let mut label = summary.clone();
                         let mut failure = None;
+                        if capability=="workbench.portable_package"{
+                            if let Some(frozen)=package{
+                                let p=frozen.preview();
+                                label=format!("导入 {:?} v{} · {} 文件 · {} → {} · SHA-256 {}",p.purpose,p.format_version,p.file_count,frozen.package_path().display(),frozen.target_path().display(),p.package_sha256);
+                                parameters.push(Parameter::new("sha256",p.package_sha256.clone()));
+                                panel.package=Some(frozen);
+                            }else{failure=Some("请在邀请前选择有效便携包和独立空目标，清空重映射".into());}
+                        }
+                        if intent.grid_request().is_some(){
+                            match view.form.read(cx).assist_local_snapshot(cx){
+                                Ok(snapshot) if snapshot.grid_state.is_some()=>panel.grid=Some(snapshot),
+                                _=>failure=Some("当前没有可操作的主通道网格".into())
+                            }
+                        }
                         if let Some(channel) = intent.selection_channel() {
                             let form = match channel {
                                 "A" => Some(view.form.clone()),
@@ -528,6 +676,33 @@ impl Workspace {
                                     .is_some_and(|(start, end)| (start..=end).contains(&time_us))
                             {
                                 failure = Some("当前图表不可见、标记不唯一或超出数据范围".into());
+                            }
+                        }
+                        let snapshot=if let Some(apply)=intent.config_operation(){
+                            Some(view.settings.read(cx).transaction_snapshot(apply,cx))
+                        }else{
+                            intent.settings_request().map(|request|view.settings.read(cx).control_snapshot(request,cx))
+                        };
+                        if let Some(result)=snapshot{
+                            match result{
+                                Ok(snapshot)=>{
+                                    if let Some(text)=snapshot.draft(){
+                                        label.push_str(&format!(" · 本机草稿 {} 字节，请核对配置窗口",text.len()));
+                                        parameters.push(Parameter::new("draft_bytes",text.len().to_string()));
+                                    }
+                                    panel.control=Some(snapshot);
+                                }
+                                Err(e)=>failure=Some(e),
+                            }
+                        }
+                        if let Some(op)=intent.recording_operation(){
+                            match RecordingApproval::capture(view.model.read(cx),view.curve.read(cx),op,cx){
+                                Err(e)=>failure=Some(e),
+                                Ok(snapshot)=>{
+                                    if let Some(path)=&snapshot.segment {label.push_str(&format!(" · {}",path.display()));}
+                                    else{label.push_str(&format!(" · {} 路 {:?}",snapshot.signals.len(),snapshot.signals));}
+                                    panel.recording=Some(snapshot);
+                                }
                             }
                         }
                         if intent.is_view() {
@@ -669,13 +844,13 @@ impl Workspace {
                                 );
                             }
                         }
-                        if capability == "project.descriptor_probe" {
+                        if intent.is_descriptor_probe() {
                             if let Some(snapshot) =
                                 view.settings.read(cx).descriptor_probe_snapshot(cx)
                             {
                                 let files = snapshot.input.files();
                                 label = format!(
-                                    "探测已选描述文件内存快照 · {} 份 · 仅内存解析",
+                                    "{summary} · {} 份 · 仅内存解析",
                                     files.len()
                                 );
                                 parameters
@@ -806,6 +981,14 @@ impl Workspace {
                                 parameters,
                                 intent.scalar_change(),
                             );
+                                if let Some((expected,target))=intent.raw_change(){
+                                    for before in &expected.entries{
+                                        if let Some(after)=target.entries.iter().find(|item|item.symbol==before.symbol){
+                                            let key=DataKey{project:"desktop".into(),source:"mcp".into(),channel:"primary".into(),kind:Kind::Calibration,object:before.symbol.clone()};
+                                            request.targets.push(Target::write(key,before.raw_hex.clone(),after.raw_hex.clone()));
+                                        }
+                                    }
+                                }
                                 for change in intent.batch_changes() {
                                     let key=DataKey { project:"desktop".into(),source:"mcp".into(),channel:"primary".into(),kind:Kind::Calibration,object:change.symbol.clone() };
                                     request.targets.push(Target::write(key,format!("{:?}",change.expected),format!("{:?}",change.values)));
@@ -911,6 +1094,64 @@ impl Workspace {
                 .as_mut()
                 .is_some_and(|watch| matches!(watch.has_changed(), Ok(false)));
         let mut failure = None;
+        let package = panel.package.take();
+        let grid = panel.grid.take();
+        let grid_window = window.as_ref().map(|w| w.window_handle());
+        if accept
+            && intent.capability() == "workbench.portable_package"
+            && !package
+                .as_ref()
+                .zip(self.settings.read(cx).assist_import_paths(cx))
+                .is_some_and(|(p, (source, target))| {
+                    p.package_path() == source && p.target_path() == target
+                })
+        {
+            accept = false;
+            failure = Some("工程包或目标路径已变化，请重新邀请".into());
+        }
+        let secondary = self
+            .model
+            .read(cx)
+            .secondary
+            .as_ref()
+            .map(|m| m.read(cx).port);
+        if accept && intent.capability() == "session.dual_channel" && secondary.is_none() {
+            accept = false;
+            failure = Some("工作台尚未启用独立 B 通道".into());
+        }
+        if accept
+            && matches!(
+                intent.capability(),
+                "calibration.page_set"
+                    | "session.ecu_unlock"
+                    | "session.write_lease"
+                    | "session.interactive_lease"
+                    | "script.host_runtime"
+                    | "calibration.raw_write"
+                    | "calibration.dataset_restore"
+                    | "script.intent_write"
+            )
+            && self
+                .settings
+                .read(cx)
+                .transaction_snapshot(false, cx)
+                .is_err()
+        {
+            accept = false;
+            failure = Some("设备操作权限、设置或录制状态不允许该请求".into());
+        }
+        let mut transaction = None;
+        if accept && let Some(apply) = intent.config_operation() {
+            let current = self.settings.read(cx).transaction_snapshot(apply, cx);
+            if let (Some(approved), Ok(current)) = (&panel.control, current)
+                && approved == &current
+            {
+                transaction = Some(approved.draft().map(str::to_owned));
+            } else {
+                accept = false;
+                failure = Some("设置、权限或配置草稿已变化，请重新审批".into());
+            }
+        }
         let mut report_execution = None;
         let mut analysis_execution = None;
         let mut publish = None;
@@ -975,7 +1216,7 @@ impl Workspace {
                 }
             }
         }
-        if accept && intent.capability() == "project.descriptor_probe" {
+        if accept && intent.is_descriptor_probe() {
             let current = self.settings.read(cx).descriptor_probe_snapshot(cx);
             match descriptor_probe {
                 Some(approved) if descriptor_probe_is_approved(&approved, current.as_ref()) => {
@@ -1168,7 +1409,14 @@ impl Workspace {
         }
         let (stop, rx) = oneshot::channel();
         panel.stop = Some(Some(stop));
-        let intent = intent.with_timed_commits(self.model.read(cx).commits.clone());
+        let model = self.model.read(cx);
+        let commits = if intent.is_script_write() {
+            model.script_commits.clone()
+        } else {
+            model.mcp_commits.clone()
+        };
+        let intent = intent.with_timed_commits(commits);
+        let intent = intent.with_non_success_events(self.model.read(cx).non_success_events.clone());
         let port = self.model.read(cx).port;
         let summary = intent.summary();
         panel.label = failure.unwrap_or_else(|| {
@@ -1197,6 +1445,7 @@ impl Workspace {
         } else {
             (None, None)
         };
+        let control = panel.control.take();
         let job = if let Some(snapshot) = panel.history_snapshot.take().filter(|_| accept) {
             if let Some(duration) = intent.history_duration() {
                 let (tx, updates) = tokio::sync::mpsc::channel(1);
@@ -1228,6 +1477,134 @@ impl Workspace {
             } else {
                 tokio::spawn(intent.share_history(snapshot, rx))
             }
+        } else if accept
+            && (intent.recording_operation().is_some()
+                || intent.settings_request().is_some()
+                || intent.grid_request().is_some())
+        {
+            let approved = panel.recording.take();
+            let (tx, ready) = oneshot::channel::<(
+                Intent,
+                oneshot::Receiver<()>,
+                oneshot::Sender<tokio::task::JoinHandle<Result<String, String>>>,
+            )>();
+            cx.spawn(async move |this, cx| {
+                let Ok((intent, stop, send)) = ready.await else {
+                    return;
+                };
+                let _ = this.update(cx, |view, cx| {
+                    let op = intent.recording_operation();
+                    let request = intent.settings_request();
+                    let cells = intent
+                        .grid_request()
+                        .map(|(sheet, cells)| (sheet.to_owned(), cells.to_vec()));
+                    let reply = intent.dispatch_desktop(stop, |receipt| {
+                        if view.assist.generation != id
+                            || !matches!(view.assist.stop, Some(Some(_)))
+                            || !restart
+                                .as_ref()
+                                .is_some_and(|r| matches!(r.has_changed(), Ok(false)))
+                        {
+                            return Err("MCP_STOP: 已接管或连接代次已更换".into());
+                        }
+                        if let Some((sheet, cells)) = cells {
+                            let snapshot = grid.ok_or("MCP_STOP: 网格审批已失效")?;
+                            let handle = grid_window.ok_or("MCP_STOP: 窗口关闭")?;
+                            let result = handle
+                                .update(cx, |_, window, cx| {
+                                    view.form.update(cx, |form, cx| {
+                                        if cells.is_empty() {
+                                            form.assist_undo_grid(&snapshot, window, cx)
+                                        } else {
+                                            form.assist_select_grid_cells(
+                                                &snapshot, &sheet, &cells, window, cx,
+                                            )
+                                        }
+                                    })
+                                })
+                                .map_err(|_| "MCP_STOP: 窗口已关闭")?;
+                            let _ = receipt.send(result);
+                            return Ok(());
+                        }
+                        if let (Some(request), Some(snapshot)) = (request, control) {
+                            return view.settings.update(cx, |settings, cx| {
+                                settings.dispatch_control(request, snapshot, receipt, cx)
+                            });
+                        }
+                        let (Some(op), Some(approved)) = (op, approved) else {
+                            return Err("MCP_STOP: 缺少本机审批快照".into());
+                        };
+                        if RecordingApproval::capture(
+                            view.model.read(cx),
+                            view.curve.read(cx),
+                            op,
+                            cx,
+                        )
+                        .as_ref()
+                        .ok()
+                            != Some(&approved)
+                        {
+                            return Err("MCP_STOP: 录制目标、状态或连接已变化".into());
+                        }
+                        if let Some(path) = approved.segment {
+                            view.curve.update(cx, |curve, cx| {
+                                curve.open_approved_segment(path, receipt, cx)
+                            });
+                            return Ok(());
+                        }
+                        view.model.update(cx, |model, cx| {
+                            match op {
+                                "start" => {
+                                    model.toggle_recording(cx);
+                                    if model.recording.is_none() {
+                                        return Err("MCP_RECORDING: 无法启动录制".into());
+                                    }
+                                    let _ = receipt.send(Ok("已启动连续录制".into()));
+                                }
+                                "pause" | "resume" => {
+                                    let rec =
+                                        model.recording.as_mut().ok_or("MCP_STOP: 录制已结束")?;
+                                    rec.toggle_pause();
+                                    model.notice = if rec.paused() {
+                                        "录制已暂停，仍在接收"
+                                    } else {
+                                        "录制中"
+                                    }
+                                    .into();
+                                    let _ = receipt.send(Ok(model.notice.clone()));
+                                    cx.notify();
+                                }
+                                "stop" => model.finish_with_reply(Some(receipt), cx),
+                                "single" | "multi" => {
+                                    if model.selected().iter().any(|id| {
+                                        model.data.history(id).is_none_or(|v| v.is_empty())
+                                    }) {
+                                        return Err(
+                                            "MCP_RECORDING: 等待全部选量有样本后重试".into()
+                                        );
+                                    }
+                                    model.capture_with_reply(Some(receipt), cx);
+                                }
+                                _ => return Err("MCP_ARGUMENT: 无效录制动作".into()),
+                            }
+                            Ok(())
+                        })
+                    });
+                    let _ = send.send(tokio::spawn(reply));
+                });
+            })
+            .detach();
+            tokio::spawn(async move {
+                let (intent, stop) = intent.prepare_view(rx).await?;
+                let (send, result) = oneshot::channel();
+                tx.send((intent, stop, send))
+                    .map_err(|_| "MCP_STOP: 工作台已关闭")?;
+                result
+                    .await
+                    .map_err(|_| "MCP_STOP: 工作台已关闭")?
+                    .await
+                    .map_err(|_| "MCP_UNKNOWN: 请核对录制状态")?
+            })
         } else if let Some(snapshot) = panel
             .view_snapshot
             .take()
@@ -1361,6 +1738,17 @@ impl Workspace {
                 if accept {
                     if intent.is_calibration_tool() {
                         return intent.reject().await;
+                    }
+                    if intent.capability() == "session.dual_channel"
+                        && let Some(secondary) = secondary
+                    {
+                        return intent.query_dual(port, secondary, rx).await;
+                    }
+                    if let Some(package) = package {
+                        return intent.import_package(package, rx).await;
+                    }
+                    if let Some(draft) = transaction {
+                        return intent.commit_config(port, draft, rx).await;
                     }
                     if let Some((prepared, path)) = experiment {
                         return intent.publish_experiment(prepared, path, rx).await;
@@ -1600,7 +1988,16 @@ impl Workspace {
                     })),
             );
         }
-        let mut status = panel.label.lines().next().unwrap_or_default().to_owned();
+        let mut status = if let Some(intent) = &panel.pending {
+            let mut text = panel.label.clone();
+            if let Some(detail) = intent.review_detail() {
+                text.push('\n');
+                text.push_str(&detail);
+            }
+            text
+        } else {
+            panel.label.lines().next().unwrap_or_default().to_owned()
+        };
         if let Some(block) = panel.safety.block() {
             let reason = block.to_string();
             if !status.contains(&reason) {
@@ -1612,7 +2009,7 @@ impl Workspace {
                 .id("assist-status")
                 .flex_1()
                 .min_w_0()
-                .max_h(px(72.))
+                .max_h(px(if panel.pending.is_some() { 168. } else { 72. }))
                 .overflow_y_scroll()
                 .child(status),
         );

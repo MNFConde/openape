@@ -99,17 +99,19 @@ fn mcp_negotiates_protocol_and_advertises_offline_capabilities()
     let resources = response(&rows, 2)["result"]["resources"]
         .as_array()
         .expect("resources 数组");
-    assert_eq!(resources.len(), 3);
-    assert!(resources.iter().all(|resource| {
-        resource["uri"]
-            .as_str()
-            .is_some_and(|uri| uri.starts_with("openape://docs/"))
-    }));
-    assert!(
-        resources
-            .iter()
-            .all(|resource| resource["mimeType"] == "text/markdown")
-    );
+    assert_eq!(resources.len(), 5);
+    for uri in [
+        "openape://docs/guide",
+        "openape://docs/scripting",
+        "openape://docs/calibration",
+        "openape://definitions/tools",
+        "openape://logs/session",
+    ] {
+        assert!(resources.iter().any(|resource| resource["uri"] == uri));
+    }
+    assert_eq!(resources[0]["uri"], "openape://docs/guide");
+    assert_eq!(resources[1]["uri"], "openape://docs/scripting");
+    assert_eq!(resources[2]["uri"], "openape://docs/calibration");
 
     let prompts = response(&rows, 3)["result"]["prompts"]
         .as_array()
@@ -118,10 +120,13 @@ fn mcp_negotiates_protocol_and_advertises_offline_capabilities()
         .iter()
         .filter_map(|prompt| prompt["name"].as_str())
         .collect();
-    assert_eq!(names.len(), 3);
+    assert_eq!(names.len(), 6);
     assert_eq!(names[0], "script_workflow");
     assert_eq!(names[1], "calibration_change");
     assert_eq!(names[2], "diagnose_failure");
+    assert_eq!(names[3], "script_trial");
+    assert_eq!(names[4], "script_deploy");
+    assert_eq!(names[5], "script_rollback");
     assert_eq!(response(&rows, 4)["result"], json!({}));
 
     let fallback = run_mcp(
@@ -251,6 +256,62 @@ fn mcp_resources_and_prompts_are_static_and_never_trigger_tools()
                     "arguments": {"goal": 42},
                 },
             }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "resources/read",
+                "params": {"uri": "openape://definitions/tools"},
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/list",
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {"name":"script_capabilities","arguments":{}},
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {"name": "definitely-not-a-tool", "arguments": {"token": "write-secret-token"}},
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "resources/read",
+                "params": {"uri": "openape://logs/session"},
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "prompts/get",
+                "params": {
+                    "name": "script_trial",
+                    "arguments": {"goal": "trial-goal-SECRET"},
+                },
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "prompts/get",
+                "params": {
+                    "name": "script_deploy",
+                    "arguments": {"goal": "deploy-goal-SECRET"},
+                },
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "prompts/get",
+                "params": {
+                    "name": "script_rollback",
+                    "arguments": {"goal": "rollback-goal-SECRET"},
+                },
+            }),
         ],
         Some(port),
     )?;
@@ -294,6 +355,63 @@ fn mcp_resources_and_prompts_are_static_and_never_trigger_tools()
     assert!(diagnose_text.contains("CLI"));
     assert!(diagnose_text.contains("禁止自动重试"));
 
+    let definitions = response(&rows, 7)["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("当前工具 schema");
+    let definitions: Value = serde_json::from_str(definitions)?;
+    assert!(
+        definitions["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty())
+    );
+    assert!(definitions.to_string().contains("inputSchema"));
+    let listed_tools = response(&rows, 12)["result"]["tools"]
+        .as_array()
+        .expect("tools/list schema");
+    for tool in definitions["tools"].as_array().expect("definitions tools") {
+        let listed = listed_tools
+            .iter()
+            .find(|listed| listed["name"] == tool["name"])
+            .expect("definitions 中的工具存在于 tools/list");
+        assert_eq!(tool["inputSchema"], listed["inputSchema"]);
+    }
+    assert_eq!(
+        definitions["tools"].as_array().expect("工具定义").len(),
+        listed_tools.len()
+    );
+    assert!(!definitions.to_string().contains("trial-goal-SECRET"));
+
+    let session_log = response(&rows, 8)["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("当前会话日志");
+    assert!(session_log.contains("prompts/get：ok"));
+    assert!(session_log.contains("tools/call：error"));
+    assert!(session_log.contains("tools/call：ok script_capabilities"));
+    for secret in [
+        "trial-goal-SECRET",
+        "deploy-goal-SECRET",
+        "rollback-goal-SECRET",
+        "definitely-not-a-tool",
+        "file:///private/host/run.log",
+        "write-secret-token",
+    ] {
+        assert!(!session_log.contains(secret), "日志泄漏了输入：{secret}");
+    }
+
+    for (id, marker, expected) in [
+        (9, "trial-goal-SECRET", "试运行"),
+        (10, "deploy-goal-SECRET", "部署"),
+        (11, "rollback-goal-SECRET", "回滚"),
+    ] {
+        let prompt = response(&rows, id)["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .expect("脚本生命周期提示");
+        assert!(prompt.contains(expected));
+        assert!(prompt.contains(marker));
+        assert!(prompt.contains("回滚也需单独授权"));
+        assert!(prompt.contains("禁止自动重试"));
+    }
+
     let exposed = [guide_text, script_text, diagnose_text];
     if let Ok(current) = std::env::current_dir() {
         let current = current.to_string_lossy();
@@ -309,5 +427,25 @@ fn mcp_resources_and_prompts_are_static_and_never_trigger_tools()
             assert!(exposed.iter().all(|text| !text.contains(path.as_str())));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn mcp_session_log_is_bounded() -> Result<(), Box<dyn std::error::Error>> {
+    let mut requests = (0..70)
+        .map(|id| json!({"jsonrpc": "2.0", "id": id + 1, "method": "ping"}))
+        .collect::<Vec<_>>();
+    requests.push(json!({
+        "jsonrpc": "2.0",
+        "id": 71,
+        "method": "resources/read",
+        "params": {"uri": "openape://logs/session"},
+    }));
+    let rows = run_mcp(&requests, None)?;
+    let log = response(&rows, 71)["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("会话日志");
+    assert_eq!(log.matches("- ping：ok").count(), 64);
+    assert!(log.len() < 4096);
     Ok(())
 }

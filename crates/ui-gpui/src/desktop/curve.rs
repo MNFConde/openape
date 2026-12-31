@@ -1,4 +1,4 @@
-use super::{WorkspaceModel, format_number};
+use super::{WorkspaceModel, format_number, markers::MarkerKind};
 use gpui::{
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _, Theme,
@@ -46,6 +46,12 @@ const MARKER_HOVER_FRACTION: f64 = 0.012;
 const MARKER_BADGE_HEIGHT: f32 = 12.0;
 const MARKER_BADGE_GAP: f32 = 2.0;
 const MARKER_BADGE_ROWS: usize = 3;
+
+// GPUI 同一界面线程上的所有图表累计值。实窗验收只开一个工作台。
+thread_local! {
+    static CHART_PAINTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static DOWNSAMPLES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 pub(super) struct CurvePanel {
     model: Entity<WorkspaceModel>,
@@ -130,19 +136,27 @@ impl CurvePanel {
         let Some((start, end)) = range else {
             return Err("MCP_STOP: 当前没有图表数据".into());
         };
-        if model.data.chart_hidden()
-            || !(start..=end).contains(&time_us)
-            || model
-                .markers
-                .iter()
-                .filter(|m| m.number == number && m.time_us == time_us)
-                .count()
-                != 1
-        {
+        let matching = model
+            .markers
+            .iter()
+            .filter(|marker| {
+                marker.kind == MarkerKind::Success
+                    && marker.number == number
+                    && marker.time_us == time_us
+            })
+            .collect::<Vec<_>>();
+        if model.data.chart_hidden() || !(start..=end).contains(&time_us) || matching.len() != 1 {
             return Err("MCP_STOP: 标记不唯一或已不在当前图表范围内".into());
         }
-        self.interaction
-            .focus_marker(ChartMarker { number, time_us }, range);
+        self.interaction.focus_marker(
+            ChartMarker {
+                id: matching[0].id,
+                number: matching[0].number,
+                kind: matching[0].kind,
+                time_us,
+            },
+            range,
+        );
         cx.notify();
         Ok(())
     }
@@ -163,6 +177,20 @@ impl CurvePanel {
         }
     }
 
+    pub(super) fn approved_segment(&self) -> Option<PathBuf> {
+        let list = &self.recordings;
+        if list.loading || list.opening.is_some() || !list.open {
+            return None;
+        }
+        Some(
+            list.entries
+                .get(list.selected?)?
+                .segments
+                .last()?
+                .path
+                .clone(),
+        )
+    }
     fn refresh_recordings(&mut self, cx: &mut Context<Self>) {
         if self.recordings.loading {
             return;
@@ -223,6 +251,30 @@ impl CurvePanel {
         entry_index: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        self.open_with_reply(path, scope, entry_index, None, cx);
+    }
+    pub(super) fn open_approved_segment(
+        &mut self,
+        path: PathBuf,
+        reply: super::assist::RecordingReply,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_with_reply(
+            path,
+            Scope::Segment,
+            self.recordings.selected,
+            Some(reply),
+            cx,
+        );
+    }
+    fn open_with_reply(
+        &mut self,
+        path: PathBuf,
+        scope: Scope,
+        entry_index: Option<usize>,
+        reply: Option<super::assist::RecordingReply>,
+        cx: &mut Context<Self>,
+    ) {
         if self.recordings.opening.is_some() {
             return;
         }
@@ -268,6 +320,7 @@ impl CurvePanel {
                 .and_then(|result| result);
             let _ = this.update(cx, |panel, cx| {
                 panel.recordings.opening = None;
+                let mut receipt = Err("MCP_RECORDING: 无法打开已选分段，请核对本机状态".to_owned());
                 match result {
                     Ok(playback) => {
                         let blocked = {
@@ -288,6 +341,7 @@ impl CurvePanel {
                             });
                         } else {
                             let tracks = playback.len();
+                            receipt = Ok(format!("已重开录制 · {tracks} 路"));
                             let points = playback
                                 .iter()
                                 .map(|track| track.points.len())
@@ -312,6 +366,9 @@ impl CurvePanel {
                             cx.notify();
                         });
                     }
+                }
+                if let Some(tx) = reply {
+                    let _ = tx.send(receipt);
                 }
                 cx.notify();
             });
@@ -1012,13 +1069,15 @@ struct ChartSeries {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ChartMarker {
+    id: u64,
     number: u64,
+    kind: MarkerKind,
     time_us: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MarkerDetail {
-    number: u64,
+    label: String,
     time_us: u64,
     detail: String,
 }
@@ -1027,9 +1086,9 @@ impl MarkerDetail {
     fn text(&self) -> String {
         let detail = self.detail.trim();
         if detail.is_empty() {
-            format!("事件 #{} · {} µs", self.number, self.time_us)
+            format!("事件 {} · {} µs", self.label, self.time_us)
         } else {
-            format!("事件 #{} · {} µs · {detail}", self.number, self.time_us)
+            format!("事件 {} · {} µs · {detail}", self.label, self.time_us)
         }
     }
 }
@@ -1139,6 +1198,11 @@ impl Render for CurvePanel {
                     "图表已隐藏 · {selected_count} 路引用保持不变，采集、订阅、历史与 F6 窗口录制继续"
                 ),
             };
+            let hint = format!(
+                "{hint} · 界面累计绘制 {} 降采样 {}",
+                CHART_PAINTS.get(),
+                DOWNSAMPLES.get()
+            );
             return v_flex()
                 .w_full()
                 .p_3()
@@ -1785,11 +1849,23 @@ fn marker_nav_controls(
         preview_marker.is_some() && adjacent_marker(markers, preview_marker, direction).is_none()
     };
     let title = match preview_marker {
-        Some(marker) => format!(
+        Some(marker) if marker.kind == MarkerKind::Success => format!(
             "标定标记 #{} · {} µs · 共 {marker_count} 个",
             marker.number, marker.time_us
         ),
-        None => format!("标定标记 {marker_count} 个 · 可前后跳转预览"),
+        Some(marker) => format!(
+            "{} · {} µs · 共 {marker_count} 个",
+            if marker.kind == MarkerKind::Failure {
+                "失败"
+            } else {
+                "回滚"
+            },
+            marker.time_us
+        ),
+        None if markers.iter().all(|m| m.kind == MarkerKind::Success) => {
+            format!("标定标记 {marker_count} 个 · 可前后跳转预览")
+        }
+        None => format!("时间标记 {marker_count} 个 · 可前后跳转预览"),
     };
     let prev_view = view.clone();
     let next_view = view.clone();
@@ -2064,7 +2140,9 @@ fn snapshot_markers(model: &WorkspaceModel) -> Rc<Vec<ChartMarker>> {
             .markers
             .iter()
             .map(|marker| ChartMarker {
+                id: marker.id,
                 number: marker.number,
+                kind: marker.kind,
                 time_us: marker.time_us,
             })
             .collect(),
@@ -2077,7 +2155,7 @@ fn visible_markers(markers: &[ChartMarker], window: TimeWindow) -> Vec<ChartMark
         .copied()
         .filter(|marker| marker.time_us >= window.start_us && marker.time_us <= window.end_us)
         .collect::<Vec<_>>();
-    visible.sort_by_key(|marker| (marker.time_us, marker.number));
+    visible.sort_by_key(|marker| (marker.time_us, marker.id));
     visible
 }
 
@@ -2086,7 +2164,7 @@ fn adjacent_marker(
     current: Option<ChartMarker>,
     direction: MarkerDirection,
 ) -> Option<ChartMarker> {
-    let key = |marker: &ChartMarker| (marker.time_us, marker.number);
+    let key = |marker: &ChartMarker| (marker.time_us, marker.id);
     let current = current
         .filter(|marker| markers.contains(marker))
         .as_ref()
@@ -2121,7 +2199,7 @@ fn marker_at_hover(
             None => true,
             Some((best_distance, best_marker)) => {
                 distance < best_distance
-                    || (distance == best_distance && marker.number < best_marker.number)
+                    || (distance == best_distance && marker.id < best_marker.id)
             }
         };
         if replace {
@@ -2135,9 +2213,13 @@ fn marker_detail_at(model: &WorkspaceModel, marker: ChartMarker) -> Option<Marke
     model
         .markers
         .iter()
-        .find(|candidate| candidate.number == marker.number && candidate.time_us == marker.time_us)
+        .find(|candidate| candidate.id == marker.id && candidate.time_us == marker.time_us)
         .map(|marker| MarkerDetail {
-            number: marker.number,
+            label: if marker.kind == MarkerKind::Success {
+                format!("#{}", marker.number)
+            } else {
+                marker.label.clone()
+            },
             time_us: marker.time_us,
             detail: marker.detail.clone(),
         })
@@ -2303,6 +2385,7 @@ fn visible_slice(points: &[(u64, f64)], window: TimeWindow, pixels: usize) -> Ve
     if start >= end {
         return Vec::new();
     }
+    DOWNSAMPLES.set(DOWNSAMPLES.get().saturating_add(1));
     openape_workbench::downsample::envelope_in_window(
         points[start..end].iter().copied(),
         window.start_us,
@@ -2342,6 +2425,7 @@ fn visible_samples_segmented(
     }
     let pixels = pixels.min(MAX_DOWNSAMPLE_BUCKETS);
     if breaks.is_empty() {
+        DOWNSAMPLES.set(DOWNSAMPLES.get().saturating_add(1));
         return VisibleSamples {
             points: openape_workbench::downsample::envelope_in_window(
                 history
@@ -2362,6 +2446,7 @@ fn visible_samples_segmented(
         if lo >= hi {
             continue;
         }
+        DOWNSAMPLES.set(DOWNSAMPLES.get().saturating_add(1));
         let points = openape_workbench::downsample::envelope_in_window(
             history
                 .range(lo..hi)
@@ -2689,7 +2774,7 @@ fn marker_detail_view(
                 .flex_none()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(colors.warning)
-                .child(format!("#{}", detail.number)),
+                .child(detail.label.clone()),
         )
         .child(
             div()
@@ -2912,6 +2997,7 @@ fn paint_curve_chart(
     window: &mut Window,
     cx: &mut App,
 ) {
+    CHART_PAINTS.set(CHART_PAINTS.get().saturating_add(1));
     let plot = plot_bounds(bounds);
     let value_domain = series
         .first()
@@ -3026,7 +3112,11 @@ fn paint_curve_chart(
             });
         }
 
-        let label = marker.number.to_string();
+        let label = match marker.kind {
+            MarkerKind::Success => format!("#{}", marker.number),
+            MarkerKind::Failure => "失败".to_owned(),
+            MarkerKind::Rollback => "回滚".to_owned(),
+        };
         let width = 8.0 + label.len() as f32 * 5.5;
         let min_center = plot_left + width / 2.0 + 1.0;
         let max_center = plot_right - width / 2.0 - 1.0;
@@ -3334,11 +3424,11 @@ pub(super) fn curve_color(index: usize, dark: bool) -> Rgba {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChartMarker, CurveInteraction, MarkerDetail, MarkerDirection, PLOT_BOTTOM, PLOT_LEFT,
-        PLOT_RIGHT, PLOT_TOP, SignalMeta, TimeWindow, Viewport, adjacent_marker, build_hover_rows,
-        combined_points_domain, hover_value, marker_at_hover, padded_domain, playback_period_us,
-        playback_track_readout, playback_value_at, plot_bounds, plot_fraction, shared_axis_warning,
-        visible_markers, visible_samples,
+        ChartMarker, CurveInteraction, MarkerDetail, MarkerDirection, MarkerKind, PLOT_BOTTOM,
+        PLOT_LEFT, PLOT_RIGHT, PLOT_TOP, SignalMeta, TimeWindow, Viewport, adjacent_marker,
+        build_hover_rows, combined_points_domain, hover_value, marker_at_hover, padded_domain,
+        playback_period_us, playback_track_readout, playback_value_at, plot_bounds, plot_fraction,
+        shared_axis_warning, visible_markers, visible_samples,
     };
     use gpui::{Bounds, point, px, size};
     use openape_desktop_source::recording::Playback;
@@ -3810,23 +3900,33 @@ mod tests {
     fn visible_markers_filter_window_and_sort_by_time_then_number() {
         let markers = [
             ChartMarker {
+                id: 3,
                 number: 3,
+                kind: MarkerKind::Success,
                 time_us: 50,
             },
             ChartMarker {
+                id: 1,
                 number: 1,
+                kind: MarkerKind::Success,
                 time_us: 10,
             },
             ChartMarker {
+                id: 2,
                 number: 2,
+                kind: MarkerKind::Success,
                 time_us: 20,
             },
             ChartMarker {
+                id: 4,
                 number: 4,
+                kind: MarkerKind::Success,
                 time_us: 100,
             },
             ChartMarker {
+                id: 0,
                 number: 0,
+                kind: MarkerKind::Success,
                 time_us: 50,
             },
         ];
@@ -3838,19 +3938,27 @@ mod tests {
             visible_markers(&markers, window),
             vec![
                 ChartMarker {
+                    id: 1,
                     number: 1,
+                    kind: MarkerKind::Success,
                     time_us: 10
                 },
                 ChartMarker {
+                    id: 2,
                     number: 2,
+                    kind: MarkerKind::Success,
                     time_us: 20
                 },
                 ChartMarker {
+                    id: 0,
                     number: 0,
+                    kind: MarkerKind::Success,
                     time_us: 50
                 },
                 ChartMarker {
+                    id: 3,
                     number: 3,
+                    kind: MarkerKind::Success,
                     time_us: 50
                 },
             ]
@@ -3861,19 +3969,27 @@ mod tests {
     fn marker_hover_picks_nearest_visible_marker_within_threshold() {
         let markers = [
             ChartMarker {
+                id: 2,
                 number: 2,
+                kind: MarkerKind::Success,
                 time_us: 0,
             },
             ChartMarker {
+                id: 1,
                 number: 1,
+                kind: MarkerKind::Success,
                 time_us: 500,
             },
             ChartMarker {
+                id: 3,
                 number: 3,
+                kind: MarkerKind::Success,
                 time_us: 700,
             },
             ChartMarker {
+                id: 4,
                 number: 4,
+                kind: MarkerKind::Success,
                 time_us: 900,
             },
         ];
@@ -3907,11 +4023,15 @@ mod tests {
     fn marker_hover_breaks_ties_by_number() {
         let markers = [
             ChartMarker {
+                id: 9,
                 number: 9,
+                kind: MarkerKind::Success,
                 time_us: 500,
             },
             ChartMarker {
+                id: 4,
                 number: 4,
+                kind: MarkerKind::Success,
                 time_us: 500,
             },
         ];
@@ -3929,36 +4049,52 @@ mod tests {
     fn marker_navigation_follows_time_order_and_preserves_cursors() {
         let markers = [
             ChartMarker {
+                id: 3,
                 number: 3,
+                kind: MarkerKind::Success,
                 time_us: 50,
             },
             ChartMarker {
+                id: 1,
                 number: 1,
+                kind: MarkerKind::Success,
                 time_us: 10,
             },
             ChartMarker {
+                id: 2,
                 number: 2,
+                kind: MarkerKind::Success,
                 time_us: 20,
             },
             ChartMarker {
+                id: 0,
                 number: 0,
+                kind: MarkerKind::Success,
                 time_us: 50,
             },
         ];
         let first = ChartMarker {
+            id: 1,
             number: 1,
+            kind: MarkerKind::Success,
             time_us: 10,
         };
         let second = ChartMarker {
+            id: 2,
             number: 2,
+            kind: MarkerKind::Success,
             time_us: 20,
         };
         let third = ChartMarker {
+            id: 0,
             number: 0,
+            kind: MarkerKind::Success,
             time_us: 50,
         };
         let last = ChartMarker {
+            id: 3,
             number: 3,
+            kind: MarkerKind::Success,
             time_us: 50,
         };
         assert_eq!(
@@ -3993,7 +4129,9 @@ mod tests {
         interaction.hover_source = Some(2);
         interaction.hover_fraction = Some(0.75);
         interaction.preview_marker = Some(ChartMarker {
+            id: 99,
             number: 99,
+            kind: MarkerKind::Success,
             time_us: 999,
         });
 
@@ -4090,11 +4228,15 @@ mod tests {
         ];
         let markers = [
             ChartMarker {
+                id: 1,
                 number: 1,
+                kind: MarkerKind::Success,
                 time_us: 20,
             },
             ChartMarker {
+                id: 2,
                 number: 2,
+                kind: MarkerKind::Success,
                 time_us: 30,
             },
         ];
@@ -4144,16 +4286,16 @@ mod tests {
     #[test]
     fn marker_detail_text_includes_number_time_and_detail() {
         let detail = MarkerDetail {
-            number: 7,
+            label: "#7".into(),
             time_us: 123,
             detail: " 通道 xcp:rpm · 写回成功 ".into(),
         };
         assert_eq!(detail.text(), "事件 #7 · 123 µs · 通道 xcp:rpm · 写回成功");
         let empty = MarkerDetail {
-            number: 1,
+            label: "失败".into(),
             time_us: 0,
             detail: "   ".into(),
         };
-        assert_eq!(empty.text(), "事件 #1 · 0 µs");
+        assert_eq!(empty.text(), "事件 失败 · 0 µs");
     }
 }

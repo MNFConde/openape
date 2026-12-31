@@ -640,6 +640,9 @@ pub fn read_package(package: &Path) -> Result<PortableProject, String> {
 
 /// 仅导入到不存在或空的工程目录，失败时保持目标不变并清理临时目录。
 pub fn import(package: &Path, empty_project: &Path) -> Result<PortableProject, String> {
+    // 先检查目标，确保非空工程即使面对损坏包也稳定地拒绝覆盖。
+    // materialize 会在发布前再次检查，以防读取包期间目标发生变化。
+    inspect_empty_target(empty_project)?;
     let project = read_package(package)?;
     materialize(&project, empty_project)?;
     Ok(project)
@@ -650,11 +653,19 @@ pub fn materialize(project: &PortableProject, empty_project: &Path) -> Result<()
     materialize_with(project, empty_project, write_new, || Ok(()))
 }
 
+pub(crate) fn materialize_guarded(
+    project: &PortableProject,
+    target: &Path,
+    guard: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    materialize_with(project, target, write_new, guard)
+}
+
 fn materialize_with(
     project: &PortableProject,
     empty_project: &Path,
     mut write: impl FnMut(&Path, &[u8]) -> Result<(), String>,
-    mut before_publish: impl FnMut() -> Result<(), String>,
+    before_publish: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     project.validate()?;
     let parent = parent_dir(empty_project)?;
@@ -1246,6 +1257,23 @@ mod tests {
     }
 
     #[test]
+    fn import_rejects_non_empty_target_before_reading_package() {
+        let root = temp_dir("import-target-first");
+        let package = root.join("damaged.openape");
+        fs::write(&package, b"not-an-openape-package").unwrap();
+        let target = root.join("occupied");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"keep").unwrap();
+
+        let error = import(&package, &target).unwrap_err();
+        assert!(error.contains("非空"), "{error}");
+        assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn import_rejects_damaged_packages_before_touching_target() {
         let root = temp_dir("damaged-import");
         let project = sample();
@@ -1306,9 +1334,10 @@ mod tests {
             (&traversal, "相对路径"),
         ] {
             let error = import(package, &occupied).unwrap_err();
-            assert!(error.contains(expected), "{error}");
+            assert!(error.contains("非空"), "{error}");
             assert_eq!(tree_snapshot(&occupied), before);
-            assert!(import(package, &absent).is_err());
+            let error = import(package, &absent).unwrap_err();
+            assert!(error.contains(expected), "{error}");
             assert!(!absent.exists());
         }
         assert_no_temporary_entries(&root);

@@ -45,6 +45,7 @@ pub(crate) struct InteractionState {
 }
 
 const BATCH_PATH: &str = "/openape.v1.Calibration/WriteBatch";
+const CHECKED_BATCH_PATH: &str = "/openape.v1.CheckedCalibration/WriteBatch";
 
 type Active = Arc<std::sync::Mutex<std::collections::BTreeMap<u64, Operation>>>;
 
@@ -260,7 +261,7 @@ impl InteractionState {
             Some((view.audit_label(), task.abort_handle()));
     }
 
-    fn record(
+    pub(crate) fn record(
         &self,
         action: &str,
         actor: &str,
@@ -378,7 +379,8 @@ impl InteractionState {
             id,
             Operation {
                 method: method.to_owned(),
-                batch: (method == BATCH_PATH || method == "/openape.v1.Write/DiffPages")
+                batch: (matches!(method, BATCH_PATH | CHECKED_BATCH_PATH)
+                    || method == "/openape.v1.Write/DiffPages")
                     .then(Default::default),
             },
         );
@@ -441,6 +443,7 @@ fn active(path: &str) -> Option<bool> {
         | "WriteLease/GetHolder"
         | "Observation/StreamMixed"
         | "Adapter/QueryCapabilities"
+        | "ScriptRuntime/Inspect"
         | "Adapter/SubscribeVersioned"
         | "Telemetry/StreamValues"
         | "AdapterConfig/Check"
@@ -460,6 +463,7 @@ fn active(path: &str) -> Option<bool> {
         | "Write/SetCalPage"
         | "Write/DiffPages"
         | "Write/Unlock"
+        | "ScriptRuntime/Change"
         | "Recording/OpenRecording"
         | "ProjectLoader/LoadProject"
         | "Configuration/SetConfig"
@@ -472,6 +476,7 @@ fn active(path: &str) -> Option<bool> {
         | "WriteLease/TakeOver"
         | "WriteLease/Release"
         | "Calibration/WriteBatch"
+        | "CheckedCalibration/WriteBatch"
         | "CalibrationView/ReadValues"
         | "CalibrationView/Prepare"
         | "AdapterConfig/Apply"
@@ -509,7 +514,7 @@ pub(crate) async fn guard(
         }
     };
     let permit = Arc::new(permit);
-    if path == BATCH_PATH {
+    if matches!(path, BATCH_PATH | CHECKED_BATCH_PATH) {
         req.extensions_mut().insert(Arc::clone(&permit));
     }
     // 客户端取消等待不应让接管与在途命令重叠。
