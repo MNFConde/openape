@@ -836,21 +836,146 @@
       "title": "标定值读取",
       "summary": "按工程符号读取标定物理值、形状和元数据（单位、量程、原始字节、ASCII）。",
       "human": [
-        {"kind": "desktop-source", "entry": "crates/desktop-source/src/editor.rs", "symbol": "Editor::run", "detail": "Action::Read"},
-        {"kind": "desktop-ui", "entry": "crates/ui-gpui/src/desktop/grid.rs", "symbol": "Grid::view", "detail": "标定网格展示读取结果"}
+        {
+          "kind": "desktop-source",
+          "entry": "crates/desktop-source/src/editor.rs",
+          "symbol": "Editor::run",
+          "detail": "Action::Read"
+        },
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/grid.rs",
+          "symbol": "Grid::view",
+          "detail": "标定网格展示读取结果"
+        }
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "首批仅开放单个标量写入；通用读取工具登记至 P10.14。"},
+      "mcp": {
+        "status": "implemented",
+        "tool": "calibration_read_values",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "symbols": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "pattern": "^[A-Za-z0-9_.]{1,64}$"
+                }
+              }
+            },
+            "required": [
+              "symbols"
+            ],
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN",
+            "MCP_READ_ARGUMENT",
+            "MCP_READ_TIMEOUT",
+            "MCP_READ_UNAVAILABLE",
+            "MCP_READ_REJECTED",
+            "MCP_READ_TOO_LARGE",
+            "MCP_READ_FAILED"
+          ]
+        }
+      },
       "cli": [],
       "cli_note": "无物理值读取子命令；CLI 只提供原始内存读取（memory.read）。",
-      "contract": {"input": "符号列表（最多 256 项），需写权令牌。", "result": "每项的 shape/values 与 x-openape-* 元数据。", "errors": ["写权过期", "符号非标定量", "长度/符号不一致", "元数据校验失败"]},
-      "permissions": {"interaction_lease": true, "write_lease": true, "human_confirmation": false, "notes": "读取需写权租约；桌面在无交互占用时使用。"},
-      "operation_events": {"status": "gap", "current": "无统一操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "读取事件与脱敏参数按 P10.05b 接入。"},
-      "diagnostics": ["写权过期", "设备值或定义已改变", "读取响应校验失败"],
-      "examples": ["桌面标定编辑器输入 cal_kp 后读取", "Editor::run(Action::Read(\"cal_kp\"))"],
+      "contract": {
+        "input": "人工界面按工程符号读取；MCP 只接受当前标定选量中的 1～16 个唯一符号，逐次人工批准后重读，不接受路径、URL 或租约。",
+        "result": "人工界面返回 shape/values 与元数据；MCP 返回有界 JSON：序号、稳定符号、shape（最多 8 维）、最多 32 个/项且总共 128 个有限数值、截断标志及 ascii/has_range 布尔值；不含地址、原始字节或单位自由文本。",
+        "errors": [
+          "写权过期",
+          "符号非标定量",
+          "长度/符号不一致",
+          "元数据校验失败",
+          "MCP_ARGUMENT",
+          "MCP_DENIED",
+          "MCP_OFFLINE",
+          "MCP_EXPIRED",
+          "MCP_STOP",
+          "MCP_UNKNOWN",
+          "MCP_READ_ARGUMENT",
+          "MCP_READ_TIMEOUT",
+          "MCP_READ_UNAVAILABLE",
+          "MCP_READ_REJECTED",
+          "MCP_READ_TOO_LARGE",
+          "MCP_READ_FAILED"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": true,
+        "write_lease": true,
+        "human_confirmation": true,
+        "notes": "人工读取沿用现有流程；MCP 逐次确认后若桌面已持写权，只在本次请求内借用只读句柄执行 CalibrationView/ReadValues，不修改桌面草稿也不释放；否则临时取得并按次释放。写权被占用、对象不在选量或审批后状态变化即拒绝。"
+      },
+      "operation_events": {
+        "status": "gap",
+        "current": "无统一操作事件。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "读取事件与脱敏参数按 P10.05b 接入。"
+      },
+      "diagnostics": [
+        "写权过期",
+        "设备值或定义已改变",
+        "读取响应校验失败",
+        "MCP_ARGUMENT",
+        "MCP_DENIED",
+        "MCP_OFFLINE",
+        "MCP_EXPIRED",
+        "MCP_STOP",
+        "MCP_UNKNOWN",
+        "MCP_READ_ARGUMENT",
+        "MCP_READ_TIMEOUT",
+        "MCP_READ_UNAVAILABLE",
+        "MCP_READ_REJECTED",
+        "MCP_READ_TOO_LARGE",
+        "MCP_READ_FAILED"
+      ],
+      "examples": [
+        "桌面标定编辑器输入 cal_kp 后读取",
+        "Editor::run(Action::Read(\"cal_kp\"))",
+        "openape mcp → tools/call calibration_read_values {\"symbols\":[\"cal_kp\"]}"
+      ],
       "tests": [
-        {"path": "crates/desktop-source/tests/editor.rs", "name": "read_formats_values_and_caches_original_shape_and_values"},
-        {"path": "crates/daemon/tests/editor.rs", "name": "calibration_view_reads_ascii_and_five_dimensions_with_metadata"},
-        {"path": "crates/desktop-source/tests/editor_safety.rs", "name": "read_failure_preserves_existing_drafts_and_rejects_bad_responses"}
+        {
+          "path": "crates/desktop-source/tests/editor.rs",
+          "name": "read_formats_values_and_caches_original_shape_and_values"
+        },
+        {
+          "path": "crates/daemon/tests/editor.rs",
+          "name": "calibration_view_reads_ascii_and_five_dimensions_with_metadata"
+        },
+        {
+          "path": "crates/desktop-source/tests/editor_safety.rs",
+          "name": "read_failure_preserves_existing_drafts_and_rejects_bad_responses"
+        },
+        {
+          "path": "crates/proto/src/lib.rs",
+          "name": "calibration_readonly_actions_enforce_fixed_shapes_without_echo"
+        },
+        {
+          "path": "crates/cli/tests/assisted.rs",
+          "name": "calibration_tool_group_rejects_paths_and_overflows_without_echo"
+        },
+        {
+          "path": "crates/desktop-source/src/calibration_tools.rs",
+          "name": "readonly_group_requires_selected_objects_and_fixed_bounds"
+        }
       ]
     },
     {
@@ -956,19 +1081,123 @@
       "title": "写入预检",
       "summary": "校验形状、数量、量程和 ASCII 约束并生成单条写请求，不写设备。",
       "human": [
-        {"kind": "desktop-source", "entry": "crates/desktop-source/src/editor.rs", "symbol": "Editor::run", "detail": "Action::Commit 内部 preflight 调用"}
+        {
+          "kind": "desktop-source",
+          "entry": "crates/desktop-source/src/editor.rs",
+          "symbol": "Editor::run",
+          "detail": "Action::Commit 内部 preflight 调用"
+        }
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "尚无 MCP 工具，登记至 P10.14。"},
+      "mcp": {
+        "status": "implemented",
+        "tool": "calibration_prepare",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN",
+            "MCP_READ_ARGUMENT",
+            "MCP_READ_TIMEOUT",
+            "MCP_READ_UNAVAILABLE",
+            "MCP_READ_REJECTED",
+            "MCP_READ_TOO_LARGE",
+            "MCP_READ_FAILED"
+          ]
+        }
+      },
       "cli": [],
       "cli_note": "无独立预检子命令；桌面提交前自动预检。",
-      "contract": {"input": "符号、形状与物理值；需写权令牌。", "result": "WriteRequest（地址、长度、数据十六进制），不写设备。", "errors": ["形状/数量不符", "越界或不可表示", "ASCII 非法", "写权过期"]},
-      "permissions": {"interaction_lease": true, "write_lease": true, "human_confirmation": false, "notes": "预检需写权租约，但不执行写入。"},
-      "operation_events": {"status": "gap", "current": "无统一操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "预检事件与差异展示按 P10.05b 接入。"},
-      "diagnostics": ["形状或元素数量已改变", "越界或无法表示", "ASCII 校验失败"],
-      "examples": ["桌面标定提交前生成预检；Editor::commit_checked 调用 prepare"],
+      "contract": {
+        "input": "人工界面提交前预检；MCP 无参数，只处理桌面当前人工暂存批次（1～256 项、最多 4096 个物理值），逐次批准后调用既有服务端预检，不接受路径、符号、值或租约。",
+        "result": "人工界面生成 WriteRequest；MCP 只返回暂存项数、暂存值数、服务端预检通过数、最多 32 个稳定且脱敏符号及截断标志；不含地址、长度或 data_hex。",
+        "errors": [
+          "形状/数量不符",
+          "越界或不可表示",
+          "ASCII 非法",
+          "写权过期",
+          "MCP_ARGUMENT",
+          "MCP_DENIED",
+          "MCP_OFFLINE",
+          "MCP_EXPIRED",
+          "MCP_STOP",
+          "MCP_UNKNOWN",
+          "MCP_READ_ARGUMENT",
+          "MCP_READ_TIMEOUT",
+          "MCP_READ_UNAVAILABLE",
+          "MCP_READ_REJECTED",
+          "MCP_READ_TOO_LARGE",
+          "MCP_READ_FAILED"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": true,
+        "human_confirmation": true,
+        "notes": "服务端 CalibrationView/Prepare 沿用现有写权授权检查。MCP 无参数且只预检桌面当前暂存批次；桌面已持写权时沿用该租约，不额外释放，否则临时取得并按次释放。只校验，不执行写入。"
+      },
+      "operation_events": {
+        "status": "gap",
+        "current": "无统一操作事件。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "预检事件与差异展示按 P10.05b 接入。"
+      },
+      "diagnostics": [
+        "形状或元素数量已改变",
+        "越界或无法表示",
+        "ASCII 校验失败",
+        "MCP_ARGUMENT",
+        "MCP_DENIED",
+        "MCP_OFFLINE",
+        "MCP_EXPIRED",
+        "MCP_STOP",
+        "MCP_UNKNOWN",
+        "MCP_READ_ARGUMENT",
+        "MCP_READ_TIMEOUT",
+        "MCP_READ_UNAVAILABLE",
+        "MCP_READ_REJECTED",
+        "MCP_READ_TOO_LARGE",
+        "MCP_READ_FAILED"
+      ],
+      "examples": [
+        "桌面标定提交前生成预检；Editor::commit_checked 调用 prepare",
+        "openape mcp → tools/call calibration_prepare {}"
+      ],
       "tests": [
-        {"path": "crates/desktop-source/tests/editor.rs", "name": "commit_prepares_each_then_writes_one_leased_batch_and_clears_draft"},
-        {"path": "crates/daemon/src/editor.rs", "name": "check_both_requested_and_encoded_values"}
+        {
+          "path": "crates/desktop-source/tests/editor.rs",
+          "name": "commit_prepares_each_then_writes_one_leased_batch_and_clears_draft"
+        },
+        {
+          "path": "crates/daemon/src/editor.rs",
+          "name": "check_both_requested_and_encoded_values"
+        },
+        {
+          "path": "crates/desktop-source/src/calibration_tools.rs",
+          "name": "stage_preview_reuses_editor_validation_without_mutating_snapshot"
+        },
+        {
+          "path": "crates/desktop-source/src/calibration_tools.rs",
+          "name": "prepare_summary_redacts_non_symbol_text"
+        },
+        {
+          "path": "crates/cli/tests/assisted.rs",
+          "name": "calibration_tool_group_rejects_paths_and_overflows_without_echo"
+        },
+        {
+          "path": "crates/desktop-source/src/calibration_tools.rs",
+          "name": "readonly_group_requires_selected_objects_and_fixed_bounds"
+        }
       ]
     },
     {
@@ -1026,22 +1255,159 @@
       "title": "暂存、撤销与预览",
       "summary": "编辑器维护首次读取基线，跨批暂存修改，原子校验 256 项上限并生成确认预览。",
       "human": [
-        {"kind": "desktop-source", "entry": "crates/desktop-source/src/editor.rs", "symbol": "Editor::stage", "detail": "暂存/撤销与预览"},
-        {"kind": "desktop-ui", "entry": "crates/ui-gpui/src/desktop/grid.rs", "symbol": "GridData::paste_table", "detail": "网格粘贴、填充与撤销"}
+        {
+          "kind": "desktop-source",
+          "entry": "crates/desktop-source/src/editor.rs",
+          "symbol": "Editor::stage",
+          "detail": "暂存/撤销与预览"
+        },
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/grid.rs",
+          "symbol": "GridData::paste_table",
+          "detail": "网格粘贴、填充与撤销"
+        }
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "尚无 MCP 工具，登记至 P10.14。"},
+      "mcp": {
+        "status": "implemented",
+        "tool": "calibration_stage_preview",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "edits": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "symbol": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64,
+                      "pattern": "^[A-Za-z0-9_.]{1,64}$"
+                    },
+                    "values": {
+                      "type": "array",
+                      "minItems": 1,
+                      "maxItems": 64,
+                      "items": {
+                        "type": "number"
+                      }
+                    }
+                  },
+                  "required": [
+                    "symbol",
+                    "values"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "edits"
+            ],
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN",
+            "MCP_READ_ARGUMENT",
+            "MCP_READ_TIMEOUT",
+            "MCP_READ_UNAVAILABLE",
+            "MCP_READ_REJECTED",
+            "MCP_READ_TOO_LARGE",
+            "MCP_READ_FAILED"
+          ]
+        }
+      },
       "cli": [],
       "cli_note": "暂存与预览是桌面标定编辑流程，无 CLI 子命令。",
-      "contract": {"input": "按符号赋值文本（可多项）；恢复原值即撤销。", "result": "暂存项数、按首次顺序渲染的批次文本、精确或差分预览。", "errors": ["超过 256 项", "重复/歧义/未知符号", "非有限值", "设备值或定义已改变"]},
-      "permissions": {"interaction_lease": false, "write_lease": true, "human_confirmation": true, "notes": "本地暂存不写设备；提交前仍需写权与人工确认。"},
-      "operation_events": {"status": "gap", "current": "暂存/预览为本地状态，无统一操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "暂存差异与历史事件按 P10.05b 接入。"},
-      "diagnostics": ["一次最多暂存 256 项", "提交内容与当前暂存批次不一致", "设备值或定义已改变"],
-      "examples": ["桌面标定网格修改多单元格后预览并提交", "Editor::stage(\"a = 5 6\")"],
+      "contract": {
+        "input": "人工界面可原子暂存或撤销；MCP 接收 1～16 项拟编辑（每项 1～64 个有限值、总数不超过 256），对象须在当前已读取且人工选中的标定集合内，不接受路径或自由文本。",
+        "result": "有界 JSON：预计暂存项数、逐项稳定序号/符号/shape/值数/保留标志/变更格数，以及最多 32 处稳定索引的有限前后值；不修改真实暂存，不含元数据或原始字节。",
+        "errors": [
+          "超过 256 项",
+          "重复/歧义/未知符号",
+          "非有限值",
+          "设备值或定义已改变",
+          "MCP_ARGUMENT",
+          "MCP_DENIED",
+          "MCP_OFFLINE",
+          "MCP_EXPIRED",
+          "MCP_STOP",
+          "MCP_UNKNOWN",
+          "MCP_READ_ARGUMENT",
+          "MCP_READ_TIMEOUT",
+          "MCP_READ_UNAVAILABLE",
+          "MCP_READ_REJECTED",
+          "MCP_READ_TOO_LARGE",
+          "MCP_READ_FAILED"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "逐次人工确认后仅对审批时冻结的桌面读取与暂存快照做纯内存试算，不改真实暂存、不访问设备、不申请写权。"
+      },
+      "operation_events": {
+        "status": "gap",
+        "current": "暂存/预览为本地状态，无统一操作事件。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "暂存差异与历史事件按 P10.05b 接入。"
+      },
+      "diagnostics": [
+        "一次最多暂存 256 项",
+        "提交内容与当前暂存批次不一致",
+        "设备值或定义已改变",
+        "MCP_ARGUMENT",
+        "MCP_DENIED",
+        "MCP_OFFLINE",
+        "MCP_EXPIRED",
+        "MCP_STOP",
+        "MCP_UNKNOWN",
+        "MCP_READ_ARGUMENT",
+        "MCP_READ_TIMEOUT",
+        "MCP_READ_UNAVAILABLE",
+        "MCP_READ_REJECTED",
+        "MCP_READ_TOO_LARGE",
+        "MCP_READ_FAILED"
+      ],
+      "examples": [
+        "桌面标定网格修改多单元格后预览并提交",
+        "Editor::stage(\"a = 5 6\")",
+        "openape mcp → tools/call calibration_stage_preview {\"edits\":[{\"symbol\":\"cal_kp\",\"values\":[2.5]}]}"
+      ],
       "tests": [
-        {"path": "crates/desktop-source/tests/editor_staging.rs", "name": "stage_collects_in_first_order_updates_duplicates_and_keeps_baseline"},
-        {"path": "crates/desktop-source/tests/editor_staging.rs", "name": "stage_validation_and_limit_are_atomic"},
-        {"path": "crates/desktop-source/tests/editor_safety.rs", "name": "oversized_map_uses_diff_summary_and_still_commits_full_draft"},
-        {"path": "crates/ui-gpui/src/desktop/grid.rs", "name": "sparse_sheet_keeps_large_map_edits_and_folds_committed_values"}
+        {
+          "path": "crates/desktop-source/tests/editor_staging.rs",
+          "name": "stage_collects_in_first_order_updates_duplicates_and_keeps_baseline"
+        },
+        {
+          "path": "crates/desktop-source/tests/editor_staging.rs",
+          "name": "stage_validation_and_limit_are_atomic"
+        },
+        {
+          "path": "crates/desktop-source/src/calibration_tools.rs",
+          "name": "stage_preview_reuses_editor_validation_without_mutating_snapshot"
+        },
+        {
+          "path": "crates/cli/tests/assisted.rs",
+          "name": "calibration_tool_group_rejects_paths_and_overflows_without_echo"
+        },
+        {
+          "path": "crates/desktop-source/src/calibration_tools.rs",
+          "name": "readonly_group_requires_selected_objects_and_fixed_bounds"
+        }
       ]
     },
     {
@@ -1171,20 +1537,140 @@
       "title": "标定页差异",
       "summary": "比较参考页与工作页的标定量数值差异。",
       "human": [
-        {"kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "page", "detail": "openape page diff"}
+        {"kind":"desktop-ui","entry":"crates/ui-gpui/src/desktop/editor.rs","symbol":"Form::compare_pages","detail":"标定页 → 页与数据集比较 → 切页比较并恢复"},
+        {
+          "kind": "cli",
+          "entry": "crates/cli/src/main.rs",
+          "symbol": "page",
+          "detail": "openape page diff"
+        }
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "尚无 MCP 工具，登记至 P10.14。"},
+      "mcp": {
+        "status": "implemented",
+        "tool": "calibration_page_diff",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "reference": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255
+              },
+              "working": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255
+              }
+            },
+            "required": [
+              "reference",
+              "working"
+            ],
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN",
+            "MCP_READ_ARGUMENT",
+            "MCP_READ_TIMEOUT",
+            "MCP_READ_UNAVAILABLE",
+            "MCP_READ_REJECTED",
+            "MCP_READ_TOO_LARGE",
+            "MCP_READ_FAILED"
+          ]
+        }
+      },
       "cli": [
-        {"command": "openape page diff --reference <n> --working <n> --channel <ch>", "kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "page", "detail": "比较两页差异"}
+        {
+          "command": "openape page diff --reference <n> --working <n> --channel <ch>",
+          "kind": "cli",
+          "entry": "crates/cli/src/main.rs",
+          "symbol": "page",
+          "detail": "比较两页差异"
+        }
       ],
-      "contract": {"input": "参考页、工作页、描述文件与通道；经 daemon 时带写权。", "result": "差异符号、地址、参考/工作十六进制和存在性。", "errors": ["FaultCode 2xxx", "页号无效", "写权占用"]},
-      "permissions": {"interaction_lease": true, "write_lease": true, "human_confirmation": false, "notes": "经 daemon 使用临时写权租约。"},
-      "operation_events": {"status": "gap", "current": "无统一操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "页差异分析事件按 P10.05b 接入。"},
-      "diagnostics": ["FaultCode 2xxx", "差异清单"],
-      "examples": ["openape page diff --reference 0 --working 1 --channel can0"],
+      "contract": {
+        "input": "人工 CLI 使用描述文件与通道；MCP 只接受 0～255 的参考页号和工作页号，逐次人工批准后优先复用桌面已持写权，否则临时取得并按次释放，不接受描述文件、路径或租约。为复用 daemon 的页比较能力会暂时切换参考页与工作页，返回前恢复进入时的页并核对。",
+        "result": "有界 JSON：两个页号、总差异数、最多 32 条的稳定索引/符号/两侧存在标志/是否变化及省略数；不含地址、参考或工作原始字节。",
+        "errors": [
+          "FaultCode 2xxx",
+          "页号无效",
+          "写权占用",
+          "MCP_ARGUMENT",
+          "MCP_DENIED",
+          "MCP_OFFLINE",
+          "MCP_EXPIRED",
+          "MCP_STOP",
+          "MCP_UNKNOWN",
+          "MCP_READ_ARGUMENT",
+          "MCP_READ_TIMEOUT",
+          "MCP_READ_UNAVAILABLE",
+          "MCP_READ_REJECTED",
+          "MCP_READ_TOO_LARGE",
+          "MCP_READ_FAILED"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": true,
+        "write_lease": true,
+        "human_confirmation": true,
+        "notes": "daemon 的 Write/DiffPages 沿用独占链路与写权检查并会切页。桌面已持写权时只在本次确认内借用，否则临时租约；比较参考页与工作页后必须恢复进入时的页并核对，临时租约随后释放；恢复或释放未确认即返回 MCP_UNKNOWN 闭锁。只读标定值，结果裁剪地址与原始字节。"
+      },
+      "operation_events": {
+        "status": "gap",
+        "current": "无统一操作事件。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "页差异分析事件按 P10.05b 接入。"
+      },
+      "diagnostics": [
+        "FaultCode 2xxx",
+        "差异计数与有限清单",
+        "MCP_ARGUMENT",
+        "MCP_DENIED",
+        "MCP_OFFLINE",
+        "MCP_EXPIRED",
+        "MCP_STOP",
+        "MCP_UNKNOWN",
+        "MCP_READ_ARGUMENT",
+        "MCP_READ_TIMEOUT",
+        "MCP_READ_UNAVAILABLE",
+        "MCP_READ_REJECTED",
+        "MCP_READ_TOO_LARGE",
+        "MCP_READ_FAILED"
+      ],
+      "examples": [
+        "openape page diff --reference 0 --working 1 --channel can0",
+        "openape mcp → tools/call calibration_page_diff {\"reference\":0,\"working\":1}"
+      ],
       "tests": [
-        {"path": "crates/cli/tests/calibration_cli.rs", "name": "page_diff_lists_only_the_differing_symbols"},
-        {"path": "crates/cli/tests/lease_via_daemon.rs", "name": "page_set_and_diff_carry_and_release_their_leases"}
+        {
+          "path": "crates/cli/tests/calibration_cli.rs",
+          "name": "page_diff_lists_only_the_differing_symbols"
+        },
+        {
+          "path": "crates/cli/tests/lease_via_daemon.rs",
+          "name": "page_set_and_diff_carry_and_release_their_leases"
+        },
+        {
+          "path": "crates/desktop-source/src/calibration_tools.rs",
+          "name": "page_diff_is_bounded_and_hides_raw_data"
+        },
+        {
+          "path": "crates/cli/tests/assisted.rs",
+          "name": "calibration_tool_group_rejects_paths_and_overflows_without_echo"
+        },
+        {
+          "path": "crates/desktop-source/src/calibration_tools.rs",
+          "name": "readonly_group_requires_selected_objects_and_fixed_bounds"
+        }
       ]
     },
     {
@@ -1281,19 +1767,233 @@
       "title": "数据集比较",
       "summary": "比较两份 dataset 文件的模式、地址和数值差异。",
       "human": [
-        {"kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "dataset", "detail": "openape dataset diff"}
+        {"kind":"desktop-ui","entry":"crates/ui-gpui/src/desktop/editor.rs","symbol":"Form::compare_datasets","detail":"标定页 → 页与数据集比较 → 比较数据集"},
+        {
+          "kind": "cli",
+          "entry": "crates/cli/src/main.rs",
+          "symbol": "dataset",
+          "detail": "openape dataset diff"
+        }
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "尚无 MCP 工具，登记至 P10.14。"},
+      "mcp": {
+        "status": "implemented",
+        "tool": "calibration_dataset_diff",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "left": {
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "elf_only",
+                      "with_a2l"
+                    ]
+                  },
+                  "entries": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "symbol": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 64,
+                          "pattern": "^[A-Za-z0-9_.]{1,64}$"
+                        },
+                        "address": {
+                          "type": "string",
+                          "minLength": 3,
+                          "maxLength": 10,
+                          "pattern": "^0[xX][0-9a-fA-F]{1,8}$"
+                        },
+                        "raw_hex": {
+                          "type": "string",
+                          "minLength": 2,
+                          "maxLength": 64,
+                          "pattern": "^[0-9a-fA-F]+$"
+                        }
+                      },
+                      "required": [
+                        "symbol",
+                        "address",
+                        "raw_hex"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "required": [
+                  "mode",
+                  "entries"
+                ],
+                "additionalProperties": false
+              },
+              "right": {
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "elf_only",
+                      "with_a2l"
+                    ]
+                  },
+                  "entries": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "symbol": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 64,
+                          "pattern": "^[A-Za-z0-9_.]{1,64}$"
+                        },
+                        "address": {
+                          "type": "string",
+                          "minLength": 3,
+                          "maxLength": 10,
+                          "pattern": "^0[xX][0-9a-fA-F]{1,8}$"
+                        },
+                        "raw_hex": {
+                          "type": "string",
+                          "minLength": 2,
+                          "maxLength": 64,
+                          "pattern": "^[0-9a-fA-F]+$"
+                        }
+                      },
+                      "required": [
+                        "symbol",
+                        "address",
+                        "raw_hex"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "required": [
+                  "mode",
+                  "entries"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "left",
+              "right"
+            ],
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN",
+            "MCP_READ_ARGUMENT",
+            "MCP_READ_TIMEOUT",
+            "MCP_READ_UNAVAILABLE",
+            "MCP_READ_REJECTED",
+            "MCP_READ_TOO_LARGE",
+            "MCP_READ_FAILED"
+          ]
+        }
+      },
       "cli": [
-        {"command": "openape dataset diff --left <f> --right <f>", "kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "dataset", "detail": "比较两份快照数据集"}
+        {
+          "command": "openape dataset diff --left <f> --right <f>",
+          "kind": "cli",
+          "entry": "crates/cli/src/main.rs",
+          "symbol": "dataset",
+          "detail": "比较两份快照数据集"
+        }
       ],
-      "contract": {"input": "左右 dataset 文件。", "result": "模式差异与逐项数值差异（不存在/不同）。", "errors": ["FaultCode 3xxx", "JSON 解析失败", "版本不支持"]},
-      "permissions": {"interaction_lease": false, "write_lease": false, "human_confirmation": false, "notes": "只读本地文件。"},
-      "operation_events": {"status": "gap", "current": "无统一操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "数据集比较事件按 P10.05b 接入。"},
-      "diagnostics": ["schema 版本", "模式不一致", "差异项清单"],
-      "examples": ["openape --json dataset diff --left a.json --right b.json"],
+      "contract": {
+        "input": "人工 CLI 读取两份 dataset 文件；MCP 只接受两份内联有界 dataset（模式一致、每份 1～64 条、每条地址 0x 加 1～8 位十六进制、raw_hex 为 1～32 字节），逐次人工确认，不接受路径、URL 或自动发现文件。",
+        "result": "有界 JSON：比较模式、两侧条数、总差异数、最多 32 条的稳定索引/符号/左右存在标志/是否变化及省略数；不含地址、raw 字节或任何文件路径。",
+        "errors": [
+          "FaultCode 3xxx",
+          "JSON 解析失败",
+          "版本不支持",
+          "MCP_ARGUMENT",
+          "MCP_DENIED",
+          "MCP_OFFLINE",
+          "MCP_EXPIRED",
+          "MCP_STOP",
+          "MCP_UNKNOWN",
+          "MCP_READ_ARGUMENT",
+          "MCP_READ_TIMEOUT",
+          "MCP_READ_UNAVAILABLE",
+          "MCP_READ_REJECTED",
+          "MCP_READ_TOO_LARGE",
+          "MCP_READ_FAILED"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "MCP 仅对调用方内联且经人工确认的有界数据复用 cal-core 的 dataset 比较模型，不读取任何本地文件、不访问设备、不申请权限。"
+      },
+      "operation_events": {
+        "status": "gap",
+        "current": "无统一操作事件。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "数据集比较事件按 P10.05b 接入。"
+      },
+      "diagnostics": [
+        "schema 版本",
+        "模式不一致",
+        "差异项清单",
+        "MCP_ARGUMENT",
+        "MCP_DENIED",
+        "MCP_OFFLINE",
+        "MCP_EXPIRED",
+        "MCP_STOP",
+        "MCP_UNKNOWN",
+        "MCP_READ_ARGUMENT",
+        "MCP_READ_TIMEOUT",
+        "MCP_READ_UNAVAILABLE",
+        "MCP_READ_REJECTED",
+        "MCP_READ_TOO_LARGE",
+        "MCP_READ_FAILED"
+      ],
+      "examples": [
+        "openape --json dataset diff --left a.json --right b.json",
+        "openape mcp → tools/call calibration_dataset_diff {\"left\":{\"mode\":\"with_a2l\",\"entries\":[{\"symbol\":\"cal_kp\",\"address\":\"0x00001000\",\"raw_hex\":\"0000c03f\"}]},\"right\":{\"mode\":\"with_a2l\",\"entries\":[{\"symbol\":\"cal_kp\",\"address\":\"0x00001000\",\"raw_hex\":\"00002040\"}]}}"
+      ],
       "tests": [
-        {"path": "crates/cli/tests/calibration_cli.rs", "name": "dataset_diff_names_the_mismatch_when_modes_differ"}
+        {
+          "path": "crates/cli/tests/calibration_cli.rs",
+          "name": "dataset_diff_names_the_mismatch_when_modes_differ"
+        },
+        {
+          "path": "crates/desktop-source/src/calibration_tools.rs",
+          "name": "dataset_diff_hides_addresses_and_raw_bytes"
+        },
+        {
+          "path": "crates/proto/src/lib.rs",
+          "name": "calibration_dataset_inputs_are_inline_bounded_and_mode_matched"
+        },
+        {
+          "path": "crates/cli/tests/assisted.rs",
+          "name": "calibration_tool_group_rejects_paths_and_overflows_without_echo"
+        },
+        {
+          "path": "crates/desktop-source/src/calibration_tools.rs",
+          "name": "readonly_group_requires_selected_objects_and_fixed_bounds"
+        }
       ]
     },
     {
@@ -1628,20 +2328,64 @@
       "title": "适配配置校验",
       "summary": "dry-run 校验配置文档，不开设备、不写入、不改变代次。",
       "human": [
-        {"kind": "cli", "entry": "crates/cli/src/interactive.rs", "symbol": "Session::call", "detail": "openape session op=check"}
+        {"kind": "cli", "entry": "crates/cli/src/interactive.rs", "symbol": "Session::call", "detail": "openape session op=check"},
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/assist.rs",
+          "symbol": "Workspace::assist_bar",
+          "detail": "本机协作栏逐次审批内联配置预校验"
+        }
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "尚无 MCP 工具，登记至 P10.14。"},
+      "mcp": {
+        "status": "implemented",
+        "tool": "adapter_config_check",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "toml": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 65536
+              }
+            },
+            "required": ["toml"],
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN",
+            "MCP_READ_ARGUMENT",
+            "MCP_READ_TIMEOUT",
+            "MCP_READ_UNAVAILABLE",
+            "MCP_READ_REJECTED",
+            "MCP_READ_TOO_LARGE",
+            "MCP_READ_FAILED"
+          ]
+        }
+      },
       "cli": [
         {"command": "openape session（op=check，toml=...）", "kind": "cli", "entry": "crates/cli/src/interactive.rs", "symbol": "Session::call", "detail": "dry-run 校验配置"}
       ],
-      "contract": {"input": "完整配置 TOML 文档。", "result": "ConfigCheck：valid、字段位置、原因与建议；不改变有效配置。", "errors": ["schema 版本", "未知字段", "字段值错误"]},
-      "permissions": {"interaction_lease": false, "write_lease": false, "human_confirmation": false, "notes": "只读校验，不打开设备。"},
+      "contract": {"input": "完整配置 TOML 文档。", "result": "ConfigCheck：valid、字段位置、原因与建议；不改变有效配置。MCP 返回有界脱敏 JSON。", "errors": ["schema 版本", "未知字段", "字段值错误"]},
+      "permissions": {"interaction_lease": false, "write_lease": false, "human_confirmation": true, "notes": "只读校验，不开设备、不写入、不改变代次；CLI 可直接 dry-run，MCP 逐次人工确认后仅查询主通道。"},
       "operation_events": {"status": "gap", "current": "无统一操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "配置校验事件按 P10.05b 接入。"},
       "diagnostics": ["invalid_config", "字段行/列", "允许值与原因"],
-      "examples": ["openape session → {\"request_id\":3,\"op\":\"check\",\"toml\":\"schema_version = 2\\n\"}"],
+      "examples": ["openape session → {\"request_id\":3,\"op\":\"check\",\"toml\":\"schema_version = 2\\n\"}", "openape mcp → tools/call adapter_config_check {\"toml\":\"schema_version = 2\\n\"}"],
       "tests": [
         {"path": "crates/daemon/tests/config_tx.rs", "name": "a_dry_run_check_opens_nothing_writes_nothing_and_keeps_the_revision"},
-        {"path": "crates/daemon/tests/config_tx.rs", "name": "a_rejected_document_names_the_field_and_changes_nothing"}
+        {"path": "crates/daemon/tests/config_tx.rs", "name": "a_rejected_document_names_the_field_and_changes_nothing"},
+        {"path": "crates/proto/src/lib.rs", "name": "config_check_action_is_inline_bounded_and_never_echoes_secret"},
+        {"path": "crates/cli/tests/assisted.rs", "name": "adapter_config_check_validates_schema_and_uses_check_handshake"},
+        {"path": "crates/desktop-source/src/assist.rs", "name": "config_check_summary_hides_inline_document_and_maps_capability"},
+        {"path": "crates/desktop-source/src/assist_read.rs", "name": "config_check_rejects_invalid_input_before_connecting"},
+        {"path": "crates/desktop-source/src/assist_read/extra.rs", "name": "config_check_render_is_whitelisted_bounded_and_redacted"}
       ]
     },
     {
@@ -3740,6 +4484,113 @@
         {
           "path": "crates/desktop-source/tests/project_export.rs",
           "name": "signal_profile_whitelists_content_and_binds_local_definitions"
+        }
+      ]
+    },
+    {
+      "id": "project.binding_preview",
+      "domain": "project",
+      "title": "共享人工生成的绑定预览",
+      "summary": "只读复核当前便携包、显式设备重映射与本机定义，返回有界脱敏绑定报告。",
+      "human": [
+        {
+          "kind": "desktop-source",
+          "entry": "crates/desktop-source/src/project.rs",
+          "symbol": "preview_project_bindings",
+          "detail": "两种工程导入用途共用的只读绑定预览"
+        },
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/settings.rs",
+          "symbol": "preview_bindings",
+          "detail": "工程面板按当前包、映射与本机定义生成只读预览"
+        }
+      ],
+      "mcp": {
+        "status": "implemented",
+        "tool": "project_binding_preview",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "channels": {
+                "type": "string",
+                "maxLength": 16384
+              },
+              "objects": {
+                "type": "string",
+                "maxLength": 16384
+              }
+            },
+            "required": [
+              "channels",
+              "objects"
+            ],
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_READ_FAILED"
+          ]
+        }
+      },
+      "cli": [],
+      "cli_note": "绑定映射由 MCP 提供，便携包路径和本机目录只能由桌面持有。",
+      "contract": {
+        "input": "channels 与 objects 为有界显式重映射文本，不含路径；须与桌面已生成的同源预览一致。",
+        "result": "只读返回版本化脱敏 JSON：用途、格式版本、包摘要、汇总与逐项绑定；不导入、不写盘或设备。",
+        "errors": [
+          "MCP_ARGUMENT",
+          "MCP_DENIED",
+          "MCP_OFFLINE",
+          "MCP_EXPIRED",
+          "MCP_STOP",
+          "MCP_READ_FAILED"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "须先由人工在桌面生成当前包、映射和本机目录的绑定预览，再逐次批准；快照或包内容变化即拒绝。"
+      },
+      "operation_events": {
+        "status": "partial",
+        "current": "桌面协作栏显示绑定预览意图、人工确认与回执。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+      },
+      "diagnostics": [
+        "MCP_ARGUMENT",
+        "MCP_DENIED",
+        "MCP_OFFLINE",
+        "MCP_EXPIRED",
+        "MCP_STOP",
+        "MCP_READ_FAILED"
+      ],
+      "examples": [
+        "在工程配置中填写重映射并点击“生成绑定预览”",
+        "按同一映射调用 project_binding_preview，并在桌面确认本次"
+      ],
+      "tests": [
+        {
+          "path": "crates/desktop-source/tests/project_export.rs",
+          "name": "binding_preview_is_shared_read_only_and_hides_paths"
+        },
+        {
+          "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
+          "name": "binding_preview_is_bound_and_redacted"
+        },
+        {
+          "path": "crates/ui-gpui/src/desktop/assist.rs",
+          "name": "binding_preview_approval_checks_request_and_current_snapshot"
         }
       ]
     }

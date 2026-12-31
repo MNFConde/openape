@@ -29,6 +29,7 @@ enum Fault {
     Acquire,
     Read,
     Prepare,
+    WrongLength,
     Batch,
     BatchRejected,
     Release,
@@ -203,7 +204,8 @@ impl CalibrationView for Mock {
             symbol: input.symbol,
             address: format!("0x{:08x}", 0x1000 + input.values.len()),
             len: u32::try_from(input.values.len()).unwrap_or(u32::MAX),
-            data_hex: "00".to_owned(),
+            data_hex: "00"
+                .repeat(input.values.len() + usize::from(state.fault == Some(Fault::WrongLength))),
             value: input.values.first().copied(),
             ..Default::default()
         };
@@ -902,18 +904,20 @@ async fn rpc_failures_and_rejected_batches_are_not_retried() {
     );
     assert_eq!(harness.mock.snapshot().reads_seen.len(), 1);
 
-    let harness = start(fault_state(Fault::Prepare)).await;
-    let mut editor = seeded(&harness).await;
-    assert!(
-        call(&mut editor, Action::Commit("cal_kp = 2.5".to_owned()))
-            .await
-            .is_err()
-    );
-    let observed = harness.mock.snapshot();
-    assert_eq!(observed.prepares.len(), 1);
-    assert!(observed.batches.is_empty());
+    for fault in [Fault::Prepare, Fault::WrongLength] {
+        let harness = start(fault_state(fault)).await;
+        let mut editor = seeded(&harness).await;
+        assert!(
+            call(&mut editor, Action::Commit("cal_kp = 2.5".to_owned()))
+                .await
+                .is_err()
+        );
+        let observed = harness.mock.snapshot();
+        assert_eq!(observed.prepares.len(), 1);
+        assert!(observed.batches.is_empty());
 
-    assert!(editor.draft("cal_kp").is_some(), "预检失败仍可修订");
+        assert!(editor.draft("cal_kp").is_some(), "预检失败仍可修订");
+    }
     for fault in [Fault::Batch, Fault::BatchRejected] {
         let harness = start(fault_state(fault)).await;
         let mut editor = seeded(&harness).await;

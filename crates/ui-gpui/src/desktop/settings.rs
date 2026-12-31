@@ -8,9 +8,10 @@ use gpui::component::{
 use location::locate_config_issue;
 use openape_desktop_source::{
     project::{
-        BindingReport, DEFAULT_LOGICAL_CHANNEL, DeviceRemap, ExportPreview, ExportPurpose,
-        ImportedProject, Layout, LocalCatalog, LocalChannel, LocalObject, PreparedExport,
-        import_project, import_project_remapped, prepare_export,
+        BindingPreview, BindingReport, DEFAULT_LOGICAL_CHANNEL, DeviceRemap, ExportPreview,
+        ExportPurpose, ImportedProject, Layout, LocalCatalog, LocalChannel, LocalObject,
+        PreparedExport, import_project, import_project_remapped, prepare_export,
+        preview_project_bindings,
     },
     settings::{Action, EventDirectory, Snapshot as ProjectSnapshot, execute},
 };
@@ -24,6 +25,7 @@ enum Pending {
     Configure,
     Events,
     Preview,
+    BindingPreview,
     Export,
     Import,
 }
@@ -55,6 +57,14 @@ struct ExportPreviewState {
     destination: PathBuf,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct BindingApprovalSnapshot {
+    pub(super) package: PathBuf,
+    pub(super) remap: DeviceRemap,
+    pub(super) local: LocalCatalog,
+    pub(super) preview: BindingPreview,
+}
+
 pub(super) struct Settings {
     model: Entity<WorkspaceModel>,
     document: Entity<TextareaState>,
@@ -63,11 +73,14 @@ pub(super) struct Settings {
     _draft_observer: Subscription,
     _package_observer: Subscription,
     _folder_observer: Subscription,
+    _remap_channels_observer: Subscription,
+    _remap_objects_observer: Subscription,
     package: Entity<InputState>,
     folder: Entity<InputState>,
     import_folder: Entity<InputState>,
     remap_channels: Entity<InputState>,
     remap_objects: Entity<InputState>,
+    binding_preview: Option<BindingApprovalSnapshot>,
     binding_report: Option<BindingReport>,
     page_name: Entity<InputState>,
     directory: EventDirectory,
@@ -96,6 +109,17 @@ impl Settings {
             .new(|cx| InputState::new(window, cx).placeholder("工程目录绝对路径（依赖解析基准）"));
         let package_observer = cx.observe(&package, |_, _, cx| cx.notify());
         let folder_observer = cx.observe(&folder, |_, _, cx| cx.notify());
+        let remap_channels = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("通道映射，源=本地；多项用 ; 分隔，例如 A=local-a; B=local-b")
+        });
+        let remap_objects = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(
+                "对象映射，源/对象=本地/对象；多项用 ; 分隔，例如 A/xcp:rpm=B/xcp:local_rpm",
+            )
+        });
+        let remap_channels_observer = cx.observe(&remap_channels, |_, _, cx| cx.notify());
+        let remap_objects_observer = cx.observe(&remap_objects, |_, _, cx| cx.notify());
         let applied_config = (!config.trim().is_empty()).then_some(config);
         let mut panel = Self {
             model,
@@ -105,20 +129,16 @@ impl Settings {
             _draft_observer: draft_observer,
             _package_observer: package_observer,
             _folder_observer: folder_observer,
+            _remap_channels_observer: remap_channels_observer,
+            _remap_objects_observer: remap_objects_observer,
             package,
             folder,
             import_folder: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("不存在或为空的导入目标绝对路径")
             }),
-            remap_channels: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("通道映射，源=本地；多项用 ; 分隔，例如 A=local-a; B=local-b")
-            }),
-            remap_objects: cx.new(|cx| {
-                InputState::new(window, cx).placeholder(
-                    "对象映射，源/对象=本地/对象；多项用 ; 分隔，例如 A/xcp:rpm=B/xcp:local_rpm",
-                )
-            }),
+            remap_channels,
+            remap_objects,
+            binding_preview: None,
             binding_report: None,
             page_name: cx.new(|cx| InputState::new(window, cx).placeholder("当前工况的新名称")),
             directory: Default::default(),
@@ -289,6 +309,103 @@ impl Settings {
         }
         let state = self.export_preview.as_ref()?;
         (!state.destination.exists()).then_some((&state.prepared, &state.destination))
+    }
+
+    fn binding_preview_is_current(&self, cx: &App) -> bool {
+        if self.busy() {
+            return false;
+        }
+        let Some(state) = self.binding_preview.as_ref() else {
+            return false;
+        };
+        let package = PathBuf::from(self.package.read(cx).value().trim());
+        if package != state.package {
+            return false;
+        }
+        let remap = match DeviceRemap::parse(
+            &self.remap_channels.read(cx).value(),
+            &self.remap_objects.read(cx).value(),
+        ) {
+            Ok(remap) => remap,
+            Err(_) => return false,
+        };
+        remap == state.remap && self.local_catalog(cx) == state.local
+    }
+
+    pub(super) fn binding_preview_snapshot(&self, cx: &App) -> Option<BindingApprovalSnapshot> {
+        self.binding_preview_is_current(cx)
+            .then(|| self.binding_preview.clone())
+            .flatten()
+    }
+
+    fn preview_bindings(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        let package = PathBuf::from(self.package.read(cx).value().trim());
+        if !package.is_absolute() {
+            self.binding_preview = None;
+            self.message = "绑定预览需要便携包的绝对路径".into();
+            cx.notify();
+            return;
+        }
+        let remap = match DeviceRemap::parse(
+            &self.remap_channels.read(cx).value(),
+            &self.remap_objects.read(cx).value(),
+        ) {
+            Ok(remap) => remap,
+            Err(error) => {
+                self.binding_preview = None;
+                self.message = format!("重映射输入无效，未生成绑定预览：{error}");
+                cx.notify();
+                return;
+            }
+        };
+        let local = self.local_catalog(cx);
+        let package_for_task = package.clone();
+        let remap_for_task = remap.clone();
+        let local_for_task = local.clone();
+        self.pending = Pending::BindingPreview;
+        self.binding_preview = None;
+        self.message =
+            "正在按当前包、显式映射和本机定义生成只读绑定预览；不导入、不写盘或设备…".into();
+        cx.notify();
+        let task = tokio::task::spawn_blocking(move || {
+            preview_project_bindings(&package_for_task, &local_for_task, &remap_for_task)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            let _ = this.update(cx, |panel, cx| {
+                panel.pending = Pending::None;
+                match result {
+                    Ok(preview) => {
+                        let summary = preview.report.summary();
+                        panel.message = format!(
+                            "已生成只读绑定预览：已绑定 {} · 缺失 {} · 歧义 {} · 不兼容 {}；尚未导入或写设备，MCP 须经人工再次确认。",
+                            summary.bound,
+                            summary.missing,
+                            summary.ambiguous,
+                            summary.incompatible,
+                        );
+                        panel.binding_preview = Some(BindingApprovalSnapshot {
+                            package,
+                            remap,
+                            local,
+                            preview,
+                        });
+                    }
+                    Err(error) => {
+                        panel.binding_preview = None;
+                        panel.message = format!("绑定预览失败，尚未导入、写盘或写设备：{error}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn export_preview_is_current(&self, cx: &App) -> bool {
@@ -698,6 +815,60 @@ impl Settings {
             .into_any_element()
     }
 
+    fn binding_preview_section(&self, cx: &App) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let warning = cx.theme().warning;
+        let Some(state) = self.binding_preview.as_ref() else {
+            return div()
+                .text_xs()
+                .text_color(muted)
+                .child("先按当前便携包和显式重映射生成只读绑定预览；预览不导入、不写盘或设备。MCP 只能按同一映射申请共享，并须人工确认。")
+                .into_any_element();
+        };
+        if !self.binding_preview_is_current(cx) {
+            return div()
+                .text_xs()
+                .text_color(warning)
+                .child(
+                    "绑定预览已过期：便携包、重映射输入或本机定义已变化。请重新生成后再授权共享。",
+                )
+                .into_any_element();
+        }
+        let summary = state.preview.report.summary();
+        let digest = state
+            .preview
+            .package_digest
+            .chars()
+            .take(12)
+            .collect::<String>();
+        let lines = state.preview.report.display_lines();
+        v_flex()
+            .gap_1()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded_md()
+            .px_2()
+            .py_2()
+            .child(div().text_xs().text_color(muted).child(format!(
+                "只读绑定预览 · {} v{} · 包摘要 {digest}… · 已绑定 {} · 缺失 {} · 歧义 {} · 不兼容 {}",
+                state.preview.purpose.label(),
+                state.preview.format_version,
+                summary.bound,
+                summary.missing,
+                summary.ambiguous,
+                summary.incompatible,
+            )))
+            .child(
+                v_flex()
+                    .id("project-binding-preview")
+                    .max_h(px(180.))
+                    .overflow_y_scroll()
+                    .gap_1()
+                    .children(lines.into_iter().map(|line| div().text_xs().child(line))),
+            )
+            .into_any_element()
+    }
+
     fn binding_report_section(&self, cx: &App) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let Some(report) = self.binding_report.as_ref() else {
@@ -827,6 +998,19 @@ impl Settings {
                     .text_color(muted)
                     .child("重映射仅用于导入布局与共享配置：按稳定 ID 显式映射，多项用 ; 分隔；未填写的引用保持原样并在下方报告，禁止按显示名猜绑。"),
             )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().w(px(96.)).child("绑定预览"))
+                    .child(
+                        Button::new("preview-bindings")
+                            .label("生成绑定预览")
+                            .disabled(busy)
+                            .loading(self.pending == Pending::BindingPreview)
+                            .on_click(cx.listener(|this, _, _, cx| this.preview_bindings(cx))),
+                    ),
+            )
+            .child(self.binding_preview_section(cx))
             .child(
                 h_flex()
                     .gap_2()

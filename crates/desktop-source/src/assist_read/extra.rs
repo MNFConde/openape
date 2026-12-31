@@ -109,6 +109,22 @@ pub(super) async fn read(
     }
 }
 
+pub(super) async fn check_config(
+    channel: tonic::transport::Channel,
+    toml: &str,
+) -> Result<String, String> {
+    let mut client = p::adapter_config_client::AdapterConfigClient::new(channel)
+        .max_decoding_message_size(MAX_RPC_MESSAGE_BYTES);
+    let reply = client
+        .check(p::ConfigDocument {
+            toml: toml.to_owned(),
+        })
+        .await
+        .map_err(map_status)?
+        .into_inner();
+    render_config_check(reply)
+}
+
 fn bounded_identifier(sanitizer: &mut Sanitizer, raw: &str, max_chars: usize) -> String {
     let text = sanitizer.text(raw, max_chars);
     let mut replaced = false;
@@ -536,6 +552,50 @@ fn render_config(config: p::EffectiveConfig) -> Result<String, String> {
         OutputFlags::default(),
         data,
     )
+}
+
+#[derive(Serialize)]
+struct ConfigCheckData {
+    valid: bool,
+    change_class: &'static str,
+    digest: String,
+    origins_total: usize,
+    notes_total: usize,
+}
+
+fn render_config_check(reply: p::ConfigCheck) -> Result<String, String> {
+    // TOML 解析错误可能原样包含整行输入。只返回固定类别和计数。
+    let mut sanitizer = Sanitizer::default();
+    sanitizer.flags.redacted =
+        !reply.message.is_empty() || !reply.origins.is_empty() || !reply.notes.is_empty();
+    let data = ConfigCheckData {
+        valid: reply.valid,
+        change_class: config_check_change_class(&reply.change_class),
+        digest: config_check_digest(&reply.digest, &mut sanitizer),
+        origins_total: reply.origins.len(),
+        notes_total: reply.notes.len(),
+    };
+    encode("adapter.config_check", sanitizer.flags, data)
+}
+
+fn config_check_change_class(raw: &str) -> &'static str {
+    match raw.trim() {
+        "unchanged" => "unchanged",
+        "mapping" => "mapping",
+        "reconnect" => "reconnect",
+        _ => "unknown",
+    }
+}
+
+fn config_check_digest(raw: &str, sanitizer: &mut Sanitizer) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    if raw.len() == 64 && raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return raw.to_owned();
+    }
+    sanitizer.flags.redacted = true;
+    REDACTED.to_owned()
 }
 
 fn connection_kind(
@@ -1242,5 +1302,43 @@ mod tests {
         }
         assert!(!raw.contains("SECRET"));
         assert!(!raw.contains("alice"));
+    }
+
+    #[test]
+    fn config_check_render_is_whitelisted_bounded_and_redacted() {
+        let raw = render_config_check(p::ConfigCheck {
+            valid: false,
+            message: "invalid field PRIVATE_NAME".to_owned(),
+            change_class: "PRIVATE_NAME".to_owned(),
+            digest: "ab".repeat(32),
+            origins: vec!["PRIVATE_NAME".into()],
+            notes: vec!["PRIVATE_NAME".into()],
+        })
+        .expect("配置校验");
+        let json: serde_json::Value = serde_json::from_str(&raw).expect("有效 JSON");
+        assert_eq!(json["capability"], "adapter.config_check");
+        assert_eq!(json["redacted"], true);
+        assert_eq!(json["data"]["valid"], false);
+        assert_eq!(json["data"]["change_class"], "unknown");
+        assert_eq!(json["data"]["digest"], "ab".repeat(32));
+        assert_eq!(json["data"]["origins_total"], 1);
+        assert_eq!(json["data"]["notes_total"], 1);
+        assert_eq!(json["data"].as_object().expect("数据字段").len(), 5);
+        assert!(!raw.contains("PRIVATE_NAME"));
+        let bad_digest = render_config_check(p::ConfigCheck {
+            valid: true,
+            message: String::new(),
+            change_class: "mapping".to_owned(),
+            digest: "/home/alice/digest token=DIGEST_SECRET".to_owned(),
+            origins: Vec::new(),
+            notes: Vec::new(),
+        })
+        .expect("摘要校验");
+        let json: serde_json::Value = serde_json::from_str(&bad_digest).expect("有效 JSON");
+        assert_eq!(json["redacted"], true);
+        assert_eq!(json["data"]["digest"], REDACTED);
+        assert_eq!(json["data"]["change_class"], "mapping");
+        assert!(!bad_digest.contains("DIGEST_SECRET"));
+        assert!(!bad_digest.contains("alice"));
     }
 }

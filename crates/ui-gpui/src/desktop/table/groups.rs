@@ -687,6 +687,9 @@ impl Render for GroupManager {
                     .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .id(("group-summary", index))
+                    .role(gpui::accesskit::Role::Label)
+                    .aria_value(summary.clone())
                     .child(summary),
             );
             let group = name.clone();
@@ -949,6 +952,9 @@ impl Render for GroupManager {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
+                    .id("group-settings-status")
+                    .role(gpui::accesskit::Role::Label)
+                    .aria_value(notice.clone())
                     .child(notice),
             )
             .into_any_element()

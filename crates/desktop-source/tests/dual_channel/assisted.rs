@@ -751,3 +751,126 @@ async fn live_history_requires_explicit_duration_and_stops_on_revocation() {
     assert!(tx.is_closed());
     assert_eq!(reader.read_line(&mut line).await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn binding_preview_is_bound_and_redacted() -> Result<(), Box<dyn std::error::Error>> {
+    use openape_desktop_source::{
+        portable::ExportPurpose,
+        project::{DeviceRemap, LocalCatalog, prepare_export, preview_project_bindings},
+    };
+    use tokio::io::AsyncReadExt;
+
+    let root = std::env::temp_dir().join(format!(
+        "openape-binding-preview-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root)?;
+    let package = root.join("private-binding-preview.openape");
+    let layout = Layout::capture(&Workbench::new(NonZeroUsize::MIN));
+    prepare_export(
+        "schema_version = 2",
+        &layout,
+        &root,
+        ExportPurpose::SignalProfile,
+    )?
+    .export(&package)?;
+    let local = LocalCatalog::default();
+    let remap = DeviceRemap::default();
+    let approved = preview_project_bindings(&package, &local, &remap).expect("生成同源预览");
+
+    let (intent, mut client) = file_or_device_request(p::AssistedAction::ProjectBindingPreview {
+        channels: String::new(),
+        objects: String::new(),
+    })
+    .await;
+    let (_stop, rx) = oneshot::channel();
+    let (result, ()) = tokio::join!(
+        intent.share_binding_preview(
+            package.clone(),
+            local.clone(),
+            remap.clone(),
+            approved.clone(),
+            rx,
+        ),
+        acknowledge(&mut client),
+    );
+    let text = result.expect("确认后共享");
+    assert_eq!(text, approved.to_json().expect("稳定 JSON"));
+    let mut wire = String::new();
+    client.read_to_string(&mut wire).await?;
+    assert_eq!(
+        serde_json::from_str::<Result<String, String>>(&wire)?,
+        Ok(text.clone())
+    );
+    let forbidden = root.to_str().expect("临时路径");
+    assert!(!text.contains(forbidden));
+    assert!(!wire.contains(forbidden));
+
+    let (intent, mut client) = file_or_device_request(p::AssistedAction::ProjectBindingPreview {
+        channels: "A=B".into(),
+        objects: String::new(),
+    })
+    .await;
+    let (_stop, rx) = oneshot::channel();
+    let error = intent
+        .share_binding_preview(
+            package.clone(),
+            local.clone(),
+            remap.clone(),
+            approved.clone(),
+            rx,
+        )
+        .await
+        .expect_err("请求映射与人工快照不一致");
+    assert!(error.starts_with("MCP_ARGUMENT"), "{error}");
+    let mut wire = String::new();
+    client.read_to_string(&mut wire).await?;
+    assert!(!wire.contains(forbidden));
+    assert_eq!(
+        serde_json::from_str::<Result<String, String>>(&wire)?,
+        Err(error)
+    );
+
+    let mut stale = approved.clone();
+    stale.package_digest = "0".repeat(64);
+    let (intent, mut client) = file_or_device_request(p::AssistedAction::ProjectBindingPreview {
+        channels: String::new(),
+        objects: String::new(),
+    })
+    .await;
+    let (_stop, rx) = oneshot::channel();
+    let (result, ()) = tokio::join!(
+        intent.share_binding_preview(package.clone(), local.clone(), remap.clone(), stale, rx,),
+        acknowledge(&mut client),
+    );
+    let error = result.expect_err("包内容变化后旧预览失效");
+    assert!(error.starts_with("MCP_READ_FAILED"), "{error}");
+    let mut wire = String::new();
+    client.read_to_string(&mut wire).await?;
+    assert!(!wire.contains(forbidden));
+    assert_eq!(
+        serde_json::from_str::<Result<String, String>>(&wire)?,
+        Err(error)
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut bad = TcpStream::connect(listener.local_addr()?).await?;
+    let mut bytes = serde_json::to_vec(&p::AssistedAction::ProjectBindingPreview {
+        channels: "A=B\nA=C".into(),
+        objects: String::new(),
+    })?;
+    bytes.push(b'\n');
+    bad.write_all(&bytes).await?;
+    let error = Intent::accept(listener)
+        .await
+        .err()
+        .expect("重复源不得生成待确认意图");
+    assert!(error.starts_with("MCP_ARGUMENT"), "{error}");
+    drop(bad);
+
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

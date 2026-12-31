@@ -1,4 +1,5 @@
 //! 标定对话框只编辑物理值。提交需要再次确认完全相同的文本。
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _, WindowExt,
@@ -9,7 +10,7 @@ use gpui::{
     },
     *,
 };
-use openape_desktop_source::editor::{Action, Editor};
+use openape_desktop_source::editor::{Action, CalibrationSnapshot, Editor};
 use openape_workbench::AccessScope;
 
 enum PageSelection {
@@ -29,9 +30,11 @@ fn action_scope(action: &Action) -> AccessScope {
 
 pub(super) struct Form {
     model: Entity<super::WorkspaceModel>,
-    editor: Option<Editor>,
+    pub(super) editor: Option<Editor>,
     names: Entity<InputState>,
     filter: Entity<InputState>,
+    comparisons: bool,
+    sides: [Entity<InputState>; 2],
     _filter_events: Subscription,
     _names_events: Subscription,
     dedicated: bool,
@@ -71,6 +74,9 @@ impl Form {
         });
         Self {
             filter,
+            comparisons: false,
+            sides: ["参考页号或左侧数据集 JSON", "工作页号或右侧数据集 JSON"]
+                .map(|title| cx.new(|cx| InputState::new(window, cx).placeholder(title))),
             _filter_events: filter_events,
             _names_events: names_events,
             dedicated: false,
@@ -269,6 +275,21 @@ impl Form {
         self.names.read(cx).value().to_string()
     }
 
+    pub(super) fn assist_calibration_snapshot(&self) -> Result<CalibrationSnapshot, String> {
+        self.editor
+            .as_ref()
+            .map(Editor::snapshot)
+            .ok_or_else(|| "MCP_STOP: 标定编辑器忙，需等待当前操作".into())
+    }
+
+    pub(super) fn assist_calibration_selection(&self, cx: &App) -> Result<Vec<String>, String> {
+        let text = self.names.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            return Err("MCP_STOP: 当前标定选量为空，需重新审批".into());
+        }
+        manual_symbols(&text).map_err(|_| "MCP_STOP: 当前标定选量无效，需重新审批".into())
+    }
+
     pub(super) fn load_selection(
         &mut self,
         expected: &str,
@@ -423,6 +444,55 @@ impl Form {
             }
             cx.notify();
         }
+    }
+
+    fn compare_datasets(&mut self, cx: &mut Context<Self>) {
+        self.confirmation = None;
+        self.report = Editor::compare_datasets(
+            &self.sides[0].read(cx).value(),
+            &self.sides[1].read(cx).value(),
+        )
+        .unwrap_or_else(|error| error);
+        cx.notify();
+    }
+
+    fn compare_pages(&mut self, cx: &mut Context<Self>) {
+        self.confirmation = None;
+        if !self.model.read(cx).access.allows(AccessScope::Device) {
+            return;
+        }
+        let [Ok(reference), Ok(working)] = self
+            .sides
+            .each_ref()
+            .map(|input| input.read(cx).value().trim().parse::<u8>())
+        else {
+            self.report = "请输入 0～255 的参考页号和工作页号".into();
+            cx.notify();
+            return;
+        };
+        let Some(mut editor) = self.editor.take() else {
+            return;
+        };
+        self.report = format!("正在比较页 {reference} 与 {working}，等待恢复回执");
+        cx.notify();
+        let task = tokio::spawn(async move {
+            let result = editor.compare_pages(reference, working).await;
+            (editor, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok((editor, report)) => {
+                        view.editor = Some(editor);
+                        view.report = report.unwrap_or_else(|error| error);
+                    }
+                    Err(_) => view.report = "页比较中断，请核对设备当前页和写权".into(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn add_symbol(&mut self, symbol: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -652,6 +722,46 @@ impl Render for Form {
                     selected.len(),
                     self.available.len()
                 ))
+                .child(
+                    Button::new("compare-toggle")
+                        .xsmall()
+                        .label(if self.comparisons {
+                            "收起差异比较"
+                        } else {
+                            "页与数据集比较"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.comparisons = !this.comparisons;
+                            cx.notify();
+                        })),
+                )
+                .when(self.comparisons, |column| {
+                    column
+                        .child(Input::new(&self.sides[0]).aria_label("参考页号或左侧数据集 JSON"))
+                        .child(Input::new(&self.sides[1]).aria_label("工作页号或右侧数据集 JSON"))
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("compare-pages")
+                                        .xsmall()
+                                        .label("切页比较并恢复")
+                                        .disabled(!device_allowed || self.editor.is_none())
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.compare_pages(cx)),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("compare-datasets")
+                                        .xsmall()
+                                        .label("比较数据集")
+                                        .disabled(self.editor.is_none())
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.compare_datasets(cx)),
+                                        ),
+                                ),
+                        )
+                })
                 .child(Input::new(&self.filter).aria_label("筛选标定量"))
                 .child(list)
                 .child(

@@ -155,7 +155,7 @@ pub enum OperationClass {
     Query,
     /// 会改变 ECU 状态或设备配置的写入。
     Write,
-    /// 只读或本地操作，但执行前仍须人工确认。
+    /// 需人工确认的操作，含只读、本地或临时切页。
     Gated,
 }
 
@@ -168,6 +168,8 @@ pub enum StepKind {
     Read,
     /// 写入设备。
     Write,
+    /// 临时切换设备标定页，必须恢复并回读原页。
+    PageSwitch,
 }
 
 /// 计划中的单个步骤。
@@ -363,7 +365,11 @@ impl Intent {
                 }
             }
             OperationClass::Query => {
-                if self.steps.iter().any(|step| step.kind == StepKind::Write) {
+                if self
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step.kind, StepKind::Write | StepKind::PageSwitch))
+                {
                     return Err(SafetyError::InvalidIntent(
                         "查询操作不能包含写入步骤".into(),
                     ));
@@ -1843,7 +1849,10 @@ impl Safety {
         if self.operations[index].started_at_ms.is_none() {
             self.operations[index].started_at_ms = Some(at_ms);
         }
-        if self.operations[index].intent.steps[next].kind == StepKind::Write {
+        if matches!(
+            self.operations[index].intent.steps[next].kind,
+            StepKind::Write | StepKind::PageSwitch
+        ) {
             self.operations[index].device_write_started = true;
         }
         let progress = self.operations[index].progress();

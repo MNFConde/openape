@@ -2283,3 +2283,6 @@ async fn journal_result_failure_keeps_later_takeover_quarantined() {
 
 #[path = "transaction/interaction.rs"]
 mod interaction;
+
+#[path = "transaction/pages.rs"]
+mod pages;

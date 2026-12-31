@@ -119,7 +119,7 @@ impl CalibrationView for Mock {
             symbol: input.symbol,
             address: "0x1000".to_owned(),
             len: u32::try_from(input.values.len()).unwrap_or(u32::MAX),
-            data_hex: "00".to_owned(),
+            data_hex: "00".repeat(input.values.len()),
             ..Default::default()
         }))
     }

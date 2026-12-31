@@ -23,6 +23,10 @@ fn assisted_tools_validate_before_sending_and_ignore_notifications() {
         .expect("MCP");
     let mut stdin = process.stdin.take().expect("stdin");
     let args = json!({"symbol":"cal_kp","expected":1.5,"value":2.5});
+    let too_many_channels = (0..65)
+        .map(|index| format!("c{index}=d{index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     for request in [
         json!({"id":1,"method":"tools/list"}),
         json!({"method":"tools/call","params":{"name":"session_status"}}),
@@ -31,6 +35,11 @@ fn assisted_tools_validate_before_sending_and_ignore_notifications() {
         json!({"id":4,"method":"tools/call","params":{"name":"calibration_write","arguments":{"symbol":"cal_kp","expected":1.5}}}),
         json!({"id":5,"method":"tools/call","params":{"name":"calibration_write","arguments":{"symbol":"cal_kp","expected":"1.5","value":2.5}}}),
         json!({"id":6,"method":"tools/call","params":{"name":"calibration_write","arguments":args}}),
+        json!({"id":7,"method":"tools/call","params":{"name":"project_binding_preview","arguments":{"channels":""}}}),
+        json!({"id":8,"method":"tools/call","params":{"name":"project_binding_preview","arguments":{"channels":too_many_channels,"objects":""}}}),
+        json!({"id":9,"method":"tools/call","params":{"name":"project_binding_preview","arguments":{"channels":"A=B\nA=C","objects":""}}}),
+        json!({"id":10,"method":"tools/call","params":{"name":"project_binding_preview","arguments":{"channels":"A=B\u{0}","objects":""}}}),
+        json!({"id":11,"method":"tools/call","params":{"name":"project_binding_preview","arguments":{"channels":"","objects":"","path":"/private/file.openape"}}}),
     ] {
         writeln!(stdin, "{request}").expect("下发");
     }
@@ -72,9 +81,14 @@ fn assisted_tools_validate_before_sending_and_ignore_notifications() {
         .lines()
         .map(|s| serde_json::from_str(&s.expect("输出")).expect("JSON"))
         .collect();
-    assert_eq!(rows.len(), 6);
+    assert_eq!(rows.len(), 11);
     let tools = rows[0]["result"]["tools"].as_array().expect("工具列表");
-    for name in ["session_status", "calibration_write", "replay_analysis"] {
+    for name in [
+        "session_status",
+        "calibration_write",
+        "replay_analysis",
+        "project_binding_preview",
+    ] {
         assert_eq!(tools.iter().filter(|t| t["name"] == name).count(), 1);
     }
     let analysis = tools
@@ -92,6 +106,22 @@ fn assisted_tools_validate_before_sending_and_ignore_notifications() {
     assert_eq!(
         session["inputSchema"],
         json!({"type":"object","properties":{},"additionalProperties":false})
+    );
+    let binding_preview = tools
+        .iter()
+        .find(|t| t["name"] == "project_binding_preview")
+        .expect("project_binding_preview");
+    assert_eq!(
+        binding_preview["inputSchema"],
+        json!({
+            "type":"object",
+            "properties":{
+                "channels":{"type":"string","maxLength":16384},
+                "objects":{"type":"string","maxLength":16384}
+            },
+            "required":["channels","objects"],
+            "additionalProperties":false
+        })
     );
     let write = tools
         .iter()
@@ -129,4 +159,278 @@ fn assisted_tools_validate_before_sending_and_ignore_notifications() {
     assert_eq!(denial["auto_retry_allowed"], false);
     assert_eq!(denial["retry"]["kind"], "manual");
     assert_eq!(rows[5]["result"]["content"][0]["text"], "MCP_DENIED");
+    for row in &rows[6..] {
+        assert_eq!(row["result"]["isError"], true, "{row}");
+        assert_eq!(
+            row["result"]["structuredContent"]["mcp_code"],
+            "MCP_ARGUMENT"
+        );
+        assert_eq!(
+            row["result"]["structuredContent"]["auto_retry_allowed"],
+            false
+        );
+        assert!(
+            row["result"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("MCP_ARGUMENT")),
+            "{row}"
+        );
+    }
+}
+
+#[test]
+fn project_binding_preview_uses_check_and_preserves_read_only_json() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("监听");
+    let mut process = Command::new(env!("CARGO_BIN_EXE_openape"))
+        .arg("mcp")
+        .env(
+            "OPENAPE_ASSIST_PORT",
+            listener.local_addr().expect("端口").port().to_string(),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("MCP");
+    let mut stdin = process.stdin.take().expect("stdin");
+    let request = json!({
+        "id":1,
+        "method":"tools/call",
+        "params":{
+            "name":"project_binding_preview",
+            "arguments":{"channels":"旧通道=本地采集","objects":""}
+        }
+    });
+    writeln!(stdin, "{request}").expect("下发");
+    drop(stdin);
+    listener.set_nonblocking(true).expect("非阻塞");
+    let start = std::time::Instant::now();
+    let mut socket = loop {
+        if let Ok((socket, _)) = listener.accept() {
+            break socket;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "未收到请求");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    socket.set_nonblocking(false).expect("限时阻塞读写");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("限时");
+    let mut line = String::new();
+    BufReader::new(&socket).read_line(&mut line).expect("请求");
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).expect("JSON"),
+        json!({
+            "name":"project_binding_preview",
+            "arguments":{"channels":"旧通道=本地采集","objects":""}
+        })
+    );
+    let probe = "OPENAPE-CHECK 0123456789abcdef";
+    writeln!(socket, "{probe}").expect("写前探测");
+    line.clear();
+    BufReader::new(&socket)
+        .read_line(&mut line)
+        .expect("写前回执");
+    assert_eq!(line, format!("{probe}\n"));
+    let payload = json!({
+        "schema_version":1,
+        "purpose":"signal-profile",
+        "format_version":1,
+        "package_sha256":"a".repeat(64),
+        "complete":true,
+        "summary":{"bound":0,"missing":0,"ambiguous":0,"incompatible":0},
+        "entries":[]
+    })
+    .to_string();
+    let response = serde_json::to_string(&Ok::<String, String>(payload.clone())).expect("回执");
+    writeln!(socket, "{response}").expect("返回预览");
+    drop(socket);
+    drop(listener);
+    let output = process.wait_with_output().expect("结束");
+    assert!(output.status.success());
+    let rows: Vec<Value> = output
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(&line.expect("输出")).expect("JSON"))
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["result"]["isError"], false);
+    assert_eq!(rows[0]["result"]["content"][0]["text"], payload);
+}
+
+#[test]
+fn calibration_tool_group_rejects_paths_and_overflows_without_echo() {
+    let mut process = Command::new(env!("CARGO_BIN_EXE_openape"))
+        .arg("mcp")
+        .env_remove("OPENAPE_ASSIST_PORT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("MCP");
+    let mut stdin = process.stdin.take().expect("stdin");
+    let private = "/private/calibration-secret";
+    let dataset = json!({
+        "mode": "with_a2l",
+        "entries": [{"symbol": "cal_kp", "address": "0x00001000", "raw_hex": "00"}]
+    });
+    for request in [
+        json!({"id": 1, "method": "tools/list"}),
+        json!({"id": 2, "method": "tools/call", "params": {"name": "calibration_read_values", "arguments": {"symbols": [private]}}}),
+        json!({"id": 3, "method": "tools/call", "params": {"name": "calibration_prepare", "arguments": {"path": private}}}),
+        json!({"id": 4, "method": "tools/call", "params": {"name": "calibration_stage_preview", "arguments": {"edits": [{"symbol": "cal_kp", "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}]}}}),
+        json!({"id": 5, "method": "tools/call", "params": {"name": "calibration_page_diff", "arguments": {"reference": 256, "working": 1}}}),
+        json!({"id": 6, "method": "tools/call", "params": {"name": "calibration_dataset_diff", "arguments": {"left": dataset.clone(), "right": dataset.clone(), "path": private}}}),
+    ] {
+        writeln!(stdin, "{request}").expect("下发");
+    }
+    drop(stdin);
+    let output = process.wait_with_output().expect("结束");
+    assert!(output.status.success());
+    let rows: Vec<Value> = output
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(&line.expect("输出")).expect("JSON"))
+        .collect();
+    assert_eq!(rows.len(), 6);
+    let tools = rows[0]["result"]["tools"].as_array().expect("工具列表");
+    for name in [
+        "calibration_read_values",
+        "calibration_prepare",
+        "calibration_stage_preview",
+        "calibration_page_diff",
+        "calibration_dataset_diff",
+    ] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("缺少工具 {name}"));
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        assert!(tool["inputSchema"]["properties"].get("path").is_none());
+    }
+    for row in &rows[1..] {
+        assert_eq!(row["result"]["isError"], true, "{row}");
+        assert_eq!(
+            row["result"]["structuredContent"]["mcp_code"], "MCP_ARGUMENT",
+            "{row}"
+        );
+        let text = row["result"]["content"][0]["text"]
+            .as_str()
+            .expect("错误文本");
+        assert!(text.starts_with("MCP_ARGUMENT"), "{row}");
+        assert!(!text.contains(private), "错误不得回显输入：{row}");
+    }
+}
+
+#[test]
+fn adapter_config_check_validates_schema_and_uses_check_handshake() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("监听");
+    let mut process = Command::new(env!("CARGO_BIN_EXE_openape"))
+        .arg("mcp")
+        .env(
+            "OPENAPE_ASSIST_PORT",
+            listener.local_addr().expect("端口").port().to_string(),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("MCP");
+    let mut stdin = process.stdin.take().expect("stdin");
+    let secret = "/home/alice/config token=TOPSECRET";
+    let valid_toml = "schema_version = 2\n# password = TOPSECRET\n";
+    let too_large = "x".repeat(65_537);
+    for request in [
+        json!({"id":1,"method":"tools/list"}),
+        json!({"id":2,"method":"tools/call","params":{"name":"adapter_config_check","arguments":{"toml":""}}}),
+        json!({"id":3,"method":"tools/call","params":{"name":"adapter_config_check","arguments":{"toml":"schema_version = 2\n","path":secret}}}),
+        json!({"id":4,"method":"tools/call","params":{"name":"adapter_config_check","arguments":{"toml":format!("schema_version = 2\n\u{1b}{secret}")}}}),
+        json!({"id":5,"method":"tools/call","params":{"name":"adapter_config_check","arguments":{"toml":too_large}}}),
+        json!({"id":6,"method":"tools/call","params":{"name":"adapter_config_check","arguments":{"toml":valid_toml}}}),
+    ] {
+        writeln!(stdin, "{request}").expect("下发");
+    }
+    drop(stdin);
+    listener.set_nonblocking(true).expect("非阻塞");
+    let start = std::time::Instant::now();
+    let mut socket = loop {
+        if let Ok((socket, _)) = listener.accept() {
+            break socket;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "未收到请求");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    socket.set_nonblocking(false).expect("阻塞");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("限时");
+    let mut line = String::new();
+    BufReader::new(&socket).read_line(&mut line).expect("请求");
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).expect("JSON"),
+        json!({"name":"adapter_config_check","arguments":{"toml":valid_toml}})
+    );
+    let probe = "OPENAPE-CHECK 0123456789abcdef";
+    writeln!(socket, "{probe}").expect("探测");
+    line.clear();
+    BufReader::new(&socket).read_line(&mut line).expect("回执");
+    assert_eq!(line, format!("{probe}\n"));
+    let payload = json!({
+        "schema_version": 1,
+        "capability": "adapter.config_check",
+        "truncated": false,
+        "redacted": false,
+        "data": {"valid": true}
+    })
+    .to_string();
+    writeln!(socket, "{}", json!({"Ok": payload})).expect("返回");
+    drop(socket);
+    drop(listener);
+    let output = process.wait_with_output().expect("结束");
+    assert!(output.status.success());
+    let rows: Vec<Value> = output
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(&line.expect("输出")).expect("JSON"))
+        .collect();
+    assert_eq!(rows.len(), 6);
+    let tools = rows[0]["result"]["tools"].as_array().expect("工具列表");
+    assert_eq!(
+        tools
+            .iter()
+            .filter(|tool| tool["name"] == "adapter_config_check")
+            .count(),
+        1
+    );
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "adapter_config_check")
+        .expect("adapter_config_check");
+    assert_eq!(
+        tool["inputSchema"],
+        json!({
+            "type": "object",
+            "properties": {
+                "toml": {"type": "string", "minLength": 1, "maxLength": 65536}
+            },
+            "required": ["toml"],
+            "additionalProperties": false
+        })
+    );
+    for row in &rows[1..5] {
+        assert_eq!(row["result"]["isError"], true, "{row}");
+        assert_eq!(
+            row["result"]["structuredContent"]["mcp_code"], "MCP_ARGUMENT",
+            "{row}"
+        );
+        assert_eq!(
+            row["result"]["structuredContent"]["auto_retry_allowed"],
+            false
+        );
+        let text = row["result"]["content"][0]["text"]
+            .as_str()
+            .expect("错误文本");
+        assert!(text.starts_with("MCP_ARGUMENT"), "{row}");
+        assert!(!text.contains(secret), "错误不得回显输入：{row}");
+        assert!(!text.contains("TOPSECRET"), "错误不得回显输入：{row}");
+    }
+    assert_eq!(rows[5]["result"]["isError"], false);
+    assert_eq!(rows[5]["result"]["content"][0]["text"], payload);
 }

@@ -29,6 +29,7 @@ const MCP_ACTOR_KIND: &str = "ai";
 const MCP_ACTOR_NAME: &str = "mcp";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
+const LEASE_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BATCH_ITEMS: usize = 256;
 const MAX_PREVIEW_BYTES: usize = 16 * 1024;
 const MAX_RAW_METADATA_BYTES: usize = 4096;
@@ -235,7 +236,210 @@ pub struct Editor {
     staged: Vec<p::CalibrationValues>,
 }
 
+/// 对仍持有 daemon 写权的 [`Editor`] 做所有权保护。
+///
+/// 调用方显式通过 [`Self::into_editor`] 取回编辑器时解除保护；通道关闭、
+/// 接收端丢弃或任务取消时，拥有者在该对象析构时异步尝试释放写权。
+pub struct EditorLease(Option<Editor>, tokio::runtime::Handle);
+
+impl EditorLease {
+    pub(crate) fn new(editor: Editor) -> Self {
+        Self(Some(editor), tokio::runtime::Handle::current())
+    }
+
+    pub(crate) fn editor_mut(&mut self) -> Option<&mut Editor> {
+        self.0.as_mut()
+    }
+
+    /// 归还编辑器所有权，不再在析构时自动释放写权。
+    pub fn into_editor(mut self) -> Option<Editor> {
+        self.0.take()
+    }
+}
+
+impl Drop for EditorLease {
+    fn drop(&mut self) {
+        let Some(mut editor) = self.0.take() else {
+            return;
+        };
+        if !editor.has_lease() {
+            return;
+        }
+        // GPUI 接收端可能在 Tokio 上下文之外关闭，使用借出时的运行时。
+        self.1.spawn(async move {
+            let _ = editor.run_detailed(Action::Release).await;
+        });
+    }
+}
+
+/// 标定编辑器在某一时刻的只读快照。
+///
+/// 快照只复制当前授权对象、元数据与暂存批次，不包含连接地址、写权令牌或
+/// 界面自由文本。人工批准后用于核对状态未变并执行只读试算。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalibrationSnapshot {
+    pub(crate) drafts: HashMap<String, p::CalibrationValues>,
+    pub(crate) metadata: HashMap<String, CalibrationMetadata>,
+    pub(crate) staged: Vec<p::CalibrationValues>,
+}
+
+impl CalibrationSnapshot {
+    /// 指定符号是否已有读取基线。
+    #[must_use]
+    pub fn contains_draft(&self, symbol: &str) -> bool {
+        self.drafts.contains_key(symbol)
+    }
+
+    /// 当前暂存批次按首次暂存顺序排列的符号。
+    #[must_use]
+    pub fn staged_symbols(&self) -> Vec<String> {
+        self.staged
+            .iter()
+            .map(|value| value.symbol.clone())
+            .collect()
+    }
+
+    /// 当前暂存批次是否为空。
+    #[must_use]
+    pub fn staged_is_empty(&self) -> bool {
+        self.staged.is_empty()
+    }
+
+    pub(crate) fn staged_batch(&self) -> Result<Vec<p::CalibrationValues>, String> {
+        if self.staged.is_empty() {
+            return Err("当前没有暂存修改".into());
+        }
+        Ok(self.staged.clone())
+    }
+
+    pub(crate) fn staged_preview(
+        &self,
+        edits: &[p::CalibrationEdit],
+    ) -> Result<StagedPreview, EditorError> {
+        let mut seen = HashSet::new();
+        let mut projected = self.staged.len();
+        let mut items = Vec::with_capacity(edits.len());
+        for edit in edits {
+            if !seen.insert(edit.symbol.as_str()) {
+                return Err("暂存预览包含重复符号".into());
+            }
+            let original = self.drafts.get(&edit.symbol).ok_or_else(|| {
+                EditorError::plain(format!("尚未读取符号，不能预览: {}", edit.symbol))
+            })?;
+            if edit.values.len() != original.values.len() {
+                return Err(format!(
+                    "{} 需要 {} 个值，实际给了 {} 个",
+                    edit.symbol,
+                    original.values.len(),
+                    edit.values.len()
+                )
+                .into());
+            }
+            let retains_change = edit.values.as_slice() != original.values.as_slice();
+            if retains_change && let Some(meta) = self.metadata.get(&edit.symbol) {
+                validate_metadata_values(&edit.symbol, &edit.values, meta)?;
+            }
+            let exists = self
+                .staged
+                .iter()
+                .any(|staged| staged.symbol == edit.symbol);
+            match (exists, retains_change) {
+                (true, false) => projected -= 1,
+                (false, true) => projected += 1,
+                _ => {}
+            }
+            if projected > MAX_BATCH_ITEMS {
+                return Err(format!("一次最多暂存 {MAX_BATCH_ITEMS} 项").into());
+            }
+            let changes = original
+                .values
+                .iter()
+                .zip(&edit.values)
+                .enumerate()
+                .filter_map(|(index, (before, after))| {
+                    (before != after).then_some((index, *before, *after))
+                })
+                .collect();
+            items.push(StagedPreviewItem {
+                symbol: edit.symbol.clone(),
+                shape: original.shape.clone(),
+                value_count: original.values.len(),
+                retains_change,
+                changes,
+            });
+        }
+        Ok(StagedPreview {
+            projected_items: projected,
+            items,
+        })
+    }
+}
+
+pub(crate) struct StagedPreview {
+    pub(crate) projected_items: usize,
+    pub(crate) items: Vec<StagedPreviewItem>,
+}
+
+pub(crate) struct StagedPreviewItem {
+    pub(crate) symbol: String,
+    pub(crate) shape: Vec<u32>,
+    pub(crate) value_count: usize,
+    pub(crate) retains_change: bool,
+    pub(crate) changes: Vec<(usize, f64, f64)>,
+}
+
+fn comparison_report(json: String) -> Result<String, String> {
+    let value: serde_json::Value = serde_json::from_str(&json).map_err(|_| "差异回执无法解析")?;
+    let data = &value["data"];
+    let items = data["items"].as_array().ok_or("差异回执缺少条目")?;
+    let mut result = format!(
+        "共 {} 项差异，显示 {} 项",
+        data["total_differences"],
+        items.len()
+    );
+    for item in items {
+        let label = if item["in_reference"] == false || item["in_left"] == false {
+            "仅右侧"
+        } else if item["in_working"] == false || item["in_right"] == false {
+            "仅左侧"
+        } else {
+            "内容不同"
+        };
+        result.push_str(&format!(
+            "\n{} · {label}",
+            item["symbol"].as_str().ok_or("回执缺少标定量")?
+        ));
+    }
+    Ok(result)
+}
+
 impl Editor {
+    /// 对比两份内联数据集，不接受文件路径或设备连接参数。
+    pub fn compare_datasets(left: &str, right: &str) -> Result<String, String> {
+        if left.len() + right.len() > openape_proto::ASSIST_LINE_LIMIT {
+            return Err("数据集过大".into());
+        }
+        let action = p::AssistedAction::CalibrationDatasetDiff {
+            left: serde_json::from_str(left).map_err(|_| "左侧数据集 JSON 格式错误")?,
+            right: serde_json::from_str(right).map_err(|_| "右侧数据集 JSON 格式错误")?,
+        };
+        openape_proto::validate_view_action(&action)?;
+        let p::AssistedAction::CalibrationDatasetDiff { left, right } = action else {
+            return Err("数据集参数无效".into());
+        };
+        comparison_report(crate::calibration_tools::dataset_diff(&left, &right)?)
+    }
+
+    /// 仅使用本机已持有的写权。daemon 在同一独占操作内切页、恢复并读回。
+    pub async fn compare_pages(&mut self, reference: u8, working: u8) -> Result<String, String> {
+        if !self.has_lease() {
+            return Err("请先申请本通道写权".into());
+        }
+        let result =
+            crate::calibration_tools::page_diff_with_editor(self, reference, working).await?;
+        comparison_report(result).map(|text| format!("已恢复原标定页 · {text}"))
+    }
+
     /// 为成功的整次写入发送一条变更通知。失败、预检和单纯读取不会触发。
     pub fn with_commits(mut self, commits: tokio::sync::mpsc::UnboundedSender<String>) -> Self {
         self.commits = Some(commits);
@@ -273,6 +477,28 @@ impl Editor {
             actor_kind: MCP_ACTOR_KIND,
             actor_name: MCP_ACTOR_NAME,
             ..Self::new(port)
+        }
+    }
+
+    /// 为临时标定工具申请写权。申请期限覆盖 daemon 默认 30 秒租约，
+    /// 允许调用方取消等待后在后台接管并立即释放迟到授出的写权。
+    pub(crate) async fn acquire_for_mcp(port: u16) -> Result<Self, EditorError> {
+        if port == 0 {
+            return Err(EditorError::plain("主通道端口无效"));
+        }
+        let mut editor = Self::for_mcp(port);
+        let channel = editor.channel_with_timeout(LEASE_RECOVERY_TIMEOUT).await?;
+        editor.request_lease(&channel).await?;
+        Ok(editor)
+    }
+
+    /// 捕获当前已授权对象、读取基线、元数据与暂存批次，供人工审批后核对。
+    #[must_use]
+    pub fn snapshot(&self) -> CalibrationSnapshot {
+        CalibrationSnapshot {
+            drafts: self.drafts.clone(),
+            metadata: self.metadata.clone(),
+            staged: self.staged.clone(),
         }
     }
 
@@ -731,6 +957,101 @@ impl Editor {
         Ok(())
     }
 
+    /// 在已持有写权时调用服务端预检。只返回应答条数，不写设备且不向协作端
+    /// 暴露地址或编码后的原始字节。
+    pub(crate) async fn prepare_batch_detailed(
+        &mut self,
+        values: &[p::CalibrationValues],
+    ) -> Result<usize, EditorError> {
+        let token = self.require_lease()?;
+        if values.is_empty() || values.len() > MAX_BATCH_ITEMS {
+            return Err("暂存批次为空或超过固定上限".into());
+        }
+        let channel = self.channel().await?;
+        let writes = self
+            .prepare_writes(&channel, values, &token)
+            .await
+            .map_err(EditorError::from)?;
+        Ok(writes.len())
+    }
+
+    /// 借用桌面当前写权执行一次只读重读。返回的临时编辑器不携带桌面草稿，
+    /// 也不得释放共享租约。
+    pub(crate) async fn read_with_shared_lease(&self, input: String) -> Result<Self, EditorError> {
+        let mut handle = self
+            .shared_lease_handle()
+            .ok_or_else(|| EditorError::plain("尚未持有写权，请先申请"))?;
+        handle.read(input).await?;
+        Ok(handle)
+    }
+
+    /// 在已持有写权时比较两个 ECU 标定页，并在返回前恢复进入时的标定页。
+    /// 原始地址与字节由调用方裁剪，不直接越过 MCP 边界。
+    pub(crate) async fn diff_pages_detailed(
+        &mut self,
+        reference: u8,
+        working: u8,
+    ) -> Result<p::PageDiffResponse, PageDiffFailure> {
+        let token = self
+            .require_lease()
+            .map_err(|_| PageDiffFailure::Rejected)?;
+        let channel = self
+            .channel()
+            .await
+            .map_err(|_| PageDiffFailure::Rejected)?;
+        let mut client =
+            p::write_client::WriteClient::new(channel).max_decoding_message_size(2 * 1024 * 1024);
+        let check = client
+            .get_cal_page(Request::new(p::Empty {}))
+            .await
+            .map_err(|_| PageDiffFailure::Rejected)?;
+        if !check
+            .metadata()
+            .get("x-openape-page-restore")
+            .is_some_and(|v| v == "verified-v1")
+        {
+            return Err(PageDiffFailure::Rejected);
+        }
+        let request = signed(
+            p::PageDiffRequest {
+                reference_page: u32::from(reference),
+                working_page: u32::from(working),
+            },
+            &token,
+        )
+        .map_err(|_| PageDiffFailure::Rejected)?;
+        // 切页与恢复必须在同一个 daemon 独占区中完成，客户端不能再次写回旧页。
+        let response = client
+            .diff_pages(request)
+            .await
+            .map_err(|status| match status.code() {
+                tonic::Code::InvalidArgument
+                | tonic::Code::PermissionDenied
+                | tonic::Code::FailedPrecondition
+                | tonic::Code::Unauthenticated => PageDiffFailure::Rejected,
+                _ => PageDiffFailure::RestoreUnknown,
+            })?
+            .into_inner();
+        if response.reference_page != u32::from(reference)
+            || response.working_page != u32::from(working)
+        {
+            return Err(PageDiffFailure::RestoreUnknown);
+        }
+        Ok(response)
+    }
+
+    /// 借用桌面当前写权完成比较与原页恢复，不排他释放桌面写权。
+    pub(crate) async fn diff_pages_with_shared_lease(
+        &mut self,
+        reference: u8,
+        working: u8,
+    ) -> Result<p::PageDiffResponse, PageDiffFailure> {
+        let mut handle = self
+            .shared_lease_handle()
+            .ok_or(PageDiffFailure::Rejected)?;
+        handle.diff_pages_detailed(reference, working).await
+    }
+
     async fn prepare_writes(
         &self,
         channel: &Channel,
@@ -747,8 +1068,13 @@ impl Editor {
                 .await
                 .map_err(classify_status)?
                 .into_inner();
-            if write.symbol != symbol {
-                return Err(RpcError::other("预检返回了其它符号，取消提交"));
+            let bytes = prepared_hex_bytes(&write.data_hex);
+            if write.symbol != symbol
+                || write.address.is_empty()
+                || write.len == 0
+                || usize::try_from(write.len).ok() != bytes
+            {
+                return Err(RpcError::other("预检返回内容与提交不一致，取消提交"));
             }
             writes.push(write);
         }
@@ -829,11 +1155,35 @@ impl Editor {
             .ok_or_else(|| "尚未持有写权，请先申请".to_owned())
     }
 
+    pub(crate) fn has_lease(&self) -> bool {
+        self.token.is_some()
+    }
+
+    fn shared_lease_handle(&self) -> Option<Self> {
+        self.token.as_ref()?;
+        Some(Self {
+            pending_correlation: None,
+            commits: None,
+            timed_commits: None,
+            port: self.port,
+            actor_kind: self.actor_kind,
+            actor_name: self.actor_name,
+            token: self.token.clone(),
+            drafts: HashMap::new(),
+            metadata: HashMap::new(),
+            staged: Vec::new(),
+        })
+    }
+
     async fn channel(&self) -> Result<Channel, EditorError> {
+        self.channel_with_timeout(ACTION_TIMEOUT).await
+    }
+
+    async fn channel_with_timeout(&self, limit: Duration) -> Result<Channel, EditorError> {
         let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{}", self.port))
             .map_err(|error| EditorError::plain(format!("本机端口无效: {error}")))?
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(ACTION_TIMEOUT);
+            .timeout(limit);
         endpoint.connect().await.map_err(|error| {
             EditorError::plain(format!(
                 "无法连接本机 daemon 127.0.0.1:{}：{error}",
@@ -841,6 +1191,20 @@ impl Editor {
             ))
         })
     }
+}
+
+fn prepared_hex_bytes(text: &str) -> Option<usize> {
+    let mut nibbles = 0usize;
+    for byte in text.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if !byte.is_ascii_hexdigit() {
+            return None;
+        }
+        nibbles = nibbles.checked_add(1)?;
+    }
+    (nibbles > 0 && nibbles.is_multiple_of(2)).then_some(nibbles / 2)
 }
 
 fn signed<T>(message: T, token: &str) -> Result<Request<T>, String> {
@@ -855,6 +1219,12 @@ fn signed<T>(message: T, token: &str) -> Result<Request<T>, String> {
 enum RpcError {
     LeaseExpired(EditorError),
     Other(EditorError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageDiffFailure {
+    Rejected,
+    RestoreUnknown,
 }
 
 impl RpcError {
@@ -1876,5 +2246,23 @@ mod tests {
         for invalid in [1.0, 31.0, 127.0, 128.0, 255.0] {
             assert!(ascii_byte(invalid).is_err(), "非法字节: {invalid}");
         }
+    }
+
+    #[test]
+    fn prepared_hex_requires_nonempty_even_bytes() {
+        assert_eq!(prepared_hex_bytes("01 02 ff"), Some(3));
+        assert_eq!(prepared_hex_bytes("0A"), Some(1));
+        assert_eq!(prepared_hex_bytes(""), None);
+        assert_eq!(prepared_hex_bytes("abc"), None);
+        assert_eq!(prepared_hex_bytes("0g"), None);
+    }
+
+    #[tokio::test]
+    async fn editor_lease_returns_owned_editor_without_releasing() {
+        let mut editor = Editor::new(0);
+        editor.token = Some("lease-test".into());
+        let lease = EditorLease::new(editor);
+        let editor = lease.into_editor().expect("未消费的租约应归还编辑器");
+        assert_eq!(editor.token.as_deref(), Some("lease-test"));
     }
 }

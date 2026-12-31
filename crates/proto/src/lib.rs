@@ -10,6 +10,12 @@
 /// 人工批准后的只读协作事件共享线协议。
 pub mod assist_feed;
 
+/// 单条本机协作意图的 JSON 行字节预算，包含换行符。
+pub const ASSIST_LINE_LIMIT: usize = 128 * 1024;
+
+/// 配置校验内联 TOML 的最大字符数和 UTF-8 字节数。
+pub const CONFIG_CHECK_MAX_CHARS: usize = 65_536;
+
 /// 契约的消息、服务与客户端/服务端桩。
 ///
 /// 内部模块允许 `missing_docs`：字段文档在 `.proto` 里，生成代码里的字段不
@@ -76,6 +82,48 @@ pub enum WorkbenchTimelineOperation {
     ClearCursors,
 }
 
+/// 内联 dataset 的输入模式，沿用现有 dataset 的两档语义。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibrationDatasetMode {
+    /// 仅含 ELF 的原始字节。
+    ElfOnly,
+    /// ELF 加 A2L 的语义数值。
+    WithA2l,
+}
+
+/// 标定数据集比较中的单条内联对象；地址不会出现在 MCP 结果中。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalibrationDatasetEntry {
+    /// 工程内标定符号。
+    pub symbol: String,
+    /// 稳定内存地址，写作 `0x` 加 1～8 位十六进制。
+    pub address: String,
+    /// 原始字节的无分隔十六进制，最多 32 字节。
+    pub raw_hex: String,
+}
+
+/// 一份有界内联 dataset；不接受文件路径或 URL。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalibrationDatasetInput {
+    /// 与现有 dataset 相同的输入模式。
+    pub mode: CalibrationDatasetMode,
+    /// 1～64 条按符号唯一的原始取值。
+    pub entries: Vec<CalibrationDatasetEntry>,
+}
+
+/// 暂存预览中的单项拟修改；只用于本地只读试算。
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalibrationEdit {
+    /// 已在桌面读取并选中的标定符号。
+    pub symbol: String,
+    /// 目标物理值；数量和形状必须在当前读取基线内。
+    pub values: Vec<f64>,
+}
+
 /// 本机 MCP 请求。设备地址、授权及操作者均由桌面持有。
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(
@@ -109,6 +157,13 @@ pub enum AssistedAction {
     ReplayAnalysis {},
     /// 仅允许发布桌面当前已预览的工程包。
     ProjectPublish {},
+    /// 共享人工已在桌面生成的只读绑定预览；不导入、不写磁盘或设备。
+    ProjectBindingPreview {
+        /// 显式通道映射文本；每行一项，也可用分号分隔。
+        channels: String,
+        /// 显式对象映射文本；不含任何本机路径。
+        objects: String,
+    },
     /// 仅发布桌面冻结的离线试验归档，不接受远程路径。
     ExperimentPublish {},
     /// 当前工作台会话最近一页协作审计摘要。
@@ -131,6 +186,11 @@ pub enum AssistedAction {
     SessionHealth {},
     /// 人工确认后查询配置事务。
     AdapterConfigTransactions {},
+    /// 人工确认后只读预校验一份内联配置 TOML。
+    AdapterConfigCheck {
+        /// 完整配置 TOML，最多 64 KiB；不接受文件路径。
+        toml: String,
+    },
     /// 人工确认后查询适配有效值。
     AdapterConfigEffective {},
     /// 人工确认后查询配置摘要。
@@ -158,6 +218,32 @@ pub enum AssistedAction {
     CalibrationSelection {
         /// 通道，仅接受 A 或 B。
         channel: String,
+    },
+    /// 逐次批准后只重读当前标定选量中指定的已授权对象。
+    CalibrationReadValues {
+        /// 当前标定选量中的至多 16 个唯一符号。
+        symbols: Vec<String>,
+    },
+    /// 逐次批准后只读预检桌面当前暂存批次。
+    CalibrationPrepare {},
+    /// 逐次批准后只读试算拟暂存值，不修改真实暂存。
+    CalibrationStagePreview {
+        /// 至多 16 项拟修改。
+        edits: Vec<CalibrationEdit>,
+    },
+    /// 逐次批准后只读比较两个 ECU 标定页。
+    CalibrationPageDiff {
+        /// 参考页号，0～255。
+        reference: u8,
+        /// 工作页号，0～255。
+        working: u8,
+    },
+    /// 逐次批准后比较两份内联有界数据集，不读取文件。
+    CalibrationDatasetDiff {
+        /// 左侧内联 dataset。
+        left: CalibrationDatasetInput,
+        /// 右侧内联 dataset。
+        right: CalibrationDatasetInput,
     },
     /// 读取或调整工况页视图，参数须与受限操作匹配。
     WorkbenchPages {
@@ -212,7 +298,27 @@ pub const TRANSACTION_HEADER: &str = "x-openape-transaction";
 /// 恢复明细，每两字节为请求内零基下标和是否回写（0 原值未变、1 回写核对）。
 pub const RECOVERY_HEADER: &str = "x-openape-recovery-bin";
 
-/// 校验工况、选量与游标请求的参数组合。其他请求由各自入口校验。
+/// 校验配置预校验的内联 TOML 边界；错误不回显文档内容。
+pub fn validate_config_check_input(toml: &str) -> Result<(), String> {
+    if toml.is_empty()
+        || toml.len() > CONFIG_CHECK_MAX_CHARS
+        || toml.chars().count() > CONFIG_CHECK_MAX_CHARS
+    {
+        return Err(
+            "MCP_ARGUMENT: adapter_config_check 只接受 1～65536 字符且不超过 64 KiB 的内联 TOML"
+                .into(),
+        );
+    }
+    if toml
+        .chars()
+        .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+    {
+        return Err("MCP_ARGUMENT: adapter_config_check 只接受换行、回车和制表符控制字符".into());
+    }
+    Ok(())
+}
+
+/// 校验工况、标定只读组等协作请求的固定参数组合。其他请求由各自入口校验。
 pub fn validate_view_action(action: &AssistedAction) -> Result<(), String> {
     use crate::{
         WorkbenchPageOperation as PageOp, WorkbenchSelectionOperation as SelectionOp,
@@ -220,9 +326,15 @@ pub fn validate_view_action(action: &AssistedAction) -> Result<(), String> {
     };
 
     match action {
+        AssistedAction::AdapterConfigCheck { toml } => {
+            validate_config_check_input(toml)?;
+        }
         AssistedAction::OperationHistory {
             follow_seconds: Some(n),
         } if !(1..=60).contains(n) => return Err("MCP_ARGUMENT: 订阅时长须在 1～60 秒内".into()),
+        AssistedAction::ProjectBindingPreview { channels, objects } => {
+            validate_binding_preview_action(channels, objects)?;
+        }
         AssistedAction::WorkbenchPages {
             operation,
             index,
@@ -320,7 +432,97 @@ pub fn validate_view_action(action: &AssistedAction) -> Result<(), String> {
                 }
             }
         }
+        AssistedAction::CalibrationReadValues { symbols } => {
+            if symbols.is_empty() || symbols.len() > 16 {
+                return Err("MCP_ARGUMENT: calibration_read_values 只接受 1～16 个符号".into());
+            }
+            for (index, symbol) in symbols.iter().enumerate() {
+                validate_calibration_symbol(symbol)?;
+                if symbols[..index].iter().any(|seen| seen == symbol) {
+                    return Err("MCP_ARGUMENT: calibration_read_values.symbols 不得重复".into());
+                }
+            }
+        }
+        AssistedAction::CalibrationPrepare {} => {}
+        AssistedAction::CalibrationStagePreview { edits } => {
+            if edits.is_empty() || edits.len() > 16 {
+                return Err("MCP_ARGUMENT: calibration_stage_preview 只接受 1～16 项".into());
+            }
+            let mut total_values = 0usize;
+            for (index, edit) in edits.iter().enumerate() {
+                validate_calibration_symbol(&edit.symbol)?;
+                if edits[..index].iter().any(|seen| seen.symbol == edit.symbol) {
+                    return Err("MCP_ARGUMENT: calibration_stage_preview 符号不得重复".into());
+                }
+                if edit.values.is_empty()
+                    || edit.values.len() > 64
+                    || edit.values.iter().any(|value| !value.is_finite())
+                {
+                    return Err(
+                        "MCP_ARGUMENT: calibration_stage_preview 每项须为 1～64 个有限数值".into(),
+                    );
+                }
+                total_values = total_values.saturating_add(edit.values.len());
+            }
+            if total_values > 256 {
+                return Err("MCP_ARGUMENT: calibration_stage_preview 数值总数不得超过 256".into());
+            }
+        }
+        AssistedAction::CalibrationPageDiff { .. } => {}
+        AssistedAction::CalibrationDatasetDiff { left, right } => {
+            validate_calibration_dataset(left)?;
+            validate_calibration_dataset(right)?;
+            if left.mode != right.mode {
+                return Err("MCP_ARGUMENT: 两侧 dataset 模式必须一致".into());
+            }
+        }
         _ => {}
+    }
+    Ok(())
+}
+
+fn validate_calibration_symbol(value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.len() > 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.'))
+    {
+        return Err("MCP_ARGUMENT: 标定符号须为 1～64 字节的字母、数字、下划线或点".into());
+    }
+    Ok(())
+}
+
+fn validate_calibration_dataset(dataset: &CalibrationDatasetInput) -> Result<(), String> {
+    if dataset.entries.is_empty() || dataset.entries.len() > 64 {
+        return Err("MCP_ARGUMENT: 内联 dataset 只接受 1～64 条".into());
+    }
+    for (index, entry) in dataset.entries.iter().enumerate() {
+        validate_calibration_symbol(&entry.symbol)?;
+        if dataset.entries[..index]
+            .iter()
+            .any(|seen| seen.symbol == entry.symbol)
+        {
+            return Err("MCP_ARGUMENT: 内联 dataset 符号不得重复".into());
+        }
+        let digits = entry
+            .address
+            .strip_prefix("0x")
+            .or_else(|| entry.address.strip_prefix("0X"));
+        if digits.is_none_or(|digits| {
+            digits.is_empty()
+                || digits.len() > 8
+                || !digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) {
+            return Err("MCP_ARGUMENT: dataset 地址须为 0x 加 1～8 位十六进制".into());
+        }
+        if entry.raw_hex.len() < 2
+            || entry.raw_hex.len() > 64
+            || !entry.raw_hex.len().is_multiple_of(2)
+            || !entry.raw_hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err("MCP_ARGUMENT: dataset raw_hex 须为 1～32 字节十六进制".into());
+        }
     }
     Ok(())
 }
@@ -342,4 +544,249 @@ fn validate_view_signal(value: &str) -> Result<(), String> {
         return Err("MCP_ARGUMENT: 信号 ID 为空、过长或含控制字符".into());
     }
     Ok(())
+}
+
+// 协议侧只做无状态的格式与上限预检，确保错误在连接桌面前返回 MCP_ARGUMENT。
+// 桌面侧 DeviceRemap::parse 仍是最终解析入口，并继续核对工程内源引用与本机目标。
+fn validate_binding_preview_action(channels: &str, objects: &str) -> Result<(), String> {
+    validate_binding_remap_text(channels, "通道映射", 64, true)?;
+    validate_binding_remap_text(objects, "对象映射", 256, false)
+}
+
+fn validate_binding_remap_text(
+    input: &str,
+    label: &str,
+    max_entries: usize,
+    channels: bool,
+) -> Result<(), String> {
+    if input.len() > 16 * 1024 {
+        return Err(format!("MCP_ARGUMENT: {label}文本超过 16384 字节上限"));
+    }
+    if input
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return Err(format!("MCP_ARGUMENT: {label}含非法控制字符"));
+    }
+    let mut entries = 0usize;
+    let mut seen_channels = std::collections::BTreeSet::new();
+    let mut seen_objects = std::collections::BTreeSet::new();
+    for (line_index, line) in input.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        for item in line.split(';') {
+            let item = item.trim();
+            if item.is_empty() || item.starts_with('#') {
+                continue;
+            }
+            if item.len() > 512 {
+                return Err(format!(
+                    "MCP_ARGUMENT: {label}第 {} 行单项超过 512 字节上限",
+                    line_index + 1
+                ));
+            }
+            let (from, to) = item
+                .split_once('=')
+                .ok_or_else(|| format!("MCP_ARGUMENT: {label}第 {} 行缺少 =", line_index + 1))?;
+            if to.contains('=') {
+                return Err(format!(
+                    "MCP_ARGUMENT: {label}第 {} 行存在多个 =",
+                    line_index + 1
+                ));
+            }
+            let from = from.trim();
+            let to = to.trim();
+            if from.is_empty() || to.is_empty() {
+                return Err(format!(
+                    "MCP_ARGUMENT: {label}第 {} 行缺少源或目标",
+                    line_index + 1
+                ));
+            }
+            entries += 1;
+            if entries > max_entries {
+                return Err(format!("MCP_ARGUMENT: {label}超过 {max_entries} 项上限"));
+            }
+            if channels {
+                validate_binding_channel(from).map_err(|detail| {
+                    format!("MCP_ARGUMENT: {label}第 {} 行{detail}", line_index + 1)
+                })?;
+                validate_binding_channel(to).map_err(|detail| {
+                    format!("MCP_ARGUMENT: {label}第 {} 行{detail}", line_index + 1)
+                })?;
+                if !seen_channels.insert(from.to_owned()) {
+                    return Err(format!("MCP_ARGUMENT: {label}重复源：{from}"));
+                }
+            } else {
+                let source = validate_binding_reference(from).map_err(|detail| {
+                    format!("MCP_ARGUMENT: {label}第 {} 行源{detail}", line_index + 1)
+                })?;
+                validate_binding_reference(to).map_err(|detail| {
+                    format!("MCP_ARGUMENT: {label}第 {} 行目标{detail}", line_index + 1)
+                })?;
+                if !seen_objects.insert(source) {
+                    return Err(format!("MCP_ARGUMENT: {label}重复源：{from}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_binding_channel(value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.len() > 64
+        || value.trim() != value
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '/')
+    {
+        return Err(format!("逻辑通道名无效：{value:?}"));
+    }
+    Ok(())
+}
+
+fn validate_binding_reference(reference: &str) -> Result<(String, String), String> {
+    if let Some((channel, object)) = reference.split_once('/') {
+        if object.contains('/') {
+            return Err(format!("对象引用含多余分隔符：{reference}"));
+        }
+        validate_binding_channel(channel)?;
+        validate_binding_object(object)?;
+        Ok((channel.to_owned(), object.to_owned()))
+    } else {
+        validate_binding_object(reference)?;
+        Ok(("default".to_owned(), reference.to_owned()))
+    }
+}
+
+fn validate_binding_object(object: &str) -> Result<(), String> {
+    if object.is_empty()
+        || object.trim() != object
+        || object.chars().count() > 256
+        || object.chars().any(|ch| ch.is_control() || ch == '/')
+    {
+        return Err(format!("对象 ID 无效：{object:?}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod calibration_action_tests {
+    use super::*;
+
+    fn entry(symbol: &str, address: &str, raw_hex: &str) -> CalibrationDatasetEntry {
+        CalibrationDatasetEntry {
+            symbol: symbol.into(),
+            address: address.into(),
+            raw_hex: raw_hex.into(),
+        }
+    }
+
+    #[test]
+    fn calibration_readonly_actions_enforce_fixed_shapes_without_echo() {
+        let valid = AssistedAction::CalibrationReadValues {
+            symbols: vec!["cal_kp".into()],
+        };
+        assert!(validate_view_action(&valid).is_ok());
+
+        let path_like = AssistedAction::CalibrationReadValues {
+            symbols: vec!["/private/secret".into()],
+        };
+        let error = validate_view_action(&path_like).expect_err("路径不得作为符号");
+        assert!(!error.contains("/private/secret"));
+
+        let too_wide = AssistedAction::CalibrationStagePreview {
+            edits: vec![CalibrationEdit {
+                symbol: "cal_map".into(),
+                values: vec![0.0; 65],
+            }],
+        };
+        assert!(validate_view_action(&too_wide).is_err());
+
+        let duplicate = AssistedAction::CalibrationReadValues {
+            symbols: vec!["cal_kp".into(), "cal_kp".into()],
+        };
+        assert!(validate_view_action(&duplicate).is_err());
+    }
+
+    #[test]
+    fn calibration_dataset_inputs_are_inline_bounded_and_mode_matched() {
+        let dataset = |mode, entries| CalibrationDatasetInput { mode, entries };
+        let valid = AssistedAction::CalibrationDatasetDiff {
+            left: dataset(
+                CalibrationDatasetMode::WithA2l,
+                vec![entry("cal_kp", "0x00001000", "0000c03f")],
+            ),
+            right: dataset(
+                CalibrationDatasetMode::WithA2l,
+                vec![entry("cal_kp", "0x00001000", "00002040")],
+            ),
+        };
+        assert!(validate_view_action(&valid).is_ok());
+
+        let mismatch = AssistedAction::CalibrationDatasetDiff {
+            left: dataset(
+                CalibrationDatasetMode::ElfOnly,
+                vec![entry("cal_kp", "0x00001000", "0000c03f")],
+            ),
+            right: dataset(
+                CalibrationDatasetMode::WithA2l,
+                vec![entry("cal_kp", "0x00001000", "00002040")],
+            ),
+        };
+        assert!(validate_view_action(&mismatch).is_err());
+
+        let bad_address = AssistedAction::CalibrationDatasetDiff {
+            left: dataset(
+                CalibrationDatasetMode::WithA2l,
+                vec![entry("cal_kp", "/tmp/data", "00")],
+            ),
+            right: dataset(
+                CalibrationDatasetMode::WithA2l,
+                vec![entry("cal_kp", "0x00001000", "01")],
+            ),
+        };
+        let error = validate_view_action(&bad_address).expect_err("地址不得为路径");
+        assert!(!error.contains("/tmp/data"));
+    }
+}
+
+#[cfg(test)]
+mod config_check_action_tests {
+    use super::*;
+
+    #[test]
+    fn config_check_action_is_inline_bounded_and_never_echoes_secret() {
+        let valid = AssistedAction::AdapterConfigCheck {
+            toml: "schema_version = 2\r\n\t".into(),
+        };
+        assert!(validate_view_action(&valid).is_ok());
+
+        let secret = "/home/alice/config password=TOPSECRET";
+        let control = AssistedAction::AdapterConfigCheck {
+            toml: format!("schema_version = 2\n\u{1b}{secret}"),
+        };
+        let error = validate_view_action(&control).expect_err("控制字符");
+        assert!(!error.contains(secret));
+        assert!(!error.contains("/home/alice"));
+        assert!(!error.contains("TOPSECRET"));
+
+        let oversized = AssistedAction::AdapterConfigCheck {
+            toml: "x".repeat(CONFIG_CHECK_MAX_CHARS + 1),
+        };
+        let error = validate_view_action(&oversized).expect_err("超出固定上限");
+        assert!(!error.contains("xxxxxxxx"));
+
+        assert_eq!(
+            validate_view_action(&AssistedAction::AdapterConfigCheck {
+                toml: String::new(),
+            }),
+            Err(
+                "MCP_ARGUMENT: adapter_config_check 只接受 1～65536 字符且不超过 64 KiB 的内联 TOML"
+                    .into()
+            )
+        );
+    }
 }

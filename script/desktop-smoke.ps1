@@ -67,6 +67,7 @@ function WaitHealthy([int]$ParentId, [int]$OldPid = 0) {
 function Add-WindowHelper {
     if ($null -ne ('SmokeWindow' -as [type])) { return }; Add-Type -AssemblyName System.Drawing; Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 public static class SmokeWindow {
     private delegate bool EnumProc(IntPtr window, IntPtr parameter);
@@ -76,7 +77,7 @@ public static class SmokeWindow {
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command); [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out Rect rectangle);
     [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr window, out Rect rectangle); [DllImport("user32.dll")] private static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
     [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
-    [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result); [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result); [DllImport("user32.dll", EntryPoint = "PostMessageW", ExactSpelling = true)] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     public static IntPtr Find(int processId) {
         IntPtr best = IntPtr.Zero; long bestArea = 0;
         EnumWindows(delegate(IntPtr window, IntPtr parameter) {
@@ -116,6 +117,35 @@ public static class SmokeWindow {
         return PostMessage(window, 0x0100, new IntPtr(key), new IntPtr(1)) && PostMessage(window, 0x0101, new IntPtr(key), new IntPtr(1));
     }
     public static bool Char(IntPtr window, int character) { return PostMessage(window, 0x0102, new IntPtr(character), new IntPtr(1)); }
+    [StructLayout(LayoutKind.Sequential)] private struct MonitorInfo { public int Size; public Rect Monitor; public Rect Work; public uint Flags; }
+    private delegate bool MonitorProc(IntPtr monitor, IntPtr dc, ref Rect rectangle, IntPtr data);
+    [DllImport("user32.dll")] private static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonitorProc callback, IntPtr data);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
+    [DllImport("user32.dll", EntryPoint = "MoveWindow", SetLastError = true)] private static extern bool MoveWindowNative(IntPtr window, int x, int y, int width, int height, bool repaint);
+    private static IntPtr MousePoint(int x, int y) { return new IntPtr((y << 16) | (x & 0xFFFF)); }
+    public static int[][] Displays() {
+        List<int[]> result = new List<int[]>();
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr monitor, IntPtr dc, ref Rect rectangle, IntPtr data) {
+            MonitorInfo info = new MonitorInfo(); info.Size = Marshal.SizeOf(typeof(MonitorInfo));
+            if (GetMonitorInfo(monitor, ref info)) { result.Add(new int[] { info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom, (info.Flags & 1) != 0 ? 1 : 0 }); }
+            return true;
+        }, IntPtr.Zero);
+        return result.ToArray();
+    }
+    public static int[] WindowBounds(IntPtr window) { Rect rectangle; return GetWindowRect(window, out rectangle) ? new int[] { rectangle.Left, rectangle.Top, rectangle.Right, rectangle.Bottom } : new int[0]; }
+    public static bool MoveWindow(IntPtr window, int x, int y, int width, int height) { return MoveWindowNative(window, x, y, width, height, true); }
+    public static bool Drag(IntPtr window, int fromX, int fromY, int toX, int toY) {
+        IntPtr start = MousePoint(fromX, fromY);
+        if (!PostMessage(window, 0x0200, IntPtr.Zero, start) || !PostMessage(window, 0x0201, new IntPtr(1), start)) { return false; }
+        const int steps = 12;
+        for (int index = 1; index <= steps; index++) {
+            int x = fromX + (toX - fromX) * index / steps;
+            int y = fromY + (toY - fromY) * index / steps;
+            if (!PostMessage(window, 0x0200, new IntPtr(1), MousePoint(x, y))) { return false; }
+            System.Threading.Thread.Sleep(30);
+        }
+        return PostMessage(window, 0x0202, IntPtr.Zero, MousePoint(toX, toY));
+    }
 }
 '@
 }
@@ -593,7 +623,25 @@ function Verify-Workspace([string]$UiPath, [string]$CliPath, [string]$Prefix, [s
         Stop-VerifiedUi $empty
     }
 
-    $mixedArgs = '--replay "{0}" --dbc "{1}" --a2l "{2}" --sample 0x403c:2 --state-dir "{3}"' -f $Replay, $Dbc, $A2l, $mixedState
+    # The packaged replay lasts 1.51 s and daemon subscriptions only deliver new samples.
+    # Keep the first Tx as replay origin and shift only the six Rx frames by 9.5 s so UI subscriptions attach before the same three signal groups arrive.
+    $mixedReplay = "$Prefix.workspace-mixed.asc"
+    $stampCount = 0
+    $shiftedReplay = foreach ($line in [IO.File]::ReadAllLines($Replay, [Text.Encoding]::UTF8)) {
+        $match = [regex]::Match($line, '^(\s*)([0-9]+\.[0-9]{6})(\s+.*)$')
+        if (-not $match.Success) { $line; continue }
+        $stampCount++
+        if ($stampCount -eq 1) {
+            if ($line -notmatch "^\s*0\.000000\s+1\s+Tx\s+111\s") { throw "Unexpected workspace replay origin" }
+            $line; continue
+        }
+        $stamp = ([decimal]::Parse($match.Groups[2].Value, [Globalization.CultureInfo]::InvariantCulture) + [decimal]9.5).ToString('F6', [Globalization.CultureInfo]::InvariantCulture)
+        $match.Groups[1].Value + $stamp + $match.Groups[3].Value
+    }
+    if ($stampCount -ne 7) { throw "Workspace mixed replay expected 7 timestamped frames, got $stampCount in $Replay" }
+    [IO.File]::WriteAllLines($mixedReplay, @($shiftedReplay), $script:utf8)
+
+    $mixedArgs = '--replay "{0}" --dbc "{1}" --a2l "{2}" --sample 0x403c:2 --state-dir "{3}"' -f $mixedReplay, $Dbc, $A2l, $mixedState
     $previous = $env:OPENAPE_RECORDINGS
     $env:OPENAPE_RECORDINGS = $mixedState
     try {
@@ -785,6 +833,157 @@ function Click-UiaLabel($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$Labe
     Click-EditorWindow $UiRecord $DaemonRecord $Window $point.X $point.Y
 }
 
+function Find-UiaText([IntPtr]$Window, [string]$Needle) {
+    [SmokeWindow]::DpiAware()
+    $root = Get-UiaRoot $Window
+    if ($null -eq $root) { return $null }
+    try {
+        $found = $root.FindAll(
+            [System.Windows.Automation.TreeScope]::Descendants,
+            [System.Windows.Automation.Condition]::TrueCondition)
+        foreach ($element in $found) {
+            $current = $element.Current
+            $rect = $current.BoundingRectangle
+            if ($current.IsOffscreen -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
+            $name = [string]$current.Name
+            $value = ''
+            try {
+                $pattern = $element.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+                if ($null -ne $pattern) { $value = [string]$pattern.Current.Value }
+            } catch {
+            }
+            $text = if ($name -and $value -and $name -cne $value) { $name + "`n" + $value } else { $name + $value }
+            if ($text.IndexOf($Needle, [StringComparison]::Ordinal) -ge 0) {
+                return [pscustomobject]@{
+                    Element = $element; Rect = $rect; Label = $name; Value = $value; Text = $text
+                    Enabled = [bool]$current.IsEnabled
+                }
+            }
+        }
+    } catch {
+    }
+    return $null
+}
+
+function Wait-UiaText($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$Needle, [int]$Seconds = 8) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        Assert-EditorWindow $UiRecord $DaemonRecord $Window
+        $hit = Find-UiaText $Window $Needle
+        if ($hit) { return $hit }
+        Start-Sleep -Milliseconds 120
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Missing or hidden UIA text: $Needle"
+}
+
+function Wait-UiaEnabled($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$Label, [int]$Seconds = 10) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        Assert-EditorWindow $UiRecord $DaemonRecord $Window
+        $hit = Find-UiaElement $Window $Label
+        if ($hit -and $hit.Element.Current.IsEnabled) { return $hit }
+        Start-Sleep -Milliseconds 120
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Missing, hidden, or disabled UIA element: $Label"
+}
+
+function Enter-EditorInput($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$Label, [string]$Value) {
+    $hit = Wait-UiaElement $UiRecord $DaemonRecord $Window $Label
+    $point = Convert-RectToClient $Window $hit.Rect
+    Click-EditorWindow $UiRecord $DaemonRecord $Window $point.X $point.Y
+    foreach ($character in $Value.ToCharArray()) {
+        Char-EditorWindow $UiRecord $DaemonRecord $Window ([int]$character)
+    }
+}
+
+function Drag-UiaLabelTo($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$Label, [int]$X, [int]$Y) {
+    Assert-EditorWindow $UiRecord $DaemonRecord $Window
+    $hit = Wait-UiaElement $UiRecord $DaemonRecord $Window $Label
+    $start = Convert-RectToClient $Window $hit.Rect
+    if (-not [SmokeWindow]::Drag($Window, $start.X, $start.Y, $X, $Y)) {
+        throw "Pointer drag from UIA element $Label to ($X,$Y) failed"
+    }
+}
+
+function Get-SmokeDisplays {
+    [SmokeWindow]::DpiAware()
+    $rows = [SmokeWindow]::Displays()
+    if ($rows -is [int[]]) { $rows = @(,$rows) }
+    $result = @()
+    foreach ($row in $rows) {
+        if ($row.Length -ne 5) { continue }
+        $result += [pscustomobject]@{
+            Left = [int]$row[0]; Top = [int]$row[1]; Right = [int]$row[2]; Bottom = [int]$row[3]
+            Primary = ([int]$row[4] -ne 0)
+        }
+    }
+    if (-not $result.Count) { throw 'No display area was reported by EnumDisplayMonitors' }
+    return $result
+}
+
+function Test-SmokePoint($Display, [int]$X, [int]$Y) {
+    return $X -ge $Display.Left -and $X -lt $Display.Right -and
+        $Y -ge $Display.Top -and $Y -lt $Display.Bottom
+}
+
+function Move-NativeCalibrationWindow($UiRecord, [IntPtr]$Window, [int]$X, [int]$Y, $Display) {
+    if (-not [SmokeWindow]::Owned($Window, [int]$UiRecord.Id) -or -not [SmokeWindow]::Responsive($Window)) {
+        throw 'Independent calibration window is not owned or responsive before moving'
+    }
+    $bounds = [SmokeWindow]::WindowBounds($Window)
+    if ($bounds.Length -ne 4) { throw 'GetWindowRect failed for the independent calibration window' }
+    $width = [Math]::Min([int]($bounds[2] - $bounds[0]), [int]($Display.Right - $Display.Left))
+    $height = [Math]::Min([int]($bounds[3] - $bounds[1]), [int]($Display.Bottom - $Display.Top))
+    $targetX = [Math]::Min([Math]::Max($X, $Display.Left), $Display.Right - $width)
+    $targetY = [Math]::Min([Math]::Max($Y, $Display.Top), $Display.Bottom - $height)
+    if (-not [SmokeWindow]::MoveWindow($Window, [int]$targetX, [int]$targetY, $width, $height)) {
+        throw "MoveWindow failed for independent calibration window at ($targetX,$targetY)"
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    do {
+        $actual = [SmokeWindow]::WindowBounds($Window)
+        if ($actual.Length -eq 4 -and [Math]::Abs($actual[0] - $targetX) -le 4 -and [Math]::Abs($actual[1] - $targetY) -le 4) {
+            Start-Sleep -Milliseconds 350
+            return $actual
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Independent calibration window did not move to ($targetX,$targetY)"
+}
+
+function Wait-NativeLayoutFile([string]$Path, [int]$Seconds = 8) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        if (Test-Path -LiteralPath $Path -PathType Leaf) {
+            $contents = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8)
+            if ($contents -match '(?m)^surface=native\r?$' -and
+                $contents -match '(?m)^native\.display=[A-Za-z0-9:_-]+\r?$' -and
+                $contents -match '(?m)^native\.x=-?[0-9]+(?:\.[0-9]+)?\r?$' -and
+                $contents -match '(?m)^native\.y=-?[0-9]+(?:\.[0-9]+)?\r?$') {
+                return $contents
+            }
+        }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Native calibration layout was not persisted to $Path"
+}
+
+function Wait-VerifiedUiExit($Session, [string]$Phase, [int]$Seconds = 10) {
+    if (-not $Session.Process.WaitForExit($Seconds * 1000)) {
+        throw "$Phase UI PID $($Session.Process.Id) did not exit after its final window closed"
+    }
+    if ($Session.Process.ExitCode -ne 0) { throw "$Phase UI exited with code $($Session.Process.ExitCode)" }
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    do {
+        $children = @(Children $Session.Process.Id $script:daemonPath)
+        $alive = @($script:tracked | Where-Object { Alive $_ })
+        if (-not $children.Count -and -not $alive.Count) { break }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if ($children.Count -or $alive.Count) { throw "$Phase left a sidecar after its UI exited" }
+    $Session.Process.Dispose(); $script:ui = $null; $script:win = [IntPtr]::Zero
+    Log -Level PASS -Message "$Phase exited without residual sidecar"
+}
 
 function Write-ArchiveFixtureFile([string]$Root, [string]$RelativePath, [byte[]]$Bytes) {
     $path = Join-Path -Path $Root -ChildPath ($RelativePath.Replace('/', '\'))
@@ -1338,10 +1537,145 @@ function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$State
             Key-EditorWindow $UiRecord $DaemonRecord $Window 115
             [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '标定 · 物理值')
             Key-EditorWindow $UiRecord $DaemonRecord $Window 27
+            $closeDeadline = [DateTime]::UtcNow.AddSeconds(8)
+            while (Find-UiaElement $Window '标定 · 物理值') {
+                if ([DateTime]::UtcNow -gt $closeDeadline) { throw 'F4 calibration dialog remained open' }
+                Start-Sleep -Milliseconds 120
+            }
+            Start-Sleep -Milliseconds 300
             [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '筛选标定量')
         }
     }
     Key-EditorWindow $UiRecord $DaemonRecord $Window 27
+    # P10.08: real group operations, sort/collapse and recording while chart is hidden.
+    Click-UiaLabel $UiRecord $DaemonRecord $Window 'xcp:obs_flags'
+    Click-UiaLabel $UiRecord $DaemonRecord $Window 'xcp:obs_rpm'
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '隐藏图表'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '显示图表')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '图表已隐藏 ·')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '开始录制'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '停止录制')
+    $hiddenBefore = Invoke-OpenApeJson $cliPath $restarted.Port 'metrics'
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '分组与共轴'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '新建组')
+    Enter-EditorInput $UiRecord $DaemonRecord $Window '新分组名称' '动力'
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '新建组'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已新建分组“动力”')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '已选加入目标组'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '动力 (2)')
+    Enter-EditorInput $UiRecord $DaemonRecord $Window '新分组名称' '辅助'
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '新建组'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已新建分组“辅助”')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '组降序'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '分组已按名称降序')
+    $auxRow = Wait-UiaText $UiRecord $DaemonRecord $Window '辅助 · 0 路'
+    $powerRow = Wait-UiaText $UiRecord $DaemonRecord $Window '动力 · 2 路'
+    if ($auxRow.Rect.Y -ge $powerRow.Rect.Y) { throw 'Descending group sort did not place 辅助 before 动力' }
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '组升序'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '分组已按名称升序')
+    $powerRow = Wait-UiaText $UiRecord $DaemonRecord $Window '动力 · 2 路'
+    $auxRow = Wait-UiaText $UiRecord $DaemonRecord $Window '辅助 · 0 路'
+    if ($powerRow.Rect.Y -ge $auxRow.Rect.Y) { throw 'Ascending group sort did not place 动力 before 辅助' }
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '动力 (2)'
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '目标组内降序'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '动力成员已按信号 ID 降序')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '目标组内升序'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '动力成员已按信号 ID 升序')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '按组共轴'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已按组共轴 2 路')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '拆轴本组'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已拆轴本组 2 路（涉及 2 路）')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '已选共轴'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已选共轴 2 路')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '已选拆轴'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已选拆轴 2 路（涉及 2 路）')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '折叠'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '展开')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '展开'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '折叠')
+    Key-EditorWindow $UiRecord $DaemonRecord $Window 27
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '动力 · 2 路')
+    $hiddenAfter = Invoke-OpenApeJson $cliPath $restarted.Port 'metrics'
+    if ([int64](JsonField $hiddenAfter 'daq_frames_total') -le [int64](JsonField $hiddenBefore 'daq_frames_total')) {
+        throw 'DAQ stopped while the chart was hidden and groups were edited'
+    }
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '停止录制'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '返回实时  F6')
+    $hiddenRecord = Wait-UiaText $UiRecord $DaemonRecord $Window '末段回放 · 接收' 20
+    $hiddenMatch = [regex]::Match($hiddenRecord.Text, '末段回放 · 接收 ([0-9]+) 写入 ([0-9]+) 暂停 ([0-9]+) 丢弃 ([0-9]+)')
+    if (-not $hiddenMatch.Success -or [int64]$hiddenMatch.Groups[1].Value -le 0 -or
+        [int64]$hiddenMatch.Groups[2].Value -le 0 -or [int64]$hiddenMatch.Groups[4].Value -ne 0) {
+        throw "Hidden-chart recording did not continue cleanly: $($hiddenRecord.Text)"
+    }
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '返回实时  F6'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '录制窗口  F6')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '显示图表'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '隐藏图表')
+    Log -Level PASS -Message 'Grouped, sorted, collapsed, shared and split signals while hidden-chart DAQ/recording continued'
+
+    # P10.07: real pointer drag to the left dock zone with acquisition, recording, lease and draft continuity.
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '标定页'
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '申请写权'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已取得写权')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '标定量符号'
+    foreach ($character in 'cal_axis_y'.ToCharArray()) { Char-EditorWindow $UiRecord $DaemonRecord $Window ([int]$character) }
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '读取并替换草稿'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '批量填值')
+    Enter-EditorInput $UiRecord $DaemonRecord $Window '批量填值' '5'
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '全选'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已选择 cal_axis_y 全表 4 格')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '填充所选'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已填充 4 格')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_axis_y 行 1 列 1，原始 0，暂存 5')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '观测'
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '浮动标定'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '停靠标定')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '开始录制'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '停止录制')
+    $layoutBefore = Invoke-OpenApeJson $cliPath $restarted.Port 'metrics'
+    $client = [SmokeWindow]::ClientSize($Window)
+    if ($client.Length -ne 2) { throw 'GetClientRect failed before real calibration drag' }
+    Drag-UiaLabelTo $UiRecord $DaemonRecord $Window '标定 · 拖动' 12 ([int]($client[1] / 2))
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '浮动标定')
+    Start-Sleep -Milliseconds 300
+    if (Find-UiaElement $Window '停靠标定') { throw 'Pointer drag to the left edge did not dock the floating calibration panel' }
+    $layoutPath = Join-Path $StateDir 'desktop-layout.v1'
+    $layoutText = [IO.File]::ReadAllText($layoutPath, [Text.Encoding]::UTF8)
+    if ($layoutText -notmatch '(?m)^surface=docked\r?$' -or
+        $layoutText -notmatch '(?m)^dock_side=left\r?$') {
+        throw 'Pointer drag did not dock calibration in the left split'
+    }
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '观测'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '停止录制')
+    $layoutAfter = Invoke-OpenApeJson $cliPath $restarted.Port 'metrics'
+    if ([int64](JsonField $layoutAfter 'daq_frames_total') -le [int64](JsonField $layoutBefore 'daq_frames_total')) {
+        throw 'DAQ stopped while dragging/docking and switching views'
+    }
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '标定页'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '查询写权与标定量')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_axis_y 行 1 列 1，原始 0，暂存 5')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '查询写权与标定量'
+    $leaseText = Wait-UiaText $UiRecord $DaemonRecord $Window '写权: human:desktop@'
+    if ($leaseText.Text -notmatch '剩余 [0-9]+ ms') { throw 'Lease holder did not expose remaining TTL' }
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '混合页'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '停止录制')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '停止录制'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '返回实时  F6')
+    $layoutRecord = Wait-UiaText $UiRecord $DaemonRecord $Window '末段回放 · 接收' 20
+    $layoutMatch = [regex]::Match($layoutRecord.Text, '末段回放 · 接收 ([0-9]+) 写入 ([0-9]+) 暂停 ([0-9]+) 丢弃 ([0-9]+)')
+    if (-not $layoutMatch.Success -or [int64]$layoutMatch.Groups[1].Value -le 0 -or
+        [int64]$layoutMatch.Groups[2].Value -le 0 -or [int64]$layoutMatch.Groups[4].Value -ne 0) {
+        throw "Recording did not continue across float/dock and view changes: $($layoutRecord.Text)"
+    }
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '返回实时  F6'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '录制窗口  F6')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '标定页'
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '查询写权与标定量')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '清空选量'
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '释放写权'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已释放写权')
+    Log -Level PASS -Message 'Real pointer drag docked calibration while DAQ, recording, lease and staged grid survived'
+
     Start-Sleep -Milliseconds 500
     Key-EditorWindow $UiRecord $DaemonRecord $Window 115
     Start-Sleep -Milliseconds 800
@@ -1389,6 +1723,143 @@ function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$State
     foreach ($character in 'cal_axis_x'.ToCharArray()) { Char-EditorWindow $UiRecord $DaemonRecord $Window ([int]$character) }
     Click-UiaLabel $UiRecord $DaemonRecord $Window '读取并替换草稿'
     [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '批量填值')
+
+    # P10.09: Curve/Map inputs stay isolated; real lease expiry preserves the stale baseline and blocks external overwrite.
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_axis_x 行 1 列 1，原始 0，暂存 0')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '曲线预览'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_axis_x · 曲线预览 · 单位 -')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '全选'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_axis_x · 曲线预览 · 单位 - · 已选 3 格')
+    Enter-EditorInput $UiRecord $DaemonRecord $Window '批量填值' '7'
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '填充所选'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已填充 3 格')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_axis_x 行 1 列 1，原始 0，暂存 7')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_axis_x · 曲线预览 · 单位 - · 已选 3 格')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '差异预览'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '差异预览已展开；确认写入前设备不会收到修改')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_axis_x 行 1 列 1：0 → 7')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '撤销批量'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已更新 3 格')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_axis_x 行 1 列 1，原始 0，暂存 0')
+    [void](FrameColors $Window "$Prefix.curve-preview.png")
+
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '释放写权'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已释放写权')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '查询写权与标定量'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '标定量:')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '写权: 空闲')
+    foreach ($label in @('查询写权与标定量', '申请写权', '释放写权', '读取并替换草稿')) {
+        [void](Wait-UiaEnabled $UiRecord $DaemonRecord $Window $label)
+    }
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '申请写权'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已取得写权')
+    $leaseStarted = [DateTime]::UtcNow
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '查询写权与标定量'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '标定量:')
+    $leaseText = Wait-UiaText $UiRecord $DaemonRecord $Window '写权: human:desktop@'
+    if ($leaseText.Text -notmatch '剩余 [0-9]+ ms') { throw 'Lease holder did not expose remaining TTL before the Map read' }
+
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '清空选量'
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '标定量符号'
+    foreach ($character in 'cal_map'.ToCharArray()) { Char-EditorWindow $UiRecord $DaemonRecord $Window ([int]$character) }
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '读取并替换草稿'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map 行 1 列 1，原始 1，暂存 1')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '热力图预览'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map · 热力图 · 4×3 · 单位 -')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '全选'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map · 热力图 · 4×3 · 单位 - · 已选 12 格')
+    Enter-EditorInput $UiRecord $DaemonRecord $Window '批量填值' '88'
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '填充所选'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已填充 12 格')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map 行 1 列 1，原始 1，暂存 88')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '差异预览'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '差异预览已展开；确认写入前设备不会收到修改')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map 行 1 列 1：1 → 88')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '撤销批量'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已更新 12 格')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map 行 1 列 1，原始 1，暂存 1')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map · 热力图 · 4×3 · 单位 - · 已选 12 格')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '填充所选'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已填充 12 格')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map 行 1 列 1，原始 1，暂存 88')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map 行 1 列 1：1 → 88')
+    [void](FrameColors $Window "$Prefix.map-preview.png")
+    $beforeExpiry = @(Read-Audit $auditPath)
+    if ($beforeExpiry.Count -ne 1) { throw "Expected one prior audit before lease expiry, got $($beforeExpiry.Count)" }
+
+    $leaseDeadline = $leaseStarted.AddSeconds(31)
+    while ([DateTime]::UtcNow -lt $leaseDeadline) {
+        Assert-EditorWindow $UiRecord $DaemonRecord $Window
+        Start-Sleep -Milliseconds 500
+    }
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '查询写权与标定量'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '标定量:')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '写权: 空闲')
+    foreach ($label in @('查询写权与标定量', '申请写权', '释放写权', '读取并替换草稿')) {
+        [void](Wait-UiaEnabled $UiRecord $DaemonRecord $Window $label)
+    }
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '读取并替换草稿'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '写权已过期，未读取；本地草稿已保留，请重新申请写权后再读取。' 15)
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map 行 1 列 1，原始 1，暂存 88')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map 行 1 列 1：1 → 88')
+
+    $beforeExternal = @(Read-Audit $auditPath)
+    if ($beforeExternal.Count -ne 1) { throw "Expected one prior audit before external write, got $($beforeExternal.Count)" }
+    $external = Invoke-OpenApeCommand $cliPath $restarted.Port 'write --channel demo --address 0x2060 --data 00001041'
+    if ($external.ExitCode -ne 0) {
+        throw "External CLI write failed with exit code $($external.ExitCode): $($external.Stderr)"
+    }
+    $externalRead = Invoke-OpenApeJson $cliPath $restarted.Port 'read --channel demo --address 0x2060 --len 4'
+    $externalData = JsonField $externalRead 'data_hex'
+    if ($externalData -cne '00 00 10 41') {
+        throw "External CLI readback mismatch: data_hex=$externalData"
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    $externalEntries = @()
+    do {
+        $externalEntries = @(Read-Audit $auditPath)
+        if ($externalEntries.Count -ge 2) { break }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if ($externalEntries.Count -ne 2) { throw "External CLI write expected two audits, got $($externalEntries.Count)" }
+    $externalEntry = $externalEntries[1]
+    $externalAddress = JsonField $externalEntry 'address'
+    $externalBefore = JsonField $externalEntry 'before'
+    $externalAfter = JsonField $externalEntry 'after'
+    if ($externalAddress -cne '0x00002060' -or $externalBefore -cne '0000803f' -or $externalAfter -cne '00001041') {
+        throw "External audit mismatch: address=$externalAddress before=$externalBefore after=$externalAfter"
+    }
+
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '申请写权'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已取得写权')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '查询写权与标定量'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '标定量:')
+    $renewedLease = Wait-UiaText $UiRecord $DaemonRecord $Window '写权: human:desktop@'
+    if ($renewedLease.Text -notmatch '剩余 [0-9]+ ms') { throw 'Renewed lease did not expose remaining TTL' }
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '核对批次'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '将向当前 ECU 写入以下暂存修改（原始 → 暂存）')
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '确认写入')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map 行 1 列 1：1 → 88')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '确认写入'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map 的设备值已在本地编辑期间被外部修改，存在冲突，已阻止覆盖' 15)
+    [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '核对批次')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map 行 1 列 1，原始 1，暂存 88')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map 行 1 列 1：1 → 88')
+    $afterConflict = @(Read-Audit $auditPath)
+    if ($afterConflict.Count -ne 2) { throw "Conflicting desktop commit changed audit count to $($afterConflict.Count)" }
+    [void](FrameColors $Window "$Prefix.map-conflict.png")
+
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '释放写权'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '已释放写权')
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '查询写权与标定量'
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '标定量:')
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window '写权: 空闲')
+    foreach ($label in @('查询写权与标定量', '申请写权', '释放写权', '读取并替换草稿')) {
+        [void](Wait-UiaEnabled $UiRecord $DaemonRecord $Window $label)
+    }
+    [void](Wait-UiaText $UiRecord $DaemonRecord $Window 'cal_map 行 1 列 1，原始 1，暂存 88')
+    Log -Level PASS -Message 'Curve/Map previews, isolated inputs, real 30s lease expiry, lease buttons and external-change conflict verified'
+
     [void](FrameColors $Window "$Prefix.grid-before-close.png")
     Log -Level PASS -Message "VerifyEditor screenshots: $editorPath, $readPath, $confirmPath, $resultPath"
 }
@@ -2305,6 +2776,102 @@ try {
             throw 'Write audit changed on layout reopen'
         }
         Log -Level PASS -Message 'Restored floating layout across processes without approval or writes'
+
+        # P10.07: move the native calibration window, persist across a main-window close,
+        # reopen it in the same process state directory and verify no approval or write resumed.
+        $nativeState = "$prefix.native-state"
+        if (Test-Path -LiteralPath $nativeState) { throw "Native layout state directory already exists: $nativeState" }
+        [void](New-Item -ItemType Directory -Path $nativeState)
+        $nativeLayoutPath = Join-Path $nativeState 'desktop-layout.v1'
+        $nativeAuditPath = Join-Path $nativeState 'write-audit.jsonl'
+        $nativeSession = Start-VerifiedUi 'Native layout' $uiPath ('--demo --state-dir "{0}"' -f $nativeState) "$prefix.native-layout"
+        [void]$nativeSession.Process.Handle
+        Assert-VerifiedWindow $nativeSession.Ui $nativeSession.Daemon $nativeSession.Window
+        Click-UiaLabel $nativeSession.Ui $nativeSession.Daemon $nativeSession.Window '独立标定'
+        $native = Wait-NativeCalibrationWindow $nativeSession.Ui $nativeSession.Daemon $nativeSession.Window
+        $nativeWindow = $native.Window
+        [void](Wait-NativeUiaElement $nativeSession.Ui $nativeSession.Daemon $nativeWindow '停靠')
+        [void](Wait-NativeUiaElement $nativeSession.Ui $nativeSession.Daemon $nativeWindow '查询写权与标定量')
+        $displays = @(Get-SmokeDisplays)
+        $initialBounds = [SmokeWindow]::WindowBounds($nativeWindow)
+        if ($initialBounds.Length -ne 4) { throw 'GetWindowRect failed before moving native calibration window' }
+        $centerX = [int](($initialBounds[0] + $initialBounds[2]) / 2.0)
+        $centerY = [int](($initialBounds[1] + $initialBounds[3]) / 2.0)
+        $currentDisplay = $displays | Where-Object { Test-SmokePoint $_ $centerX $centerY } | Select-Object -First 1
+        $targetDisplay = $null
+        if ($displays.Count -gt 1) {
+            $targetDisplay = $displays | Where-Object { $null -eq $currentDisplay -or $_.Left -ne $currentDisplay.Left -or $_.Top -ne $currentDisplay.Top } | Select-Object -First 1
+        }
+        if ($null -eq $targetDisplay) {
+            $targetDisplay = $displays | Where-Object { $_.Primary } | Select-Object -First 1
+        }
+        if ($null -eq $targetDisplay) { $targetDisplay = $displays[0] }
+        $width = [int]($initialBounds[2] - $initialBounds[0])
+        $height = [int]($initialBounds[3] - $initialBounds[1])
+        if ($displays.Count -gt 1) {
+            $moveX = [int]($targetDisplay.Left + [Math]::Max(0, (($targetDisplay.Right - $targetDisplay.Left) - $width) / 2.0))
+            $moveY = [int]($targetDisplay.Top + [Math]::Max(0, (($targetDisplay.Bottom - $targetDisplay.Top) - $height) / 2.0))
+        } else {
+            $moveX = [int]$targetDisplay.Left + 160
+            $moveY = [int]$targetDisplay.Top + 120
+        }
+        $movedBounds = Move-NativeCalibrationWindow $nativeSession.Ui $nativeWindow $moveX $moveY $targetDisplay
+        [void](FrameColors $nativeWindow "$prefix.native-moved.png")
+        $nativeAuditBefore = if (Test-Path -LiteralPath $nativeAuditPath) {
+            (Get-FileHash -LiteralPath $nativeAuditPath -Algorithm SHA256).Hash
+        } else { '' }
+        if (-not [SmokeWindow]::Close($nativeSession.Window)) { throw 'Failed to close the main window while the native calibration window was open' }
+        $script:win = $nativeWindow
+        Start-Sleep -Milliseconds 700
+        if ($nativeSession.Process.HasExited) { throw 'UI exited when closing the main window while the native calibration window remained open' }
+        if (-not [SmokeWindow]::Owned($nativeWindow, [int]$nativeSession.Ui.Id) -or -not [SmokeWindow]::Responsive($nativeWindow)) {
+            throw 'Native calibration window did not survive main-window close'
+        }
+        # GPUI persists logical bounds while GetWindowRect uses physical pixels. Verify the
+        # saved native placement here and compare physical bounds only after reopening.
+        [void](Wait-NativeLayoutFile $nativeLayoutPath)
+        if (-not [SmokeWindow]::Close($nativeWindow)) { throw 'Failed to close the persisted native calibration window' }
+        Wait-VerifiedUiExit $nativeSession 'Native layout close' 10
+        $nativeSession = $null; $nativeWindow = [IntPtr]::Zero
+
+        $nativeReopen = Start-VerifiedUi 'Native layout reopen' $uiPath ('--demo --state-dir "{0}"' -f $nativeState) "$prefix.native-reopen"
+        try {
+            Assert-VerifiedWindow $nativeReopen.Ui $nativeReopen.Daemon $nativeReopen.Window
+            $restoredNative = Wait-NativeCalibrationWindow $nativeReopen.Ui $nativeReopen.Daemon $nativeReopen.Window
+            $restoredWindow = $restoredNative.Window
+            if ((Find-UiaElement $nativeReopen.Window '确认本次') -or (Find-UiaElement $nativeReopen.Window '人工接管')) {
+                throw 'Unexpected collaboration after reopening native calibration layout'
+            }
+            $restoredBounds = [SmokeWindow]::WindowBounds($restoredWindow)
+            if ($restoredBounds.Length -ne 4) { throw 'GetWindowRect failed after reopening native calibration window' }
+            $restoredX = [int](($restoredBounds[0] + $restoredBounds[2]) / 2.0)
+            $restoredY = [int](($restoredBounds[1] + $restoredBounds[3]) / 2.0)
+            if (-not (Test-SmokePoint $targetDisplay $restoredX $restoredY)) {
+                throw "Reopened native calibration window center ($restoredX,$restoredY) left target display $($targetDisplay.Left),$($targetDisplay.Top)-$($targetDisplay.Right),$($targetDisplay.Bottom)"
+            }
+            if ([Math]::Abs($restoredBounds[0] - $movedBounds[0]) -gt 96 -or [Math]::Abs($restoredBounds[1] - $movedBounds[1]) -gt 96) {
+                throw "Reopened native placement ($($restoredBounds[0]),$($restoredBounds[1])) did not restore ($($movedBounds[0]),$($movedBounds[1]))"
+            }
+            if ($displays.Count -gt 1) {
+                Log -Level PASS -Message "Native calibration window physically moved to display $($targetDisplay.Left),$($targetDisplay.Top) and restored across processes"
+            } else {
+                Log -Level WARN -Message 'SKIP physical cross-screen: one display detected; native position and cross-process restoration were still verified'
+            }
+            Click-NativeUiaLabel $nativeReopen.Ui $nativeReopen.Daemon $restoredWindow '停靠'
+            Wait-NativeCalibrationClosed $nativeReopen.Ui $nativeReopen.Window $restoredWindow
+            Wait-MainCalibrationRestored $nativeReopen.Ui $nativeReopen.Daemon $nativeReopen.Window
+            Stop-VerifiedUi $nativeReopen
+            $nativeReopen = $null
+            $nativeAuditAfter = if (Test-Path -LiteralPath $nativeAuditPath) {
+                (Get-FileHash -LiteralPath $nativeAuditPath -Algorithm SHA256).Hash
+            } else { '' }
+            if ($nativeAuditAfter -ne $nativeAuditBefore) { throw 'Reopening native calibration layout resumed a write' }
+        } finally {
+            if ($null -ne $nativeReopen) {
+                if ([SmokeWindow]::Owned($nativeReopen.Window, [int]$nativeReopen.Ui.Id)) { [void][SmokeWindow]::Close($nativeReopen.Window) }
+            }
+        }
+        Log -Level PASS -Message 'Native calibration layout restored across processes without approval or writes'
     }
     if ($VerifyArchive) { Verify-ExperimentArchive $uiPath $cliPath $prefix }
     if ($VerifyWorkspace) { Verify-Workspace $uiPath $cliPath $prefix $replayPath $dbcPath $a2lPath }

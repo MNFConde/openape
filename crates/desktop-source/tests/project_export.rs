@@ -6,7 +6,7 @@ use openape_desktop_source::{
     project::{
         BindingStatus, DeviceRemap, LocalCatalog, LocalChannel, LocalObject, Project,
         export_project, import_project, import_project_remapped, parse_signal_profile,
-        prepare_export, preview_export,
+        prepare_export, preview_export, preview_project_bindings,
     },
 };
 use openape_workbench::Workbench;
@@ -1604,4 +1604,98 @@ fn remapped_import_rejects_missing_and_same_name_targets_without_writing() {
     assert!(error.contains("禁止按显示名绑定"), "{error}");
     assert!(entry_names(&target).is_empty());
     assert_no_temporary_items(root.path());
+}
+
+#[test]
+fn binding_preview_is_shared_read_only_and_hides_paths() {
+    let root = TempDir::new("binding-preview");
+    let source = source_tree(root.path());
+    let layout = remap_source_layout();
+    let local = remap_device_catalog();
+    let remap = DeviceRemap::parse(
+        "旧通道 = 本地采集\ndefault = 本地CAN",
+        "旧通道/xcp:obs_rpm = 本地采集/xcp:local_rpm\ndefault/can:0x100:rpm = 本地CAN/can:local_frame",
+    )
+    .expect("解析设备重映射");
+
+    for (purpose, label) in [
+        (ExportPurpose::FullMigration, "full"),
+        (ExportPurpose::SignalProfile, "signal"),
+    ] {
+        let package = root.path().join(format!("preview-{label}.openape"));
+        export_project(SOURCE_CONFIG, &layout, &source, purpose, &package).expect("导出待预览工程");
+
+        let before = entry_names(root.path());
+        let plain = preview_project_bindings(&package, &local, &DeviceRemap::default())
+            .expect("无重映射预览");
+        let remapped = preview_project_bindings(&package, &local, &remap).expect("重映射预览");
+        assert_eq!(entry_names(root.path()), before, "预览不得写文件");
+
+        assert_eq!(plain.purpose, purpose);
+        assert_eq!(remapped.purpose, purpose);
+        assert_eq!(remapped.format_version, 1);
+        assert_eq!(remapped.package_digest.len(), 64);
+        assert!(!plain.report.is_complete());
+        assert!(
+            remapped.report.is_complete(),
+            "{:?}",
+            remapped.report.issues().collect::<Vec<_>>()
+        );
+
+        let plain_dir = root.path().join(format!("preview-plain-ref-{label}"));
+        fs::create_dir(&plain_dir).expect("创建无重映射核对目录");
+        let imported_plain = import_project(&package, &plain_dir).expect("核对无重映射导入");
+        assert_eq!(
+            plain.report,
+            imported_plain.binding_report(&local).expect("无重映射报告")
+        );
+
+        let mapped_dir = root.path().join(format!("preview-mapped-ref-{label}"));
+        fs::create_dir(&mapped_dir).expect("创建重映射核对目录");
+        let imported =
+            import_project_remapped(&package, &mapped_dir, &local, &remap).expect("核对重映射导入");
+        assert_eq!(
+            remapped.report,
+            imported.binding_report(&local).expect("重映射报告")
+        );
+
+        let first = remapped.to_json().expect("序列化绑定预览");
+        let mut injected = remapped.clone();
+        let entry = &mut injected.report.entries[0];
+        entry.detail = "/private/path".into();
+        entry.channel = "secret-channel".into();
+        entry.local = Some("token=private".into());
+        entry.reference = "secret-reference".into();
+        entry.object = "secret-object".into();
+        assert_eq!(first, injected.to_json().unwrap());
+        let second = remapped.to_json().expect("再次序列化绑定预览");
+        assert_eq!(first, second);
+        let value: serde_json::Value = serde_json::from_str(&first).expect("解析绑定预览 JSON");
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["purpose"], purpose.as_str());
+        assert_eq!(value["complete"], true);
+        assert_eq!(value["summary"]["bound"], remapped.report.entries.len());
+        assert_eq!(value["summary"]["missing"], 0);
+        assert_eq!(
+            value["entries"].as_array().expect("entries").len(),
+            remapped.report.entries.len()
+        );
+        for forbidden in [
+            root.path().to_str().expect("临时根路径"),
+            source.to_str().expect("源目录路径"),
+            package.to_str().expect("包路径"),
+        ] {
+            assert!(
+                !first.contains(forbidden),
+                "预览 JSON 泄露路径：{forbidden}"
+            );
+            assert!(
+                !remapped
+                    .report
+                    .display_lines()
+                    .join("\n")
+                    .contains(forbidden)
+            );
+        }
+    }
 }

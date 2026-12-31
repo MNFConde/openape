@@ -37,6 +37,8 @@ pub(crate) struct InteractionState {
     book: Mutex<WriteLeaseBook>,
     receipts: Mutex<receipts::Receipts>,
     blocked: AtomicBool,
+    // 接管登记创建与在途快照之间，失败操作可能已退出。独立记住需要人工核查的故障。
+    quarantine_reason: std::sync::OnceLock<&'static str>,
     dir: Option<PathBuf>,
     journal: std::sync::Mutex<()>,
     expiry: std::sync::Mutex<Option<(String, tokio::task::AbortHandle)>>,
@@ -168,11 +170,20 @@ impl InteractionState {
     }
     /// 结果未持久化时，不能依赖仅在请求存活期间可见的在途表。
     pub(crate) fn quarantine_batch(&self, transaction: &str) {
+        self.quarantine("batch_journal_failure", transaction);
+    }
+
+    pub(crate) fn quarantine_page(&self) {
+        self.quarantine("page_restore_unconfirmed", "diff_pages");
+    }
+
+    fn quarantine(&self, reason: &'static str, transaction: &str) {
         use std::io::Write;
+        let _ = self.quarantine_reason.set(reason);
         self.blocked.store(true, Ordering::Release);
         let Some(dir) = &self.dir else { return };
         let record = serde_json::json!({
-            "reason": "batch_journal_failure",
+            "reason": reason,
             "transaction": transaction,
             "outcome": "unknown",
             "requires_review": true,
@@ -186,7 +197,7 @@ impl InteractionState {
         if let Err(error) = result
             && error.kind() != std::io::ErrorKind::AlreadyExists
         {
-            tracing::error!(%transaction, %error, "批次隔离登记未落盘，重启前须人工核查");
+            tracing::error!(%transaction, %error, "操作隔离登记未落盘，重启前须人工核查");
         }
     }
 
@@ -367,7 +378,8 @@ impl InteractionState {
             id,
             Operation {
                 method: method.to_owned(),
-                batch: (method == BATCH_PATH).then(Default::default),
+                batch: (method == BATCH_PATH || method == "/openape.v1.Write/DiffPages")
+                    .then(Default::default),
             },
         );
         Ok(Permit {
@@ -659,6 +671,10 @@ impl OpenApeService {
                 return Err(Status::failed_precondition("接管登记已变化，须人工核查"));
             }
             let mut review = false;
+            if let Some(reason) = gate.quarantine_reason.get() {
+                record["quarantine_reason"] = (*reason).into();
+                review = true;
+            }
             for (id, op) in operations {
                 let (final_state, unresolved) = op.snapshot();
                 review |= unresolved;
@@ -843,7 +859,7 @@ async fn timed_out_takeover_stays_blocked_after_completion_and_restart() {
 #[allow(clippy::expect_used)]
 async fn takeover_keeps_unconfirmed_batches_quarantined() {
     use std::time::Duration;
-    for outcome in ["unknown", "unrestored", "changed"] {
+    for outcome in ["unknown", "unrestored", "changed", "page_failure"] {
         let mut state = AppState::idle(Arc::new(openape_diag::Metrics::new()));
         let dir =
             std::env::temp_dir().join(format!("openape-review-{outcome}-{}", state.instance()));
@@ -875,6 +891,10 @@ async fn takeover_keeps_unconfirmed_batches_quarantined() {
                     std::fs::write(&pending, "replacement").expect("替换登记");
                     permit.finish_batch(true, false);
                 }
+                "page_failure" => {
+                    gate.quarantine_page();
+                    permit.finish_batch(true, false);
+                }
                 "unrestored" => permit.finish_batch(false, true),
                 _ => {}
             }
@@ -902,7 +922,12 @@ async fn takeover_keeps_unconfirmed_batches_quarantined() {
             .expect("解析核查记录");
             assert_eq!(audit["requires_review"], true);
             assert_eq!(audit["operations"]["0"]["transaction"], "write-42");
-            assert_eq!(audit["operations"]["0"]["outcome"], outcome);
+            if outcome == "page_failure" {
+                assert_eq!(audit["quarantine_reason"], "page_restore_unconfirmed");
+                assert_eq!(audit["operations"]["0"]["outcome"], "committed");
+            } else {
+                assert_eq!(audit["operations"]["0"]["outcome"], outcome);
+            }
         }
         std::fs::remove_dir_all(dir).expect("清理");
     }

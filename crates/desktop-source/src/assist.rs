@@ -1,8 +1,16 @@
 //! 桌面本机协作。一次监听只处理一个意图，授权不跨请求复用。
-use crate::editor::{Action, Editor};
+use crate::editor::{Action, CalibrationSnapshot, Editor, EditorLease};
 use openape_diag::{Diagnostic, ExecutionState, RecoveryState};
 use openape_proto::AssistedAction;
-use std::{net::Ipv4Addr, time::Duration};
+use openape_workbench::takeover::{OperationId, Phase};
+use std::{
+    net::Ipv4Addr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -12,6 +20,44 @@ use tokio::{
 
 /// 显式人工批准后复用原回环连接发送脱敏协作事件。
 pub mod assist_feed;
+pub use crate::calibration_tools::CalibrationApproval;
+
+struct PeerControlWatch {
+    peer_lost: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl PeerControlWatch {
+    fn peer_lost(&self) -> bool {
+        self.peer_lost.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for PeerControlWatch {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn watch_peer_control(
+    socket: &std::net::TcpStream,
+) -> Result<(oneshot::Receiver<()>, PeerControlWatch), String> {
+    let socket = socket
+        .try_clone()
+        .map_err(|_| "MCP_DISCONNECTED: 无法监视审批连接".to_owned())?;
+    let peer =
+        TcpStream::from_std(socket).map_err(|_| "MCP_DISCONNECTED: 无法监视审批连接".to_owned())?;
+    let peer_lost = Arc::new(AtomicBool::new(false));
+    let lost = Arc::clone(&peer_lost);
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        // 保留额外数据，让发送前的同步检查也能发现协议违例。
+        let _ = peer.peek(&mut [0]).await;
+        lost.store(true, Ordering::Release);
+        let _ = stop.send(());
+    });
+    Ok((stopped, PeerControlWatch { peer_lost, task }))
+}
 
 /// 尚未执行的请求。由界面持有，关闭即拒绝。
 pub struct Intent {
@@ -70,7 +116,8 @@ impl Intent {
 
     async fn receive(mut socket: TcpStream) -> Result<Self, String> {
         let mut line = String::new();
-        let mut reader = BufReader::new((&mut socket).take(2048));
+        let mut reader =
+            BufReader::new((&mut socket).take(openape_proto::ASSIST_LINE_LIMIT as u64));
         timeout(Duration::from_secs(3), reader.read_line(&mut line))
             .await
             .map_err(|_| "请求超时")?
@@ -88,6 +135,10 @@ impl Intent {
                     .all(|c| c.is_alphanumeric() || "_.".contains(c)))
         {
             return Err("标量名须为 1～64 字节的字母、数字、下划线或点".into());
+        }
+        if let AssistedAction::ProjectBindingPreview { channels, objects } = &action {
+            crate::project::DeviceRemap::parse(channels, objects)
+                .map_err(|error| format!("MCP_ARGUMENT: 绑定映射无效：{error}"))?;
         }
         Ok(Self {
             action,
@@ -107,6 +158,26 @@ impl Intent {
             AssistedAction::CalibrationSelection { channel } => {
                 format!("通道 {channel:?} · 汇总各页标定选量（仅替换输入，不读取设备）")
             }
+            AssistedAction::CalibrationReadValues { symbols } => format!(
+                "主通道 · 只读重读当前已授权标定值 · {} 项 · {}（不写入设备）",
+                symbols.len(),
+                symbols.join(" ")
+            ),
+            AssistedAction::CalibrationPrepare {} => {
+                "主通道 · 只读预检当前暂存批次（不写入设备）".into()
+            }
+            AssistedAction::CalibrationStagePreview { edits } => format!(
+                "本地 · 只读试算暂存预览 · {} 项（不修改暂存、不访问设备）",
+                edits.len()
+            ),
+            AssistedAction::CalibrationPageDiff { reference, working } => format!(
+                "主通道 · 比较 ECU 标定页 {reference} 与 {working}，完成后恢复原页（不写入标定值）"
+            ),
+            AssistedAction::CalibrationDatasetDiff { left, right } => format!(
+                "本地 · 比较内联数据集 · {} 项 ↔ {} 项（不读文件、不访问设备）",
+                left.entries.len(),
+                right.entries.len()
+            ),
             AssistedAction::WorkbenchGroup {
                 page,
                 operation,
@@ -115,6 +186,9 @@ impl Intent {
             } => format!("工况 {page:?} · {operation} · 组 {group:?} · {members:?}"),
             AssistedAction::ExperimentPublish {} => "发布已预览的试验归档".into(),
             AssistedAction::ProjectPublish {} => "发布已预览的工程包".into(),
+            AssistedAction::ProjectBindingPreview { .. } => {
+                "共享人工生成的绑定预览（只读校验，不导入或写设备）".into()
+            }
             AssistedAction::ReplayReport {} => "导出当前回放的原始 MF4 和多格式报告到本机".into(),
             AssistedAction::ReplayAnalysis {} => {
                 "只读汇总当前回放的离线分析结果（不导出文件）".into()
@@ -141,6 +215,9 @@ impl Intent {
             AssistedAction::ConfigurationRead {} => "主通道 · 共享配置摘要脱敏摘要".into(),
             AssistedAction::AdapterConfigEffective {} => "主通道 · 共享适配有效值脱敏摘要".into(),
             AssistedAction::AdapterConfigTransactions {} => "主通道 · 共享配置事务脱敏摘要".into(),
+            AssistedAction::AdapterConfigCheck { .. } => {
+                "主通道 · 只读预校验内联配置（不打开设备、不写入、不改变代次）".into()
+            }
             AssistedAction::SessionHealth {} => "主通道 · 共享健康状态脱敏摘要".into(),
             AssistedAction::DiagnosticsMetrics {} => "主通道 · 共享运行指标脱敏摘要".into(),
             AssistedAction::DiagnosticsFaults {} => "主通道 · 共享最近故障脱敏摘要".into(),
@@ -187,9 +264,15 @@ impl Intent {
         match self.action {
             AssistedAction::MarkerPreview { .. } => "workbench.marker_preview",
             AssistedAction::CalibrationSelection { .. } => "calibration.selection",
+            AssistedAction::CalibrationReadValues { .. } => "calibration.read_values",
+            AssistedAction::CalibrationPrepare {} => "calibration.prepare",
+            AssistedAction::CalibrationStagePreview { .. } => "calibration.stage_preview",
+            AssistedAction::CalibrationPageDiff { .. } => "calibration.page_diff",
+            AssistedAction::CalibrationDatasetDiff { .. } => "calibration.dataset_diff",
             AssistedAction::WorkbenchGroup { .. } => "workbench.group",
             AssistedAction::ExperimentPublish {} => "experiment.publish",
             AssistedAction::ProjectPublish {} => "project.publish",
+            AssistedAction::ProjectBindingPreview { .. } => "project.binding_preview",
             AssistedAction::ReplayReport {} => "replay.report",
             AssistedAction::ReplayAnalysis {} => "replay.analysis",
             AssistedAction::OperationHistory { .. } => "session.operation_history",
@@ -220,6 +303,7 @@ impl Intent {
             AssistedAction::AdapterConfigTransactions {} => {
                 crate::assist_read::ReadKind::AdapterConfigTransactions.capability()
             }
+            AssistedAction::AdapterConfigCheck { .. } => "adapter.config_check",
             AssistedAction::SessionHealth {} => {
                 crate::assist_read::ReadKind::SessionHealth.capability()
             }
@@ -240,12 +324,171 @@ impl Intent {
         }
     }
 
+    /// 解析请求携带的显式绑定映射；路径不在协议参数中。
+    pub fn binding_remap(&self) -> Result<Option<crate::project::DeviceRemap>, String> {
+        match &self.action {
+            AssistedAction::ProjectBindingPreview { channels, objects } => {
+                crate::project::DeviceRemap::parse(channels, objects)
+                    .map(Some)
+                    .map_err(|error| format!("MCP_ARGUMENT: {error}"))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// 汇总请求的目标通道，仅支持当前工作台的 A 或 B。
     pub fn selection_channel(&self) -> Option<&str> {
         match &self.action {
             AssistedAction::CalibrationSelection { channel } => Some(channel),
             _ => None,
         }
+    }
+
+    /// 是否为五项标定只读工具请求。
+    pub fn is_calibration_tool(&self) -> bool {
+        matches!(
+            self.action,
+            AssistedAction::CalibrationReadValues { .. }
+                | AssistedAction::CalibrationPrepare {}
+                | AssistedAction::CalibrationStagePreview { .. }
+                | AssistedAction::CalibrationPageDiff { .. }
+                | AssistedAction::CalibrationDatasetDiff { .. }
+        )
+    }
+
+    /// 是否必须在审批前后比较桌面标定快照。
+    pub fn needs_calibration_snapshot(&self) -> bool {
+        matches!(
+            self.action,
+            AssistedAction::CalibrationReadValues { .. }
+                | AssistedAction::CalibrationPrepare {}
+                | AssistedAction::CalibrationStagePreview { .. }
+                | AssistedAction::CalibrationPageDiff { .. }
+        )
+    }
+
+    /// 是否需要在执行期间独占桌面编辑器以复用其已持写权。
+    pub fn needs_calibration_editor(&self) -> bool {
+        matches!(
+            self.action,
+            AssistedAction::CalibrationReadValues { .. }
+                | AssistedAction::CalibrationPrepare {}
+                | AssistedAction::CalibrationPageDiff { .. }
+        )
+    }
+
+    /// 是否只允许当前标定编辑器中人工选中的对象。
+    pub fn uses_calibration_selection(&self) -> bool {
+        matches!(
+            self.action,
+            AssistedAction::CalibrationReadValues { .. }
+                | AssistedAction::CalibrationStagePreview { .. }
+        )
+    }
+
+    /// 校验当前桌面对象并生成供人工确认的固定摘要与参数。
+    pub fn calibration_approval(
+        &self,
+        snapshot: Option<&CalibrationSnapshot>,
+        selected: &[String],
+    ) -> Result<(String, Vec<(String, String)>), String> {
+        crate::calibration_tools::describe(&self.action, snapshot, selected)
+    }
+
+    /// 在桌面人工确认后、步骤开始前生成一次性批准。
+    #[allow(clippy::too_many_arguments)]
+    pub fn approve_calibration(
+        &self,
+        safety: &openape_workbench::takeover::Safety,
+        operation: OperationId,
+        port: u16,
+        snapshot: Option<CalibrationSnapshot>,
+        selected: Vec<String>,
+        restart: tokio::sync::watch::Receiver<()>,
+    ) -> Result<CalibrationApproval, String> {
+        if !self.is_calibration_tool() {
+            return Err("MCP_ARGUMENT: 请求类型错误".into());
+        }
+        if !matches!(restart.has_changed(), Ok(false)) {
+            return Err("MCP_STOP: 连接代次已变化，需重新审批".into());
+        }
+        if let Some(block) = safety.block() {
+            return Err(format!("MCP_STOP: 当前审批状态不可继续（{block}）"));
+        }
+        let current = safety
+            .current()
+            .ok_or_else(|| "MCP_STOP: 没有正在执行的人工批准".to_owned())?;
+        if current.id() != operation
+            || current.intent().capability != self.capability()
+            || current.phase() != Phase::Running
+            || current.stop_requested()
+            || current.progress().in_flight.is_some()
+        {
+            return Err("MCP_STOP: 标定步骤尚未获准执行、已开始或已经停止".into());
+        }
+        if current
+            .confirmed_by()
+            .is_none_or(|actor| !actor.source.is_human())
+        {
+            return Err("MCP_STOP: 标定工具缺少人工确认".into());
+        }
+        CalibrationApproval::approve(self.action.clone(), snapshot, selected, port, restart)
+    }
+
+    /// 人工确认后执行标定工具；执行前后均核对同一回环连接与接管状态。
+    pub async fn apply_calibration(
+        self,
+        port: u16,
+        approval: CalibrationApproval,
+        desktop_editor: Option<Editor>,
+        mut stop: oneshot::Receiver<()>,
+    ) -> (Option<EditorLease>, Result<String, String>) {
+        let mut lease = desktop_editor.map(EditorLease::new);
+        let result = async {
+            if !self.is_calibration_tool() {
+                return Err("MCP_ARGUMENT: 请求类型错误".into());
+            }
+            let (snapshot, selected, mut restart) = approval.into_parts(&self.action, port)?;
+            if let Err(error) = self.confirm_peer(&mut stop).await {
+                return Err(if !self.pending_peer_open() {
+                    format!("MCP_DISCONNECTED: 审批连接已中断；{error}")
+                } else {
+                    error
+                });
+            }
+            let (mut peer_stop, peer_watch) = watch_peer_control(&self.socket)?;
+            let output = crate::calibration_tools::apply(
+                port,
+                &self.action,
+                snapshot,
+                selected,
+                lease.as_mut().and_then(EditorLease::editor_mut),
+                (&mut stop, &mut peer_stop),
+                &mut restart,
+            )
+            .await;
+            let output = match output {
+                Err(error) if peer_watch.peer_lost() => {
+                    return Err(format!("MCP_DISCONNECTED: 审批连接已中断；{error}"));
+                }
+                output => output,
+            }?;
+            if !matches!(restart.has_changed(), Ok(false)) {
+                return Err("MCP_STOP: 连接代次已变化，需重新审批".into());
+            }
+            if let Err(error) = self.connection_open(&mut stop) {
+                if peer_watch.peer_lost() || !self.pending_peer_open() {
+                    return Err(
+                        "MCP_DISCONNECTED: 审批连接已中断或收到额外数据，请核对在途结果".to_owned(),
+                    );
+                }
+                return Err(error);
+            }
+            Ok(output)
+        }
+        .await;
+        let reply = self.reply(result).await;
+        (lease, reply)
     }
 
     /// 确认后同步载入本机选量，再异步发送回执。调用方负责核对编辑框快照。
@@ -480,6 +723,11 @@ impl Intent {
         matches!(self.action, AssistedAction::ReplayAnalysis {})
     }
 
+    /// 是否为人工已生成绑定预览的只读共享请求。
+    pub fn is_binding_preview(&self) -> bool {
+        matches!(self.action, AssistedAction::ProjectBindingPreview { .. })
+    }
+
     /// 人工确认后归档，MCP 回执不泄露本机绝对路径。
     pub async fn export_report(
         self,
@@ -530,12 +778,67 @@ impl Intent {
         self.reply(result).await
     }
 
+    /// 人工批准后复核同源绑定预览，只返回稳定脱敏 JSON，不写盘或设备。
+    pub async fn share_binding_preview(
+        self,
+        package: std::path::PathBuf,
+        local: crate::project::LocalCatalog,
+        remap: crate::project::DeviceRemap,
+        approved: crate::project::BindingPreview,
+        mut stop: oneshot::Receiver<()>,
+    ) -> Result<String, String> {
+        let result = async {
+            let requested = self
+                .binding_remap()?
+                .ok_or("MCP_ARGUMENT: 不是绑定预览请求")?;
+            if requested != remap {
+                return Err("MCP_ARGUMENT: 绑定映射与已批准预览不一致".into());
+            }
+            self.confirm_peer(&mut stop).await?;
+            let current = tokio::task::spawn_blocking(move || {
+                crate::project::preview_project_bindings(&package, &local, &remap)
+            })
+            .await
+            .map_err(|_| "MCP_READ_FAILED: 绑定预览任务异常退出，请在桌面重新预览".to_owned())?
+            .map_err(|_| {
+                "MCP_READ_FAILED: 当前工程包或本机定义无法复核，请在桌面重新预览".to_owned()
+            })?;
+            if current != approved {
+                return Err("MCP_READ_FAILED: 工程包、映射或本机定义已变化，请重新预览".into());
+            }
+            self.connected(&mut stop)?;
+            current
+                .to_json()
+                .map_err(|_| "MCP_READ_FAILED: 绑定预览无法序列化，请在桌面重新预览".to_owned())
+        }
+        .await;
+        self.reply(result).await
+    }
+
     /// 仅人工明确批准后调用。丢弃停止发送端也会撤销尚未发出的操作。
     pub async fn approve(
         self,
         port: u16,
         mut stop: oneshot::Receiver<()>,
     ) -> Result<String, String> {
+        if let AssistedAction::AdapterConfigCheck { toml } = &self.action {
+            let toml = toml.clone();
+            let result = async {
+                self.confirm_peer(&mut stop).await?;
+                let json = tokio::select! {
+                    _ = &mut stop => return Err("MCP_STOP: 查询已取消".into()),
+                    result = crate::assist_read::check_config(port, &toml) => result?,
+                };
+                self.connected(&mut stop)?;
+                Ok(json)
+            }
+            .await;
+            let summary = self.summary();
+            return self
+                .reply(result)
+                .await
+                .map(|_| format!("已完成 · {summary}"));
+        }
         if let Some(kind) = self.read_kind() {
             let result = async {
                 self.confirm_peer(&mut stop).await?;
@@ -639,13 +942,20 @@ impl Intent {
         let wire = match &result {
             Err(error)
                 if (self.is_report()
+                    || self.is_binding_preview()
                     || matches!(
                         self.action,
                         AssistedAction::ProjectPublish {} | AssistedAction::ExperimentPublish {}
                     ))
-                    && !["MCP_DENIED:", "MCP_STOP:", "MCP_EXPIRED:", "MCP_ARGUMENT:"]
-                        .iter()
-                        .any(|code| error.starts_with(code)) =>
+                    && ![
+                        "MCP_DENIED:",
+                        "MCP_STOP:",
+                        "MCP_EXPIRED:",
+                        "MCP_ARGUMENT:",
+                        "MCP_READ_FAILED:",
+                    ]
+                    .iter()
+                    .any(|code| error.starts_with(code)) =>
             {
                 Err("MCP_UNKNOWN: 文件操作未确认，请在桌面检查结果，禁止自动重试")
             }
@@ -688,10 +998,7 @@ impl Intent {
         matches!(self.socket.peek(&mut [0]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
     }
 
-    fn connected(&self, stop: &mut oneshot::Receiver<()>) -> Result<(), String> {
-        if self.received.elapsed() >= Duration::from_secs(30) {
-            return Err("MCP_EXPIRED: 已超时，需重新确认".into());
-        }
+    fn connection_open(&self, stop: &mut oneshot::Receiver<()>) -> Result<(), String> {
         // 直接检查非阻塞套接字。异步运行时尚未分发 FIN 时，缓存的就绪位可能仍为假。
         if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty))
             || !self.pending_peer_open()
@@ -699,6 +1006,13 @@ impl Intent {
             return Err("MCP_STOP: 已接管、连接中断或收到额外数据".into());
         }
         Ok(())
+    }
+
+    fn connected(&self, stop: &mut oneshot::Receiver<()>) -> Result<(), String> {
+        if self.received.elapsed() >= Duration::from_secs(30) {
+            return Err("MCP_EXPIRED: 已超时，需重新确认".into());
+        }
+        self.connection_open(stop)
     }
 
     // peek 只能说明本机目前没有读到 FIN，不能证明对端还能发送。
@@ -732,6 +1046,9 @@ impl Intent {
         stop: &mut oneshot::Receiver<()>,
         diagnostic: &mut Option<Diagnostic>,
     ) -> Result<String, String> {
+        if matches!(self.action, AssistedAction::AdapterConfigCheck { .. }) {
+            return Err("MCP_ARGUMENT: 配置预校验不得改用标定编辑器".into());
+        }
         if matches!(
             self.capability(),
             "workbench.group"
@@ -739,8 +1056,10 @@ impl Intent {
                 | "workbench.marker_preview"
                 | "session.operation_history"
         ) || self.is_view()
+            || self.is_calibration_tool()
             || self.is_report()
             || self.is_analysis()
+            || self.is_binding_preview()
             || matches!(
                 self.action,
                 AssistedAction::ProjectPublish {} | AssistedAction::ExperimentPublish {}
@@ -952,6 +1271,58 @@ mod tests {
         intent.received -= Duration::from_secs(31);
         let (_stop, rx) = oneshot::channel();
         assert!(matches!(intent.approve(0,rx).await,Err(e) if e.starts_with("MCP_EXPIRED")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn config_check_summary_hides_inline_document_and_maps_capability() -> std::io::Result<()>
+    {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let action = serde_json::json!({
+            "name": "adapter_config_check",
+            "arguments": {
+                "toml": "schema_version = 2\npassword = \"TOPSECRET\"\n"
+            }
+        });
+        let mut client = TcpStream::connect(address).await?;
+        let line = format!("{action}\n");
+        client.write_all(line.as_bytes()).await?;
+        let intent = Intent::accept(listener)
+            .await
+            .map_err(std::io::Error::other)?;
+        assert_eq!(intent.capability(), "adapter.config_check");
+        let summary = intent.summary();
+        assert!(summary.contains("内联配置"));
+        assert!(!summary.contains("TOPSECRET"));
+        assert!(!summary.contains("schema_version"));
+        assert!(!summary.contains("password"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn approved_connection_watch_detects_fin_and_extra_bytes() -> std::io::Result<()> {
+        for extra in [false, true] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let mut client = TcpStream::connect(listener.local_addr()?).await?;
+            let (server, _) = listener.accept().await?;
+            let socket = server.into_std()?;
+            let (mut stop, watch) = watch_peer_control(&socket).map_err(std::io::Error::other)?;
+            assert!(
+                timeout(Duration::from_millis(20), &mut stop).await.is_err(),
+                "静默连接不得触发审批中断"
+            );
+            if extra {
+                client.write_all(b"x").await?;
+            } else {
+                client.shutdown().await?;
+            }
+            timeout(Duration::from_secs(2), &mut stop)
+                .await
+                .expect("监视任务应在限时内响应")
+                .expect("监视任务应发出停止信号");
+            assert!(watch.peer_lost());
+        }
         Ok(())
     }
 }

@@ -7,12 +7,13 @@ use std::{
     time::Duration,
 };
 
-pub(crate) fn tools() -> [Value; 26] {
+pub(crate) fn tools() -> [Value; 33] {
     [
         json!({"name":"marker_preview","description":"请求人工确认，在当前图表定位指定编号和微秒时刻的标记。仅调整视图。","inputSchema":{"type":"object","properties":{"number":{"type":"integer","minimum":0},"time_us":{"type":"integer","minimum":0}},"required":["number","time_us"],"additionalProperties":false}}),
         json!({"name":"workbench_group","description":"人工批准后操作当前页分组。assign 覆盖该组成员，其他操作 members 须为空。图表显隐 group 须为空。","inputSchema":{"type": "object", "properties": {"page": {"type": "string", "minLength": 1, "maxLength": 64}, "operation": {"type": "string", "enum": ["create", "remove", "collapse", "expand", "share", "split", "assign", "sort", "hide_chart", "show_chart"]}, "group": {"type": "string", "maxLength": 64}, "members": {"type": "array", "items": {"type": "string"}, "maxItems": 32, "uniqueItems": true}}, "required": ["page", "operation", "group", "members"], "additionalProperties": false}}),
         json!({"name":"experiment_publish","description":"请求发布桌面已预览的试验归档。仅本机选择材料和目标，逐次审批，复核后返回摘要。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"project_publish","description":"请求桌面发布已预览的工程包。用途、清单、路径均由人工指定和确认。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"project_binding_preview","description":"人工批准后共享桌面已生成的只读绑定预览。仅传显式映射文本，不接受路径；不导入、不写盘或设备。","inputSchema":{"type":"object","properties":{"channels":{"type":"string","maxLength":16384},"objects":{"type":"string","maxLength":16384}},"required":["channels","objects"],"additionalProperties":false}}),
         json!({"name":"replay_report","description":"请求人工确认，将桌面当前回放的 MF4、统计图及可配对的样本密度、等高线、曲面和录制对比图保存在本机。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"replay_analysis","description":"经人工批准只读汇总桌面当前回放的离线分析结果，返回有界脱敏 JSON；不导出文件、不访问设备。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"session_channels_list","description":"逐次人工批准后查询主通道通道列表，只返回有界脱敏 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
@@ -23,6 +24,7 @@ pub(crate) fn tools() -> [Value; 26] {
         json!({"name":"configuration_read","description":"逐次人工批准后查询主通道配置摘要，只返回有界脱敏 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"adapter_config_effective","description":"逐次人工批准后查询主通道适配有效值，只返回有界脱敏 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"adapter_config_transactions","description":"逐次人工批准后查询主通道配置事务，只返回有界脱敏 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"adapter_config_check","description":"逐次人工批准后向主通道 dry-run 校验内联配置 TOML，不开设备、不写入或改变代次，只返回有界脱敏 JSON。","inputSchema":{"type":"object","properties":{"toml":{"type":"string","minLength":1,"maxLength":65536}},"required":["toml"],"additionalProperties":false}}),
         json!({"name":"session_health","description":"人工批准后共享主通道健康状态脱敏摘要，返回版本化 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"diagnostics_metrics","description":"人工批准后共享主通道运行指标脱敏摘要，返回版本化 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"diagnostics_faults","description":"人工批准后共享主通道最近故障脱敏摘要，返回版本化 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
@@ -32,6 +34,11 @@ pub(crate) fn tools() -> [Value; 26] {
         json!({"name":"session_status","description":"请求桌面确认并查询主通道写权和标定目录","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"calibration_write","description":"请求人工确认主通道单个标量写入并回读。原值须匹配，未知结果禁止重试。","inputSchema":{"type":"object","properties":{"symbol":{"type":"string"},"expected":{"type":"number"},"value":{"type":"number"}},"required":["symbol","expected","value"],"additionalProperties":false}}),
         json!({"name":"calibration_selection","description":"请求人工确认，按通道汇总当前工程各页去重标定符号并载入桌面选量；不读写设备。","inputSchema":{"type":"object","properties":{"channel":{"type":"string","enum":["A","B"]}},"required":["channel"],"additionalProperties":false}}),
+        json!({"name":"calibration_read_values","description":"逐次人工批准后只重读当前标定选量中的指定对象；优先复用桌面已持写权，否则临时取得并释放，返回有界脱敏数值，不写入设备。","inputSchema":{"type":"object","properties":{"symbols":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.]{1,64}$"}}},"required":["symbols"],"additionalProperties":false}}),
+        json!({"name":"calibration_prepare","description":"逐次人工批准后对桌面当前暂存批次执行预检；优先复用桌面已持写权，否则临时取得并释放，只返回计数与脱敏符号，不写入设备。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"calibration_stage_preview","description":"逐次人工批准后只读试算拟暂存值，不修改真实暂存、不访问设备；返回有界差值摘要。","inputSchema":{"type":"object","properties":{"edits":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"symbol":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.]{1,64}$"},"values":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"number"}}},"required":["symbol","values"],"additionalProperties":false}}},"required":["edits"],"additionalProperties":false}}),
+        json!({"name":"calibration_page_diff","description":"逐次人工批准后优先复用桌面已持写权，否则临时取得并释放；比较两个 ECU 页并恢复进入时的页且核对，结果不含地址或原始字节，不写入标定值。","inputSchema":{"type":"object","properties":{"reference":{"type":"integer","minimum":0,"maximum":255},"working":{"type":"integer","minimum":0,"maximum":255}},"required":["reference","working"],"additionalProperties":false}}),
+        json!({"name":"calibration_dataset_diff","description":"逐次人工批准后比较调用方内联的有界数据集，不读取文件、不接收路径、不访问设备；结果不含地址或原始字节。","inputSchema":{"type":"object","properties":{"left":{"type":"object","properties":{"mode":{"type":"string","enum":["elf_only","with_a2l"]},"entries":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"symbol":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.]{1,64}$"},"address":{"type":"string","minLength":3,"maxLength":10,"pattern":"^0[xX][0-9a-fA-F]{1,8}$"},"raw_hex":{"type":"string","minLength":2,"maxLength":64,"pattern":"^[0-9a-fA-F]+$"}},"required":["symbol","address","raw_hex"],"additionalProperties":false}}},"required":["mode","entries"],"additionalProperties":false},"right":{"type":"object","properties":{"mode":{"type":"string","enum":["elf_only","with_a2l"]},"entries":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"symbol":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.]{1,64}$"},"address":{"type":"string","minLength":3,"maxLength":10,"pattern":"^0[xX][0-9a-fA-F]{1,8}$"},"raw_hex":{"type":"string","minLength":2,"maxLength":64,"pattern":"^[0-9a-fA-F]+$"}},"required":["symbol","address","raw_hex"],"additionalProperties":false}}},"required":["mode","entries"],"additionalProperties":false}},"required":["left","right"],"additionalProperties":false}}),
         json!({"name":"workbench_pages","description":"人工批准后读取或调整工况页与跨页选量。operation 与附加字段须严格匹配，仅修改桌面视图，不访问设备、文件或日志。","inputSchema":{"type":"object","properties":{"operation":{"type":"string","enum":["snapshot","show_page","add_page","rename_page","move_page","close_page","copy_selection_to_page","move_selection_to_page","transfer_signal"]},"index":{"type":"integer","minimum":0},"target":{"type":"integer","minimum":0},"name":{"type":"string","minLength":1,"maxLength":64},"id":{"type":"string","minLength":1,"maxLength":256},"move_item":{"type":"boolean"}},"required":["operation"],"additionalProperties":false}}),
         json!({"name":"workbench_selection","description":"人工批准后读取或调整当前页信号选量与共轴状态。operation 与 id 须匹配，不访问设备、文件或日志。","inputSchema":{"type":"object","properties":{"operation":{"type":"string","enum":["snapshot","toggle_signal","remove_signal","clear_selection","toggle_coaxis"]},"id":{"type":"string","minLength":1,"maxLength":256}},"required":["operation"],"additionalProperties":false}}),
         json!({"name":"workbench_timeline_cursors","description":"人工批准后读取双游标读数或设置、清除桌面游标。readout 必须给出 ids、a_us 与 b_us；不访问设备、文件或日志。","inputSchema":{"type":"object","properties":{"operation":{"type":"string","enum":["snapshot","readout","set_cursors","clear_cursors"]},"ids":{"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"maxItems":256,"uniqueItems":true},"a_us":{"type":"integer","minimum":0},"b_us":{"type":"integer","minimum":0}},"required":["operation"],"additionalProperties":false}}),
@@ -58,14 +65,36 @@ impl From<&str> for Failure {
     }
 }
 
+fn is_fixed_readonly_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "adapter_config_check"
+            | "calibration_read_values"
+            | "calibration_prepare"
+            | "calibration_stage_preview"
+            | "calibration_page_diff"
+            | "calibration_dataset_diff"
+    )
+}
+
 pub(crate) fn call(
     name: &str,
     arguments: Value,
     progress: Option<Value>,
 ) -> Result<String, Failure> {
-    let action: AssistedAction = serde_json::from_value(json!({"name":name,"arguments":arguments}))
-        .map_err(|e| format!("MCP_ARGUMENT: {e}"))?;
+    let action: AssistedAction =
+        match serde_json::from_value(json!({"name":name,"arguments":arguments})) {
+            Ok(action) => action,
+            Err(_) if is_fixed_readonly_tool(name) => {
+                return Err(format!("MCP_ARGUMENT: {name} 参数不符合固定结构").into());
+            }
+            Err(error) => return Err(format!("MCP_ARGUMENT: {error}").into()),
+        };
     openape_proto::validate_view_action(&action)?;
+    let encoded = serde_json::to_vec(&action).map_err(|_| "MCP_ARGUMENT: 无法编码请求")?;
+    if encoded.len() >= openape_proto::ASSIST_LINE_LIMIT {
+        return Err("MCP_ARGUMENT: 协作请求超过传输上限".into());
+    }
     if let AssistedAction::CalibrationSelection { channel } = &action
         && !matches!(channel.as_str(), "A" | "B")
     {
@@ -159,13 +188,20 @@ fn exchange(
             | AssistedAction::ConfigurationRead {}
             | AssistedAction::AdapterConfigEffective {}
             | AssistedAction::AdapterConfigTransactions {}
+            | AssistedAction::AdapterConfigCheck { .. }
             | AssistedAction::ExperimentPublish {}
+            | AssistedAction::ProjectBindingPreview { .. }
             | AssistedAction::SessionHealth {}
             | AssistedAction::DiagnosticsMetrics {}
             | AssistedAction::DiagnosticsFaults {}
             | AssistedAction::ProjectCatalog {}
             | AssistedAction::DaqEventsQuery {}
             | AssistedAction::CalibrationWrite { .. }
+            | AssistedAction::CalibrationReadValues { .. }
+            | AssistedAction::CalibrationPrepare {}
+            | AssistedAction::CalibrationStagePreview { .. }
+            | AssistedAction::CalibrationPageDiff { .. }
+            | AssistedAction::CalibrationDatasetDiff { .. }
             | AssistedAction::MarkerPreview { .. }
     ) && let Some(nonce) = response
         .strip_prefix("OPENAPE-CHECK ")

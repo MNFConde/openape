@@ -957,6 +957,16 @@ impl Workspace {
         self.persist_layout(cx);
     }
 
+    fn finish_calibration_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(side) = self.layout.finish_drag() {
+            self.dock_calibration(side, window, cx);
+        } else {
+            self.persist_layout(cx);
+            window.refresh();
+            cx.notify();
+        }
+    }
+
     fn dock_calibration(
         &mut self,
         side: layout::DockSide,
@@ -1080,6 +1090,8 @@ impl Workspace {
                     .child(
                         h_flex()
                             .id("calibration-float-handle")
+                            .role(gpui::accesskit::Role::Label)
+                            .aria_value("标定 · 拖动")
                             .flex_1()
                             .h_full()
                             .items_center()
@@ -1125,6 +1137,18 @@ impl Workspace {
                     .on_drag(layout::ResizeHandle, |_, _, _, cx| cx.new(|_| Empty))
                     .child("↘"),
             )
+            // The floating panel can remain under the pointer at mouse-up, so its own occluding
+            // hitbox must also complete a drag that began on the handle or resize corner.
+            .on_drop::<layout::MoveHandle>(cx.listener(
+                |this, _: &layout::MoveHandle, window, cx| {
+                    this.finish_calibration_drag(window, cx);
+                },
+            ))
+            .on_drop::<layout::ResizeHandle>(cx.listener(
+                |this, _: &layout::ResizeHandle, window, cx| {
+                    this.finish_calibration_drag(window, cx);
+                },
+            ))
             .into_any_element()
     }
 
@@ -1610,19 +1634,12 @@ impl Render for Workspace {
                     ))
                     .on_drop::<layout::MoveHandle>(cx.listener(
                         |this, _: &layout::MoveHandle, window, cx| {
-                            if let Some(side) = this.layout.finish_drag() {
-                                this.dock_calibration(side, window, cx);
-                            } else {
-                                this.persist_layout(cx);
-                                cx.notify();
-                            }
+                            this.finish_calibration_drag(window, cx);
                         },
                     ))
                     .on_drop::<layout::ResizeHandle>(cx.listener(
-                        |this, _: &layout::ResizeHandle, _, cx| {
-                            this.layout.finish_drag();
-                            this.persist_layout(cx);
-                            cx.notify();
+                        |this, _: &layout::ResizeHandle, window, cx| {
+                            this.finish_calibration_drag(window, cx);
                         },
                     ))
                     .child(content)
@@ -1641,7 +1658,15 @@ impl Render for Workspace {
                     .text_sm()
                     .text_color(theme.muted_foreground)
                     .justify_between()
-                    .child(div().flex_1().truncate().child(status))
+                    .child(
+                        div()
+                            .id("workspace-status")
+                            .role(gpui::accesskit::Role::Label)
+                            .aria_value(status.clone())
+                            .flex_1()
+                            .truncate()
+                            .child(status),
+                    )
                     .when(self.model.read(cx).playback.is_some(), |row| {
                         row.child(
                             Button::new("analysis-replay")

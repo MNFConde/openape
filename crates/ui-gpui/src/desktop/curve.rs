@@ -1159,6 +1159,9 @@ impl Render for CurvePanel {
                                 .truncate()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
+                                .id("hidden-chart-status")
+                                .role(gpui::accesskit::Role::Label)
+                                .aria_value(hint.clone())
                                 .child(hint),
                         )
                         .child(chart_toggle_button(view.clone(), true)),

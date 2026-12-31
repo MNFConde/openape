@@ -581,3 +581,13 @@ c5fd303 普通 CI 52918920756 成功。本批工作区 tmp/p10dec31/round7 中 g
 导入时可显式填写通道映射与对象映射，例如“旧通道=A”和“旧通道/xcp:obs_rpm=A/xcp:local_rpm”。两类工程包都先预检，重名、缺件、未绑定或不兼容会拒绝显式重映射，不写目标目录。普通导入允许离线查看缺失清单，不会自动启动连接或写入设备。
 
 工作台查看分析摘要与 MCP replay_analysis 共用回放模型。调用时传空对象，人工确认后只读统计，不导出文件。script_probe 接受 source 文本，diagnostics_doctor 只接受空对象。两者均不建立 ECU 连接。本批 Windows GNU tmp/p10dec31/round8/win3.log 定向 228 项通过、ui-test.log 桌面模型 110 项通过。初次测试因 WSL 互通失败中断，重跑发现 Windows 测试套接字继承非阻塞状态，改为连接成功后显式限时阻塞读取，保留写前往返断言。
+
+### 标定审批与页恢复
+
+628e950 普通 CI 52921972277 成功。双端 release 原包各 118 项短诊断通过，tmp/p10dec31/verify8.json 复核两份安装、28 个包文件、236 项附件与四个恢复观测。后续工作区 Windows GNU 定向 419 项、桌面模型 113 项通过，见 tmp/p10dec31/round9 下 win.log 和 gui.log。原包结果只覆盖 628e950。
+
+工作台绑定预览对应 project_binding_preview。标定读取、准备、暂存预览分别对应 calibration_read_values、calibration_prepare、calibration_stage_preview。侧栏“页与数据集比较”对应 calibration_page_diff 和 calibration_dataset_diff。数据集只在内存比较。页比较需写权，临时切页后由 daemon 恢复并回读，恢复未确认时须人工核查。
+
+工作区补验见 tmp/p10dec31/round9。test13 两端各通过 daemon 库 152 项与事务 27 项，含页恢复失联后单写与批写拒绝、同目录重启闭锁。editor-final.log 覆盖真实指针停靠、隐藏图表分组与持续采集、Curve 与 Map 预览、写权到期冲突、混合回放和 MF4 重开。混合回放按 D-42 使用延后采样副本。assist2.log 覆盖 13 项本机查询、28 项 MCP 场景、浮动与独立标定窗跨进程恢复。单屏未验物理跨屏。上述实窗早于后续断连监视和配置预检改动。
+
+配置预检在 CLI 会话中使用 check，在 MCP 使用 adapter_config_check，参数 toml 为内联文档。两者均不提交配置。

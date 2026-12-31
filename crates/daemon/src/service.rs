@@ -548,6 +548,17 @@ impl AppState {
     }
 }
 
+// 到首次切页才布防。提前返回、任务取消或发生 panic 时都不能默认为已恢复。
+struct PageRestoreGuard<'a>(Option<&'a crate::interaction::InteractionState>);
+
+impl Drop for PageRestoreGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(gate) = self.0 {
+            gate.quarantine_page();
+        }
+    }
+}
+
 /// 服务实现。
 #[derive(Debug, Clone)]
 pub struct OpenApeService {
@@ -1024,10 +1035,15 @@ impl proto::write_server::Write for OpenApeService {
         self.state.interaction.check()?;
         let page = guard.cal_page().await.map_err(to_status)?;
         drop(guard);
-        Ok(Response::new(proto::CalPageResponse {
+        let mut response = Response::new(proto::CalPageResponse {
             channel: link.channel().unwrap_or_default().to_owned(),
             page: u32::from(page),
-        }))
+        });
+        response.metadata_mut().insert(
+            "x-openape-page-restore",
+            tonic::metadata::MetadataValue::from_static("verified-v1"),
+        );
+        Ok(response)
     }
 
     async fn set_cal_page(
@@ -1053,53 +1069,86 @@ impl proto::write_server::Write for OpenApeService {
         &self,
         request: Request<proto::PageDiffRequest>,
     ) -> Result<Response<proto::PageDiffResponse>, Status> {
-        let token = crate::lease::token(&request);
-        let link = self.state.link().await;
-        let request = request.into_inner();
-        let active = self.state.project.read().await;
-        if active.as_ref().is_some_and(|p| !p.valid) {
-            return Err(Status::failed_precondition(
-                "工程校验失败，请先修正描述文件",
-            ));
-        }
-        let tree = active
-            .as_ref()
-            .and_then(|p| p.tree.as_ref())
-            .or_else(|| self.state.tree().map(Arc::as_ref))
-            .ok_or_else(|| {
-                Status::failed_precondition(
-                    "没有变量清单，页对比无从取样：启动 daemon 时给 --elf 或 --a2l",
-                )
-            })?;
-        let reference = u8::try_from(request.reference_page)
-            .map_err(|_| Status::invalid_argument("参考页号超出 0..=255"))?;
-        let working = u8::try_from(request.working_page)
-            .map_err(|_| Status::invalid_argument("工作页号超出 0..=255"))?;
-        let mode = active.as_ref().map_or(self.state.mode, |p| p.mode);
+        let service = self.clone();
+        let permit = request
+            .extensions()
+            .get::<Arc<crate::interaction::Permit>>()
+            .cloned();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let result = async {
+                let token = crate::lease::token(&request);
+                let link = service.state.link().await;
+                let request = request.into_inner();
+                let active = service.state.project.read().await;
+                if active.as_ref().is_some_and(|p| !p.valid) {
+                    return Err(Status::failed_precondition(
+                        "工程校验失败，请先修正描述文件",
+                    ));
+                }
+                let tree = active
+                    .as_ref()
+                    .and_then(|p| p.tree.as_ref())
+                    .or_else(|| service.state.tree().map(Arc::as_ref))
+                    .ok_or_else(|| {
+                        Status::failed_precondition(
+                            "没有变量清单，页对比无从取样：启动 daemon 时给 --elf 或 --a2l",
+                        )
+                    })?;
+                let reference = u8::try_from(request.reference_page)
+                    .map_err(|_| Status::invalid_argument("参考页号超出 0..=255"))?;
+                let working = u8::try_from(request.working_page)
+                    .map_err(|_| Status::invalid_argument("工作页号超出 0..=255"))?;
+                let mode = active.as_ref().map_or(service.state.mode, |p| p.mode);
 
-        let mut guard = link.exclusive().await?;
-        let (_lease, _actor) = self.authorize(token?).await?;
-        let differences = guard
-            .diff_pages(tree, reference, working, mode)
+                let mut guard = link.exclusive().await?;
+                let (_lease, _actor) = service.authorize(token?).await?;
+                let original = guard.cal_page().await.map_err(to_status)?;
+                // 直到第一次切页前，客户端消失都应撤销请求。下发后由获准的任务独立收尾。
+                if sender.is_closed() {
+                    return Err(Status::cancelled("页比较已取消"));
+                }
+                if let Some(permit) = &permit {
+                    permit.begin_batch(&service.state.interaction, None)?;
+                } else {
+                    service.state.interaction.check()?;
+                }
+                let mut pending = PageRestoreGuard(Some(&service.state.interaction));
+                let differences = guard.diff_pages(tree, reference, working, mode).await;
+                let restored = guard.set_cal_page(original).await.is_ok()
+                    && matches!(guard.cal_page().await, Ok(page) if page == original);
+                if let Some(permit) = &permit {
+                    permit.finish_batch(differences.is_ok() && restored, !restored);
+                }
+                if !restored {
+                    return Err(Status::data_loss("原标定页恢复未确认，已隔离，请人工核查"));
+                }
+                pending.0 = None;
+                drop(guard);
+                let differences = differences.map_err(to_status)?;
+
+                Ok(Response::new(proto::PageDiffResponse {
+                    reference_page: u32::from(reference),
+                    working_page: u32::from(working),
+                    differences: differences
+                        .into_iter()
+                        .map(|difference| proto::Difference {
+                            symbol: difference.symbol().to_string(),
+                            address: difference.address().to_string(),
+                            reference_hex: difference.left().map_or_else(String::new, spaced_hex),
+                            working_hex: difference.right().map_or_else(String::new, spaced_hex),
+                            in_reference: difference.left().is_some(),
+                            in_working: difference.right().is_some(),
+                        })
+                        .collect(),
+                }))
+            }
+            .await;
+            let _ = sender.send(result);
+        });
+        receiver
             .await
-            .map_err(to_status)?;
-        drop(guard);
-
-        Ok(Response::new(proto::PageDiffResponse {
-            reference_page: u32::from(reference),
-            working_page: u32::from(working),
-            differences: differences
-                .into_iter()
-                .map(|difference| proto::Difference {
-                    symbol: difference.symbol().to_string(),
-                    address: difference.address().to_string(),
-                    reference_hex: difference.left().map_or_else(String::new, spaced_hex),
-                    working_hex: difference.right().map_or_else(String::new, spaced_hex),
-                    in_reference: difference.left().is_some(),
-                    in_working: difference.right().is_some(),
-                })
-                .collect(),
-        }))
+            .map_err(|_| Status::unknown("页比较中断，须核对当前标定页"))?
     }
 
     async fn list_audit(

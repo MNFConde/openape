@@ -135,6 +135,23 @@ pub async fn read(port: u16, kind: ReadKind) -> Result<String, String> {
         .map_err(|_| ERR_TIMEOUT.to_owned())?
 }
 
+/// 在人工批准后向当前回环 daemon 发送一次内联配置 dry-run 校验。
+///
+/// 不接受文件路径或 URL；错误只返回固定的 `MCP_READ_*` 码，不回显 TOML。
+pub async fn check_config(port: u16, toml: &str) -> Result<String, String> {
+    if port == 0 || p::validate_config_check_input(toml).is_err() {
+        return Err(ERR_ARGUMENT.to_owned());
+    }
+    tokio::time::timeout(OVERALL_TIMEOUT, check_config_inner(port, toml))
+        .await
+        .map_err(|_| ERR_TIMEOUT.to_owned())?
+}
+
+async fn check_config_inner(port: u16, toml: &str) -> Result<String, String> {
+    let channel = connect_loopback(port).await?;
+    extra::check_config(channel, toml).await
+}
+
 async fn read_inner(port: u16, kind: ReadKind) -> Result<String, String> {
     let channel = connect_loopback(port).await?;
     match kind {
@@ -1051,6 +1068,19 @@ mod tests {
     async fn port_zero_is_rejected_without_a_connection_attempt() {
         assert_eq!(
             read(0, ReadKind::SessionHealth).await,
+            Err(ERR_ARGUMENT.to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn config_check_rejects_invalid_input_before_connecting() {
+        assert_eq!(
+            check_config(0, "schema_version = 2\n").await,
+            Err(ERR_ARGUMENT.to_owned())
+        );
+        assert_eq!(check_config(1, "").await, Err(ERR_ARGUMENT.to_owned()));
+        assert_eq!(
+            check_config(1, "schema_version = 2\n\u{1b}TOPSECRET").await,
             Err(ERR_ARGUMENT.to_owned())
         );
     }

@@ -14,6 +14,12 @@ pub use crate::portable::ExportPurpose;
 
 /// 当前工程配置 schema 版本，与 daemon 配置 v2 对齐。
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+const BINDING_PREVIEW_SCHEMA_VERSION: u32 = 1;
+const MAX_REMAP_TEXT_BYTES: usize = 16 * 1024;
+const MAX_REMAP_ITEM_BYTES: usize = 512;
+const MAX_CHANNEL_REMAPS: usize = 64;
+const MAX_OBJECT_REMAPS: usize = 256;
+const MAX_OBJECT_ID_CHARS: usize = 256;
 /// 无通道前缀的引用归入的逻辑通道，用于显式绑定本机单通道。
 pub const DEFAULT_LOGICAL_CHANNEL: &str = "default";
 const SIGNAL_PROFILE_SECTION: &str = "signal_profile";
@@ -361,6 +367,76 @@ impl ImportedProject {
             layout,
             report,
         })
+    }
+}
+
+/// 人工界面与 MCP 共用的一份只读绑定预览。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingPreview {
+    /// 包用途。
+    pub purpose: ExportPurpose,
+    /// 用途格式版本。
+    pub format_version: u32,
+    /// 规范化包内容的 SHA-256，用于绑定同一次人工预览；不含路径。
+    pub package_digest: String,
+    /// 按当前映射与本机目录生成的逐项绑定结果。
+    pub report: BindingReport,
+}
+
+#[derive(Serialize)]
+struct BindingPreviewWire<'a> {
+    schema_version: u32,
+    purpose: ExportPurpose,
+    format_version: u32,
+    package_sha256: &'a str,
+    complete: bool,
+    summary: BindingSummary,
+    entries: Vec<PublicBinding>,
+}
+
+// 按桌面报告顺序核对，不把外部工程或本地目录里的自由文本带出审批边界。
+#[derive(Serialize)]
+struct PublicBinding {
+    index: usize,
+    kind: &'static str,
+    status: BindingStatus,
+}
+
+impl BindingPreview {
+    /// 稳定的脱敏 JSON；只含用途、摘要与绑定项，不携带包路径或本机路径。
+    pub fn to_json(&self) -> Result<String, String> {
+        let wire = BindingPreviewWire {
+            schema_version: BINDING_PREVIEW_SCHEMA_VERSION,
+            purpose: self.purpose,
+            format_version: self.format_version,
+            package_sha256: &self.package_digest,
+            complete: self.report.is_complete(),
+            summary: self.report.summary(),
+            entries: self
+                .report
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| PublicBinding {
+                    index: index + 1,
+                    kind: match normalized_kind(&entry.kind) {
+                        "channel" => "channel",
+                        "event" => "event",
+                        "observation" => "observation",
+                        "can" => "can",
+                        "calibration" => "calibration",
+                        _ => "other",
+                    },
+                    status: entry.status,
+                })
+                .collect(),
+        };
+        let text =
+            serde_json::to_string(&wire).map_err(|error| format!("绑定预览序列化失败：{error}"))?;
+        if text.len() > 256 * 1024 {
+            return Err("绑定预览超出协作上限".into());
+        }
+        Ok(text)
     }
 }
 
@@ -1098,6 +1174,27 @@ pub fn import_project(package: &Path, empty_project: &Path) -> Result<ImportedPr
     Ok(imported)
 }
 
+/// 只读校验便携包并按显式映射生成绑定预览；不导入、不写盘、不访问设备。
+pub fn preview_project_bindings(
+    package: &Path,
+    local: &LocalCatalog,
+    remap: &DeviceRemap,
+) -> Result<BindingPreview, String> {
+    let imported = read_project(package)?;
+    let report = if remap.is_empty() {
+        imported.binding_report(local)?
+    } else {
+        imported.remap(local, remap)?.report
+    };
+    let encoded = imported.package.encode()?;
+    Ok(BindingPreview {
+        purpose: imported.purpose,
+        format_version: imported.format_version,
+        package_digest: sha256_hex(&encoded),
+        report,
+    })
+}
+
 /// 先按显式设备映射改写布局与配置，再原子导入空工程；任一步失败均不写目标。
 pub fn import_project_remapped(
     package: &Path,
@@ -1426,7 +1523,20 @@ pub fn bind_signal_profile(profile: &SignalProfile, local: &LocalCatalog) -> Bin
     BindingReport { entries }
 }
 
-fn mapping_pairs(input: &str, label: &str) -> Result<Vec<(String, String)>, String> {
+fn mapping_pairs(
+    input: &str,
+    label: &str,
+    max_entries: usize,
+) -> Result<Vec<(String, String)>, String> {
+    if input.len() > MAX_REMAP_TEXT_BYTES {
+        return Err(format!("{label}文本超过 {MAX_REMAP_TEXT_BYTES} 字节上限"));
+    }
+    if input
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return Err(format!("{label}含非法控制字符"));
+    }
     let mut entries = Vec::new();
     for (index, line) in input.lines().enumerate() {
         let line = line.trim();
@@ -1437,6 +1547,12 @@ fn mapping_pairs(input: &str, label: &str) -> Result<Vec<(String, String)>, Stri
             let item = item.trim();
             if item.is_empty() || item.starts_with('#') {
                 continue;
+            }
+            if item.len() > MAX_REMAP_ITEM_BYTES {
+                return Err(format!(
+                    "{label}第 {} 行单项超过 {MAX_REMAP_ITEM_BYTES} 字节上限",
+                    index + 1
+                ));
             }
             let (from, to) = item
                 .split_once('=')
@@ -1449,6 +1565,9 @@ fn mapping_pairs(input: &str, label: &str) -> Result<Vec<(String, String)>, Stri
             if from.is_empty() || to.is_empty() {
                 return Err(format!("{label}第 {} 行缺少源或目标", index + 1));
             }
+            if entries.len() >= max_entries {
+                return Err(format!("{label}最多支持 {max_entries} 项"));
+            }
             entries.push((from.to_owned(), to.to_owned()));
         }
     }
@@ -1458,7 +1577,7 @@ fn mapping_pairs(input: &str, label: &str) -> Result<Vec<(String, String)>, Stri
 fn parse_channel_remaps(input: &str) -> Result<Vec<ChannelRemap>, String> {
     let mut seen = BTreeSet::new();
     let mut remaps = Vec::new();
-    for (from, to) in mapping_pairs(input, "通道映射")? {
+    for (from, to) in mapping_pairs(input, "通道映射", MAX_CHANNEL_REMAPS)? {
         validate_channel_name(&from)?;
         validate_channel_name(&to)?;
         if !seen.insert(from.clone()) {
@@ -1472,6 +1591,7 @@ fn parse_channel_remaps(input: &str) -> Result<Vec<ChannelRemap>, String> {
 fn validate_object_name(object: &str) -> Result<(), String> {
     if object.is_empty()
         || object.trim() != object
+        || object.chars().count() > MAX_OBJECT_ID_CHARS
         || object.chars().any(|ch| ch.is_control() || ch == '/')
     {
         return Err(format!("对象 ID 无效：{object:?}"));
@@ -1504,7 +1624,7 @@ fn format_reference(channel: &str, object: &str) -> String {
 fn parse_object_remaps(input: &str) -> Result<Vec<ObjectRemap>, String> {
     let mut seen = BTreeSet::new();
     let mut remaps = Vec::new();
-    for (from, to) in mapping_pairs(input, "对象映射")? {
+    for (from, to) in mapping_pairs(input, "对象映射", MAX_OBJECT_REMAPS)? {
         let (from_channel, from_object) = parse_remap_reference(&from)?;
         let (to_channel, to_object) = parse_remap_reference(&to)?;
         let source = (from_channel.clone(), from_object.clone());
@@ -2412,5 +2532,33 @@ calibrations_b = [[], ["cal_c"]]
         assert!(restored.shared_members().is_empty());
         assert!(restored.page_calibrations("A").is_empty());
         assert!(restored.page_calibrations("B").is_empty());
+    }
+
+    #[test]
+    fn remap_parser_enforces_text_count_and_item_bounds() {
+        let channels = (0..=MAX_CHANNEL_REMAPS)
+            .map(|index| format!("c{index}=d{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let error = DeviceRemap::parse(&channels, "").unwrap_err();
+        assert!(error.contains("最多支持"), "{error}");
+
+        let objects = (0..=MAX_OBJECT_REMAPS)
+            .map(|index| format!("A/o{index}=B/o{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let error = DeviceRemap::parse("", &objects).unwrap_err();
+        assert!(error.contains("最多支持"), "{error}");
+
+        let oversized = format!("x={}", "a".repeat(MAX_REMAP_ITEM_BYTES + 1));
+        let error = DeviceRemap::parse(&oversized, "").unwrap_err();
+        assert!(error.contains("单项超过"), "{error}");
+
+        let error = DeviceRemap::parse("A=B\0", "").unwrap_err();
+        assert!(error.contains("控制字符"), "{error}");
+
+        let long_object = "x".repeat(MAX_OBJECT_ID_CHARS + 1);
+        let error = DeviceRemap::parse("", &format!("A/x=A/{long_object}")).unwrap_err();
+        assert!(error.contains("对象 ID 无效"), "{error}");
     }
 }

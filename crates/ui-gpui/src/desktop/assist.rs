@@ -1,7 +1,9 @@
 //! 默认关闭。每次开放只接收一个请求，确认按钮绑定这一条请求的序号。
+use super::settings::BindingApprovalSnapshot;
 use super::*;
-use openape_desktop_source::assist::{HistorySnapshot, Intent};
+use openape_desktop_source::assist::{CalibrationApproval, HistorySnapshot, Intent};
 use openape_desktop_source::assist_read::{self, ReadKind};
+use openape_desktop_source::editor::{CalibrationSnapshot, EditorLease};
 use openape_workbench::identity::{DataKey, Generation, Kind};
 use openape_workbench::takeover::{
     self, Actor, Binding, Link, OperationClass, OperationId, Parameter, Phase, Reconcile, Safety,
@@ -87,16 +89,28 @@ fn assist_intent(
     };
     let steps = if write {
         vec![Step::new("人工确认后执行标定写入", StepKind::Write)]
+    } else if capability == "calibration.page_diff" {
+        vec![Step::new(
+            "切换标定页取样，恢复并回读原页",
+            StepKind::PageSwitch,
+        )]
     } else if capability == "calibration.selection" {
         vec![Step::new("审批后载入各页标定选量", StepKind::Local)]
     } else if capability == "workbench.marker_preview" {
         vec![Step::new("人工确认后定位当前图表标记", StepKind::Local)]
     } else if capability == "workbench.group" {
         vec![Step::new("人工确认后调整当前工况视图", StepKind::Local)]
+    } else if capability == "project.binding_preview" {
+        vec![Step::new("人工确认后共享只读绑定预览", StepKind::Local)]
     } else if capability == "session.operation_history" {
         vec![Step::new("人工确认后共享协作摘要", StepKind::Local)]
     } else if capability == "replay.analysis" {
         vec![Step::new("人工确认后读取离线分析摘要", StepKind::Local)]
+    } else if matches!(
+        capability,
+        "calibration.stage_preview" | "calibration.dataset_diff"
+    ) {
+        vec![Step::new("人工确认后只读试算标定结果", StepKind::Local)]
     } else if report {
         vec![Step::new("人工确认后导出文件", StepKind::Local)]
     } else {
@@ -131,11 +145,24 @@ fn assist_intent(
     }
 }
 
+fn binding_preview_is_approved(
+    approved: &BindingApprovalSnapshot,
+    current: Option<&BindingApprovalSnapshot>,
+    requested: Option<&openape_desktop_source::project::DeviceRemap>,
+) -> bool {
+    current == Some(approved) && requested == Some(&approved.remap)
+}
+
 fn unknown_result(error: &str) -> bool {
     error.starts_with("MCP_UNKNOWN")
         || error.starts_with("MCP_DISCONNECTED")
         || error.contains("结果未知")
         || error.contains("释放写权失败")
+}
+
+struct CalibrationContext {
+    snapshot: Option<CalibrationSnapshot>,
+    selected: Vec<String>,
 }
 
 #[derive(Default)]
@@ -161,8 +188,10 @@ pub(super) struct Panel {
     layout: Option<(openape_desktop_source::project::Layout, bool)>,
     experiment: Option<(u64, String, PathBuf)>,
     export: Option<(openape_desktop_source::project::ExportPreview, PathBuf)>,
+    binding_preview: Option<BindingApprovalSnapshot>,
     report: Option<(Vec<PathBuf>, PathBuf)>,
     analysis: Option<Vec<PathBuf>>,
+    calibration: Option<CalibrationContext>,
 }
 
 impl Panel {
@@ -350,8 +379,10 @@ impl Workspace {
         panel.report = None;
         panel.analysis = None;
         panel.export = None;
+        panel.binding_preview = None;
         panel.selection = None;
         panel.layout = None;
+        panel.calibration = None;
         let now = now_ms();
         if let Err(error) = panel.sync(now) {
             panel.label = format!("未开放 · {error}");
@@ -392,7 +423,9 @@ impl Workspace {
                 panel.restart = None;
                 panel.layout = None;
                 panel.selection = None;
+                panel.calibration = None;
                 panel.export = None;
+                panel.binding_preview = None;
                 panel.report = None;
                 panel.analysis = None;
                 if let Some(stop) = panel.stop.as_mut() {
@@ -431,6 +464,7 @@ impl Workspace {
                         let mut parameters = Vec::new();
                         let mut approval = None;
                         let mut analysis_approval = None;
+                        let mut calibration = None;
                         let mut label = summary.clone();
                         let mut failure = None;
                         if let Some(channel) = intent.selection_channel() {
@@ -526,6 +560,58 @@ impl Workspace {
                                 failure = Some("请先在工程配置中预览导出内容并指定新路径".into());
                             }
                         }
+                        if capability == "project.binding_preview" {
+                            match (
+                                intent.binding_remap(),
+                                view.settings.read(cx).binding_preview_snapshot(cx),
+                            ) {
+                                (Ok(Some(requested)), Some(snapshot))
+                                    if requested == snapshot.remap =>
+                                {
+                                    let counts = snapshot.preview.report.summary();
+                                    label = format!(
+                                        "共享只读绑定预览 · {} v{} · 已绑定 {} · 缺失 {} · 歧义 {} · 不兼容 {}",
+                                        snapshot.preview.purpose.label(),
+                                        snapshot.preview.format_version,
+                                        counts.bound,
+                                        counts.missing,
+                                        counts.ambiguous,
+                                        counts.incompatible,
+                                    );
+                                    parameters.push(Parameter::new(
+                                        "purpose",
+                                        snapshot.preview.purpose.as_str().to_owned(),
+                                    ));
+                                    parameters.push(Parameter::new(
+                                        "format_version",
+                                        snapshot.preview.format_version.to_string(),
+                                    ));
+                                    parameters.push(Parameter::new(
+                                        "bound",
+                                        counts.bound.to_string(),
+                                    ));
+                                    parameters.push(Parameter::new(
+                                        "missing",
+                                        counts.missing.to_string(),
+                                    ));
+                                    parameters.push(Parameter::new(
+                                        "ambiguous",
+                                        counts.ambiguous.to_string(),
+                                    ));
+                                    parameters.push(Parameter::new(
+                                        "incompatible",
+                                        counts.incompatible.to_string(),
+                                    ));
+                                    panel.binding_preview = Some(snapshot);
+                                }
+                                (Err(error), _) => failure = Some(error),
+                                _ => {
+                                    failure = Some(
+                                        "请先在工程配置中按请求映射生成当前绑定预览".into(),
+                                    )
+                                }
+                            }
+                        }
                         if report {
                             match recording_root() {
                                 Ok(root) => {
@@ -577,6 +663,45 @@ impl Workspace {
                                 analysis_approval = Some(paths);
                             }
                         }
+                        if intent.is_calibration_tool() && failure.is_none() {
+                            let form = view.form.read(cx);
+                            let snapshot = if intent.needs_calibration_snapshot() {
+                                match form.assist_calibration_snapshot() {
+                                    Ok(snapshot) => Some(snapshot),
+                                    Err(error) => {
+                                        failure = Some(error);
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let selected = if failure.is_none()
+                                && intent.uses_calibration_selection()
+                            {
+                                match form.assist_calibration_selection(cx) {
+                                    Ok(selected) => selected,
+                                    Err(error) => {
+                                        failure = Some(error);
+                                        Vec::new()
+                                    }
+                                }
+                            } else {
+                                Vec::new()
+                            };
+                            if failure.is_none() {
+                                match intent.calibration_approval(snapshot.as_ref(), &selected) {
+                                    Ok((summary, entries)) => {
+                                        label = summary;
+                                        parameters.extend(entries.into_iter().map(|(name, value)| {
+                                            Parameter::new(name, value)
+                                        }));
+                                        calibration = Some(CalibrationContext { snapshot, selected });
+                                    }
+                                    Err(error) => failure = Some(error),
+                                }
+                            }
+                        }
                         if let Some(error) = failure {
                             panel.label = error;
                             tokio::spawn(async move {
@@ -610,6 +735,7 @@ impl Workspace {
                             panel.pending = Some(intent);
                             panel.report = approval;
                             panel.analysis = analysis_approval;
+                            panel.calibration = calibration;
                         }
                     }
                     Ok(Err(e)) => panel.label = e,
@@ -637,9 +763,11 @@ impl Workspace {
                         panel.restart_guard = None;
                         panel.selection = None;
                         panel.layout = None;
+                        panel.calibration = None;
                         panel.report = None;
                         panel.analysis = None;
                         panel.export = None;
+                        panel.binding_preview = None;
                         panel.marker_context = None;
                         panel.generation += 1;
                         panel.label = "审批连接中断或收到额外数据，未执行，请重新授权".into();
@@ -679,19 +807,22 @@ impl Workspace {
         };
         let report = panel.report.take();
         let analysis = panel.analysis.take();
+        let calibration = panel.calibration.take();
+        let binding_preview = panel.binding_preview.take();
         let _ = panel.safety.resume(&human(), now_ms());
         let now = now_ms();
         let operation = OperationId::new(id);
+        let mut restart = panel.restart.take();
         let mut accept = accept
-            && panel
-                .restart
-                .take()
+            && restart
+                .as_mut()
                 .is_some_and(|watch| matches!(watch.has_changed(), Ok(false)));
         let mut failure = None;
         let mut report_execution = None;
         let mut analysis_execution = None;
         let mut publish = None;
         let mut experiment = None;
+        let mut binding_preview_execution = None;
         if accept && intent.capability() == "experiment.publish" {
             experiment = panel.experiment.take().and_then(|snapshot| {
                 self.archive
@@ -727,6 +858,25 @@ impl Workspace {
                 _ => {
                     accept = false;
                     failure = Some("导出清单或目标已变化，请重新预览".into());
+                }
+            }
+        }
+        if accept && intent.capability() == "project.binding_preview" {
+            let requested = intent.binding_remap().ok().flatten();
+            let current = self.settings.read(cx).binding_preview_snapshot(cx);
+            match binding_preview {
+                Some(approved)
+                    if binding_preview_is_approved(
+                        &approved,
+                        current.as_ref(),
+                        requested.as_ref(),
+                    ) =>
+                {
+                    binding_preview_execution = Some(approved);
+                }
+                _ => {
+                    accept = false;
+                    failure = Some("绑定预览、映射或本机定义已变化，请重新生成预览".into());
                 }
             }
         }
@@ -781,14 +931,109 @@ impl Workspace {
                 }
             }
         }
-        if accept {
-            if let Err(error) = panel.safety.confirm(&human(), operation, now) {
-                failure = Some(format!("无法确认 · {error}"));
+        let mut calibration_snapshot = None;
+        let mut calibration_selected = Vec::new();
+        let mut calibration_editor = None;
+        let mut calibration_approval: Option<CalibrationApproval> = None;
+        if accept && intent.is_calibration_tool() {
+            if let Some(context) = calibration.as_ref() {
+                let form = self.form.read(cx);
+                let snapshot = if intent.needs_calibration_snapshot() {
+                    match form.assist_calibration_snapshot() {
+                        Ok(snapshot) => Some(snapshot),
+                        Err(error) => {
+                            accept = false;
+                            failure = Some(error);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if accept && snapshot.as_ref() != context.snapshot.as_ref() {
+                    accept = false;
+                    failure = Some("标定草稿或暂存批次已变化，请重新确认".into());
+                }
+                let selected = if accept && intent.uses_calibration_selection() {
+                    match form.assist_calibration_selection(cx) {
+                        Ok(selected) => selected,
+                        Err(error) => {
+                            accept = false;
+                            failure = Some(error);
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+                if accept && selected != context.selected {
+                    accept = false;
+                    failure = Some("当前标定选量已变化，请重新确认".into());
+                }
+                if accept {
+                    match intent.calibration_approval(snapshot.as_ref(), &selected) {
+                        Ok(_) => {
+                            calibration_snapshot = snapshot;
+                            calibration_selected = selected;
+                        }
+                        Err(error) => {
+                            accept = false;
+                            failure = Some(error);
+                        }
+                    }
+                }
+            } else {
                 accept = false;
-            } else if let Err(error) = panel.safety.begin_step(operation, now) {
-                failure = Some(format!("无法开始 · {error}"));
-                accept = false;
+                failure = Some("缺少标定审批快照，请重新确认".into());
             }
+        }
+        if accept && intent.needs_calibration_editor() {
+            calibration_editor = self.form.update(cx, |form, cx| {
+                let editor = form.editor.take();
+                cx.notify();
+                editor
+            });
+            if calibration_editor.is_none() {
+                accept = false;
+                failure = Some("MCP_STOP: 标定编辑器忙，需等待当前操作".into());
+            }
+        }
+        if accept && let Err(error) = panel.safety.confirm(&human(), operation, now) {
+            failure = Some(format!("无法确认 · {error}"));
+            accept = false;
+        }
+        if accept && intent.is_calibration_tool() {
+            let port = self.model.read(cx).port;
+            match restart.take() {
+                Some(watch) => match intent.approve_calibration(
+                    &panel.safety,
+                    operation,
+                    port,
+                    calibration_snapshot.take(),
+                    calibration_selected,
+                    watch,
+                ) {
+                    Ok(approval) => calibration_approval = Some(approval),
+                    Err(error) => {
+                        accept = false;
+                        failure = Some(error);
+                    }
+                },
+                None => {
+                    accept = false;
+                    failure = Some("MCP_STOP: 连接代次已变化，需重新审批".into());
+                }
+            }
+        }
+        if accept && let Err(error) = panel.safety.begin_step(operation, now) {
+            failure = Some(format!("无法开始 · {error}"));
+            accept = false;
+        }
+        if !accept && let Some(editor) = calibration_editor.take() {
+            self.form.update(cx, |form, cx| {
+                form.editor = Some(editor);
+                cx.notify();
+            });
         }
         if !accept && panel.safety.reject(&human(), operation, now).is_err() {
             let _ = panel.safety.cancel(&human(), operation, now);
@@ -815,6 +1060,15 @@ impl Workspace {
         });
         cx.notify();
         let context = panel.marker_context.take();
+        let (calibration_editor_tx, calibration_editor_rx): (
+            Option<oneshot::Sender<EditorLease>>,
+            Option<oneshot::Receiver<EditorLease>>,
+        ) = if calibration_editor.is_some() {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let job = if let Some(snapshot) = panel.history_snapshot.take().filter(|_| accept) {
             if let Some(duration) = intent.history_duration() {
                 let (tx, updates) = tokio::sync::mpsc::channel(1);
@@ -961,14 +1215,41 @@ impl Workspace {
                     tokio::spawn(reply)
                 })
             }
+        } else if let Some(approval) = calibration_approval.filter(|_| accept) {
+            tokio::spawn(async move {
+                let (editor, result) = intent
+                    .apply_calibration(port, approval, calibration_editor, rx)
+                    .await;
+                if let Some(lease) = editor
+                    && let Some(tx) = calibration_editor_tx
+                {
+                    // 发送失败或接收端已关闭时，未送出的 EditorLease 析构即尝试释放写权。
+                    let _ = tx.send(lease);
+                }
+                result
+            })
         } else {
             tokio::spawn(async move {
                 if accept {
+                    if intent.is_calibration_tool() {
+                        return intent.reject().await;
+                    }
                     if let Some((prepared, path)) = experiment {
                         return intent.publish_experiment(prepared, path, rx).await;
                     }
                     if let Some((prepared, path)) = publish {
                         return intent.publish(prepared, path, rx).await;
+                    }
+                    if let Some(approved) = binding_preview_execution {
+                        let BindingApprovalSnapshot {
+                            package,
+                            remap,
+                            local,
+                            preview,
+                        } = approved;
+                        return intent
+                            .share_binding_preview(package, local, remap, preview, rx)
+                            .await;
                     }
                     if let Some((paths, root)) = report_execution {
                         intent.export_report(paths, root, rx).await
@@ -984,7 +1265,19 @@ impl Workspace {
         };
         cx.spawn(async move |this, cx| {
             let outcome = job.await;
+            let mut returned_editor = match calibration_editor_rx {
+                Some(rx) => rx.await.ok(),
+                None => None,
+            };
+            let peer_disconnected =
+                matches!(&outcome, Ok(Err(error)) if error.starts_with("MCP_DISCONNECTED"));
             let _ = this.update(cx, |view, cx| {
+                if let Some(lease) = returned_editor.take() {
+                    view.form.update(cx, |form, cx| {
+                        form.editor = lease.into_editor();
+                        cx.notify();
+                    });
+                }
                 let panel = &mut view.assist;
                 panel.stop = None;
                 if accept {
@@ -1025,8 +1318,13 @@ impl Workspace {
                         Err(_) => "结果未知，请核对设备与审计".into(),
                     };
                 }
+                if peer_disconnected {
+                    panel.safety.disconnect(now_ms());
+                }
                 cx.notify();
             });
+            // 窗口关闭或更新失败时，未归还的 EditorLease 在此析构并尝试释放写权。
+            drop(returned_editor);
         })
         .detach();
     }
@@ -1146,9 +1444,11 @@ impl Workspace {
                             }
                             panel.selection = None;
                             panel.layout = None;
+                            panel.calibration = None;
                             panel.report = None;
                             panel.analysis = None;
                             panel.export = None;
+                            panel.binding_preview = None;
                             panel.restart = None;
                             panel.label = if let Some(stop) = panel.stop.as_mut() {
                                 if let Some(tx) = stop.take() {
@@ -1268,7 +1568,12 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{Actor, Link, OperationId, Panel, TaskId, assist_intent, human};
+    use super::{
+        Actor, BindingApprovalSnapshot, Link, OperationId, Panel, TaskId, assist_intent,
+        binding_preview_is_approved, human,
+    };
+    use openape_desktop_source::portable::ExportPurpose;
+    use openape_desktop_source::project::{BindingPreview, DeviceRemap, LocalCatalog};
     use openape_workbench::takeover::{
         Block, Delivery, ObservedEvent, ObservedKind, OperationClass, StepKind,
     };
@@ -1303,6 +1608,81 @@ mod tests {
         assert_eq!(target.key.object, "cal_kp");
         assert_eq!(target.before.as_deref(), Some("1.5"));
         assert_eq!(target.after.as_deref(), Some("2.5"));
+    }
+
+    fn binding_snapshot(remap: DeviceRemap, digest: &str) -> BindingApprovalSnapshot {
+        BindingApprovalSnapshot {
+            package: std::path::PathBuf::from("/private/binding-preview.openape"),
+            remap,
+            local: LocalCatalog::default(),
+            preview: BindingPreview {
+                purpose: ExportPurpose::SignalProfile,
+                format_version: 1,
+                package_digest: digest.to_owned(),
+                report: Default::default(),
+            },
+        }
+    }
+
+    #[test]
+    fn binding_preview_approval_checks_request_and_current_snapshot() {
+        let requested = DeviceRemap::parse("旧通道=本地采集", "").expect("映射");
+        let approved = binding_snapshot(requested.clone(), "a");
+        assert!(binding_preview_is_approved(
+            &approved,
+            Some(&approved),
+            Some(&requested)
+        ));
+
+        let changed_request = DeviceRemap::parse("旧通道=另一通道", "").expect("映射");
+        assert!(!binding_preview_is_approved(
+            &approved,
+            Some(&approved),
+            Some(&changed_request)
+        ));
+
+        let changed_snapshot = binding_snapshot(requested.clone(), "b");
+        assert!(!binding_preview_is_approved(
+            &approved,
+            Some(&changed_snapshot),
+            Some(&requested)
+        ));
+        assert!(!binding_preview_is_approved(
+            &approved,
+            None,
+            Some(&requested)
+        ));
+    }
+
+    #[test]
+    fn binding_preview_intent_is_local_and_gated() {
+        let intent = assist_intent(
+            11,
+            "project.binding_preview",
+            false,
+            "共享只读绑定预览".into(),
+            Vec::new(),
+            None,
+        );
+        assert_eq!(intent.class, OperationClass::Gated);
+        assert!(intent.targets.is_empty());
+        assert_eq!(intent.steps.len(), 1);
+        assert_eq!(intent.steps[0].kind, StepKind::Local);
+        assert!(intent.steps[0].label.contains("绑定预览"));
+    }
+
+    #[test]
+    fn page_comparison_requires_approval_and_tracks_device_change() {
+        let intent = assist_intent(
+            1,
+            "calibration.page_diff",
+            false,
+            "页比较".into(),
+            vec![],
+            None,
+        );
+        assert_eq!(intent.class, OperationClass::Gated);
+        assert_eq!(intent.steps[0].kind, StepKind::PageSwitch);
     }
 
     #[test]
