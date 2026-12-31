@@ -670,3 +670,13 @@ CLI 批写示例为 `openape --via-daemon=http://127.0.0.1:47711 write-batch --s
 cdef142 双端各 118 项短诊断与安装通过，独立复算 236 个附件及清单、夹具。原包强退约 30 秒后租约到期，竞争拒绝、重获、端口关闭、演示与回放重开通过。Linux vcan 两次建链均收到 DAQ、EngineSpeed 原值 10000 和物理值 2500 rpm，并读回 de ad be ef。原始回执见 `tmp/p10jan/release-cdef1426e-bound.json`、同前缀 snapshot 和 replay-check、`hold-{linux,windows}.json`、`vcan.log`。69 个步骤的跨层索引、逐例字段及资源适用性见 `tmp/p10jan/scope-cdef1426e.json`、`fields.md`、`resources.md`。宿主监听采样漏掉一处短时服务，进程退出不等于每个端点均做过独立重绑。
 
 [普通 CI 53006235895](https://github.com/MNFConde/openape/actions/runs/53006235895) 的 Ubuntu 通过，Windows 混合查询未采到 DAQ。后续测试改用单信号 DBC，补活动与隔离端点关闭验证、三次丢响应的逐项回读、配置拒绝零下发和重配失败恢复分支，预期扩至每端 121 项。此前原包不覆盖新增测试。脚本及 CPU 复核见[脚本记录](17-script.md)和[性能记录](14-performance.md)。
+
+### 2027-01-01 更正，P10.04 软件验收通过
+
+以 e780ae7 为本次软件诊断提交。[普通 CI 53012850093](https://github.com/MNFConde/openape/actions/runs/53012850093) 的 Ubuntu、Windows、vcan 与回归汇总均通过，托管性能冒烟和契约检查跳过。本机 `tmp/p10jan/gate7.log` 的工作区测试 1836 项通过、3 项忽略，另有严格能力检查、38 项能力门禁测试及本地契约检查。Windows 混合查询连续五轮通过，四组专项两端各 52 项通过，见 `win4-1.log` 和 `integrate.log`。
+
+- M9-06.01～03 使用 `script/diagnostics_manifest.json` 预先登记每端 121 项。设计和编译范围另见 `tmp/p10jan/scope-e780ae728.json` 的 69 个步骤、源码摘要及 `build-context-new.txt` 的工具链和构建输入。畸形包、端序、偏移和代次核对沿用独立向量。新增在线配置拒绝零下发、回滚前后快照与账本对照，重配恢复后原订阅继续、重试只切一次，恢复失败双流关闭。连续丢三次应答后核对命令次数、13 份快照、成功写入和逆序恢复的审计、全部 24 项读回，两个未知结果仍报告未恢复。空闲硬件探测未测驱动调用次数，零下发检查使用在线 UDP 模拟 ECU。
+- M9-06.04～06 覆盖 Lua 的编译、预热、缓存、超时、隔离和回退，未选自定义 DSL、JIT 或 AOT，见 D-38。与 cdef142 对照，两端 CLI、daemon 和 worker 六个文件逐字节相同，三档和链路原始数据仍归属该次测量。新包 DemoBus 和 UDP 分开核验，故障注入包括黑洞、丢包、积压、断连重配及恢复。双端 CLI 强退后分别在 30.086 秒和 30.096 秒确认到期，成功重获。演示与回放重开通过，Linux vcan 双次混合订阅和原始读回通过。
+- M9-06.07～08 按 D-41 从隔离运行目录复核。两端安装和 242 份附件独立验证通过。74 个包、测试程序及安装文件的摘要复核一致。每例检查隔离目录及进程退出，对采样到的监听端口核关闭，对现存设备锁核重获。接管测试另对两个实际 TCP 端点逐次验证拒连，对从站及隔离探针 UDP 原址重绑。未把空采样算作重绑，未对所有临时 UDP 地址逐一重绑。软件汇总和含两套模拟链路的合并汇总分别通过。
+
+本机证据目录为 `tmp/p10jan`。冻结目录 `release-e780ae728`，同前缀的 `-snapshot.json`、`-bound.json`、`-replay-check.json` 分别记录文件摘要、提交绑定校验和重开结果。额外证据见 `latest-hold-{linux,windows}.json`、`vcan-new.log`。WSL 调用 Windows 进程前曾超时，恢复后均以完整结果复核。上述本机冻结仅供 P10 软件验收，不作为 M8-06 最终候选准入。未做真机或八小时长测。
