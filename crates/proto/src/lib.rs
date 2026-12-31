@@ -127,6 +127,20 @@ pub struct CalibrationEdit {
     pub values: Vec<f64>,
 }
 
+/// 完整标定目标；形状和原物理值均须与设备重新读取的基线一致。
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchChange {
+    /// 当前工程内的唯一标定符号。
+    pub symbol: String,
+    /// 空数组表示标量，多维量使用设备返回的维度顺序。
+    pub shape: Vec<u32>,
+    /// 原物理值。
+    pub expected: Vec<f64>,
+    /// 拟写物理值。
+    pub values: Vec<f64>,
+}
+
 /// 本机 MCP 请求。设备地址、授权及操作者均由桌面持有。
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(
@@ -217,6 +231,11 @@ pub enum AssistedAction {
     SessionReport {},
     /// 人工确认后查询通道列表。
     SessionChannelsList {},
+    /// 人工批准全部差异后，按原顺序执行一次事务。
+    CalibrationBatchWrite {
+        /// 唯一且非空的标定变更。
+        changes: Vec<BatchChange>,
+    },
     /// 仅限一个有名的标量，提交前核对原值。
     CalibrationWrite {
         /// 工程内符号。
@@ -299,6 +318,8 @@ pub enum AssistedAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         b_us: Option<u64>,
     },
+    /// 只读共享人工已选定导出目标的布局预览，不写文件。
+    WorkbenchLayoutExport {},
 }
 
 /// 成功批次末项回读核对完成时的采集时间，单位微秒。
@@ -476,6 +497,42 @@ pub fn validate_view_action(action: &AssistedAction) -> Result<(), String> {
                 validate_calibration_symbol(symbol)?;
                 if symbols[..index].iter().any(|seen| seen == symbol) {
                     return Err("MCP_ARGUMENT: calibration_read_values.symbols 不得重复".into());
+                }
+            }
+        }
+        AssistedAction::CalibrationBatchWrite { changes } => {
+            if changes.is_empty() || changes.len() > 256 {
+                return Err("MCP_ARGUMENT: 批写须有 1～256 项".into());
+            }
+            let mut total = 0usize;
+            for (index, change) in changes.iter().enumerate() {
+                validate_calibration_symbol(&change.symbol)?;
+                if changes[..index]
+                    .iter()
+                    .any(|old| old.symbol == change.symbol)
+                {
+                    return Err("MCP_ARGUMENT: 批写符号重复".into());
+                }
+                if change.shape.len() > 5
+                    || change.shape.contains(&0)
+                    || change
+                        .shape
+                        .iter()
+                        .try_fold(1usize, |n, &dim| n.checked_mul(dim as usize))
+                        != Some(change.values.len())
+                    || change.values.len() != change.expected.len()
+                    || change.values == change.expected
+                    || !change
+                        .values
+                        .iter()
+                        .chain(&change.expected)
+                        .all(|v| v.is_finite())
+                {
+                    return Err("MCP_ARGUMENT: 批写形状、数量或数值无效，须逐项提供实际变更".into());
+                }
+                total = total.saturating_add(change.values.len());
+                if total > 1024 {
+                    return Err("MCP_ARGUMENT: 批写总计最多 1024 个值".into());
                 }
             }
         }
@@ -849,6 +906,27 @@ mod descriptor_probe_action_tests {
 }
 
 #[cfg(test)]
+mod layout_export_action_tests {
+    use super::*;
+
+    #[test]
+    fn layout_export_action_has_no_target_fields() {
+        let action: AssistedAction =
+            serde_json::from_str(r#"{"name":"workbench_layout_export","arguments":{}}"#)
+                .expect("无参数动作");
+        assert_eq!(action, AssistedAction::WorkbenchLayoutExport {});
+        assert!(validate_view_action(&action).is_ok());
+
+        let secret = "/private/exports/layout.openape";
+        let error = serde_json::from_str::<AssistedAction>(
+            r#"{"name":"workbench_layout_export","arguments":{"destination":"/private/exports/layout.openape"}}"#,
+        )
+        .expect_err("目标路径参数必须拒绝");
+        assert!(!error.to_string().contains(secret));
+    }
+}
+
+#[cfg(test)]
 mod memory_read_action_tests {
     use super::*;
 
@@ -913,6 +991,56 @@ mod memory_read_action_tests {
             };
             let error = validate_view_action(&action).expect_err("非法地址");
             assert!(!error.contains(address));
+        }
+    }
+}
+
+#[cfg(test)]
+mod batch_action_tests {
+    use super::*;
+
+    #[test]
+    fn batch_changes_require_distinct_finite_complete_targets() {
+        let item = BatchChange {
+            symbol: "cal_kp".into(),
+            shape: vec![],
+            expected: vec![1.5],
+            values: vec![2.5],
+        };
+        let check =
+            |changes| validate_view_action(&AssistedAction::CalibrationBatchWrite { changes });
+        assert!(check(vec![item.clone()]).is_ok());
+        assert!(check(vec![]).is_err());
+        assert!(check(vec![item.clone(), item.clone()]).is_err());
+        for bad in [
+            BatchChange {
+                shape: vec![2],
+                ..item.clone()
+            },
+            BatchChange {
+                shape: vec![u32::MAX; 5],
+                ..item.clone()
+            },
+            BatchChange {
+                expected: vec![2.5],
+                ..item.clone()
+            },
+            BatchChange {
+                values: vec![f64::NAN],
+                ..item.clone()
+            },
+            BatchChange {
+                symbol: "x=y".into(),
+                ..item.clone()
+            },
+            BatchChange {
+                shape: vec![1025],
+                expected: vec![0.; 1025],
+                values: vec![1.; 1025],
+                ..item.clone()
+            },
+        ] {
+            assert!(check(vec![bad]).is_err());
         }
     }
 }

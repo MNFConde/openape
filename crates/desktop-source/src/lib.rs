@@ -7,6 +7,7 @@ mod assist_view;
 mod calibration_tools;
 pub mod descriptor;
 pub mod editor;
+pub mod layout_export;
 pub mod portable;
 pub mod project;
 pub mod recording;

@@ -430,6 +430,7 @@ fn call_tool(request: &serde_json::Value) -> Result<String, ToolFailure> {
         | "daq_events_query"
         | "operation_history"
         | "session_status"
+        | "calibration_batch_write"
         | "calibration_write"
         | "calibration_selection"
         | "calibration_read_values"
@@ -439,7 +440,8 @@ fn call_tool(request: &serde_json::Value) -> Result<String, ToolFailure> {
         | "calibration_dataset_diff"
         | "workbench_pages"
         | "workbench_selection"
-        | "workbench_timeline_cursors" => crate::assisted::call(
+        | "workbench_timeline_cursors"
+        | "workbench_layout_export" => crate::assisted::call(
             name,
             arguments,
             request

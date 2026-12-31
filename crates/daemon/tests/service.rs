@@ -301,6 +301,38 @@ async fn faults_are_the_diag_type_mapped_not_reinvented() {
     assert!(list.faults[0].code.contains('S') || !list.faults[0].code.is_empty());
 }
 
+#[tokio::test]
+async fn fault_history_keeps_latest_64_in_occurrence_order() {
+    let state = openape_daemon::service::AppState::idle(Arc::new(Metrics::new()));
+    let code = openape_diag::FaultCode::from_const(openape_diag::Domain::Session, 7);
+    for index in 0..65 {
+        state.record_fault(
+            &openape_diag::Fault::new(
+                code,
+                openape_diag::Severity::Warning,
+                format!("故障 #{index}"),
+            )
+            .with_hint("按发生顺序核查"),
+        );
+    }
+
+    let service = OpenApeService::new(Arc::new(state));
+    let faults = service
+        .list_faults(Request::new(proto::Empty {}))
+        .await
+        .expect("要能回答")
+        .into_inner()
+        .faults;
+    assert_eq!(faults.len(), 64, "超限时保留最近 64 条");
+    for (offset, fault) in faults.iter().enumerate() {
+        assert_eq!(fault.message, format!("故障 #{}", offset + 1));
+        assert_eq!(fault.code, "4007");
+        assert_eq!(fault.severity, "Warning");
+        assert_eq!(fault.hint, "按发生顺序核查");
+        assert!(fault.occurred_at_us > 0);
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn write_test_dir(channel: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!(

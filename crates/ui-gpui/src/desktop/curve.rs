@@ -369,6 +369,9 @@ impl CurvePanel {
                     .truncate()
                     .text_xs()
                     .text_color(muted)
+                    .id("recording-list-status")
+                    .role(gpui::accesskit::Role::Label)
+                    .aria_value(status.clone())
                     .child(status),
             )
             .child(
@@ -1302,7 +1305,16 @@ impl Render for CurvePanel {
                                 .rounded_md()
                                 .bg(curve_color(0, theme.is_dark())),
                         )
-                        .child(div().flex_1().min_w_0().truncate().child(name))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .id("mf4-playback-title")
+                                .role(gpui::accesskit::Role::Label)
+                                .aria_value(name.clone())
+                                .child(name),
+                        )
                         .children(["游标 A", "游标 B"].into_iter().enumerate().map(
                             |(index, label)| {
                                 let armed = self.interaction.armed_cursor == Some(index);

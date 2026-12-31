@@ -545,6 +545,20 @@ async fn partial_second_write_rolls_back_both_addresses_in_reverse_order() {
         ],
         "审计应保留原写入，并按逆序留下两条回滚"
     );
+    let holder = grant.holder.as_ref().expect("租约带持有者");
+    let rollback_actor = format!("{} (回滚)", holder.actor);
+    assert_eq!(
+        audit.entries[0].actor, holder.actor,
+        "首项原写入应按持权者留痕"
+    );
+    assert_eq!(
+        audit.entries[1].actor, rollback_actor,
+        "逆序恢复第二项应标记为回滚"
+    );
+    assert_eq!(
+        audit.entries[2].actor, rollback_actor,
+        "逆序恢复第一项应标记为回滚"
+    );
 
     harness.stop().await;
 }

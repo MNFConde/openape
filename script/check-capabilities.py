@@ -951,13 +951,13 @@ def _validate_capability(root, cap, seen_ids, declared_tools, errors):
         if isinstance(permissions, dict):
             if tool == "session_status" and permissions.get("human_confirmation") is not True:
                 errors.append(f"{label}: session_status 必须要求人工确认")
-            if tool == "calibration_write":
-                if contract.get("scalar_only") is not True:
+            if tool in ("calibration_write", "calibration_batch_write"):
+                if tool == "calibration_write" and contract.get("scalar_only") is not True:
                     errors.append(f"{label}: calibration_write 必须声明 scalar_only=true")
                 if permissions.get("human_confirmation") is not True:
-                    errors.append(f"{label}: calibration_write 必须要求人工确认")
+                    errors.append(f"{label}: {tool} 必须要求人工确认")
                 if permissions.get("write_lease") is not True:
-                    errors.append(f"{label}: calibration_write 必须申请写权租约")
+                    errors.append(f"{label}: {tool} 必须申请写权租约")
         declared_tools[tool] = {
             "id": cap_id,
             "schema": schema,

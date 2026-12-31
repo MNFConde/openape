@@ -1304,15 +1304,91 @@
       "human": [
         {"kind": "desktop-source", "entry": "crates/desktop-source/src/editor.rs", "symbol": "Editor::run", "detail": "Action::Commit 提交暂存批次"}
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "首批仅单标量写入；批量/曲线/Map 写入工具登记至 P10.14。"},
+      "mcp": {
+        "status": "implemented",
+        "tool": "calibration_batch_write",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "changes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "symbol": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9_.]{1,64}$"
+                    },
+                    "shape": {
+                      "type": "array",
+                      "items": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1024
+                      },
+                      "maxItems": 5
+                    },
+                    "expected": {
+                      "type": "array",
+                      "items": {
+                        "type": "number"
+                      },
+                      "minItems": 1,
+                      "maxItems": 1024
+                    },
+                    "values": {
+                      "type": "array",
+                      "items": {
+                        "type": "number"
+                      },
+                      "minItems": 1,
+                      "maxItems": 1024
+                    }
+                  },
+                  "required": [
+                    "symbol",
+                    "shape",
+                    "expected",
+                    "values"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 1,
+                "maxItems": 256
+              }
+            },
+            "required": [
+              "changes"
+            ],
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_CONFLICT",
+            "MCP_NON_SCALAR",
+            "MCP_REJECTED",
+            "MCP_RECOVERY_FAILED",
+            "MCP_UNKNOWN",
+            "MCP_DISCONNECTED"
+          ]
+        }
+      },
       "cli": [],
       "cli_note": "无批量写子命令；单点/原始写见 calibration.raw_write。",
-      "contract": {"input": "1～256 项 CalibrationValues，须与暂存批次一致且通过提交前基线重读。", "result": "BatchWriteResult：committed/failure/unrestored 与逐项审计；写后逐项读回。断链可按请求核查码 x-openape-correlation 核查账本，禁止自动重试。可选响应元数据 x-openape-transaction 关联审计，x-openape-recovery-bin 提供逆序恢复明细。", "errors": ["写权过期", "外部修改冲突", "定义/元数据冲突", "回滚失败与未恢复项", "结果未知"]},
+      "contract": {"input": "MCP changes 每项含 symbol、shape、expected 与 values，合计至多 1024 个值。人工入口 1～256 项 CalibrationValues，须与暂存批次一致且通过提交前基线重读。", "result": "BatchWriteResult：committed/failure/unrestored 与逐项审计；写后逐项读回。断链可按请求核查码 x-openape-correlation 核查账本，禁止自动重试。可选响应元数据 x-openape-transaction 关联审计，x-openape-recovery-bin 提供逆序恢复明细。", "errors": ["写权过期", "外部修改冲突", "定义/元数据冲突", "回滚失败与未恢复项", "结果未知"]},
       "permissions": {"interaction_lease": true, "write_lease": true, "human_confirmation": true, "notes": "桌面人工确认后一次提交；写权过期保留草稿但禁止自动重试；结果未知清草稿并要求核对。"},
       "operation_events": {"status": "partial", "current": "写前快照、写入审计、逆序回滚与未恢复项报告已存在。", "gap": "P10.05b", "owner": "P10.05b", "note": "统一操作事件、进度与接管后旧命令失效按 P10.05b 接入。"},
       "diagnostics": ["设备值已在本地编辑期间被外部修改", "定义或元数据改变", "批量写入结果未知", "未恢复项"],
-      "examples": ["桌面标定网格暂存多项后确认提交", "Editor::run(Action::Commit(\"a = 5\\nb = 6\"))"],
+      "examples": ["openape mcp → calibration_batch_write {changes:[{symbol:cal_kp,shape:[],expected:[1.5],values:[2.5]}]}","桌面标定网格暂存多项后确认提交", "Editor::run(Action::Commit(\"a = 5\\nb = 6\"))"],
       "tests": [
+        {"path":"crates/desktop-source/tests/dual_channel/assisted.rs","name":"approved_batch_checks_every_baseline_and_emits_one_event"},
         {"path": "crates/daemon/tests/transaction.rs", "name": "mixed_calibrations_commit_once_and_read_back_individually"},
         {"path": "crates/daemon/tests/transaction.rs", "name": "partial_second_write_rolls_back_both_addresses_in_reverse_order"},
         {"path": "crates/daemon/tests/calibration_matrix.rs", "name": "fixture_matrix_edits_commits_and_reads_back_all_kinds"},
@@ -3265,21 +3341,60 @@
       "title": "工作台布局导出导入",
       "summary": "以 TOML 保存/恢复页名、选量、共享组、标定符号和依赖文件引用。",
       "human": [
+        {"kind": "desktop-source", "entry": "crates/desktop-source/src/layout_export.rs", "symbol": "LayoutExportPreview::from_export", "detail": "将已校验的布局导出清单收敛为计数与固定分类"},
         {"kind": "desktop-source", "entry": "crates/desktop-source/src/project.rs", "symbol": "Layout::pack", "detail": "合并布局与依赖"},
-        {"kind": "desktop-ui", "entry": "crates/ui-gpui/src/desktop/settings.rs", "symbol": "Settings::transfer", "detail": "导出/导入工程"}
+        {"kind": "desktop-ui", "entry": "crates/ui-gpui/src/desktop/settings.rs", "symbol": "Settings::transfer", "detail": "人工选择导出目标、预览并确认写入"}
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "尚无 MCP 工具，登记至 P10.14。"},
+      "mcp": {
+        "status": "implemented",
+        "tool": "workbench_layout_export",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_READ_FAILED",
+            "MCP_UNKNOWN"
+          ]
+        }
+      },
       "cli": [],
       "cli_note": "布局导入导出为桌面工程菜单，无 CLI 子命令。",
-      "contract": {"input": "配置 TOML、布局与依赖基准目录。", "result": "内嵌 workbench 节的 PortableProject；恢复前原子校验并保留实时历史。", "errors": ["无效布局", "页引用越界", "依赖越出工程"]},
-      "permissions": {"interaction_lease": false, "write_lease": false, "human_confirmation": false, "notes": "只读写本地工程文件。"},
+      "contract": {
+        "input": "CLI 无子命令；人工界面输入配置 TOML、布局、依赖基准目录和新的导出目标路径。MCP 无参数，只接受桌面已选择目标并生成预览的当前快照。",
+        "result": "人工界面保留完整包内清单并由人明确确认写盘；MCP 只返回页、选量、组、文件角色和字节计数等脱敏预览，不返回名称、符号、路径、摘要、内容或错误详情，且不执行导出。",
+        "errors": ["无效布局", "页引用越界", "依赖越出工程", "MCP_ARGUMENT", "MCP_READ_FAILED"]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "实际导出只能由人工在桌面选择新目标并再次确认；MCP 共享预览不写盘、不访问设备。"
+      },
       "operation_events": {"status": "gap", "current": "无统一操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "导入导出事件按 P10.05b 接入。"},
-      "diagnostics": ["无效布局拒绝", "旧工程默认单页", "依赖相对引用"],
-      "examples": ["桌面设置面板导出完整工程并在另一台机器打开"],
+      "diagnostics": ["无效布局拒绝", "旧工程默认单页", "依赖相对引用", "脱敏预览不含名称、路径与摘要"],
+      "examples": [
+        "桌面设置面板选择新目标后导出完整工程",
+        "桌面先生成当前导出预览，再通过 openape mcp → tools/call workbench_layout_export {} 经人工确认共享脱敏计数"
+      ],
       "tests": [
         {"path": "crates/desktop-source/src/project.rs", "name": "shared_references_round_trip_before_first_sample"},
         {"path": "crates/desktop-source/src/project.rs", "name": "page_calibrations_round_trip_and_legacy_layout_defaults_empty"},
-        {"path": "crates/desktop-source/src/project.rs", "name": "extracted_project_keeps_relative_dependencies_and_reopens_after_move"}
+        {"path": "crates/desktop-source/src/project.rs", "name": "extracted_project_keeps_relative_dependencies_and_reopens_after_move"},
+        {"path": "crates/desktop-source/src/layout_export.rs", "name": "layout_export_preview_contains_only_counts_and_fixed_categories"},
+        {"path": "crates/proto/src/lib.rs", "name": "layout_export_action_has_no_target_fields"},
+        {"path": "crates/cli/tests/assisted.rs", "name": "workbench_layout_export_rejects_targets_and_uses_check_handshake"},
+        {"path": "crates/desktop-source/src/assist.rs", "name": "layout_export_consumes_only_sanitized_preview"},
+        {"path": "crates/ui-gpui/src/desktop/assist.rs", "name": "workbench_layout_export_intent_is_local_and_gated"}
       ]
     },
     {

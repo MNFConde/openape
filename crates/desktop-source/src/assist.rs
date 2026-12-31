@@ -196,6 +196,9 @@ impl Intent {
             AssistedAction::ProjectDescriptorProbe {} => {
                 "本地 · 探测已选 ELF/A2L 内存快照并交叉校验（不读取路径、不访问设备）".into()
             }
+            AssistedAction::WorkbenchLayoutExport {} => {
+                "本地 · 共享人工已选导出预览的脱敏计数（不写文件）".into()
+            }
             AssistedAction::ReplayReport {} => "导出当前回放的原始 MF4 和多格式报告到本机".into(),
             AssistedAction::ReplayAnalysis {} => {
                 "只读汇总当前回放的离线分析结果（不导出文件）".into()
@@ -236,6 +239,22 @@ impl Intent {
             AssistedAction::ProjectCatalog {} => "主通道 · 共享工程目录脱敏摘要".into(),
             AssistedAction::DaqEventsQuery {} => "主通道 · 共享DAQ 事件脱敏摘要".into(),
             AssistedAction::SessionStatus {} => "主通道 · 查询写权和标定目录".into(),
+            AssistedAction::CalibrationBatchWrite { changes } => {
+                let details = changes
+                    .iter()
+                    .map(|item| {
+                        format!(
+                            "{} {:?} {:?} → {:?}",
+                            item.symbol, item.shape, item.expected, item.values
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                format!(
+                    "主通道 · 批写 {} 项 · {}",
+                    changes.len(),
+                    details.join("；")
+                )
+            }
             AssistedAction::CalibrationWrite {
                 symbol,
                 expected,
@@ -253,6 +272,14 @@ impl Intent {
                 value,
             } => Some((symbol, *expected, *value)),
             _ => None,
+        }
+    }
+
+    /// 批写审批按原顺序展示全部目标，不能从摘要重新解析。
+    pub fn batch_changes(&self) -> &[openape_proto::BatchChange] {
+        match &self.action {
+            AssistedAction::CalibrationBatchWrite { changes } => changes,
+            _ => &[],
         }
     }
 
@@ -286,6 +313,7 @@ impl Intent {
             AssistedAction::ProjectPublish {} => "project.publish",
             AssistedAction::ProjectBindingPreview { .. } => "project.binding_preview",
             AssistedAction::ProjectDescriptorProbe {} => "project.descriptor_probe",
+            AssistedAction::WorkbenchLayoutExport {} => "workbench.layout_export",
             AssistedAction::ReplayReport {} => "replay.report",
             AssistedAction::ReplayAnalysis {} => "replay.analysis",
             AssistedAction::OperationHistory { .. } => "session.operation_history",
@@ -334,6 +362,7 @@ impl Intent {
                 crate::assist_read::ReadKind::DaqEventsQuery.capability()
             }
             AssistedAction::SessionStatus {} => "session.status",
+            AssistedAction::CalibrationBatchWrite { .. } => "calibration.batch_write",
             AssistedAction::CalibrationWrite { .. } => "calibration.scalar_write",
         }
     }
@@ -747,6 +776,11 @@ impl Intent {
         matches!(self.action, AssistedAction::ProjectDescriptorProbe {})
     }
 
+    /// 是否为人工已选定导出目标并生成预览后的只读共享请求。
+    pub fn is_layout_export(&self) -> bool {
+        matches!(self.action, AssistedAction::WorkbenchLayoutExport {})
+    }
+
     /// 人工确认后归档，MCP 回执不泄露本机绝对路径。
     pub async fn export_report(
         self,
@@ -815,6 +849,27 @@ impl Intent {
             .map_err(|_| "MCP_READ_FAILED: 描述文件探测任务异常退出，请在桌面重新选择".to_owned())?
             .map_err(|_| {
                 "MCP_READ_FAILED: 已选描述文件快照无法完成探测，请在桌面重新选择并核对".to_owned()
+            })?;
+            self.connected(&mut stop)?;
+            Ok(summary)
+        }
+        .await;
+        self.reply(result).await
+    }
+
+    /// 人工批准后仅共享布局导出计数快照；不接收目标路径，不执行导出。
+    pub async fn share_layout_export(
+        self,
+        preview: crate::layout_export::LayoutExportPreview,
+        mut stop: oneshot::Receiver<()>,
+    ) -> Result<String, String> {
+        let result = async {
+            if !self.is_layout_export() {
+                return Err("MCP_ARGUMENT: 意图不匹配".into());
+            }
+            self.confirm_peer(&mut stop).await?;
+            let summary = preview.to_json().map_err(|_| {
+                "MCP_READ_FAILED: 布局导出预览无法编码，请在桌面重新生成".to_owned()
             })?;
             self.connected(&mut stop)?;
             Ok(summary)
@@ -989,6 +1044,7 @@ impl Intent {
                 if (self.is_report()
                     || self.is_binding_preview()
                     || self.is_descriptor_probe()
+                    || self.is_layout_export()
                     || matches!(
                         self.action,
                         AssistedAction::ProjectPublish {} | AssistedAction::ExperimentPublish {}
@@ -1007,7 +1063,39 @@ impl Intent {
             }
             other => other.as_ref().map_err(String::as_str),
         };
-        let mut data = if let (Err(_), Some(diagnostic), Some((symbol, _, _))) =
+        let mut data = if !self.batch_changes().is_empty() && wire.is_err() && diagnostic.is_some()
+        {
+            let source = diagnostic.as_ref().ok_or("缺少批写诊断")?;
+            let mut public = Diagnostic::new(
+                source.code(),
+                source.severity(),
+                "批量标定未确认成功，核对桌面审计和逐项恢复记录",
+            )
+            .with_execution(source.execution())
+            .with_recovery(source.recovery())
+            .with_retry(openape_diag::RetryCondition::manual(
+                "核查后重新读取并人工批准，禁止自动重试",
+            ));
+            if let Some(target) = source.target()
+                && self.batch_changes().iter().any(|c| c.symbol == target.id())
+            {
+                public = public.with_target(openape_diag::Target::variable(target.id()));
+            }
+            if source.detail("lease_release") == Some("unconfirmed") {
+                public = public.with_unconfirmed_release();
+            }
+            if (matches!(
+                source.execution(),
+                ExecutionState::Partial | ExecutionState::Unknown
+            ) || !matches!(
+                source.recovery(),
+                RecoveryState::NotRequired | RecoveryState::Completed
+            )) && let Err(message) = &mut result
+            {
+                *message = format!("MCP_UNKNOWN: {message}");
+            }
+            serde_json::to_vec(&Result::<(), _>::Err(public))
+        } else if let (Err(_), Some(diagnostic), Some((symbol, _, _))) =
             (&wire, diagnostic, self.scalar_change())
         {
             let unsafe_to_retry = matches!(
@@ -1107,6 +1195,7 @@ impl Intent {
             || self.is_analysis()
             || self.is_binding_preview()
             || self.is_descriptor_probe()
+            || self.is_layout_export()
             || matches!(
                 self.action,
                 AssistedAction::ProjectPublish {} | AssistedAction::ExperimentPublish {}
@@ -1122,13 +1211,23 @@ impl Intent {
         if let Some(tx) = &self.timed_commits {
             editor = editor.with_timed_commits(tx.clone());
         }
-        let AssistedAction::CalibrationWrite {
-            symbol,
-            expected,
-            value,
-        } = &self.action
-        else {
-            return editor.run(Action::Inspect).await;
+        let scalar;
+        let changes = match &self.action {
+            AssistedAction::CalibrationBatchWrite { changes } => changes.as_slice(),
+            AssistedAction::CalibrationWrite {
+                symbol,
+                expected,
+                value,
+            } => {
+                scalar = [openape_proto::BatchChange {
+                    symbol: symbol.clone(),
+                    shape: vec![],
+                    expected: vec![*expected],
+                    values: vec![*value],
+                }];
+                &scalar
+            }
+            _ => return editor.run(Action::Inspect).await,
         };
         let mut capture = |error: crate::editor::EditorError| {
             let (text, detail) = error.into_parts();
@@ -1141,23 +1240,25 @@ impl Intent {
             .map_err(&mut capture)?;
         let result = async {
             self.connected(stop)?;
-            editor
-                .run_detailed(Action::Read(symbol.clone()))
-                .await
-                .map_err(&mut capture)?;
-            let (shape, values) = editor.draft(symbol).ok_or("缺少标量")?;
-            if !shape.is_empty() || values.len() != 1 {
-                return Err(format!(
-                    "MCP_NON_SCALAR: {symbol} 形状 {shape:?} 含 {} 个值，仅允许单个标量，未写入",
-                    values.len()
-                ));
+            let symbols=changes.iter().map(|c|c.symbol.as_str()).collect::<Vec<_>>().join(" ");
+            editor.run_detailed(Action::Read(symbols)).await.map_err(&mut capture)?;
+            let mut lines=Vec::with_capacity(changes.len());
+            for change in changes {
+                let symbol=&change.symbol;
+                let (shape, values)=editor.draft(symbol).ok_or("缺少标定读取基线")?;
+                if self.scalar_change().is_some() && (!shape.is_empty() || values.len()!=1) {
+                    return Err(format!("MCP_NON_SCALAR: {symbol} 形状 {shape:?} 含 {} 个值，仅允许单个标量，未写入",values.len()));
+                }
+                if shape != change.shape || values != change.expected {
+                    if let Some((_,expected,_))=self.scalar_change(){
+                        return Err(format!("MCP_CONFLICT: {symbol} 期望 {expected}，实测 {values:?}，取消写入"));
+                    }
+                    return Err(format!("MCP_CONFLICT: {symbol} 形状或原值已改变，整批未写入"));
+                }
+                let proposed=change.values.iter().map(f64::to_string).collect::<Vec<_>>().join(" ");
+                lines.push(format!("{symbol}={proposed}"));
             }
-            if values != [*expected] {
-                return Err(format!(
-                    "MCP_CONFLICT: {symbol} 期望 {expected}，实测 {values:?}，取消写入"
-                ));
-            }
-            let input = format!("{symbol}={value}");
+            let input=lines.join("\n");
             editor.preview_detailed(&input).map_err(&mut capture)?;
             self.connected(stop)?;
             timeout(
@@ -1452,6 +1553,60 @@ mod tests {
         assert!(summary.contains("0x00001000"));
         assert!(summary.contains("16 字节"));
         assert!(summary.contains("不申请写权"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn layout_export_consumes_only_sanitized_preview() -> std::io::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let export = crate::project::ExportPreview {
+            purpose: crate::project::ExportPurpose::SignalProfile,
+            format_version: crate::portable::SIGNAL_PROFILE_FORMAT_VERSION,
+            package_version: crate::portable::SCHEMA_VERSION,
+            files: Vec::new(),
+            pages: Vec::new(),
+            active_page: 0,
+            channels: vec!["secret-channel".into()],
+            events: vec![7],
+            excluded: vec!["凭据".into()],
+            dropped_fields: vec!["secret-field".into()],
+        };
+        let preview = crate::layout_export::LayoutExportPreview::from_export(&export);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let mut client = TcpStream::connect(address).await?;
+        client
+            .write_all(b"{\"name\":\"workbench_layout_export\",\"arguments\":{}}\n")
+            .await?;
+        let intent = Intent::accept(listener)
+            .await
+            .map_err(std::io::Error::other)?;
+        assert_eq!(intent.capability(), "workbench.layout_export");
+        let (_stop, rx) = oneshot::channel();
+        let (result, ()) = tokio::join!(intent.share_layout_export(preview, rx), async {
+            let mut reader = BufReader::new(&mut client);
+            let mut probe = String::new();
+            reader.read_line(&mut probe).await.expect("连接确认");
+            assert!(probe.starts_with("OPENAPE-CHECK "));
+            reader
+                .get_mut()
+                .write_all(probe.as_bytes())
+                .await
+                .expect("连接确认回执");
+        });
+        let text = result.map_err(std::io::Error::other)?;
+        assert!(text.contains("\"capability\":\"workbench.layout_export\""));
+        assert!(text.contains("\"export_performed\":false"));
+        assert!(text.contains("\"channels\":1"));
+        assert!(!text.contains("secret-channel"));
+        assert!(!text.contains("secret-field"));
+        assert!(!text.contains("凭据"));
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).await?;
+        assert_eq!(
+            serde_json::from_str::<Result<String, String>>(&wire).map_err(std::io::Error::other)?,
+            Ok(text)
+        );
         Ok(())
     }
 }

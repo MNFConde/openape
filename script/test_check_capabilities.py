@@ -260,6 +260,12 @@ class CapabilityGateTests(unittest.TestCase):
             data=data,
         )
 
+    def test_batch_write_requires_both_approval_and_lease(self):
+        for key, reason in (("human_confirmation", "要求人工确认"), ("write_lease", "申请写权租约")):
+            data = copy.deepcopy(self.data)
+            by_id(data, "calibration.batch_write")["permissions"][key] = False
+            self.assertViolation(f"calibration_batch_write 必须{reason}", data=data)
+
     def test_first_tools_contract_and_human_entry(self):
         status = by_id(self.data, "session.status")
         write = by_id(self.data, "calibration.scalar_write")

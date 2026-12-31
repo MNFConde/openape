@@ -659,3 +659,112 @@ fn memory_read_validates_bounds_and_uses_check_handshake() {
     assert_eq!(rows[9]["result"]["isError"], false);
     assert_eq!(rows[9]["result"]["content"][0]["text"], payload);
 }
+
+#[test]
+fn workbench_layout_export_rejects_targets_and_uses_check_handshake() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("监听");
+    let mut process = Command::new(env!("CARGO_BIN_EXE_openape"))
+        .arg("mcp")
+        .env(
+            "OPENAPE_ASSIST_PORT",
+            listener.local_addr().expect("端口").port().to_string(),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("MCP");
+    let mut stdin = process.stdin.take().expect("stdin");
+    let secret = "/home/alice/private-layout.openape";
+    for request in [
+        json!({"id":1,"method":"tools/list"}),
+        json!({"id":2,"method":"tools/call","params":{"name":"workbench_layout_export","arguments":{"path":secret}}}),
+        json!({"id":3,"method":"tools/call","params":{"name":"workbench_layout_export","arguments":{"destination":secret}}}),
+        json!({"id":4,"method":"tools/call","params":{"name":"workbench_layout_export","arguments":[]}}),
+        json!({"id":5,"method":"tools/call","params":{"name":"workbench_layout_export","arguments":{}}}),
+    ] {
+        writeln!(stdin, "{request}").expect("下发");
+    }
+    drop(stdin);
+    listener.set_nonblocking(true).expect("非阻塞");
+    let start = std::time::Instant::now();
+    let mut socket = loop {
+        if let Ok((socket, _)) = listener.accept() {
+            break socket;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "未收到请求");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    socket.set_nonblocking(false).expect("阻塞");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("限时");
+    let mut line = String::new();
+    BufReader::new(&socket).read_line(&mut line).expect("请求");
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).expect("JSON"),
+        json!({"name":"workbench_layout_export","arguments":{}})
+    );
+    let probe = "OPENAPE-CHECK 0123456789abcdef";
+    writeln!(socket, "{probe}").expect("探测");
+    line.clear();
+    BufReader::new(&socket).read_line(&mut line).expect("回执");
+    assert_eq!(line, format!("{probe}\n"));
+    let payload = json!({
+        "schema_version": 1,
+        "capability": "workbench.layout_export",
+        "truncated": false,
+        "redacted": false,
+        "data": {
+            "read_only": true,
+            "export_performed": false,
+            "purpose": "signal-profile",
+            "pages": [{"index": 0, "selected_references": 2}],
+            "files": {"total": 1, "config": 1}
+        }
+    })
+    .to_string();
+    writeln!(socket, "{}", json!({"Ok": payload})).expect("返回");
+    drop(socket);
+    drop(listener);
+    let output = process.wait_with_output().expect("结束");
+    assert!(output.status.success());
+    let rows: Vec<Value> = output
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(&line.expect("输出")).expect("JSON"))
+        .collect();
+    assert_eq!(rows.len(), 5);
+    let tools = rows[0]["result"]["tools"].as_array().expect("工具列表");
+    assert_eq!(
+        tools
+            .iter()
+            .filter(|tool| tool["name"] == "workbench_layout_export")
+            .count(),
+        1
+    );
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "workbench_layout_export")
+        .expect("workbench_layout_export");
+    assert_eq!(
+        tool["inputSchema"],
+        json!({"type":"object","properties":{},"additionalProperties":false})
+    );
+    for row in &rows[1..4] {
+        assert_eq!(row["result"]["isError"], true, "{row}");
+        assert_eq!(
+            row["result"]["structuredContent"]["mcp_code"], "MCP_ARGUMENT",
+            "{row}"
+        );
+        let text = row["result"]["content"][0]["text"]
+            .as_str()
+            .expect("错误文本");
+        assert_eq!(
+            text,
+            "MCP_ARGUMENT: workbench_layout_export 参数不符合固定结构"
+        );
+        assert!(!text.contains(secret), "错误不得回显目标或路径：{row}");
+    }
+    assert_eq!(rows[4]["result"]["isError"], false);
+    assert_eq!(rows[4]["result"]["content"][0]["text"], payload);
+}

@@ -106,6 +106,11 @@ public static class SmokeWindow {
         return new int[] {x-origin.X,y-origin.Y};
     }
     public static int[] ClientSize(IntPtr window) { Rect rectangle; return GetClientRect(window, out rectangle) ? new int[] { rectangle.Right, rectangle.Bottom } : new int[0]; }
+    public static bool Hover(IntPtr window, int x, int y) {
+        Rect bounds;
+        return GetClientRect(window, out bounds) && x >= 0 && y >= 0 && x < bounds.Right && y < bounds.Bottom
+            && PostMessage(window, 0x0200, IntPtr.Zero, MousePoint(x, y));
+    }
     public static bool Capture(IntPtr window, IntPtr dc) { return PrintWindow(window, dc, 3); }
     public static void DpiAware() { SetThreadDpiAwarenessContext(new IntPtr(-4)); }
     public static bool Responsive(IntPtr window) { IntPtr result; return SendMessageTimeout(window, 0, IntPtr.Zero, IntPtr.Zero, 3, 1000, out result) != IntPtr.Zero; }
@@ -406,6 +411,47 @@ function Get-Mf4Block([byte[]]$Bytes, [int64]$Offset, [string]$Expected) {
 function Get-Mf4Link($Block, [byte[]]$Bytes, [int]$Index) {
     if ($Index -lt 0 -or $Index -ge $Block.Links) { throw "MF4 link $Index missing from block at $($Block.Offset)" }
     return [int64](Read-LeUInt64 $Bytes ($Block.Offset + 24 + [int64]8 * $Index))
+}
+function Read-Mf4TextBlock([byte[]]$Bytes, [int64]$Offset) {
+    if ($Offset -eq 0) { return '' }
+    $tx = Get-Mf4Block $Bytes $Offset '##TX'
+    return [Text.Encoding]::UTF8.GetString($Bytes, [int]$tx.DataOffset, [int]$tx.DataLength).TrimEnd([char[]]@([char]0))
+}
+function Read-Mf4Events([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Missing MF4 file: $Path" }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -lt 64) { throw "MF4 file is too small: $Path" }
+    $hd = Get-Mf4Block $bytes 64 '##HD'
+    if ($hd.Links -lt 5) { throw "MF4 HD has no event link: $Path" }
+    $address = Get-Mf4Link $hd $bytes 4
+    $events = @(); $visited = @{}
+    while ($address -ne 0) {
+        if ($visited.Count -ge 10000) { throw "MF4 event chain is too long: $Path" }
+        $key = [string]$address
+        if ($visited.ContainsKey($key)) { throw "MF4 event chain contains a cycle: $Path" }
+        $visited[$key] = $true
+        $ev = Get-Mf4Block $bytes $address '##EV'
+        if ($ev.Links -lt 5 -or $ev.DataLength -lt 32) { throw "MF4 EV block is incomplete at $address in $Path" }
+        $eventType = [int]$bytes[[int]$ev.DataOffset]
+        $syncType = [int]$bytes[[int]($ev.DataOffset + 1)]
+        $cause = [int]$bytes[[int]($ev.DataOffset + 3)]
+        if ($syncType -ne 1) { throw "MF4 event at $address is not second-synchronized in $Path" }
+        $syncBase = [BitConverter]::ToInt64($bytes, [int]($ev.DataOffset + 16))
+        $syncFactor = Read-LeDouble $bytes ($ev.DataOffset + 24)
+        if ($syncBase -lt 0 -or [double]::IsNaN($syncFactor) -or [double]::IsInfinity($syncFactor) -or $syncFactor -le 0.0) {
+            throw "MF4 event at $address has an invalid time base in $Path"
+        }
+        $timestampUs = [int64]([Math]::Round((([double]$syncBase) * $syncFactor) * 1000000.0, [MidpointRounding]::AwayFromZero))
+        if ($timestampUs -lt 0) { throw "MF4 event at $address has a negative timestamp in $Path" }
+        $name = Read-Mf4TextBlock $bytes (Get-Mf4Link $ev $bytes 3)
+        $comment = Read-Mf4TextBlock $bytes (Get-Mf4Link $ev $bytes 4)
+        $events += [pscustomobject]@{
+            TimestampUs = $timestampUs; EventType = $eventType; Cause = $cause
+            Name = $name; Comment = $comment
+        }
+        $address = Get-Mf4Link $ev $bytes 0
+    }
+    return $events
 }
 function Read-Mf4Track([string]$Path, [string]$ExpectedId) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Missing MF4 file: $Path" }
@@ -2209,9 +2255,9 @@ function Invoke-TimelineApprovedWrite($UiRecord, $DaemonRecord, [IntPtr]$Window,
 }
 
 function Wait-TimelineSignalReadout($UiRecord, $DaemonRecord, [IntPtr]$Window, [int64]$TimeUs, [string]$Phase) {
-    $number = '-?(?:[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)'
-    $flagsPattern = '\Axcp:obs_flags: ' + $number + ' / ' + $number + '(?: [^@\r\n]+)? @ (?<time>[0-9]+) µs\z'
-    $rpmPattern = '\Axcp:obs_rpm: ' + $number + ' / ' + $number + '(?: [^@\r\n]+)? @ (?<time>[0-9]+) µs\z'
+    $numericPattern = '-?(?:[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)'
+    $flagsPattern = '\Axcp:obs_flags: ' + $numericPattern + ' / ' + $numericPattern + '(?: [^@\r\n]+)? @ (?<time>[0-9]+) µs\z'
+    $rpmPattern = '\Axcp:obs_rpm: ' + $numericPattern + ' / ' + $numericPattern + '(?: [^@\r\n]+)? @ (?<time>[0-9]+) µs\z'
     $deadline = [DateTime]::UtcNow.AddSeconds(8)
     do {
         Assert-EditorWindow $UiRecord $DaemonRecord $Window
@@ -2239,15 +2285,294 @@ function Wait-TimelineSignalReadout($UiRecord, $DaemonRecord, [IntPtr]$Window, [
     throw "$Phase marker preview did not expose both selected channel readouts"
 }
 
+function Get-TimelineMarkerDetailPattern([int]$Number, [int64]$TimeUs, [string]$Actor, [string]$Before, [string]$After) {
+    return '\A事件 #' + $Number + ' · ' + $TimeUs + ' µs · 主通道 · ' + [regex]::Escape($Actor) + ' · [^\r\n]+ · 1 项\r?\ncal_kp\[0\]  ' + [regex]::Escape($Before) + ' → ' + [regex]::Escape($After) + '\z'
+}
+
 function Assert-TimelineMarkerPreview($UiRecord, $DaemonRecord, [IntPtr]$Window, [int]$Number, [int64]$TimeUs, [string]$Actor, [string]$Before, [string]$After, [string]$Phase) {
     $title = '\A标定标记 #' + $Number + ' · ' + $TimeUs + ' µs · 共 2 个\z'
-    $detail = '\A事件 #' + $Number + ' · ' + $TimeUs + ' µs · 主通道 · ' + [regex]::Escape($Actor) + ' · [^\r\n]+ · 1 项\r?\ncal_kp\[0\]  ' + [regex]::Escape($Before) + ' → ' + [regex]::Escape($After) + '\z'
+    $detail = Get-TimelineMarkerDetailPattern $Number $TimeUs $Actor $Before $After
     $previewTitle = '\A标记预览 · ' + $TimeUs + ' µs\z'
     [void](Wait-UiaTextMatch $UiRecord $DaemonRecord $Window $title "$Phase marker title" 10)
     [void](Wait-UiaTextMatch $UiRecord $DaemonRecord $Window $detail "$Phase marker detail" 10)
     [void](Wait-UiaTextMatch $UiRecord $DaemonRecord $Window $previewTitle "$Phase preview title" 10)
     [void](Wait-UiaTextMatch $UiRecord $DaemonRecord $Window '\A2 路 · 按信号顺序\z' "$Phase preview channel count" 10)
     return (Wait-TimelineSignalReadout $UiRecord $DaemonRecord $Window $TimeUs $Phase)
+}
+
+function Wait-TimelineFramesAdvance([string]$CliPath, [int]$Port, [int64]$From, [int64]$MinimumDelta, [string]$Phase, [int]$Seconds = 8) {
+    $target = $From + $MinimumDelta
+    $last = $From
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        $frames = (Get-AdvancedMetrics $CliPath $Port $Phase).Frames
+        $last = $frames
+        if ($frames -ge $target) { return $frames }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "$Phase did not advance DAQ frames from $From to $target; last=$last"
+}
+
+function Get-UiaRectClientBounds([IntPtr]$Window, $Rect) {
+    $leftTop = [SmokeWindow]::LocalPoint($Window, [int]([Math]::Floor($Rect.X)), [int]([Math]::Floor($Rect.Y)))
+    $rightBottom = [SmokeWindow]::LocalPoint($Window, [int]([Math]::Ceiling($Rect.X + $Rect.Width)), [int]([Math]::Ceiling($Rect.Y + $Rect.Height)))
+    if ($leftTop.Length -ne 2 -or $rightBottom.Length -ne 2) { throw 'Client mapping for UIA bounds failed' }
+    return [pscustomobject]@{
+        Left = [int]$leftTop[0]; Top = [int]$leftTop[1]
+        Right = [int]$rightBottom[0]; Bottom = [int]$rightBottom[1]
+    }
+}
+
+function Get-TimelinePreviewPlotBounds($UiRecord, $DaemonRecord, [IntPtr]$Window, [int64]$TimeUs, [string]$Phase) {
+    $numericPattern = '-?(?:[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)'
+    $title = Wait-UiaTextMatch $UiRecord $DaemonRecord $Window ('\A标记预览 · ' + $TimeUs + ' µs\z') "$Phase preview plot title" 10
+    $flags = Wait-UiaTextMatch $UiRecord $DaemonRecord $Window ('\Axcp:obs_flags: ' + $numericPattern + ' / ' + $numericPattern + '(?: [^@\r\n]+)? @ [0-9]+ µs\z') "$Phase preview flags row" 10
+    $rpm = Wait-UiaTextMatch $UiRecord $DaemonRecord $Window ('\Axcp:obs_rpm: ' + $numericPattern + ' / ' + $numericPattern + '(?: [^@\r\n]+)? @ [0-9]+ µs\z') "$Phase preview rpm row" 10
+    $titleBounds = Get-UiaRectClientBounds $Window $title.Rect
+    $flagsBounds = Get-UiaRectClientBounds $Window $flags.Rect
+    $rpmBounds = Get-UiaRectClientBounds $Window $rpm.Rect
+    $size = [SmokeWindow]::ClientSize($Window)
+    if ($size.Length -ne 2) { throw 'GetClientRect failed while locating the timeline chart' }
+    $plotLeft = $titleBounds.Left + 64
+    $plotRight = $flagsBounds.Right - 8
+    $plotTop = $rpmBounds.Bottom + 28
+    $plotBottom = [int]$size[1] - 75
+    if ($plotRight - $plotLeft -lt 240 -or $plotBottom - $plotTop -lt 120) {
+        throw "Invalid timeline plot bounds from UIA: $plotLeft,$plotTop-$plotRight,$plotBottom"
+    }
+    return [pscustomobject]@{
+        Left = [int]$plotLeft; Top = [int]$plotTop
+        Right = [int]$plotRight; Bottom = [int]$plotBottom
+    }
+}
+
+function Move-TimelinePointer($UiRecord, $DaemonRecord, [IntPtr]$Window, [int]$X, [int]$Y) {
+    Assert-EditorWindow $UiRecord $DaemonRecord $Window
+    [SmokeWindow]::DpiAware()
+    if (-not [SmokeWindow]::Hover($Window, $X, $Y)) { throw "Window pointer message failed at ($X,$Y)" }
+    Start-Sleep -Milliseconds 120
+}
+
+function Wait-TimelinePointerTime($UiRecord, $DaemonRecord, [IntPtr]$Window, [int64]$Avoid = -1, [int]$Seconds = 6) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        Assert-EditorWindow $UiRecord $DaemonRecord $Window
+        $hit = Find-UiaTextMatch $Window '\A指针 (?<time>[0-9]+) µs\z'
+        if ($null -ne $hit) {
+            $time = [int64]([regex]::Match($hit.Text, '\A指针 (?<time>[0-9]+) µs\z').Groups['time'].Value)
+            if ($Avoid -lt 0 -or $time -ne $Avoid) {
+                return [pscustomobject]@{ Time = $time; Hit = $hit }
+            }
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Timeline hover did not expose a new pointer time; avoided=$Avoid"
+}
+
+function Wait-TimelineHoverReadout($UiRecord, $DaemonRecord, [IntPtr]$Window, [int]$Number, [int64]$EventTimeUs, [string]$Actor, [string]$Before, [string]$After, [string]$Phase) {
+    $numericPattern = '-?(?:[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)'
+    $pointerPattern = '\A指针 (?<time>[0-9]+) µs\z'
+    $previewPattern = '\A标记预览 · [0-9]+ µs\z'
+    $detailPattern = Get-TimelineMarkerDetailPattern $Number $EventTimeUs $Actor $Before $After
+    $flagsPattern = '\Axcp:obs_flags: (?:缺测 · 末次 )?' + $numericPattern + ' / ' + $numericPattern + '(?: [^@\r\n]+)? @ (?<time>[0-9]+) µs\z'
+    $rpmPattern = '\Axcp:obs_rpm: (?:缺测 · 末次 )?' + $numericPattern + ' / ' + $numericPattern + '(?: [^@\r\n]+)? @ (?<time>[0-9]+) µs\z'
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    do {
+        Assert-EditorWindow $UiRecord $DaemonRecord $Window
+        $entries = @(Get-UiaTextEntries $Window)
+        $pointer = @($entries | Where-Object { [regex]::IsMatch($_.Text, $pointerPattern) }) | Select-Object -First 1
+        $preview = @($entries | Where-Object { [regex]::IsMatch($_.Text, $previewPattern) })
+        $detail = @($entries | Where-Object { [regex]::IsMatch($_.Text, $detailPattern) }) | Select-Object -First 1
+        $flags = @($entries | Where-Object { [regex]::IsMatch($_.Text, $flagsPattern) }) | Select-Object -First 1
+        $rpm = @($entries | Where-Object { [regex]::IsMatch($_.Text, $rpmPattern) }) | Select-Object -First 1
+        if ($null -ne $pointer -and $preview.Count -eq 0 -and $null -ne $detail -and
+            $null -ne $flags -and $null -ne $rpm) {
+            if ($flags.Rect.Top -ge $rpm.Rect.Top) {
+                throw "$Phase window hover did not keep selected channel order xcp:obs_flags then xcp:obs_rpm"
+            }
+            $pointerTimeUs = [int64]([regex]::Match($pointer.Text, $pointerPattern).Groups['time'].Value)
+            $flagsTime = [int64]([regex]::Match($flags.Text, $flagsPattern).Groups['time'].Value)
+            $rpmTime = [int64]([regex]::Match($rpm.Text, $rpmPattern).Groups['time'].Value)
+            if ($flagsTime -gt $pointerTimeUs -or $rpmTime -gt $pointerTimeUs) {
+                throw "$Phase window hover sampled after pointer time: pointer=$pointerTimeUs flags=$flagsTime rpm=$rpmTime"
+            }
+            if (($pointerTimeUs - $flagsTime) -gt 2000000 -or ($pointerTimeUs - $rpmTime) -gt 2000000) {
+                throw "$Phase window hover sample is more than 2 s stale: pointer=$pointerTimeUs flags=$flagsTime rpm=$rpmTime"
+            }
+            return [pscustomobject]@{
+                Time = $pointerTimeUs; PointerText = $pointer.Text; DetailText = $detail.Text
+                FlagsText = $flags.Text; RpmText = $rpm.Text
+                FlagsTime = $flagsTime; RpmTime = $rpmTime
+                FlagsRect = $flags.Rect; RpmRect = $rpm.Rect
+            }
+        }
+        Start-Sleep -Milliseconds 120
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "$Phase window hover did not expose pointer time, marker detail and both selected readouts together"
+}
+
+function Find-TimelineMarkerHover($UiRecord, $DaemonRecord, [IntPtr]$Window, [int]$Number, [int64]$TimeUs, [string]$Actor, [string]$Before, [string]$After, [string]$Phase) {
+    $geometry = Get-TimelinePreviewPlotBounds $UiRecord $DaemonRecord $Window $TimeUs $Phase
+    $width = $geometry.Right - $geometry.Left
+    $y = [Math]::Min($geometry.Bottom - 24, $geometry.Top + 120)
+    $x1 = [int]($geometry.Left + $width * 0.25)
+    $x2 = [int]($geometry.Left + $width * 0.75)
+    Move-TimelinePointer $UiRecord $DaemonRecord $Window $x1 $y
+    $first = Wait-TimelinePointerTime $UiRecord $DaemonRecord $Window
+    Move-TimelinePointer $UiRecord $DaemonRecord $Window $x2 $y
+    $second = Wait-TimelinePointerTime $UiRecord $DaemonRecord $Window $first.Time
+    if ($second.Time -le $first.Time) { throw "$Phase pointer time did not increase with X: $($first.Time) -> $($second.Time)" }
+    $usPerPixel = ([double]$second.Time - [double]$first.Time) / [double]($x2 - $x1)
+    if ([double]::IsNaN($usPerPixel) -or [double]::IsInfinity($usPerPixel) -or $usPerPixel -le 0.0) { throw "$Phase invalid pointer time scale: $usPerPixel" }
+    $windowStart = [double]$first.Time - ([double]($x1 - $geometry.Left) * $usPerPixel)
+    $target = [int]([Math]::Round([double]$geometry.Left + ([double]$TimeUs - $windowStart) / $usPerPixel, [MidpointRounding]::AwayFromZero))
+    $target = [Math]::Max($geometry.Left + 2, [Math]::Min($geometry.Right - 2, $target))
+    $detailPattern = Get-TimelineMarkerDetailPattern $Number $TimeUs $Actor $Before $After
+    $avoid = $second.Time
+    for ($attempt = 0; $attempt -lt 6; $attempt++) {
+        Move-TimelinePointer $UiRecord $DaemonRecord $Window $target $y
+        $pointer = Wait-TimelinePointerTime $UiRecord $DaemonRecord $Window $avoid
+        $avoid = $pointer.Time
+        Start-Sleep -Milliseconds 80
+        $entries = @(Get-UiaTextEntries $Window)
+        $hoverTitle = @($entries | Where-Object { [regex]::IsMatch($_.Text, ('\A指针 ' + $pointer.Time + ' µs\z')) }) | Select-Object -First 1
+        $previewVisible = (@($entries | Where-Object { [regex]::IsMatch($_.Text, '\A标记预览 · [0-9]+ µs\z') }).Count -gt 0)
+        $detail = @($entries | Where-Object { [regex]::IsMatch($_.Text, $detailPattern) }) | Select-Object -First 1
+        if ($null -ne $hoverTitle -and -not $previewVisible -and $null -ne $detail) {
+            return [pscustomobject]@{
+                Time = $pointer.Time; PointerText = $hoverTitle.Text
+                DetailText = $detail.Text; X = $target; Y = $y
+            }
+        }
+        $shift = [int]([Math]::Round(([double]$TimeUs - [double]$pointer.Time) / $usPerPixel, [MidpointRounding]::AwayFromZero))
+        if ($shift -eq 0) { $shift = if ($TimeUs -gt $pointer.Time) { 2 } else { -2 } }
+        $target = [Math]::Max($geometry.Left + 2, [Math]::Min($geometry.Right - 2, $target + $shift))
+    }
+    throw "$Phase window hover did not land on marker #$Number at $TimeUs µs"
+}
+
+function Clear-TimelineHover($UiRecord, $DaemonRecord, [IntPtr]$Window, [int]$Number, [int64]$TimeUs, [string]$Actor, [string]$Before, [string]$After, [string]$Phase) {
+    Move-TimelinePointer $UiRecord $DaemonRecord $Window 10 10
+    $title = '\A标记预览 · ' + $TimeUs + ' µs\z'
+    $detail = Get-TimelineMarkerDetailPattern $Number $TimeUs $Actor $Before $After
+    [void](Wait-UiaTextMatch $UiRecord $DaemonRecord $Window $title "$Phase preview restored after hover" 10)
+    [void](Wait-UiaTextMatch $UiRecord $DaemonRecord $Window $detail "$Phase detail restored after hover" 10)
+}
+
+function Assert-TimelinePausedCapture([string]$Root, [int64]$MarkerUs, [string]$Before, [string]$After) {
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) { throw "Missing recording root: $Root" }
+    $captures = @(Get-ChildItem -LiteralPath $Root -Directory -Filter 'capture-*' -ErrorAction SilentlyContinue)
+    if ($captures.Count -ne 1) { throw "Expected one completed capture, found $($captures.Count) under $Root" }
+    $capture = $captures[0].FullName
+    $segments = @(Get-ChildItem -LiteralPath $capture -Directory -Filter 'capture-*')
+    if ($segments.Count -ne 1 -or @(Get-ChildItem -LiteralPath $capture -Force).Count -ne 3) {
+        throw 'Expected one recording segment plus pauses.json and counts.json'
+    }
+    $segment = $segments[0].FullName
+    if (@(Get-ChildItem -LiteralPath $segment -Force).Count -ne 3) { throw 'Expected one manifest and two tracks' }
+    $manifest = Assert-AdvancedManifest $segment
+    $tracks = @()
+    for ($index = 0; $index -lt 2; $index++) {
+        $trackPath = Join-Path $segment $manifest.Tracks[$index].Path
+        $raw = Read-Mf4Track $trackPath $manifest.Tracks[$index].Id
+        $times = @()
+        for ($row = 0; $row -lt $raw.Samples; $row++) {
+            $times += [int64]([Math]::Round([double]$raw.Times[$row] * 1000000.0, [MidpointRounding]::AwayFromZero))
+        }
+        for ($row = 1; $row -lt $times.Count; $row++) {
+            if ($times[$row] -lt $times[$row - 1]) { throw "MF4 $($manifest.Tracks[$index].Id) time moved backwards at row $row" }
+        }
+        $events = @(Read-Mf4Events $trackPath)
+        $tracks += [pscustomobject]@{ Id = $manifest.Tracks[$index].Id; Times = $times; Samples = $raw.Samples; Events = $events }
+    }
+    $signature = { param($list) (@($list | ForEach-Object { "$($_.TimestampUs)|$($_.EventType)|$($_.Cause)|$($_.Name)|$($_.Comment)" }) -join "`n") }
+    if ((& $signature $tracks[0].Events) -cne (& $signature $tracks[1].Events)) { throw 'Paused capture MF4 tracks have different event chains' }
+    $events = @($tracks[0].Events)
+    if ($events.Count -ne 3 -or $events[0].Name -cne '录制暂停' -or $events[1].Name -cne '3' -or $events[2].Name -cne '录制恢复') {
+        throw "Paused capture expected 录制暂停, 3, 录制恢复 events; got $(@($events | ForEach-Object { $_.Name }) -join ',')"
+    }
+    foreach ($event in $events) {
+        if ($event.EventType -ne 6 -or $event.Cause -ne 2) { throw "Paused capture event $($event.Name) is not a tool marker" }
+    }
+    if ($events[0].TimestampUs -ge $MarkerUs -or $MarkerUs -ge $events[2].TimestampUs -or $events[1].TimestampUs -ne $MarkerUs) {
+        throw "Paused capture marker time is not in the pause gap: pause=$($events[0].TimestampUs) marker=$MarkerUs event=$($events[1].TimestampUs) resume=$($events[2].TimestampUs)"
+    }
+    $detailPattern = '\A主通道 · mcp · [^\r\n]+ · 1 项\r?\ncal_kp\[0\]  ' + [regex]::Escape($Before) + ' → ' + [regex]::Escape($After) + '\z'
+    if ($events[1].Comment -cnotmatch $detailPattern) { throw "Paused capture marker detail mismatch: $($events[1].Comment)" }
+    $pausesPath = Join-Path $capture 'pauses.json'
+    try { $pauses = [IO.File]::ReadAllText($pausesPath) | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw "Invalid pauses.json: $($_.Exception.Message)" }
+    Assert-JsonKeys $pauses @('schema_version', 'channels') 'pauses.json'
+    if ([string](JsonField $pauses 'schema_version') -cne '1') { throw 'pauses.json schema_version is not 1' }
+    $channels = @(JsonProperty $pauses 'channels')
+    if ($channels.Count -ne 2) { throw "pauses.json expected 2 channels, got $($channels.Count)" }
+    $resolved = @()
+    foreach ($track in $tracks) {
+        $matchingChannels = @()
+        foreach ($channel in $channels) { if ((JsonField $channel 'id') -ceq $track.Id) { $matchingChannels += $channel } }
+        if ($matchingChannels.Count -ne 1) { throw "pauses.json channel mismatch for $($track.Id)" }
+        Assert-JsonKeys $matchingChannels[0] @('id', 'pauses') "pauses.json $($track.Id)"
+        $intervals = @(JsonProperty $matchingChannels[0] 'pauses')
+        if ($intervals.Count -ne 1) { throw "pauses.json expected one interval for $($track.Id), got $($intervals.Count)" }
+        Assert-JsonKeys $intervals[0] @('paused_us', 'resumed_us') "pauses.json $($track.Id) interval"
+        $resumedText = JsonField $intervals[0] 'resumed_us'
+        if ([string]::IsNullOrEmpty($resumedText)) { throw "pauses.json $($track.Id) has an unresolved pause" }
+        $pausedUs = [int64](JsonField $intervals[0] 'paused_us')
+        $resumedUs = [int64]$resumedText
+        if ($pausedUs -ge $resumedUs -or ($resumedUs - $pausedUs) -lt 200000) { throw "pauses.json $($track.Id) did not record a meaningful pause gap: $pausedUs..$resumedUs" }
+        if ($MarkerUs -le $pausedUs -or $MarkerUs -ge $resumedUs) { throw "Paused marker $MarkerUs is outside $($track.Id) pause interval $pausedUs..$resumedUs" }
+        $pre = @($track.Times | Where-Object { $_ -lt $pausedUs })
+        $post = @($track.Times | Where-Object { $_ -ge $pausedUs })
+        $middle = @($track.Times | Where-Object { $_ -gt $pausedUs -and $_ -lt $resumedUs })
+        if (-not $pre.Count -or -not $post.Count -or $middle.Count -ne 0) { throw "MF4 $($track.Id) did not preserve the paused data gap" }
+        $preUs = [int64]$pre[$pre.Count - 1]
+        if ([int64]$post[0] -ne $resumedUs) { throw "MF4 $($track.Id) resumed at $($post[0]) but pauses.json says $resumedUs" }
+        if (($pausedUs - $preUs) -gt 2000000) { throw "$($track.Id) last pre-pause sample is more than 2 s stale at pause start: $preUs vs $pausedUs" }
+        $resolved += [pscustomobject]@{ Id = $track.Id; PreSampleUs = $preUs; PausedUs = $pausedUs; ResumedUs = $resumedUs }
+    }
+    $countsPath = Join-Path $capture 'counts.json'
+    try { $counts = [IO.File]::ReadAllText($countsPath) | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw "Invalid counts.json: $($_.Exception.Message)" }
+    Assert-JsonKeys $counts @('received', 'paused', 'dropped', 'written') 'counts.json'
+    $received = [int64](JsonField $counts 'received')
+    $pausedCount = [int64](JsonField $counts 'paused')
+    $dropped = [int64](JsonField $counts 'dropped')
+    $written = [int64](JsonField $counts 'written')
+    $samples = [int64]($tracks[0].Samples + $tracks[1].Samples)
+    if ($dropped -ne 0 -or $received -ne ($pausedCount + $written) -or $written -ne $samples) {
+        throw "Paused capture counts mismatch: received=$received paused=$pausedCount written=$written samples=$samples dropped=$dropped"
+    }
+    $flagsResolved = @($resolved | Where-Object { $_.Id -ceq 'xcp:obs_flags' })
+    $rpmResolved = @($resolved | Where-Object { $_.Id -ceq 'xcp:obs_rpm' })
+    if ($flagsResolved.Count -ne 1 -or $rpmResolved.Count -ne 1) { throw 'Paused capture pause intervals did not match both selected channels' }
+    return [pscustomobject]@{
+        FlagsPreSampleUs = [int64]$flagsResolved[0].PreSampleUs
+        RpmPreSampleUs = [int64]$rpmResolved[0].PreSampleUs
+        Received = $received; Paused = $pausedCount; Written = $written
+    }
+}
+
+function Assert-TimelinePlaybackGapMarker($UiRecord, $DaemonRecord, [IntPtr]$Window, [int]$Number, [int64]$TimeUs, [string]$Before, [string]$After, [int64]$FlagsPreSampleUs, [int64]$RpmPreSampleUs, [string]$Phase) {
+    $detail = Get-TimelineMarkerDetailPattern $Number $TimeUs 'mcp' $Before $After
+    $nav = '\A标定标记 #' + $Number + ' · ' + $TimeUs + ' µs · 共 1 个\z'
+    [void](Wait-UiaTextMatch $UiRecord $DaemonRecord $Window '\AMF4 回放 · 2 路 · Ctrl 拖动 A，Alt 拖动 B\z' "$Phase playback title" 15)
+    [void](Wait-UiaTextMatch $UiRecord $DaemonRecord $Window $nav "$Phase navigation title" 15)
+    [void](Wait-UiaTextMatch $UiRecord $DaemonRecord $Window $detail "$Phase marker detail" 15)
+    $numericPattern = '-?(?:[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)'
+    $flagsPattern = '\Axcp:obs_flags\s+指针 ' + $TimeUs + ' µs\s+缺测 · 末次 ' + $numericPattern + '(?: [^@\r\n]+)? @ (?<time>[0-9]+) µs\s+A —\s+B —\z'
+    $rpmPattern = '\Axcp:obs_rpm\s+指针 ' + $TimeUs + ' µs\s+缺测 · 末次 ' + $numericPattern + '(?: [^@\r\n]+)? @ (?<time>[0-9]+) µs\s+A —\s+B —\z'
+    $flags = Wait-UiaTextMatch $UiRecord $DaemonRecord $Window $flagsPattern "$Phase flags gap readout" 10
+    $rpm = Wait-UiaTextMatch $UiRecord $DaemonRecord $Window $rpmPattern "$Phase rpm gap readout" 10
+    if ($flags.Rect.Top -ge $rpm.Rect.Top) { throw "$Phase playback readouts did not keep selected channel order" }
+    $flagsTime = [int64]([regex]::Match($flags.Text, $flagsPattern).Groups['time'].Value)
+    $rpmTime = [int64]([regex]::Match($rpm.Text, $rpmPattern).Groups['time'].Value)
+    if ($flagsTime -ne $FlagsPreSampleUs -or $rpmTime -ne $RpmPreSampleUs) {
+        throw "$Phase playback sample times differ from MF4 gap: flags=$flagsTime/$FlagsPreSampleUs rpm=$rpmTime/$RpmPreSampleUs"
+    }
+    if ($flagsTime -ge $TimeUs -or $rpmTime -ge $TimeUs) {
+        throw "$Phase playback gap sample must precede the event: marker=$TimeUs flags=$flagsTime rpm=$rpmTime"
+    }
+    return [pscustomobject]@{ FlagsText = $flags.Text; RpmText = $rpm.Text; FlagsTime = $flagsTime; RpmTime = $rpmTime }
 }
 
 function Invoke-TimelineTool($Session, [string]$CliPath, [string]$Prefix, [string]$Name, [string]$Tool, [hashtable]$Arguments) {
@@ -2266,7 +2591,16 @@ function Verify-Timeline([string]$UiPath, [string]$CliPath, [string]$Prefix) {
     if (Test-Path -LiteralPath $timelineState) { throw "VerifyTimeline state directory already exists: $timelineState" }
     [void](New-Item -ItemType Directory -Path $timelineState)
     $auditPath = Join-Path $timelineState 'write-audit.jsonl'
-    $timeline = Start-VerifiedUi 'VerifyTimeline demo' $UiPath ('--demo --state-dir "{0}"' -f $timelineState) "$Prefix.timeline"
+    $recordingRoot = Join-Path $timelineState 'recordings'
+    $previousRecordings = [Environment]::GetEnvironmentVariable('OPENAPE_RECORDINGS', 'Process')
+    [SmokeWindow]::DpiAware()
+    $timeline = $null
+    try {
+        [Environment]::SetEnvironmentVariable('OPENAPE_RECORDINGS', $recordingRoot, 'Process')
+        $timeline = Start-VerifiedUi 'VerifyTimeline demo' $UiPath ('--demo --state-dir "{0}"' -f $timelineState) "$Prefix.timeline"
+    } finally {
+        [Environment]::SetEnvironmentVariable('OPENAPE_RECORDINGS', $previousRecordings, 'Process')
+    }
     try {
         Assert-EditorWindow $timeline.Ui $timeline.Daemon $timeline.Window
         $deadline = [DateTime]::UtcNow.AddSeconds(20); $frames = [int64]0
@@ -2324,6 +2658,14 @@ function Verify-Timeline([string]$UiPath, [string]$CliPath, [string]$Prefix) {
         Wait-UiaEnabledState $timeline.Ui $timeline.Daemon $timeline.Window '下一标记' $true | Out-Null
         Capture-AdvancedWindow $timeline.Ui $timeline.Daemon $timeline.Window "$Prefix.timeline-marker1.png"
 
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '暂停预览'
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '恢复预览')
+        $hover1 = Find-TimelineMarkerHover $timeline.Ui $timeline.Daemon $timeline.Window 1 $firstUs 'mcp' '1.5' '2.5' 'marker #1 hover'
+        [void](Wait-UiaTextAbsent $timeline.Ui $timeline.Daemon $timeline.Window '\A标记预览 · [0-9]+ µs\z' 'preview bar replaced by window hover #1')
+        $hoverRead1 = Wait-TimelineHoverReadout $timeline.Ui $timeline.Daemon $timeline.Window 1 $firstUs 'mcp' '1.5' '2.5' 'marker #1 window hover'
+        Capture-AdvancedWindow $timeline.Ui $timeline.Daemon $timeline.Window "$Prefix.timeline-hover1.png"
+        Clear-TimelineHover $timeline.Ui $timeline.Daemon $timeline.Window 1 $firstUs 'mcp' '1.5' '2.5' 'marker #1 hover'
+
         Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '下一标记'
         $second = Assert-TimelineMarkerPreview $timeline.Ui $timeline.Daemon $timeline.Window 2 $secondUs 'mcp' '2.5' '3.5' 'marker #2'
         if ($second.FlagsTime -le $first.FlagsTime -or $second.RpmTime -le $first.RpmTime) {
@@ -2332,6 +2674,15 @@ function Verify-Timeline([string]$UiPath, [string]$CliPath, [string]$Prefix) {
         Wait-UiaEnabledState $timeline.Ui $timeline.Daemon $timeline.Window '下一标记' $false | Out-Null
         Wait-UiaEnabledState $timeline.Ui $timeline.Daemon $timeline.Window '上一标记' $true | Out-Null
         Capture-AdvancedWindow $timeline.Ui $timeline.Daemon $timeline.Window "$Prefix.timeline-marker2.png"
+
+        $hover2 = Find-TimelineMarkerHover $timeline.Ui $timeline.Daemon $timeline.Window 2 $secondUs 'mcp' '2.5' '3.5' 'marker #2 hover'
+        [void](Wait-UiaTextAbsent $timeline.Ui $timeline.Daemon $timeline.Window '\A标记预览 · [0-9]+ µs\z' 'preview bar replaced by window hover #2')
+        $hoverRead2 = Wait-TimelineHoverReadout $timeline.Ui $timeline.Daemon $timeline.Window 2 $secondUs 'mcp' '2.5' '3.5' 'marker #2 window hover'
+        Capture-AdvancedWindow $timeline.Ui $timeline.Daemon $timeline.Window "$Prefix.timeline-hover2.png"
+        Clear-TimelineHover $timeline.Ui $timeline.Daemon $timeline.Window 2 $secondUs 'mcp' '2.5' '3.5' 'marker #2 hover'
+        Log -Level PASS -Message "VerifyTimeline window-message hover matched markers #1 ($($hoverRead1.Time) µs) and #2 ($($hoverRead2.Time) µs) with event details and channel readouts while preview was frozen"
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '恢复预览'
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '暂停预览')
         Log -Level PASS -Message 'VerifyTimeline navigated next through #1 then #2 and checked channel, time, cell and before/after values'
 
         Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '上一标记'
@@ -2380,8 +2731,91 @@ function Verify-Timeline([string]$UiPath, [string]$CliPath, [string]$Prefix) {
         }
         [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '已选 2 路')
         Log -Level PASS -Message "VerifyTimeline navigation, pause and cancel changed no write audit; DAQ advanced $framesBeforeNavigation->$framesAfterNavigation; screenshots are under $Prefix.timeline-*.png"
+
+        $framesBeforeRecording = (Get-AdvancedMetrics $CliPath $timeline.Port 'VerifyTimeline before recording').Frames
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '开始录制'
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '停止录制')
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '暂停录制')
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '录制中')
+        $recordingFrames = Wait-TimelineFramesAdvance $CliPath $timeline.Port $framesBeforeRecording 20 'VerifyTimeline unpaused recording'
+
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '暂停录制'
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '继续录制')
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '录制已暂停，仍在接收')
+        $pausedFrames = Wait-TimelineFramesAdvance $CliPath $timeline.Port $recordingFrames 20 'VerifyTimeline paused recording reception'
+
+        $thirdUs = Invoke-TimelineApprovedWrite $timeline.Ui $timeline.Daemon $timeline.Window $CliPath $Prefix 'write-3' 'cal_kp' 3.5 4.5 '00006040' '00009040' $auditPath 'ai:mcp@*' 3
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '标定 #3 已回读' 12)
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\A标定标记 3 个 · 可前后跳转预览\z' 'three markers while recording paused' 10)
+        $pausedFramesAfterMarker = Wait-TimelineFramesAdvance $CliPath $timeline.Port $pausedFrames 10 'VerifyTimeline paused after marker'
+
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '继续录制'
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '暂停录制')
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '录制中')
+        $resumedFrames = Wait-TimelineFramesAdvance $CliPath $timeline.Port $pausedFramesAfterMarker 20 'VerifyTimeline resumed recording'
+
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '停止录制'
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\A末段回放 · 接收 [0-9]+ 写入 [0-9]+ 暂停 [0-9]+ 丢弃 0 · .+\z' 'recorded segment finished and reopened' 30)
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '返回实时  F6')
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\A标定标记 1 个 · 可前后跳转预览\z' 'replayed recording exposes marker #3' 15)
+        $capture = Assert-TimelinePausedCapture $recordingRoot $thirdUs '3.5' '4.5'
+        Wait-UiaEnabledState $timeline.Ui $timeline.Daemon $timeline.Window '下一标记' $true | Out-Null
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '下一标记'
+        $replayed = Assert-TimelinePlaybackGapMarker $timeline.Ui $timeline.Daemon $timeline.Window 3 $thirdUs '3.5' '4.5' $capture.FlagsPreSampleUs $capture.RpmPreSampleUs 'automatic MF4 reopen'
+        $recordingReplayPath = "$Prefix.timeline-recording-replay.png"
+        Capture-AdvancedWindow $timeline.Ui $timeline.Daemon $timeline.Window $recordingReplayPath
+        [void](Assert-CurvePalette $recordingReplayPath @(0, 1) 'VerifyTimeline paused MF4 replay')
+        Log -Level PASS -Message "VerifyTimeline paused recording kept event #3 at $thirdUs µs inside the MF4 gap; counts received=$($capture.Received) paused=$($capture.Paused) written=$($capture.Written); playback samples requested $($replayed.FlagsTime)/$($replayed.RpmTime)"
+
+        $auditAfterRecording = (Get-FileHash -LiteralPath $auditPath -Algorithm SHA256).Hash
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '取消预览'
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '返回实时  F6'
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '录制窗口  F6')
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\A标定标记 3 个 · 可前后跳转预览\z' 'live markers restored after playback' 15)
+        Wait-UiaEnabledState $timeline.Ui $timeline.Daemon $timeline.Window '刷新' $true | Out-Null
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '刷新'
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\A共 1 项录制 · 可打开末段或按分段重开\z' 'recording list refreshed' 15)
+        if ($null -eq (Find-UiaElement $timeline.Window '分段 1')) {
+            Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '录制列表'
+        }
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '分段 1')
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '分段 1'
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '单段重开')
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '单段重开'
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '单段回放 · 2 路' 20)
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\A标定标记 1 个 · 可前后跳转预览\z' 'explicit single segment reopen exposes marker #3' 15)
+        Wait-UiaEnabledState $timeline.Ui $timeline.Daemon $timeline.Window '下一标记' $true | Out-Null
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '下一标记'
+        [void](Assert-TimelinePlaybackGapMarker $timeline.Ui $timeline.Daemon $timeline.Window 3 $thirdUs '3.5' '4.5' $capture.FlagsPreSampleUs $capture.RpmPreSampleUs 'explicit MF4 segment reopen')
+        if ((Get-FileHash -LiteralPath $auditPath -Algorithm SHA256).Hash -ne $auditAfterRecording) {
+            throw 'VerifyTimeline playback navigation changed the write audit'
+        }
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '取消预览'
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '返回实时  F6'
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '录制窗口  F6')
+        Log -Level PASS -Message "VerifyTimeline explicitly reopened the paused MF4 segment; marker #3 and both gap samples aligned to disk; audit unchanged; screenshot $recordingReplayPath"
+        $changes = @(
+            @{symbol='cal_kp';shape=@();expected=@(4.5);values=@(2.5)},
+            @{symbol='cal_axis_x';shape=@(3);expected=@(0,0.5,1);values=@(0.25,0.75,1.25)}
+        )
+        $approval = Start-ArchiveMcpApproval $timeline.Ui $timeline.Daemon $timeline.Window $CliPath $Prefix 'batch' 'calibration_batch_write' @{changes=$changes}
+        try {
+            $response = Complete-ArchiveMcpApproval $timeline.Ui $timeline.Daemon $timeline.Window $approval
+        } finally {
+            Stop-ArchiveMcpAttempt $approval
+        }
+        if ($response.IsError) { throw "Timeline batch failed: $($response.Text)" }
+        $batchUs = Get-TimelineReadbackTime $response.Text 'batch'
+        if ($batchUs -le $thirdUs) { throw 'Batch readback timestamp did not advance' }
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '标定 #4 已回读' 12)
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\A标定标记 4 个 · 可前后跳转预览\z' 'one additional event for entire batch' 10)
+        $entries = @(Read-Audit $auditPath)
+        if ($entries.Count -ne 5 -or $entries[3].symbol -ne 'cal_kp' -or $entries[4].symbol -ne 'cal_axis_x' -or
+            $entries[3].actor -notlike 'ai:mcp@*' -or $entries[4].actor -ne $entries[3].actor -or
+            -not $entries[3].transaction -or $entries[4].transaction -ne $entries[3].transaction) { throw 'Mixed batch audit mismatch' }
+        Log -Level PASS -Message "Two authorized items generated one event #4 at $batchUs µs and two audit entries"
     } finally {
-        Stop-VerifiedUi $timeline
+        if ($null -ne $timeline) { Stop-VerifiedUi $timeline }
     }
 }
 

@@ -669,8 +669,12 @@ async fn failed_batch_hides_private_text_and_unrestored_without_retry() {
             ..Default::default()
         }],
     };
+    let (plain, mut plain_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (timed, mut timed_rx) = tokio::sync::mpsc::unbounded_channel();
     let harness = start(state).await;
-    let mut editor = Editor::new(harness.port);
+    let mut editor = Editor::new(harness.port)
+        .with_commits(plain)
+        .with_timed_commits(timed);
     call(&mut editor, Action::Acquire).await.expect("申请写权");
     call(&mut editor, Action::Read("cal_kp".to_owned()))
         .await
@@ -687,6 +691,11 @@ async fn failed_batch_hides_private_text_and_unrestored_without_retry() {
     assert!(error.contains("未恢复: 未报告可公开的未恢复项"));
     assert!(!error.contains("/home/private"));
     assert!(!error.contains("private-token"));
+    assert!(
+        plain_rx.try_recv().is_err(),
+        "失败或回滚不得进入成功提交时间轴"
+    );
+    assert!(timed_rx.try_recv().is_err(), "失败或回滚不得发送回读时标");
 
     assert_eq!(harness.mock.snapshot().batches.len(), 1, "禁止自动重试");
     let calls = harness.mock.snapshot().calls.len();
@@ -696,6 +705,8 @@ async fn failed_batch_hides_private_text_and_unrestored_without_retry() {
             .is_err()
     );
     assert_eq!(harness.mock.snapshot().calls.len(), calls);
+    assert!(plain_rx.try_recv().is_err(), "重试失败不得产生成功事件");
+    assert!(timed_rx.try_recv().is_err(), "重试失败不得产生回读事件");
 }
 
 #[tokio::test]
@@ -905,8 +916,13 @@ async fn rpc_failures_and_rejected_batches_are_not_retried() {
     assert_eq!(harness.mock.snapshot().reads_seen.len(), 1);
 
     for fault in [Fault::Prepare, Fault::WrongLength] {
+        let (plain, mut plain_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (timed, mut timed_rx) = tokio::sync::mpsc::unbounded_channel();
         let harness = start(fault_state(fault)).await;
-        let mut editor = seeded(&harness).await;
+        let mut editor = seeded(&harness)
+            .await
+            .with_commits(plain)
+            .with_timed_commits(timed);
         assert!(
             call(&mut editor, Action::Commit("cal_kp = 2.5".to_owned()))
                 .await
@@ -915,12 +931,19 @@ async fn rpc_failures_and_rejected_batches_are_not_retried() {
         let observed = harness.mock.snapshot();
         assert_eq!(observed.prepares.len(), 1);
         assert!(observed.batches.is_empty());
+        assert!(plain_rx.try_recv().is_err(), "预检失败不得触发成功事件");
+        assert!(timed_rx.try_recv().is_err(), "预检失败不得发送回读时标");
 
         assert!(editor.draft("cal_kp").is_some(), "预检失败仍可修订");
     }
     for fault in [Fault::Batch, Fault::BatchRejected] {
+        let (plain, mut plain_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (timed, mut timed_rx) = tokio::sync::mpsc::unbounded_channel();
         let harness = start(fault_state(fault)).await;
-        let mut editor = seeded(&harness).await;
+        let mut editor = seeded(&harness)
+            .await
+            .with_commits(plain)
+            .with_timed_commits(timed);
         assert!(
             call(&mut editor, Action::Commit("cal_kp = 2.5".to_owned()))
                 .await
@@ -930,6 +953,14 @@ async fn rpc_failures_and_rejected_batches_are_not_retried() {
         assert_eq!(observed.prepares.len(), 1);
         assert!(editor.draft("cal_kp").is_none(), "批次发出后不得复用旧草稿");
         assert_eq!(observed.batches.len(), 1);
+        assert!(
+            plain_rx.try_recv().is_err(),
+            "RPC 失败或拒收不得触发成功事件"
+        );
+        assert!(
+            timed_rx.try_recv().is_err(),
+            "RPC 失败或拒收不得发送回读时标"
+        );
     }
 
     let harness = start(fault_state(Fault::Release)).await;

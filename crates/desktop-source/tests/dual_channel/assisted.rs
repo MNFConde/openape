@@ -874,3 +874,65 @@ async fn binding_preview_is_bound_and_redacted() -> Result<(), Box<dyn std::erro
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn approved_batch_checks_every_baseline_and_emits_one_event() {
+    let daemon = DemoHarness::start("approved-batch").await;
+    let batch = |last| p::AssistedAction::CalibrationBatchWrite {
+        changes: vec![
+            p::BatchChange {
+                symbol: "cal_kp".into(),
+                shape: vec![],
+                expected: vec![1.5],
+                values: vec![2.5],
+            },
+            p::BatchChange {
+                symbol: "cal_axis_x".into(),
+                shape: vec![3],
+                expected: vec![0., 0.5, last],
+                values: vec![0.25, 0.75, 1.25],
+            },
+        ],
+    };
+    let (bad, _client) = file_or_device_request(batch(2.)).await;
+    let (_stop, rx) = oneshot::channel();
+    let conflict = bad.approve(daemon.port, rx).await.expect_err("末项冲突");
+    assert!(
+        conflict.contains("MCP_CONFLICT") && conflict.contains("cal_axis_x"),
+        "{conflict}"
+    );
+    assert!(audits(daemon.port).await.is_empty());
+    let (pending, mut client) = file_or_device_request(batch(1.)).await;
+    let (stop, rx) = oneshot::channel();
+    let (aborted, ()) = tokio::join!(pending.approve(daemon.port, rx), async {
+        use tokio::io::AsyncReadExt as _;
+        let mut probe = [0; 31];
+        client.read_exact(&mut probe).await.expect("到达写前确认");
+        assert!(probe.starts_with(b"OPENAPE-CHECK "));
+        stop.send(()).expect("撤销整批");
+    });
+    assert!(aborted.expect_err("撤销").starts_with("MCP_STOP"));
+    assert!(audits(daemon.port).await.is_empty());
+    let (pending, mut client) = file_or_device_request(batch(1.)).await;
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let (_stop, rx) = oneshot::channel();
+    let pending = pending.with_timed_commits(events);
+    assert_eq!(pending.batch_changes().len(), 2);
+    let (result, ()) = tokio::join!(pending.approve(daemon.port, rx), acknowledge(&mut client));
+    let receipt = result.expect("整批批准");
+    let (time, detail) = received.try_recv().expect("一条标记");
+    assert!(receipt.contains(&format!("回读时间: {} µs", time.expect("末项回读时间"))));
+    assert!(detail.contains("cal_kp") && detail.contains("cal_axis_x"));
+    assert!(received.try_recv().is_err());
+    let entries = audits(daemon.port).await;
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|item| item.actor.contains("mcp")));
+    let mut human = acquired(&daemon).await;
+    assert_eq!(
+        call(&mut human, Action::Read("cal_kp cal_axis_x".into()))
+            .await
+            .expect("人工复读"),
+        "cal_kp = 2.5\ncal_axis_x = 0.25 0.75 1.25"
+    );
+    daemon.stop().await;
+}

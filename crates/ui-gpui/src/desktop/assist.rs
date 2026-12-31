@@ -71,7 +71,10 @@ fn assist_intent(
     mut parameters: Vec<Parameter>,
     change: Option<(&str, f64, f64)>,
 ) -> takeover::Intent {
-    let write = capability == "calibration.scalar_write";
+    let write = matches!(
+        capability,
+        "calibration.scalar_write" | "calibration.batch_write"
+    );
     let targets = if let Some((symbol, expected, value)) = change {
         parameters.push(Parameter::new("symbol", symbol));
         parameters.push(Parameter::new("expected", expected.to_string()));
@@ -107,6 +110,8 @@ fn assist_intent(
             "人工确认后探测已选描述文件内存快照",
             StepKind::Local,
         )]
+    } else if capability == "workbench.layout_export" {
+        vec![Step::new("人工确认后共享布局导出脱敏预览", StepKind::Local)]
     } else if capability == "session.operation_history" {
         vec![Step::new("人工确认后共享协作摘要", StepKind::Local)]
     } else if capability == "replay.analysis" {
@@ -204,6 +209,7 @@ pub(super) struct Panel {
     layout: Option<(openape_desktop_source::project::Layout, bool)>,
     experiment: Option<(u64, String, PathBuf)>,
     export: Option<(openape_desktop_source::project::ExportPreview, PathBuf)>,
+    layout_export: Option<openape_desktop_source::project::ExportPreview>,
     binding_preview: Option<BindingApprovalSnapshot>,
     descriptor_probe: Option<DescriptorApprovalSnapshot>,
     report: Option<(Vec<PathBuf>, PathBuf)>,
@@ -396,6 +402,7 @@ impl Workspace {
         panel.report = None;
         panel.analysis = None;
         panel.export = None;
+        panel.layout_export = None;
         panel.binding_preview = None;
         panel.selection = None;
         panel.layout = None;
@@ -442,6 +449,7 @@ impl Workspace {
                 panel.selection = None;
                 panel.calibration = None;
                 panel.export = None;
+                panel.layout_export = None;
                 panel.binding_preview = None;
                 panel.descriptor_probe = None;
                 panel.report = None;
@@ -630,6 +638,37 @@ impl Workspace {
                                 }
                             }
                         }
+                        if capability == "workbench.layout_export" {
+                            if let Some((prepared, _)) =
+                                view.settings.read(cx).prepared_snapshot(cx)
+                            {
+                                let preview = &prepared.preview;
+                                label = format!(
+                                    "共享布局导出脱敏预览 · {} · {} 页 · {} 个文件（不写文件）",
+                                    preview.purpose.label(),
+                                    preview.pages.len(),
+                                    preview.files.len(),
+                                );
+                                parameters.push(Parameter::new(
+                                    "purpose",
+                                    preview.purpose.as_str().to_owned(),
+                                ));
+                                parameters.push(Parameter::new(
+                                    "pages",
+                                    preview.pages.len().to_string(),
+                                ));
+                                parameters.push(Parameter::new(
+                                    "files",
+                                    preview.files.len().to_string(),
+                                ));
+                                panel.layout_export = Some(preview.clone());
+                            } else {
+                                failure = Some(
+                                    "请先在工程配置中选择新导出目标并生成当前布局导出预览"
+                                        .into(),
+                                );
+                            }
+                        }
                         if capability == "project.descriptor_probe" {
                             if let Some(snapshot) =
                                 view.settings.read(cx).descriptor_probe_snapshot(cx)
@@ -754,7 +793,8 @@ impl Workspace {
                                 }
                             });
                         } else if let Err(error) = panel.safety.propose(
-                            assist_intent(
+                            {
+                                let mut request=assist_intent(
                                 id,
                                 capability,
                                 report
@@ -765,7 +805,14 @@ impl Workspace {
                                 label.clone(),
                                 parameters,
                                 intent.scalar_change(),
-                            ),
+                            );
+                                for change in intent.batch_changes() {
+                                    let key=DataKey { project:"desktop".into(),source:"mcp".into(),channel:"primary".into(),kind:Kind::Calibration,object:change.symbol.clone() };
+                                    request.targets.push(Target::write(key,format!("{:?}",change.expected),format!("{:?}",change.values)));
+                                    request.parameters.push(Parameter::new(format!("{}.shape",change.symbol),format!("{:?}",change.shape)));
+                                }
+                                request
+                            },
                             now_ms(),
                         ) {
                             panel.label = format!("未接受 · {error}");
@@ -809,6 +856,7 @@ impl Workspace {
                         panel.report = None;
                         panel.analysis = None;
                         panel.export = None;
+                        panel.layout_export = None;
                         panel.binding_preview = None;
                         panel.descriptor_probe = None;
                         panel.marker_context = None;
@@ -853,6 +901,7 @@ impl Workspace {
         let calibration = panel.calibration.take();
         let binding_preview = panel.binding_preview.take();
         let descriptor_probe = panel.descriptor_probe.take();
+        let layout_export = panel.layout_export.take();
         let _ = panel.safety.resume(&human(), now_ms());
         let now = now_ms();
         let operation = OperationId::new(id);
@@ -868,6 +917,7 @@ impl Workspace {
         let mut experiment = None;
         let mut binding_preview_execution = None;
         let mut descriptor_probe_execution = None;
+        let mut layout_export_execution = None;
         if accept && intent.capability() == "experiment.publish" {
             experiment = panel.experiment.take().and_then(|snapshot| {
                 self.archive
@@ -935,6 +985,26 @@ impl Workspace {
                     accept = false;
                     failure =
                         Some("描述文件快照、工程目录或配置草稿已变化，请重新生成并确认".into());
+                }
+            }
+        }
+        if accept && intent.capability() == "workbench.layout_export" {
+            let current = self
+                .settings
+                .read(cx)
+                .prepared_snapshot(cx)
+                .map(|(prepared, _)| prepared.preview.clone());
+            match layout_export {
+                Some(approved) if current.as_ref() == Some(&approved) => {
+                    layout_export_execution = Some(
+                        openape_desktop_source::layout_export::LayoutExportPreview::from_export(
+                            &approved,
+                        ),
+                    );
+                }
+                _ => {
+                    accept = false;
+                    failure = Some("布局导出预览或当前选择已变化，请重新生成并确认".into());
                 }
             }
         }
@@ -1312,6 +1382,9 @@ impl Workspace {
                     if let Some(input) = descriptor_probe_execution {
                         return intent.share_descriptor_probe(input, rx).await;
                     }
+                    if let Some(preview) = layout_export_execution {
+                        return intent.share_layout_export(preview, rx).await;
+                    }
                     if let Some((paths, root)) = report_execution {
                         intent.export_report(paths, root, rx).await
                     } else if let Some(paths) = analysis_execution {
@@ -1509,6 +1582,7 @@ impl Workspace {
                             panel.report = None;
                             panel.analysis = None;
                             panel.export = None;
+                            panel.layout_export = None;
                             panel.binding_preview = None;
                             panel.descriptor_probe = None;
                             panel.restart = None;
@@ -1904,5 +1978,22 @@ mod tests {
         assert_eq!(intent.steps.len(), 1);
         assert_eq!(intent.steps[0].kind, StepKind::Local);
         assert!(intent.steps[0].label.contains("描述文件"));
+    }
+
+    #[test]
+    fn workbench_layout_export_intent_is_local_and_gated() {
+        let intent = assist_intent(
+            13,
+            "workbench.layout_export",
+            false,
+            "共享布局导出脱敏预览".into(),
+            Vec::new(),
+            None,
+        );
+        assert_eq!(intent.class, OperationClass::Gated);
+        assert!(intent.targets.is_empty());
+        assert_eq!(intent.steps.len(), 1);
+        assert_eq!(intent.steps[0].kind, StepKind::Local);
+        assert!(intent.steps[0].label.contains("布局导出"));
     }
 }
