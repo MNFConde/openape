@@ -1,14 +1,15 @@
 //! 验收（M9-02）：配置驱动接入的运行时校验、原子应用、回滚与有效配置回读。
 //!
 //! 全部用例都在**不碰硬件**的前提下跑：状态由 `AppState::idle` 加状态目录组成，
-//! 配置提交走的是生产同一条路径（守卫、快照、账本、一次发布）。设备侧的分支由
-//! `session` 的独占事务测试覆盖（M5-30.06），这里核的是编排与记账。
+//! 配置提交走的是生产同一条路径（守卫、快照、账本、一次发布）。
+//! 在线用例通过独立回环 UDP 模拟 ECU 核对真实命令及采集事件。
 #![allow(clippy::expect_used)]
 
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use clap::Parser;
-use openape_cal_core::adapter::{ConfigRevision, DaemonInstanceId};
+use openape_cal_core::adapter::{ConfigRevision, DaemonInstanceId, EventData, StreamMetadata};
 use openape_cal_core::{Address, SourceMode, Symbol, Timestamp};
 use openape_daemon::service::{AppState, OpenApeService};
 use openape_diag::Metrics;
@@ -17,9 +18,11 @@ use openape_proto::{
     write_lease_server::WriteLease as _, write_server::Write as _,
 };
 use openape_session::{
-    AuditLog, AuditRecord, ConfigLedger, DeviceState, IntentKind, OperationId, SnapshotStore,
-    TxOutcome,
+    AuditLog, AuditRecord, ConfigLedger, ConfigSnapshot, DeviceState, IntentKind, JournalRecord,
+    OperationId, SnapshotStore, TxOutcome,
 };
+use openape_xcp_proto::Command;
+use tokio::net::UdpSocket;
 use tonic::{Code, Request};
 
 /// v2 配置：连接 + 适配配置 + 两个字段。
@@ -73,6 +76,263 @@ fn daemon(dir: &std::path::Path) -> OpenApeService {
     let mut state = AppState::idle(Arc::new(Metrics::new()));
     state.bind_state_dir(dir).expect("状态目录可用");
     OpenApeService::new(Arc::new(state))
+}
+
+// 比较有效配置、校验后的配置快照、配置账本和独立的标定写审计。
+#[derive(Debug, PartialEq)]
+struct Evidence {
+    view: p::EffectiveAdapterConfig,
+    snapshots: std::collections::BTreeMap<String, ConfigSnapshot>,
+    records: Vec<JournalRecord>,
+    audit: Option<Vec<u8>>,
+}
+
+async fn effective(service: &OpenApeService) -> p::EffectiveAdapterConfig {
+    service
+        .effective(Request::new(p::Empty {}))
+        .await
+        .expect("回读有效配置")
+        .into_inner()
+}
+
+async fn evidence(service: &OpenApeService, dir: &Path) -> Evidence {
+    assert!(dir.join(openape_session::config_tx::SNAPSHOT_DIR).is_dir());
+    let store = SnapshotStore::open(dir).expect("快照库");
+    let mut snapshots = std::collections::BTreeMap::new();
+    for id in store.operations().expect("列出快照") {
+        let snapshot = store.read(&id).expect("快照可读且校验通过");
+        assert_eq!(snapshot.operation_id(), id.as_str());
+        snapshots.insert(id.to_string(), snapshot);
+    }
+    assert_eq!(
+        std::fs::read_dir(store.dir()).expect("快照目录").count(),
+        snapshots.len(),
+        "快照库存在未登记条目"
+    );
+    let ledger = ConfigLedger::open(dir).expect("配置账本");
+    let log = AuditLog::open(dir).expect("写审计");
+    Evidence {
+        view: effective(service).await,
+        snapshots,
+        records: ledger.records().expect("读取配置账本"),
+        audit: log
+            .path()
+            .try_exists()
+            .expect("检查写审计")
+            .then(|| std::fs::read(log.path()).expect("读取写审计")),
+    }
+}
+
+// 原子改名被占位目录拒绝时，当前实现可能留下本次临时件。先核对再清理，
+// 不把临时件算成正式快照，也不删除其他操作的文件。
+fn remove_snapshot_blocker(blocker: &Path) {
+    std::fs::remove_dir(blocker).expect("占位目录应仍存在且为空");
+    let temp = blocker.with_file_name(".op-blocked.json.tmp");
+    if temp.try_exists().expect("检查临时件") {
+        let bytes = std::fs::read(&temp).expect("读取临时件");
+        let pending: ConfigSnapshot = serde_json::from_slice(&bytes).expect("临时快照");
+        pending.verify().expect("临时快照完整");
+        assert_eq!(pending.operation_id(), "op-blocked");
+        std::fs::remove_file(temp).expect("清理本次临时件");
+    }
+}
+
+fn assert_refused(result: &p::ConfigCommitResult, view: &p::EffectiveAdapterConfig) {
+    assert!(!result.committed);
+    assert_eq!(result.device_state, DeviceState::NotDispatched.label());
+    assert_eq!(result.revision, view.config_revision);
+    assert_eq!(result.digest, view.digest);
+    assert_eq!(result.config.as_ref(), Some(view));
+}
+
+fn assert_commit(
+    before: &Evidence,
+    after: &Evidence,
+    result: &p::ConfigCommitResult,
+    id: &str,
+    device: DeviceState,
+) {
+    assert!(result.committed && result.code.is_empty(), "{result:?}");
+    assert_eq!(result.operation_id, id);
+    assert_eq!(result.device_state, device.label());
+    assert_eq!(result.config.as_ref(), Some(&after.view));
+    assert_eq!(result.revision, before.view.config_revision + 1);
+    assert_eq!(result.revision, after.view.config_revision);
+    assert_eq!(result.digest, after.view.digest);
+    assert_eq!(before.audit, after.audit, "配置提交不得产生标定写审计");
+    assert_eq!(after.snapshots.len(), before.snapshots.len() + 1);
+    for (name, old) in &before.snapshots {
+        assert_eq!(after.snapshots.get(name), Some(old));
+    }
+    let saved = after.snapshots.get(id).expect("本次提交的快照");
+    assert_eq!(saved.actor(), "human:alice");
+    assert_eq!(saved.revision_before(), before.view.config_revision);
+    assert_eq!(saved.revision_after(), Some(result.revision));
+    assert_eq!(openape_session::digest(saved.before()), before.view.digest);
+    assert_eq!(openape_session::digest(saved.after()), after.view.digest);
+    assert!(after.records.starts_with(&before.records));
+    let added = &after.records[before.records.len()..];
+    let [
+        JournalRecord::Intent {
+            operation_id,
+            actor,
+            kind,
+            snapshot,
+            snapshot_digest,
+            ..
+        },
+        JournalRecord::Result {
+            operation_id: closed,
+            outcome,
+            device: recorded,
+            revision_after,
+            ..
+        },
+    ] = added
+    else {
+        panic!("每次变更必须恰好追加意图和结果：{added:?}");
+    };
+    assert_eq!(operation_id, id);
+    assert_eq!(closed, id);
+    assert_eq!(actor, saved.actor());
+    assert_eq!(snapshot, id);
+    assert_eq!(snapshot_digest, &result.digest);
+    assert_eq!(*outcome, TxOutcome::Applied);
+    assert_eq!(*recorded, device);
+    assert_eq!(*revision_after, Some(result.revision));
+    if device == DeviceState::Confirmed {
+        assert_eq!(*kind, IntentKind::Device);
+    } else {
+        assert_eq!(*kind, IntentKind::Software);
+        assert!(saved.layouts_before().is_empty() && saved.layouts_after().is_empty());
+    }
+}
+
+// 从站发完应答才记延迟样本。这里在转发请求前计数，避免回执已到而计数尚未更新。
+// 模拟 ECU 继续使用原有 serve_udp 的调度和应答，反向 DTO 不计作主站命令。
+#[derive(Default)]
+struct Commands(Arc<Mutex<Vec<Command>>>);
+
+impl Commands {
+    fn count(&self) -> usize {
+        self.0.lock().expect("读取命令轨迹").len()
+    }
+
+    fn assert_reconfigured(&self, start: usize, event: u16) {
+        let commands = self.0.lock().expect("读取重配轨迹");
+        let slice = &commands[start..];
+        let modes: Vec<_> = slice
+            .iter()
+            .filter_map(|cmd| match cmd {
+                Command::SetDaqListMode {
+                    daq_list,
+                    event,
+                    prescaler,
+                    ..
+                } => Some((*daq_list, *event, *prescaler)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(modes, [(0, event, 1)]);
+        let resets = slice
+            .iter()
+            .filter(|c| matches!(c, Command::FreeDaq))
+            .count();
+        assert_eq!(resets, 1);
+    }
+
+    async fn serve(
+        &self,
+        ecu: openape_sim_ecu::SimEcu,
+        relay: Arc<UdpSocket>,
+    ) -> tokio::task::JoinHandle<()> {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("从站端口"));
+        let endpoint = socket.local_addr().expect("从站地址");
+        let commands = Arc::clone(&self.0);
+        tokio::spawn(async move {
+            let server = openape_sim_ecu::serve_udp(
+                ecu,
+                socket,
+                Arc::new(Metrics::new()),
+                openape_xcp::eth::HeaderMode::Headerless,
+            );
+            let forward = async {
+                let mut client = None;
+                let mut bytes = [0u8; 4096];
+                loop {
+                    let (size, from) = relay.recv_from(&mut bytes).await.expect("回环收包");
+                    let packet = &bytes[..size];
+                    let to = if from == endpoint {
+                        client.expect("响应前应先收到主站请求")
+                    } else {
+                        client = Some(from);
+                        let command = Command::decode(packet).expect("解析无头 XCP 请求");
+                        commands.lock().expect("记录命令").push(command);
+                        endpoint
+                    };
+                    relay.send_to(packet, to).await.expect("回环转发");
+                }
+            };
+            tokio::select! {
+                result = server => panic!("模拟 ECU 意外退出：{result:?}"),
+                _ = forward => panic!("回环转发意外退出"),
+            }
+        })
+    }
+}
+
+fn assert_layout_change(evidence: &Evidence, id: &str, from: u16, to: u16) {
+    let snapshot = evidence.snapshots.get(id).expect("设备配置快照");
+    for (layouts, event) in [
+        (snapshot.layouts_before(), from),
+        (snapshot.layouts_after(), to),
+    ] {
+        let [layout] = layouts else {
+            panic!("应只有一张 DAQ 表：{layouts:?}");
+        };
+        assert_eq!((layout.event, layout.prescaler), (event, 1));
+        let [odt] = layout.odts.as_slice() else {
+            panic!("obs_flags 应占一个 ODT");
+        };
+        assert_eq!(odt.pid, 0);
+        assert_eq!(odt.signal_lens, [2]);
+    }
+}
+
+async fn stream_metadata(state: &AppState) -> StreamMetadata {
+    let link = state.link().await;
+    let capture = link.capture().expect("建链时已起泵");
+    let metadata = capture.events().expect("事件流").metadata().clone();
+    assert_eq!(metadata.instance(), state.instance());
+    assert!(metadata.epoch().get() > 0);
+    metadata
+}
+
+// 提交返回后才订阅，避免把此前排队的老帧当成新配置的样本。
+async fn dto_sequence(state: &AppState, stream: &StreamMetadata, revision: u64) -> u64 {
+    let mut reader = {
+        let link = state.link().await;
+        let capture = link.capture().expect("采集仍在运行");
+        capture.events().expect("采集事件").subscribe()
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let record = reader.recv().await.expect("采集流未结束");
+            let event = record.event();
+            if let EventData::XcpDto(dto) = event.data() {
+                assert_eq!(dto.pid(), 0);
+                assert_eq!(dto.payload(), &[1, 2]);
+                let identity = event.identity();
+                assert_eq!(identity.instance(), stream.instance());
+                assert_eq!(identity.source(), stream.source());
+                assert_eq!(identity.epoch(), stream.epoch());
+                assert_eq!(event.config_revision().get(), revision);
+                return identity.seq().get();
+            }
+        }
+    })
+    .await
+    .expect("等待当前配置的 DTO 超时")
 }
 
 fn commit_request(toml: &str, operation: &str, revision: u64) -> Request<p::ConfigCommitRequest> {
@@ -174,6 +434,7 @@ fn assert_consistent_view(view: &p::EffectiveAdapterConfig, expected: &[Expected
 async fn a_dry_run_check_opens_nothing_writes_nothing_and_keeps_the_revision() {
     let dir = state_dir("dry-run");
     let service = daemon(&dir);
+    let baseline = evidence(&service, &dir).await;
     let before = service
         .effective(Request::new(p::Empty {}))
         .await
@@ -190,6 +451,7 @@ async fn a_dry_run_check_opens_nothing_writes_nothing_and_keeps_the_revision() {
         .expect("dry-run 不报错")
         .into_inner();
     assert!(check.valid, "{}", check.message);
+    assert_eq!(evidence(&service, &dir).await, baseline);
     assert_eq!(check.change_class, "reconnect", "来源变动要求断开");
     assert_eq!(check.digest.len(), 64, "摘要是 sha256 十六进制");
     assert!(
@@ -472,6 +734,7 @@ async fn a_stale_or_mismatched_request_is_refused_with_zero_dispatch_and_zero_pu
     assert_eq!(published.config_revision, 1);
 
     // 第二条基于同一个基线（0）：被守卫拒。
+    let baseline = evidence(&service, &dir).await;
     let second = service
         .apply(commit_request(
             &V2.replace("source_id = \"bench-a\"", "source_id = \"bench-b\""),
@@ -483,6 +746,8 @@ async fn a_stale_or_mismatched_request_is_refused_with_zero_dispatch_and_zero_pu
         .into_inner();
     assert!(!second.committed);
     assert_eq!(second.code, "stale_revision");
+    assert_refused(&second, &baseline.view);
+    assert_eq!(evidence(&service, &dir).await, baseline);
     assert!(
         second.next_action.contains("重新校验"),
         "{}",
@@ -509,6 +774,8 @@ async fn a_stale_or_mismatched_request_is_refused_with_zero_dispatch_and_zero_pu
         .into_inner();
     assert!(!wrong_instance.committed);
     assert_eq!(wrong_instance.code, "stale_instance");
+    assert_refused(&wrong_instance, &baseline.view);
+    assert_eq!(evidence(&service, &dir).await, baseline);
 
     // 3. 拒绝期间有效配置一字未改。
     let after = service
@@ -552,6 +819,7 @@ async fn rollback_returns_to_the_previous_effective_config_and_bumps_the_revisio
     let dir = state_dir("rollback");
     let service = daemon(&dir);
     // 还没有成功切换过：没有可回滚的快照。
+    let baseline = evidence(&service, &dir).await;
     let none = service
         .rollback(Request::new(p::ConfigCommitRequest {
             toml: String::new(),
@@ -566,6 +834,8 @@ async fn rollback_returns_to_the_previous_effective_config_and_bumps_the_revisio
         .into_inner();
     assert!(!none.committed);
     assert_eq!(none.code, "no_snapshot");
+    assert_refused(&none, &baseline.view);
+    assert_eq!(evidence(&service, &dir).await, baseline);
 
     let first = service
         .apply(commit_request(V2, "op-1", 0))
@@ -573,6 +843,14 @@ async fn rollback_returns_to_the_previous_effective_config_and_bumps_the_revisio
         .expect("调用")
         .into_inner();
     assert!(first.committed);
+    let applied = evidence(&service, &dir).await;
+    assert_commit(
+        &baseline,
+        &applied,
+        &first,
+        "op-1",
+        DeviceState::NotDispatched,
+    );
     let before = service
         .effective(Request::new(p::Empty {}))
         .await
@@ -595,6 +873,18 @@ async fn rollback_returns_to_the_previous_effective_config_and_bumps_the_revisio
         .into_inner();
     assert!(rolled.committed, "{}：{}", rolled.code, rolled.message);
     assert_eq!(rolled.revision, 2, "回滚也产生新代次");
+    let restored = evidence(&service, &dir).await;
+    assert_commit(
+        &applied,
+        &restored,
+        &rolled,
+        "op-rb-1",
+        DeviceState::NotDispatched,
+    );
+    assert_eq!(restored.view.digest, baseline.view.digest);
+    assert_eq!(restored.view.toml, baseline.view.toml);
+    assert_eq!(restored.snapshots.len(), 2);
+    assert_eq!(restored.records.len(), 4);
     let after = service
         .effective(Request::new(p::Empty {}))
         .await
@@ -665,6 +955,7 @@ async fn the_startup_scan_closes_software_intents_and_freezes_device_ones() {
     );
 
     // 冻结期间不接受提交：先核查再解锁。
+    let baseline = evidence(&service, &dir).await;
     let refused = service
         .apply(commit_request(V2, "op-new", 0))
         .await
@@ -672,6 +963,8 @@ async fn the_startup_scan_closes_software_intents_and_freezes_device_ones() {
         .into_inner();
     assert!(!refused.committed);
     assert_eq!(refused.code, "frozen");
+    assert_refused(&refused, &baseline.view);
+    assert_eq!(evidence(&service, &dir).await, baseline);
     assert!(refused.message.contains("op-device"), "{}", refused.message);
 
     // 事务列表把未闭合的那条标出来。
@@ -694,6 +987,7 @@ async fn the_startup_scan_closes_software_intents_and_freezes_device_ones() {
 async fn a_probe_takes_the_device_lock_briefly_and_never_preempts_an_active_link() {
     let dir = state_dir("probe");
     let service = daemon(&dir);
+    let baseline = evidence(&service, &dir).await;
     // 不存在的通道：探测失败，但设备锁必须释放。
     let probed = service
         .probe(Request::new(p::ConfigDocument {
@@ -704,11 +998,17 @@ async fn a_probe_takes_the_device_lock_briefly_and_never_preempts_an_active_link
         .into_inner();
     assert_eq!(probed.device_lock, "released", "失败也要释放");
     assert!(!probed.ok || probed.device_lock == "released");
+    assert!(!probed.ok, "不存在的通道不能探测成功");
+    assert_eq!(probed.channel, "openape-no-such-can9");
+    assert_eq!(evidence(&service, &dir).await, baseline);
 
-    // 非硬件来源不探测。
+    // 非硬件来源不探测。将目标绑定到本例自己的端口，直接查收包队列。
+    let sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("探测目标");
+    sink.set_nonblocking(true).expect("非阻塞检查");
+    let peer = sink.local_addr().expect("回环地址");
     let udp = service
         .probe(Request::new(p::ConfigDocument {
-            toml: "schema_version = 2\nxcp_udp = \"127.0.0.1:5555\"\n".to_owned(),
+            toml: format!("schema_version = 2\nxcp_udp = \"{peer}\"\n"),
         }))
         .await
         .expect("探测调用")
@@ -716,6 +1016,13 @@ async fn a_probe_takes_the_device_lock_briefly_and_never_preempts_an_active_link
     assert!(!udp.ok);
     assert!(udp.message.contains("只对本地硬件通道"), "{}", udp.message);
     assert_eq!(udp.device_lock, "released");
+    assert_eq!(
+        sink.recv_from(&mut [0; 64])
+            .expect_err("探测不得发送 UDP 命令")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(evidence(&service, &dir).await, baseline);
 
     // 解析失败的文档也不碰设备。
     let bad = service
@@ -727,6 +1034,7 @@ async fn a_probe_takes_the_device_lock_briefly_and_never_preempts_an_active_link
         .into_inner();
     assert!(!bad.ok);
     assert_eq!(bad.device_lock, "released");
+    assert_eq!(evidence(&service, &dir).await, baseline);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -738,12 +1046,8 @@ async fn a_failed_probe_keeps_config_revision_write_lease_and_audit() {
     );
     let addr = socket.local_addr().expect("模拟 ECU 地址");
     let ecu = openape_sim_ecu::SimEcu::new(openape_sim_ecu::SimEcuConfig::default_ids());
-    let slave = tokio::spawn(openape_sim_ecu::serve_udp(
-        ecu,
-        socket,
-        Arc::new(Metrics::new()),
-        openape_xcp::eth::HeaderMode::Headerless,
-    ));
+    let commands = Commands::default();
+    let slave = commands.serve(ecu, socket).await;
 
     let dir = state_dir("probe-failure-guard");
     let args = openape_daemon::boot::Args::parse_from([
@@ -754,7 +1058,7 @@ async fn a_failed_probe_keeps_config_revision_write_lease_and_audit() {
     let state = openape_daemon::boot::build_state(&args, Arc::new(Metrics::new()))
         .await
         .expect("启动状态");
-    let service = OpenApeService::new(state);
+    let service = OpenApeService::new(Arc::clone(&state));
     service
         .set_config(Request::new(p::ConfigDocument {
             toml: format!("schema_version = 2\nxcp_udp = \"{addr}\"\ndaq_event = 0\n"),
@@ -802,6 +1106,10 @@ async fn a_failed_probe_keeps_config_revision_write_lease_and_audit() {
         .expect("基线审计")
         .into_inner();
 
+    let baseline = evidence(&service, &dir).await;
+    let epoch = stream_metadata(&state).await;
+    let calls = commands.count();
+    assert!(calls > 0, "建链应已有设备命令");
     let probed = service
         .probe(Request::new(p::ConfigDocument {
             toml: "schema_version = 2\nchannel = \"openape-no-such-can9\"\n".to_owned(),
@@ -811,6 +1119,9 @@ async fn a_failed_probe_keeps_config_revision_write_lease_and_audit() {
         .into_inner();
     assert!(!probed.ok, "已建链时探测必须失败");
     assert_eq!(probed.device_lock, "busy", "活动连接不能被探测抢占");
+    assert_eq!(commands.count(), calls, "拒绝探测不得触碰已连接的 ECU");
+    assert_eq!(stream_metadata(&state).await, epoch);
+    assert_eq!(evidence(&service, &dir).await, baseline);
     assert!(
         probed.message.contains("不抢占活动连接"),
         "{}",
@@ -854,6 +1165,7 @@ async fn a_failed_probe_keeps_config_revision_write_lease_and_audit() {
         .into_inner();
     assert_eq!(audit_after, audit_before, "探测失败不得追加或改写审计");
 
+    assert_eq!(commands.count(), calls, "拒绝竞争写权后仍无新增设备命令");
     let mut release = Request::new(p::Empty {});
     release
         .metadata_mut()
@@ -901,6 +1213,7 @@ async fn the_exported_document_is_version_2_and_the_legacy_entry_keeps_its_limit
     assert_eq!(reread.adapter().fields().len(), 2);
 
     // 旧入口不能用 v1 文档清空 v2 专有字段。
+    let baseline = evidence(&service, &dir).await;
     let cleared = service
         .set_config(Request::new(p::ConfigDocument {
             toml: "schema_version = 1\nchannel = \"vcan0\"\n".to_owned(),
@@ -917,6 +1230,7 @@ async fn the_exported_document_is_version_2_and_the_legacy_entry_keeps_its_limit
         .expect("回读")
         .into_inner();
     assert_eq!(view.fields.len(), 2, "适配配置没有被清掉");
+    assert_eq!(evidence(&service, &dir).await, baseline);
 
     // 旧入口仍然能整体替换（同值不递增代次）。
     let same = service
@@ -937,6 +1251,7 @@ async fn a_rejected_document_names_the_field_and_changes_nothing() {
     let dir = state_dir("invalid");
     let service = daemon(&dir);
     let bad = V2.replace("endian = \"little\"", "endian = \"middle\"");
+    let baseline = evidence(&service, &dir).await;
     let refused = service
         .apply(commit_request(&bad, "op-bad", 0))
         .await
@@ -944,6 +1259,8 @@ async fn a_rejected_document_names_the_field_and_changes_nothing() {
         .into_inner();
     assert!(!refused.committed);
     assert_eq!(refused.code, "invalid_config");
+    assert_refused(&refused, &baseline.view);
+    assert_eq!(evidence(&service, &dir).await, baseline);
     assert!(refused.message.contains("endian"), "{}", refused.message);
     let view = service
         .effective(Request::new(p::Empty {}))
@@ -965,6 +1282,7 @@ async fn a_failed_snapshot_write_dispatches_and_publishes_nothing() {
     let blocker = dir
         .join(openape_session::config_tx::SNAPSHOT_DIR)
         .join("op-blocked.json");
+    let baseline = evidence(&service, &dir).await;
     std::fs::create_dir_all(&blocker).expect("占住落点");
     let refused = service
         .apply(commit_request(V2, "op-blocked", 0))
@@ -973,6 +1291,10 @@ async fn a_failed_snapshot_write_dispatches_and_publishes_nothing() {
         .into_inner();
     assert!(!refused.committed);
     assert_eq!(refused.code, "snapshot_failed");
+    assert!(blocker.is_dir(), "失败不得覆盖占位目录");
+    assert_refused(&refused, &baseline.view);
+    remove_snapshot_blocker(&blocker);
+    assert_eq!(evidence(&service, &dir).await, baseline);
     assert_eq!(refused.revision, 0, "没有换代次");
     let view = service
         .effective(Request::new(p::Empty {}))
@@ -987,7 +1309,6 @@ async fn a_failed_snapshot_write_dispatches_and_publishes_nothing() {
         ledger.records().expect("读回").is_empty(),
         "快照失败时零下发、零记账"
     );
-    std::fs::remove_dir_all(&blocker).expect("清理");
 }
 
 /// 设备侧：在线 DAQ 装配变更走 `Exclusive::reconfigure_daq`，映射切换不发命令。
@@ -1004,12 +1325,8 @@ async fn a_linked_session_reports_the_device_side_separately() {
     let addr = socket.local_addr().expect("地址");
     let mut ecu = openape_sim_ecu::SimEcu::new(openape_sim_ecu::SimEcuConfig::default_ids());
     ecu.poke(0x403c, &[1, 2]);
-    let _task = tokio::spawn(openape_sim_ecu::serve_udp(
-        ecu,
-        socket,
-        Arc::new(Metrics::new()),
-        openape_xcp::eth::HeaderMode::Headerless,
-    ));
+    let commands = Commands::default();
+    let slave = commands.serve(ecu, socket).await;
     let dir = state_dir("device-side");
     let args = openape_daemon::boot::Args::parse_from([
         "openaped",
@@ -1024,7 +1341,7 @@ async fn a_linked_session_reports_the_device_side_separately() {
     let state = openape_daemon::boot::build_state(&args, Arc::new(Metrics::new()))
         .await
         .expect("启动");
-    let service = OpenApeService::new(state);
+    let service = OpenApeService::new(Arc::clone(&state));
     let base = format!("schema_version = 2\nxcp_udp = \"{addr}\"\ndaq_event = 0\n");
     service
         .set_config(Request::new(p::ConfigDocument { toml: base.clone() }))
@@ -1047,6 +1364,10 @@ async fn a_linked_session_reports_the_device_side_separately() {
     .expect("开始采集");
 
     // 在线改 DAQ 事件：只换装配参数，设备侧要走独占重配并确认。
+    let initial = evidence(&service, &dir).await;
+    let stream = stream_metadata(&state).await;
+    let first_seq = dto_sequence(&state, &stream, 1).await;
+    let start = commands.count();
     let applied = service
         .apply(commit_request(
             &format!("schema_version = 2\nxcp_udp = \"{addr}\"\ndaq_event = 1\n"),
@@ -1060,6 +1381,65 @@ async fn a_linked_session_reports_the_device_side_separately() {
     assert_eq!(applied.change_class, "mapping", "在线 DAQ 装配不断链");
     assert_eq!(applied.device_state, "confirmed", "设备侧单独报已确认");
     assert_eq!(applied.revision, 2);
+    commands.assert_reconfigured(start, 1);
+    let published = evidence(&service, &dir).await;
+    assert_commit(
+        &initial,
+        &published,
+        &applied,
+        "op-device",
+        DeviceState::Confirmed,
+    );
+    assert_layout_change(&published, "op-device", 0, 1);
+    let switched_seq = dto_sequence(&state, &stream, 2).await;
+    assert!(switched_seq > first_seq);
+
+    // 在可下发的活动链路上分别核对旧配置、旧连接和错误实例。
+    let calls = commands.count();
+    let check = service
+        .check(Request::new(p::ConfigDocument { toml: base.clone() }))
+        .await
+        .expect("在线预检")
+        .into_inner();
+    assert!(check.valid);
+    assert_eq!(check.digest, initial.view.digest);
+    assert_eq!(evidence(&service, &dir).await, published);
+    assert_eq!(commands.count(), calls, "预检不得下发");
+    let mut stale_epoch = commit_request(&base, "old-epoch", 2);
+    stale_epoch.get_mut().expected_epoch = Some(stream.epoch().get() - 1);
+    let mut wrong_instance = commit_request(&base, "wrong-instance", 2);
+    wrong_instance.get_mut().instance_id = "another-instance".to_owned();
+    for (request, code) in [
+        (
+            commit_request("schema_version = ", "bad-document", 2),
+            "invalid_config",
+        ),
+        (commit_request(&base, "old-config", 1), "stale_revision"),
+        (stale_epoch, "stale_epoch"),
+        (wrong_instance, "stale_instance"),
+    ] {
+        let rejection = service.apply(request).await.expect("在线守卫").into_inner();
+        assert_eq!(rejection.code, code);
+        assert_refused(&rejection, &published.view);
+        assert_eq!(evidence(&service, &dir).await, published);
+        assert_eq!(commands.count(), calls, "{code} 不得下发");
+    }
+
+    // 候选配置会触发真实重配。先让写快照失败，确认没有发出任何命令。
+    let blocker = dir
+        .join(openape_session::config_tx::SNAPSHOT_DIR)
+        .join("op-blocked.json");
+    std::fs::create_dir(&blocker).expect("占住在线快照落点");
+    let failed = service
+        .apply(commit_request(&base, "op-blocked", 2))
+        .await
+        .expect("在线快照失败回执")
+        .into_inner();
+    assert_eq!(failed.code, "snapshot_failed");
+    assert_refused(&failed, &published.view);
+    remove_snapshot_blocker(&blocker);
+    assert_eq!(evidence(&service, &dir).await, published);
+    assert_eq!(commands.count(), calls, "快照失败不得下发");
 
     // 连着的期间改连接参数：要求断开，守卫拒绝。
     let refused = service
@@ -1074,6 +1454,8 @@ async fn a_linked_session_reports_the_device_side_separately() {
     assert!(!refused.committed);
     assert_eq!(refused.code, "disconnect_required");
     assert_eq!(refused.change_class, "reconnect");
+    assert_refused(&refused, &published.view);
+    assert_eq!(evidence(&service, &dir).await, published);
     let view = service
         .effective(Request::new(p::Empty {}))
         .await
@@ -1081,6 +1463,34 @@ async fn a_linked_session_reports_the_device_side_separately() {
         .into_inner();
     assert_eq!(view.config_revision, 2, "拒绝不改代次");
     assert_eq!(view.timeout_ms, None, "时间戳仍未生效");
+    let rejected_seq = dto_sequence(&state, &stream, 2).await;
+    assert!(rejected_seq > switched_seq);
+    assert_eq!(commands.count(), calls, "拒绝期间不得新增设备命令");
+
+    // 拒绝操作不能覆盖回滚目标。回滚重配旧事件，沿用同一连接并发布新配置代次。
+    let rolled = service
+        .rollback(commit_request("", "op-device-rb", 2))
+        .await
+        .expect("在线回滚")
+        .into_inner();
+    commands.assert_reconfigured(calls, 0);
+    let restored = evidence(&service, &dir).await;
+    assert_commit(
+        &published,
+        &restored,
+        &rolled,
+        "op-device-rb",
+        DeviceState::Confirmed,
+    );
+    assert_layout_change(&restored, "op-device-rb", 1, 0);
+    assert_eq!(restored.view.digest, initial.view.digest);
+    assert_eq!(restored.view.toml, initial.view.toml);
+    assert!(dto_sequence(&state, &stream, 3).await > rejected_seq);
+    openape_proto::control_server::Control::disconnect(&service, Request::new(p::Empty {}))
+        .await
+        .expect("断开模拟 ECU");
+    slave.abort();
+    let _ = slave.await;
 }
 
 #[tokio::test]
@@ -1088,6 +1498,7 @@ async fn a_missing_state_dir_refuses_the_commit_instead_of_publishing_untracked(
     // 没有状态目录就没有快照与账本：宁可拒绝，也不做"看不见的"配置切换。
     let state = AppState::idle(Arc::new(Metrics::new()));
     let service = OpenApeService::new(Arc::new(state));
+    let initial = effective(&service).await;
     let refused = service
         .apply(commit_request(V2, "op-1", 0))
         .await
@@ -1095,6 +1506,8 @@ async fn a_missing_state_dir_refuses_the_commit_instead_of_publishing_untracked(
         .into_inner();
     assert!(!refused.committed);
     assert_eq!(refused.code, "no_state_dir");
+    assert_refused(&refused, &initial);
+    assert_eq!(effective(&service).await, initial);
     let view = service
         .effective(Request::new(p::Empty {}))
         .await

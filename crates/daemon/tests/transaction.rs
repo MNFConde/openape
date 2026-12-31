@@ -1409,6 +1409,7 @@ fn assert_mixed_audit(
     target: usize,
     holder: &str,
     target_rollback_before: &[u8],
+    unconfirmed: usize,
 ) {
     let mut observed = Vec::with_capacity(audit.entries.len());
     let rollback_actor = format!("{holder} (回滚)");
@@ -1458,7 +1459,12 @@ fn assert_mixed_audit(
     }
     let expected = (0..target)
         .map(|index| (index, false))
-        .chain((0..=target).rev().map(|index| (index, true)))
+        .chain(
+            (0..=target)
+                .rev()
+                .skip(unconfirmed)
+                .map(|index| (index, true)),
+        )
         .collect::<Vec<_>>();
     assert_eq!(observed, expected, "审计应先记录已写项，再按逆序记录回滚");
 }
@@ -1532,6 +1538,7 @@ async fn mixed_calibrations_readback_mismatch_restores_in_reverse_order() {
         target,
         &holder,
         &entries[target].replacement,
+        0,
     );
     assert_mixed_original_readback(&mut clients.reader, &entries).await;
     harness.stop().await;
@@ -1606,6 +1613,36 @@ async fn verify_mixed_response_loss(losses: usize) {
         for entry in &entries[target - 1..=target] {
             assert!(contains_address(&result.unrestored, entry.address));
         }
+        // 第二块写入以及前两项回滚的首块均被模拟端丢弃。必须报告未确认，
+        // 不能给这两个地址记成功回滚，或把后续未执行项算成已尝试。
+        assert_mixed_download_order(&operations, &entries, target);
+        let completed_restore_chunks = downloads_before_chunk(&entries, target - 1, 0);
+        assert_eq!(operations.len(), skip + 1 + 2 + completed_restore_chunks);
+        assert_mixed_snapshots(&harness.dir, &entries, target);
+        let audit = clients
+            .writer
+            .list_audit(Request::new(p::Empty {}))
+            .await
+            .expect("查询审计")
+            .into_inner();
+        assert_mixed_audit(&audit, &entries, target, &holder, &[], 2);
+        for (index, entry) in entries.iter().enumerate() {
+            let mut expected = entry.original.clone();
+            if index == target {
+                expected[..MIXED_WRITE_CHUNK]
+                    .copy_from_slice(&entry.replacement[..MIXED_WRITE_CHUNK]);
+            } else if index == target - 1 {
+                expected.clone_from(&entry.replacement);
+            }
+            let address = format!("{:#010x}", entry.address);
+            let len = u32::try_from(expected.len()).expect("夹具长度");
+            assert_eq!(
+                read_hex(&mut clients.reader, &address, len).await,
+                openape_cal_core::hex::encode(&expected),
+                "未确认恢复后的独立读回：{address}"
+            );
+        }
+        assert_eq!(downloads(&harness.trace), operations, "核查不得触发写入");
         harness.stop().await;
         return;
     }
@@ -1632,7 +1669,14 @@ async fn verify_mixed_response_loss(losses: usize) {
         .await
         .expect("查询审计")
         .into_inner();
-    assert_mixed_audit(&audit, &entries, target, &holder, &target_before_rollback);
+    assert_mixed_audit(
+        &audit,
+        &entries,
+        target,
+        &holder,
+        &target_before_rollback,
+        0,
+    );
     assert_mixed_original_readback(&mut clients.reader, &entries).await;
 
     // 丢弃原客户端，重建连接后从 ECU 独立读取全部项目，核对没有重放。

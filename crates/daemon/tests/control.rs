@@ -577,3 +577,20 @@ async fn disconnect_during_reconnect_backoff_cancels_immediately() {
     drop(ecu);
     std::fs::remove_dir_all(dir).expect("清理");
 }
+
+mod support;
+
+// M9-06.03：保持同一对订阅跨过真实设备拒绝。每次只让从站产生一个 DTO，
+// 这样恢复后的首个旧布局样本不可能是失败前已排队的数据。
+#[path = "control/online_reconfiguration.rs"]
+mod online_reconfiguration;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_layout_restores_live_stream_then_retry_cuts_once() {
+    online_reconfiguration::exercise(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_layout_and_failed_restore_close_both_streams_before_disconnect() {
+    online_reconfiguration::exercise(false).await;
+}

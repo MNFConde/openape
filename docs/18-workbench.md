@@ -664,3 +664,9 @@ CLI 批写示例为 `openape --via-daemon=http://127.0.0.1:47711 write-batch --s
 首次逐项对账暴露多行原始字节摘要无法进入审批。现保留面板的完整字节差异，单行历史标题与目标绑定。持续订阅的缺口帧为本次授权的最后一条数据，随后结束并返回 MCP_STOP。前述允许缺口后继续推送的说明作废。
 
 2027-01-01 更正。Windows 重复注册克隆监听器时，持续请求可能已连接却未唤醒。复用一次注册后，宿主 18 项查询、两项脚本、70 项审批、9 项 CLI 协作测试及跨通道暂存冲突复测通过，见 tmp/p10jan/win2.log。2842905 托管回归 53004291603 的 Ubuntu 在途接管测试未等到隔离标志，已改用有期限的状态等待。旧提交不记为通过。
+
+### 2027-01-01 双端原包与诊断补验
+
+cdef142 双端各 118 项短诊断与安装通过，独立复算 236 个附件及清单、夹具。原包强退约 30 秒后租约到期，竞争拒绝、重获、端口关闭、演示与回放重开通过。Linux vcan 两次建链均收到 DAQ、EngineSpeed 原值 10000 和物理值 2500 rpm，并读回 de ad be ef。原始回执见 `tmp/p10jan/release-cdef1426e-bound.json`、同前缀 snapshot 和 replay-check、`hold-{linux,windows}.json`、`vcan.log`。69 个步骤的跨层索引、逐例字段及资源适用性见 `tmp/p10jan/scope-cdef1426e.json`、`fields.md`、`resources.md`。宿主监听采样漏掉一处短时服务，进程退出不等于每个端点均做过独立重绑。
+
+[普通 CI 53006235895](https://github.com/MNFConde/openape/actions/runs/53006235895) 的 Ubuntu 通过，Windows 混合查询未采到 DAQ。后续测试改用单信号 DBC，补活动与隔离端点关闭验证、三次丢响应的逐项回读、配置拒绝零下发和重配失败恢复分支，预期扩至每端 121 项。此前原包不覆盖新增测试。脚本及 CPU 复核见[脚本记录](17-script.md)和[性能记录](14-performance.md)。

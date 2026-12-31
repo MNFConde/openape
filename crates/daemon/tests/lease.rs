@@ -224,7 +224,8 @@ async fn interaction_lease_blocks_anonymous_operations_and_human_takeover_resets
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("绑定");
-    let url = format!("http://{}", listener.local_addr().expect("地址"));
+    let active_addr = listener.local_addr().expect("地址");
+    let url = format!("http://{active_addr}");
     let task = tokio::spawn(async move { axum::serve(listener, app).await.expect("服务") });
     let mut cli_interaction = InteractionClient::connect(url.clone())
         .await
@@ -483,6 +484,12 @@ async fn interaction_lease_blocks_anonymous_operations_and_human_takeover_resets
     slave.abort();
     let _ = task.await;
     let _ = slave.await;
+    assert_listener_closed(active_addr).await;
+    drop(
+        tokio::net::UdpSocket::bind(addr)
+            .await
+            .expect("模拟端原址应可重绑"),
+    );
     let interactions = std::fs::read_to_string(dir.join("interaction.jsonl")).expect("交互审计");
     assert_eq!(interactions.matches("rpc_ok").count(), 1);
     assert!(interactions.contains(&cli_holder) && interactions.contains(&human_holder));
@@ -517,10 +524,8 @@ async fn interaction_lease_blocks_anonymous_operations_and_human_takeover_resets
     let isolated_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("隔离绑定");
-    let isolated_url = format!(
-        "http://{}",
-        isolated_listener.local_addr().expect("隔离地址")
-    );
+    let isolated_addr = isolated_listener.local_addr().expect("隔离地址");
+    let isolated_url = format!("http://{isolated_addr}");
     let isolated_task = tokio::spawn(async move {
         axum::serve(isolated_listener, isolated_app)
             .await
@@ -576,8 +581,29 @@ async fn interaction_lease_blocks_anonymous_operations_and_human_takeover_resets
     );
     isolated_task.abort();
     let _ = isolated_task.await;
+    assert_listener_closed(isolated_addr).await;
+    let probe_addr = probe.local_addr().expect("隔离探针地址");
+    drop(probe);
+    drop(
+        tokio::net::UdpSocket::bind(probe_addr)
+            .await
+            .expect("隔离探针应释放端口"),
+    );
     std::fs::remove_dir_all(dir).expect("清理");
 }
+
+// 短命服务可能在诊断监护两次采样之间完成，按实际绑定的端点分别核实。
+async fn assert_listener_closed(addr: std::net::SocketAddr) {
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::TcpStream::connect(addr),
+    )
+    .await
+    .expect("检查关闭不能超时")
+    .expect_err("关闭后不得再接受连接");
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_rejects_old_interaction_and_write_tokens_without_device_writes() {
     let socket = Arc::new(

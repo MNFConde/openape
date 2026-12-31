@@ -347,9 +347,9 @@ class ManifestTests(unittest.TestCase):
             "software", "virtual-bus", "udp-sim-ecu",
             "native-fake", "udp-probe", "replay",
         ])
-        self.assertEqual(loaded["case_count"], 118)
-        self.assertEqual(loaded["platform_case_counts"], {"linux": 118, "windows": 118})
-        self.assertEqual(len(loaded["cases"]), 118)
+        self.assertEqual(loaded["case_count"], 121)
+        self.assertEqual(loaded["platform_case_counts"], {"linux": 121, "windows": 121})
+        self.assertEqual(len(loaded["cases"]), 121)
 
     def test_manifest_cases_have_unique_keys_complete_fields_and_recomputable_fixtures(self):
         manifest = self.manifest()
@@ -362,7 +362,7 @@ class ManifestTests(unittest.TestCase):
             for platform in case["platforms"]
         ]
         self.assertEqual(len(platform_keys), len(set(platform_keys)))
-        self.assertEqual(len(platform_keys), 236)
+        self.assertEqual(len(platform_keys), 242)
         self.assertIn("M5-30.03", {case["step"] for case in cases})
 
         for case in cases:

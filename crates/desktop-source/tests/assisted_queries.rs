@@ -145,8 +145,10 @@ fn replay_args(dir: &Path) -> Args {
     args.demo = false;
     let path = dir.join("mixed.asc");
     let mut log = String::from("Begin Triggerblock\n0.000000 1 Tx 111 1 00\n");
-    for i in 0..1500 {
-        let t = i * 20;
+    // 一帧只解码一个 CAN 信号。否则 Windows 合并两次唤醒时，
+    // 两个 EngineData 帧的八个信号就可能先占满整个短订阅。
+    for i in 0..600 {
+        let t = i * 50;
         writeln!(
             log,
             "{}.{:03}000 1 Rx 100 8 10 27 50 00 00 00 00 00",
@@ -158,14 +160,30 @@ fn replay_args(dir: &Path) -> Args {
             log,
             "{}.{:03}000 1 Rx 601 3 00 34 12",
             t / 1000,
-            t % 1000 + 10
+            t % 1000 + 25
         )
         .expect("DTO");
     }
     log.push_str("End TriggerBlock\n");
     std::fs::write(&path, log).expect("回放");
     args.replay = Some(path);
-    args.dbc = Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/dbc/typical.dbc"));
+    let dbc = dir.join("engine.dbc");
+    std::fs::write(
+        &dbc,
+        r#"VERSION "mixed"
+
+NS_ :
+
+BS_:
+
+BU_: ECU TESTER
+
+BO_ 256 EngineData: 8 ECU
+ SG_ EngineSpeed : 0|16@1+ (0.25,0) [0|16383.75] "rpm" TESTER
+"#,
+    )
+    .expect("单信号 DBC");
+    args.dbc = Some(dbc);
     args.samples
         .push(boot::parse_signal("0x403c:2").expect("DAQ"));
     args
@@ -409,7 +427,8 @@ fn stable(kind: ReadKind, mut reply: Value) -> Value {
                         item
                     };
                     if kind == ReadKind::ObservationStreamMixed && frame["kind"] == "can" {
-                        assert!(frame["id"].is_string() && frame["physical"].is_number());
+                        assert_eq!(frame["id"], "can:00000100:EngineSpeed");
+                        assert_eq!(frame["physical"], 2500.0);
                     } else {
                         assert_eq!(frame["kind"], "daq");
                     }
