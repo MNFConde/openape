@@ -104,6 +104,8 @@ pub enum AssistedAction {
     ReplayReport {},
     /// 仅允许发布桌面当前已预览的工程包。
     ProjectPublish {},
+    /// 仅发布桌面冻结的离线试验归档，不接受远程路径。
+    ExperimentPublish {},
     /// 当前工作台会话最近一页协作审计摘要。
     OperationHistory {},
     /// 当前写权和标定目录。
@@ -118,6 +120,22 @@ pub enum AssistedAction {
     DiagnosticsMetrics {},
     /// 只读查询主通道健康状态。
     SessionHealth {},
+    /// 人工确认后查询配置事务。
+    AdapterConfigTransactions {},
+    /// 人工确认后查询适配有效值。
+    AdapterConfigEffective {},
+    /// 人工确认后查询配置摘要。
+    ConfigurationRead {},
+    /// 人工确认后查询适配能力。
+    AdapterCapabilities {},
+    /// 人工确认后查询当前标定页。
+    CalibrationPageGet {},
+    /// 人工确认后查询写入审计摘要。
+    CalibrationAuditList {},
+    /// 人工确认后查询会话参数。
+    SessionReport {},
+    /// 人工确认后查询通道列表。
+    SessionChannelsList {},
     /// 仅限一个有名的标量，提交前核对原值。
     CalibrationWrite {
         /// 工程内符号。

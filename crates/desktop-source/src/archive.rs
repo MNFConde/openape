@@ -32,7 +32,13 @@ use std::{
 };
 
 mod complete;
+mod draft;
 pub use complete::{ArchiveKind, ExperimentArtifact, ReproducibleExperimentInput};
+pub use draft::{
+    ExperimentArchivePreview, ExperimentArchivePreviewEntry, ExperimentMaterialSelection,
+    MATERIAL_SELECTION_EXAMPLE, PreparedExperimentArchive, prepare_experiment_archive,
+    preview_experiment_archive,
+};
 
 /// 当前试验归档格式版本。
 pub const SCHEMA_VERSION: u32 = 2;

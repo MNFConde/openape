@@ -3,6 +3,7 @@ mod calibration_window;
 mod channels;
 mod curve;
 mod editor;
+mod experiment;
 mod grid;
 mod layout;
 mod layout_store;
@@ -541,6 +542,7 @@ struct Workspace {
     selection: Entity<table::SelectionPanel>,
     curve: Entity<curve::CurvePanel>,
     calibration: Entity<CalibrationPage>,
+    archive: Entity<experiment::ExperimentArchivePanel>,
     layout: layout::Controller,
     native_window: calibration_window::State,
     view: WorkspaceView,
@@ -667,6 +669,7 @@ impl Workspace {
                 cx,
             )
         });
+        let archive = cx.new(|cx| experiment::ExperimentArchivePanel::new(window, cx));
 
         let (area, skin) = DockSkin::dock_area("openape-observation", Some(1), window, cx);
         skin.set_panel_style(PanelStyle::TabBar, cx);
@@ -726,6 +729,7 @@ impl Workspace {
             selection: selection_panel,
             curve: curve_panel,
             calibration: calibration_page,
+            archive,
             layout: workspace_layout,
             native_window,
             view: WorkspaceView::Observation,
@@ -1355,6 +1359,18 @@ impl Render for Workspace {
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.show_editor_dialog(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("archive")
+                            .xsmall()
+                            .label("实验归档")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                experiment::ExperimentArchivePanel::show(
+                                    this.archive.clone(),
+                                    window,
+                                    cx,
+                                );
                             })),
                     )
                     .when_some(self.second_settings.clone(), |row, panel| {

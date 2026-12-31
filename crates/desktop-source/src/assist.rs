@@ -26,6 +26,16 @@ impl Intent {
             AssistedAction::ProjectCatalog {} => Some(ReadKind::ProjectCatalog),
             AssistedAction::DiagnosticsFaults {} => Some(ReadKind::DiagnosticsFaults),
             AssistedAction::DiagnosticsMetrics {} => Some(ReadKind::DiagnosticsMetrics),
+            AssistedAction::SessionChannelsList {} => Some(ReadKind::SessionChannelsList),
+            AssistedAction::SessionReport {} => Some(ReadKind::SessionReport),
+            AssistedAction::CalibrationAuditList {} => Some(ReadKind::CalibrationAuditList),
+            AssistedAction::CalibrationPageGet {} => Some(ReadKind::CalibrationPageGet),
+            AssistedAction::AdapterCapabilities {} => Some(ReadKind::AdapterCapabilities),
+            AssistedAction::ConfigurationRead {} => Some(ReadKind::ConfigurationRead),
+            AssistedAction::AdapterConfigEffective {} => Some(ReadKind::AdapterConfigEffective),
+            AssistedAction::AdapterConfigTransactions {} => {
+                Some(ReadKind::AdapterConfigTransactions)
+            }
             AssistedAction::SessionHealth {} => Some(ReadKind::SessionHealth),
             _ => None,
         }
@@ -99,6 +109,7 @@ impl Intent {
                 group,
                 members,
             } => format!("工况 {page:?} · {operation} · 组 {group:?} · {members:?}"),
+            AssistedAction::ExperimentPublish {} => "发布已预览的试验归档".into(),
             AssistedAction::ProjectPublish {} => "发布已预览的工程包".into(),
             AssistedAction::ReplayReport {} => "导出当前回放的原始 MF4 和多格式报告到本机".into(),
             AssistedAction::OperationHistory {} => {
@@ -110,6 +121,16 @@ impl Intent {
                 "当前工况 · {} · 返回布局或指定游标读数",
                 serde_json::to_string(&self.action).unwrap_or_default()
             ),
+            AssistedAction::SessionChannelsList {} => "主通道 · 共享通道列表脱敏摘要".into(),
+            AssistedAction::SessionReport {} => "主通道 · 共享会话参数脱敏摘要".into(),
+            AssistedAction::CalibrationAuditList {} => "主通道 · 共享写入审计摘要脱敏摘要".into(),
+            AssistedAction::CalibrationPageGet {} => {
+                "主通道 · 向 ECU 发送读页命令并共享脱敏摘要".into()
+            }
+            AssistedAction::AdapterCapabilities {} => "主通道 · 共享适配能力脱敏摘要".into(),
+            AssistedAction::ConfigurationRead {} => "主通道 · 共享配置摘要脱敏摘要".into(),
+            AssistedAction::AdapterConfigEffective {} => "主通道 · 共享适配有效值脱敏摘要".into(),
+            AssistedAction::AdapterConfigTransactions {} => "主通道 · 共享配置事务脱敏摘要".into(),
             AssistedAction::SessionHealth {} => "主通道 · 共享健康状态脱敏摘要".into(),
             AssistedAction::DiagnosticsMetrics {} => "主通道 · 共享运行指标脱敏摘要".into(),
             AssistedAction::DiagnosticsFaults {} => "主通道 · 共享最近故障脱敏摘要".into(),
@@ -157,12 +178,37 @@ impl Intent {
             AssistedAction::MarkerPreview { .. } => "workbench.marker_preview",
             AssistedAction::CalibrationSelection { .. } => "calibration.selection",
             AssistedAction::WorkbenchGroup { .. } => "workbench.group",
+            AssistedAction::ExperimentPublish {} => "experiment.publish",
             AssistedAction::ProjectPublish {} => "project.publish",
             AssistedAction::ReplayReport {} => "replay.report",
             AssistedAction::OperationHistory {} => "session.operation_history",
             AssistedAction::WorkbenchPages { .. } => "workbench.pages",
             AssistedAction::WorkbenchSelection { .. } => "workbench.selection",
             AssistedAction::WorkbenchTimelineCursors { .. } => "workbench.timeline_cursors",
+            AssistedAction::SessionChannelsList {} => {
+                crate::assist_read::ReadKind::SessionChannelsList.capability()
+            }
+            AssistedAction::SessionReport {} => {
+                crate::assist_read::ReadKind::SessionReport.capability()
+            }
+            AssistedAction::CalibrationAuditList {} => {
+                crate::assist_read::ReadKind::CalibrationAuditList.capability()
+            }
+            AssistedAction::CalibrationPageGet {} => {
+                crate::assist_read::ReadKind::CalibrationPageGet.capability()
+            }
+            AssistedAction::AdapterCapabilities {} => {
+                crate::assist_read::ReadKind::AdapterCapabilities.capability()
+            }
+            AssistedAction::ConfigurationRead {} => {
+                crate::assist_read::ReadKind::ConfigurationRead.capability()
+            }
+            AssistedAction::AdapterConfigEffective {} => {
+                crate::assist_read::ReadKind::AdapterConfigEffective.capability()
+            }
+            AssistedAction::AdapterConfigTransactions {} => {
+                crate::assist_read::ReadKind::AdapterConfigTransactions.capability()
+            }
             AssistedAction::SessionHealth {} => {
                 crate::assist_read::ReadKind::SessionHealth.capability()
             }
@@ -365,6 +411,33 @@ impl Intent {
         async move { self.reply(result).await }
     }
 
+    /// 归档只接受本机冻结快照。材料复核后、发布前再次确认连接和接管状态。
+    pub async fn publish_experiment(
+        self,
+        prepared: crate::archive::PreparedExperimentArchive,
+        path: std::path::PathBuf,
+        mut stop: oneshot::Receiver<()>,
+    ) -> Result<String, String> {
+        if !matches!(self.action, AssistedAction::ExperimentPublish {}) {
+            return self.reply(Err("MCP_ARGUMENT: 操作不匹配".into())).await;
+        }
+        let runtime = tokio::runtime::Handle::current();
+        let (intent, result) = tokio::task::spawn_blocking(move || {
+            let result = prepared
+                .publish_guarded(&path, || runtime.block_on(self.confirm_peer(&mut stop)))
+                .map(|_| {
+                    format!(
+                        "试验归档已发布并复核 · SHA-256 {}",
+                        prepared.preview().archive_sha256
+                    )
+                });
+            (self, result)
+        })
+        .await
+        .map_err(|_| "MCP_UNKNOWN: 发布线程异常，请核查目标")?;
+        intent.reply(result).await
+    }
+
     /// 仅发布已逐项预览的本机快照，MCP 不能传入路径、用途或配置。
     pub async fn publish(
         self,
@@ -472,7 +545,10 @@ impl Intent {
         let wire = match &result {
             Err(error)
                 if (self.is_report()
-                    || matches!(self.action, AssistedAction::ProjectPublish {}))
+                    || matches!(
+                        self.action,
+                        AssistedAction::ProjectPublish {} | AssistedAction::ExperimentPublish {}
+                    ))
                     && !["MCP_DENIED:", "MCP_STOP:", "MCP_EXPIRED:", "MCP_ARGUMENT:"]
                         .iter()
                         .any(|code| error.starts_with(code)) =>
@@ -546,7 +622,10 @@ impl Intent {
                 | "session.operation_history"
         ) || self.is_view()
             || self.is_report()
-            || matches!(self.action, AssistedAction::ProjectPublish {})
+            || matches!(
+                self.action,
+                AssistedAction::ProjectPublish {} | AssistedAction::ExperimentPublish {}
+            )
         {
             return Err("MCP_ARGUMENT: 需要桌面提供当前回放或工程预览".into());
         }

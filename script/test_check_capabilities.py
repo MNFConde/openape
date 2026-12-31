@@ -766,6 +766,13 @@ class CapabilityGateTests(unittest.TestCase):
         self.assertViolation("缺少 inputSchema 对象", tools=plain)
 
     def test_exemptions_and_gaps_must_be_explicit(self):
+        # 缺口负例自行构造，避免实际工具上线后静默失去覆盖。
+        fixture = copy.deepcopy(self.data)
+        by_id(fixture, "session.channels.list")["mcp"] = {
+            "status": "gap", "gap": "P10.14", "owner": "P10.14",
+            "reason": "仅用于检查缺口约束的模拟条目",
+        }
+        tools = tools_for(fixture)
         cases = (
             (
                 "workbench.visual.hover",
@@ -810,9 +817,9 @@ class CapabilityGateTests(unittest.TestCase):
         )
         for cap_id, mutate, needle in cases:
             with self.subTest(needle=needle):
-                data = copy.deepcopy(self.data)
+                data = copy.deepcopy(fixture)
                 mutate(by_id(data, cap_id))
-                self.assertViolation(needle, data=data)
+                self.assertViolation(needle, data=data, tools=tools)
 
     def test_duplicate_ids_domains_and_versions_are_rejected(self):
         data = copy.deepcopy(self.data)

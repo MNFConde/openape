@@ -5,6 +5,7 @@ param(
     [switch]$VerifyEditor,
     [switch]$VerifyWorkspace,
     [switch]$VerifyAssist,
+    [switch]$VerifyArchive,
     [switch]$VerifyAdvanced
 )
 Set-StrictMode -Version 2.0
@@ -784,6 +785,511 @@ function Click-UiaLabel($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$Labe
     Click-EditorWindow $UiRecord $DaemonRecord $Window $point.X $point.Y
 }
 
+
+function Write-ArchiveFixtureFile([string]$Root, [string]$RelativePath, [byte[]]$Bytes) {
+    $path = Join-Path -Path $Root -ChildPath ($RelativePath.Replace('/', '\'))
+    $parent = Split-Path -Parent $path
+    if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
+        [void](New-Item -ItemType Directory -Path $parent -Force)
+    }
+    [IO.File]::WriteAllBytes($path, $Bytes)
+}
+
+function Write-ArchiveFixtureText([string]$Root, [string]$RelativePath, [string]$Text) {
+    Write-ArchiveFixtureFile -Root $Root -RelativePath $RelativePath -Bytes ($script:utf8.GetBytes($Text))
+}
+
+function New-ExperimentArchiveFixture([string]$Prefix, [string]$Name) {
+    $root = '{0}.{1}.material' -f $Prefix, $Name
+    $output = '{0}.{1}.output' -f $Prefix, $Name
+    if (Test-Path -LiteralPath $root) { throw "Archive fixture material directory already exists: $root" }
+    if (Test-Path -LiteralPath $output) { throw "Archive fixture output directory already exists: $output" }
+    [void](New-Item -ItemType Directory -Path $root -Force)
+    $nl = [Environment]::NewLine
+    $selectionText = (@(
+        '{'
+        '  "info": {'
+        '    "vehicle": "VehicleA",'
+        '    "condition": "Idle",'
+        '    "batch": "B-01",'
+        '    "experiment_id": "exp-001",'
+        '    "started_at_unix_ms": 1767225600000,'
+        '    "finished_at_unix_ms": 1767225600500,'
+        '    "software_version": "0.5.0",'
+        '    "versions": {"daemon": "0.5.0"}'
+        '  },'
+        '  "project": "project.toml",'
+        '  "events": "events/events.json",'
+        '  "cdfx_before": "cdfx/before.cdfx",'
+        '  "cdfx_after": "cdfx/after.cdfx",'
+        '  "recordings_dir": "recordings",'
+        '  "dependencies_dir": "dependencies",'
+        '  "scripts_dir": "scripts",'
+        '  "audits_dir": "audit",'
+        '  "reports_dir": "report",'
+        '  "axis_references": []'
+        '}'
+    ) -join $nl) + $nl
+    $eventsText = (@(
+        '['
+        '  {"time_us": 0, "kind": "start"},'
+        '  {"time_us": 500000, "kind": "stop"}'
+        ']'
+    ) -join $nl) + $nl
+    $projectText = 'schema_version = 1' + $nl + 'a2l = "dependencies/ecu.a2l"' + $nl
+    $beforeText = '<?xml version="1.0"?><MSRSW><V>1</V></MSRSW>' + $nl
+    $afterText = '<?xml version="1.0"?><MSRSW><V>2</V></MSRSW>' + $nl
+    $dependencyText = 'ASAP2' + $nl
+    $scriptText = 'print("ok")' + $nl
+    $auditText = '{"ok":true}' + $nl
+    $reportText = '# Report' + $nl
+    $scriptBytes = $script:utf8.GetBytes($scriptText)
+    # fixtures/mf4/golden.minimal.mf4: MF4 4.10, channels engine_speed/throttle, five rows.
+    $mf4Path = Join-Path $PSScriptRoot '..\fixtures\mf4\golden.minimal.mf4'
+    [byte[]]$mf4Bytes = [IO.File]::ReadAllBytes($mf4Path)
+    Write-ArchiveFixtureText -Root $root -RelativePath 'project.toml' -Text $projectText
+    Write-ArchiveFixtureText -Root $root -RelativePath 'events/events.json' -Text $eventsText
+    Write-ArchiveFixtureText -Root $root -RelativePath 'cdfx/before.cdfx' -Text $beforeText
+    Write-ArchiveFixtureText -Root $root -RelativePath 'cdfx/after.cdfx' -Text $afterText
+    Write-ArchiveFixtureFile -Root $root -RelativePath 'recordings/run.mf4' -Bytes $mf4Bytes
+    Write-ArchiveFixtureText -Root $root -RelativePath 'dependencies/ecu.a2l' -Text $dependencyText
+    Write-ArchiveFixtureText -Root $root -RelativePath 'scripts/check.lua' -Text $scriptText
+    Write-ArchiveFixtureText -Root $root -RelativePath 'audit/write-audit.jsonl' -Text $auditText
+    Write-ArchiveFixtureText -Root $root -RelativePath 'report/report.md' -Text $reportText
+    Write-ArchiveFixtureText -Root $root -RelativePath 'selection.json' -Text $selectionText
+    return [pscustomobject]@{
+        Root = $root; Output = $output; Selection = (Join-Path $root 'selection.json')
+        Script = (Join-Path $root 'scripts\check.lua'); ScriptBytes = $scriptBytes
+        Manifest = (Join-Path $output 'manifest.json'); Checksums = (Join-Path $output 'SHA256SUMS')
+    }
+}
+
+function Set-ArchivePathInput($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$Label, [string]$Value) {
+    $hit = Wait-UiaElement $UiRecord $DaemonRecord $Window $Label
+    $point = Convert-RectToClient $Window $hit.Rect
+    Click-EditorWindow $UiRecord $DaemonRecord $Window $point.X $point.Y
+    foreach ($character in $Value.ToCharArray()) {
+        if (-not [SmokeWindow]::Owned($Window, [int]$UiRecord.Id) -or
+            -not [SmokeWindow]::Char($Window, [int]$character)) { throw 'Archive input lost its verified window' }
+        Start-Sleep -Milliseconds 10
+    }
+    Start-Sleep -Milliseconds 250
+}
+
+function Wait-ArchiveApprovalReady($UiRecord, $DaemonRecord, [IntPtr]$Window, [int]$Seconds = 12) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        Assert-EditorWindow $UiRecord $DaemonRecord $Window
+        if (Find-UiaElement $Window '已核对结果') {
+            Click-UiaLabel $UiRecord $DaemonRecord $Window '已核对结果'
+            [void](Wait-UiaElement $UiRecord $DaemonRecord $Window '允许一次请求' 10)
+            return
+        }
+        if (Find-UiaElement $Window '允许一次请求') { return }
+        Start-Sleep -Milliseconds 120
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'Archive collaboration bar did not return to an approvable state'
+}
+
+function Wait-ArchiveEnabled($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$Label, [bool]$Desired, [int]$Seconds = 20) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        Assert-EditorWindow $UiRecord $DaemonRecord $Window
+        $hit = Find-UiaElement $Window $Label
+        if ($null -ne $hit -and ([bool]$hit.Element.Current.IsEnabled) -eq $Desired) { return $hit }
+        Start-Sleep -Milliseconds 120
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Archive UIA element $Label enabled state did not become $Desired"
+}
+
+function Find-ArchiveUiaText([IntPtr]$Window, [string[]]$Needles) {
+    $root = Get-UiaRoot $Window
+    if ($null -eq $root) { return $null }
+    try {
+        $elements = $root.FindAll(
+            [System.Windows.Automation.TreeScope]::Descendants,
+            [System.Windows.Automation.Condition]::TrueCondition)
+    } catch {
+        return $null
+    }
+    foreach ($element in $elements) {
+        try {
+            $current = $element.Current
+            if ($current.IsOffscreen) { continue }
+            $texts = @([string]$current.Name)
+            try {
+                $pattern = $element.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+                if ($null -ne $pattern) { $texts += [string]$pattern.Current.Value }
+            } catch {
+            }
+            foreach ($text in $texts) {
+                if ([string]::IsNullOrEmpty($text)) { continue }
+                foreach ($needle in $Needles) {
+                    if ($text.IndexOf($needle, [StringComparison]::Ordinal) -ge 0) {
+                        return [pscustomobject]@{ Element = $element; Text = $text; Needle = $needle }
+                    }
+                }
+            }
+        } catch {
+        }
+    }
+    return $null
+}
+
+function Wait-ArchiveUiaText($UiRecord, $DaemonRecord, [IntPtr]$Window, [string[]]$Needles, [int]$Seconds = 20) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        Assert-EditorWindow $UiRecord $DaemonRecord $Window
+        $hit = Find-ArchiveUiaText $Window $Needles
+        if ($null -ne $hit) { return $hit }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Missing archive UI text: $($Needles -join ' | ')"
+}
+
+function Open-ArchiveDialog($UiRecord, $DaemonRecord, [IntPtr]$Window) {
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '实验归档'
+    foreach ($label in @('实验材料根目录', '归档输出目录')) {
+        [void](Wait-UiaElement $UiRecord $DaemonRecord $Window $label)
+    }
+}
+
+function Close-ArchiveDialog($UiRecord, $DaemonRecord, [IntPtr]$Window) {
+    Key-EditorWindow $UiRecord $DaemonRecord $Window 27
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    do {
+        Assert-EditorWindow $UiRecord $DaemonRecord $Window
+        if (-not (Find-UiaElement $Window '实验材料根目录')) { return }
+        Start-Sleep -Milliseconds 120
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'Archive dialog did not close'
+}
+
+function Assert-ArchiveNoLocalPaths([string]$Text, [string[]]$Values, [string]$Label) {
+    if ($Text -match '(?i)(^|[^A-Za-z0-9_])[A-Za-z]:[\\/]{1,2}') {
+        throw "$Label leaked an absolute drive path"
+    }
+    foreach ($value in $Values) {
+        if ([string]::IsNullOrEmpty($value)) { continue }
+        foreach ($candidate in @($value, $value.Replace('\', '\\'), $value.Replace('\', '/'))) {
+            if (-not [string]::IsNullOrEmpty($candidate) -and
+                $Text.IndexOf($candidate, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "$Label leaked a local path or sensitive fixture value"
+            }
+        }
+    }
+}
+
+function Assert-ArchiveRelativePath([string]$PathValue, [string]$Label) {
+    if ([string]::IsNullOrWhiteSpace($PathValue) -or $PathValue.StartsWith('/') -or
+        $PathValue.StartsWith('\') -or $PathValue.Contains('\') -or $PathValue.Contains(':')) {
+        throw "$Label is not a safe relative path"
+    }
+    foreach ($part in @($PathValue -split '/')) {
+        if ($part -eq '' -or $part -eq '.' -or $part -eq '..') {
+            throw "$Label contains an unsafe path segment"
+        }
+    }
+}
+
+function Assert-ArchiveOutput([string]$OutputDirectory, [string]$SourceRoot, [string]$Prefix) {
+    $payloads = @(
+        'project.toml', 'events/events.json', 'cdfx/before.cdfx', 'cdfx/after.cdfx',
+        'cdfx/diff.json', 'recordings/run.mf4', 'dependencies/ecu.a2l', 'scripts/check.lua',
+        'audit/write-audit.jsonl', 'report/report.md')
+    foreach ($relative in @('manifest.json', 'SHA256SUMS') + $payloads) {
+        $path = Join-Path -Path $OutputDirectory -ChildPath ($relative.Replace('/', '\'))
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Archive output is missing $relative" }
+    }
+    $files = @(Get-ChildItem -LiteralPath $OutputDirectory -Recurse -File)
+    if ($files.Count -ne 12) { throw "Archive output contains $($files.Count) files, expected 12" }
+    $manifestPath = Join-Path $OutputDirectory 'manifest.json'
+    $checksumPath = Join-Path $OutputDirectory 'SHA256SUMS'
+    $manifestText = [IO.File]::ReadAllText($manifestPath, $script:utf8)
+    $checksumText = [IO.File]::ReadAllText($checksumPath, $script:utf8)
+    Assert-ArchiveNoLocalPaths $manifestText @($SourceRoot, $OutputDirectory, $Prefix) 'archive manifest'
+    Assert-ArchiveNoLocalPaths $checksumText @($SourceRoot, $OutputDirectory, $Prefix) 'archive checksums'
+    $manifest = $manifestText | ConvertFrom-Json -ErrorAction Stop
+    if ([int64](JsonProperty $manifest 'schema_version') -ne 2 -or
+        (JsonField $manifest 'kind') -cne 'reproducible_experiment' -or
+        [bool](JsonProperty $manifest 'redacted') -ne $false -or
+        [int64](JsonProperty $manifest 'event_count') -ne 2) {
+        throw 'Archive manifest category or counts do not match the strict fixture'
+    }
+    $info = JsonProperty $manifest 'info'
+    if ((JsonField $info 'vehicle') -cne 'VehicleA' -or (JsonField $info 'condition') -cne 'Idle' -or
+        (JsonField $info 'batch') -cne 'B-01' -or (JsonField $info 'experiment_id') -cne 'exp-001' -or
+        (JsonField $info 'started_at_unix_ms') -cne '1767225600000' -or
+        (JsonField $info 'finished_at_unix_ms') -cne '1767225600500') {
+        throw 'Archive manifest did not retain the previewed experiment identity and window'
+    }
+    $versions = JsonProperty $info 'versions'
+    if ((JsonField $versions 'daemon') -cne '0.5.0') { throw 'Archive manifest version map is missing daemon version' }
+    $axisReferences = @(JsonProperty $manifest 'axis_references')
+    if ($axisReferences.Count -ne 0) { throw 'Archive manifest unexpectedly contained axis references' }
+    $recordings = @(JsonProperty $manifest 'recordings')
+    if ($recordings.Count -ne 1) { throw 'Archive manifest expected one MF4 recording' }
+    $recording = $recordings[0]
+    $channels = @(JsonProperty $recording 'channels')
+    if ((JsonField $recording 'path') -cne 'recordings/run.mf4' -or
+        [int64](JsonProperty $recording 'rows') -ne 5 -or
+        [int64](JsonProperty $recording 'first_time_us') -ne 0 -or
+        [int64](JsonProperty $recording 'last_time_us') -ne 400000 -or
+        $channels.Count -ne 2 -or [string]$channels[0] -cne 'engine_speed' -or
+        [string]$channels[1] -cne 'throttle') {
+        throw 'Archive manifest MF4 summary does not match golden.minimal.mf4'
+    }
+    $entries = @(JsonProperty $manifest 'entries')
+    if ($entries.Count -ne $payloads.Count) {
+        throw "Archive manifest has $($entries.Count) payload entries, expected $($payloads.Count)"
+    }
+    $entryPaths = @{}
+    foreach ($entry in $entries) {
+        $path = [string](JsonField $entry 'path')
+        Assert-ArchiveRelativePath $path 'manifest entry path'
+        $entryPaths[$path] = (JsonField $entry 'sha256')
+    }
+    foreach ($relative in $payloads) {
+        if (-not $entryPaths.ContainsKey($relative)) { throw "Archive manifest is missing $relative" }
+    }
+    $checksumLines = @($checksumText -split '\r?\n' | Where-Object { $_ -ne '' })
+    if ($checksumLines.Count -ne ($payloads.Count + 1)) {
+        throw "SHA256SUMS has $($checksumLines.Count) entries, expected $($payloads.Count + 1)"
+    }
+    $entryPaths['manifest.json'] = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash
+    foreach ($line in $checksumLines) {
+        if ($line -cnotmatch '^([0-9a-f]{64})  (.+)$') { throw 'SHA256SUMS contains an invalid line' }
+        $digest = $Matches[1]; $relative = $Matches[2]
+        Assert-ArchiveRelativePath $relative 'checksum path'
+        if ($entryPaths[$relative] -ne $digest) { throw "Unexpected or conflicting archive digest for $relative" }
+        $target = Join-Path $OutputDirectory $relative
+        if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $digest) {
+            throw "Archive bytes differ from checksum for $relative"
+        }
+        $entryPaths.Remove($relative)
+    }
+    if ($entryPaths.Count -ne 0) { throw 'Archive checksums are incomplete' }
+    $sourceMf4 = Join-Path -Path $SourceRoot -ChildPath 'recordings\run.mf4'
+    $outputMf4 = Join-Path -Path $OutputDirectory -ChildPath 'recordings\run.mf4'
+    if ((Get-FileHash -LiteralPath $sourceMf4 -Algorithm SHA256).Hash -ne
+        (Get-FileHash -LiteralPath $outputMf4 -Algorithm SHA256).Hash) {
+        throw 'Archive MF4 bytes changed from the golden fixture'
+    }
+}
+
+function Start-ArchiveMcpApproval($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$CliPath, [string]$Prefix, [string]$Name, [string]$ToolName, [hashtable]$Arguments = @{}) {
+    $inputPath = "$Prefix.mcp.$Name.in"
+    $outputPath = "$Prefix.mcp.$Name.out"
+    $params = @{ name = $ToolName; arguments = $Arguments }
+    $request = @{ jsonrpc = '2.0'; id = 1; method = 'tools/call'; params = $params } |
+        ConvertTo-Json -Depth 8 -Compress
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '允许一次请求'
+    Start-Sleep -Milliseconds 250
+    [IO.File]::WriteAllText($inputPath, $request + [Environment]::NewLine, $script:utf8)
+    $process = Start-Process -FilePath $CliPath -ArgumentList 'mcp' -WorkingDirectory (Split-Path -Parent $CliPath) `
+        -RedirectStandardInput $inputPath -RedirectStandardOutput $outputPath -PassThru
+    try {
+        $deadline = [DateTime]::UtcNow.AddSeconds(12)
+        do {
+            Assert-EditorWindow $UiRecord $DaemonRecord $Window
+            if (Find-UiaElement $Window '确认本次') {
+                return [pscustomobject]@{ Process = $process; InputPath = $inputPath; OutputPath = $outputPath; Tool = $ToolName }
+            }
+            $process.Refresh()
+            if ($process.HasExited) {
+                $detail = if (Test-Path -LiteralPath $outputPath) { [IO.File]::ReadAllText($outputPath, $script:utf8) } else { '' }
+                throw "MCP $ToolName exited before approval: $detail"
+            }
+            Start-Sleep -Milliseconds 120
+        } while ([DateTime]::UtcNow -lt $deadline)
+        throw "MCP $ToolName did not reach approval"
+    } catch {
+        try {
+            if (-not $process.HasExited) { $process.Kill(); [void]$process.WaitForExit(3000) }
+        } catch {
+        }
+        $process.Dispose()
+        throw
+    }
+}
+
+function Complete-ArchiveMcpApproval($UiRecord, $DaemonRecord, [IntPtr]$Window, $Approval) {
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '确认本次'
+    if (-not $Approval.Process.WaitForExit(20000)) {
+        throw "MCP $($Approval.Tool) did not exit after desktop approval"
+    }
+    $raw = [IO.File]::ReadAllText($Approval.OutputPath, $script:utf8)
+    if ([string]::IsNullOrWhiteSpace($raw)) { throw "MCP $($Approval.Tool) returned no output" }
+    try {
+        $row = $raw | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw "MCP $($Approval.Tool) returned invalid JSON: $raw"
+    }
+    if ((JsonField $row 'id') -ne '1') { throw "MCP $($Approval.Tool) response id did not match" }
+    $result = JsonProperty $row 'result'
+    if ($null -eq $result) { throw "MCP $($Approval.Tool) returned no result: $raw" }
+    $content = @(JsonProperty $result 'content')
+    if ($content.Count -lt 1) { throw "MCP $($Approval.Tool) result had no content" }
+    return [pscustomobject]@{
+        IsError = [bool](JsonProperty $result 'isError')
+        Text = [string](JsonField $content[0] 'text')
+        Raw = $raw
+    }
+}
+
+function Stop-ArchiveMcpAttempt($Approval) {
+    try {
+        $Approval.Process.Refresh()
+        if (-not $Approval.Process.HasExited) {
+            $Approval.Process.Kill()
+            [void]$Approval.Process.WaitForExit(3000)
+        }
+    } catch {
+    } finally {
+        $Approval.Process.Dispose()
+    }
+}
+
+function Verify-ExperimentArchive([string]$UiPath, [string]$CliPath, [string]$Prefix) {
+    $manualState = "$Prefix.archive-manual-state"
+    if (Test-Path -LiteralPath $manualState) { throw "Archive manual state already exists: $manualState" }
+    [void](New-Item -ItemType Directory -Path $manualState)
+    $manual = New-ExperimentArchiveFixture $Prefix 'manual'
+    $manualUi = Start-VerifiedUi 'Archive manual' $UiPath ('--demo --state-dir "{0}"' -f $manualState) "$Prefix.archive-manual"
+    try {
+        Open-ArchiveDialog $manualUi.Ui $manualUi.Daemon $manualUi.Window
+        Set-ArchivePathInput $manualUi.Ui $manualUi.Daemon $manualUi.Window '实验材料根目录' $manual.Root
+        Set-ArchivePathInput $manualUi.Ui $manualUi.Daemon $manualUi.Window '归档输出目录' $manual.Output
+        [void](Wait-ArchiveEnabled $manualUi.Ui $manualUi.Daemon $manualUi.Window '读取并预览' $true)
+        Click-UiaLabel $manualUi.Ui $manualUi.Daemon $manualUi.Window '读取并预览'
+        [void](Wait-ArchiveEnabled $manualUi.Ui $manualUi.Daemon $manualUi.Window '批准并发布' $true 30)
+        Click-UiaLabel $manualUi.Ui $manualUi.Daemon $manualUi.Window '批准并发布'
+        [void](Wait-ArchiveUiaText $manualUi.Ui $manualUi.Daemon $manualUi.Window @('发布成功并通过独立复核') 30)
+        Assert-ArchiveOutput $manual.Output $manual.Root $Prefix
+        [void](Wait-ArchiveEnabled $manualUi.Ui $manualUi.Daemon $manualUi.Window '批准并发布' $false)
+        Close-ArchiveDialog $manualUi.Ui $manualUi.Daemon $manualUi.Window
+    } finally {
+        Stop-VerifiedUi $manualUi
+    }
+    Log -Level PASS -Message 'Archive manual preview and publish produced strict verifiable output'
+
+    $reopenUi = Start-VerifiedUi 'Archive reopen' $UiPath ('--demo --state-dir "{0}"' -f $manualState) "$Prefix.archive-reopen"
+    try {
+        Open-ArchiveDialog $reopenUi.Ui $reopenUi.Daemon $reopenUi.Window
+        Set-ArchivePathInput $reopenUi.Ui $reopenUi.Daemon $reopenUi.Window '实验材料根目录' $manual.Root
+        Set-ArchivePathInput $reopenUi.Ui $reopenUi.Daemon $reopenUi.Window '归档输出目录' $manual.Output
+        [void](Wait-ArchiveEnabled $reopenUi.Ui $reopenUi.Daemon $reopenUi.Window '复核输出' $true)
+        Click-UiaLabel $reopenUi.Ui $reopenUi.Daemon $reopenUi.Window '复核输出'
+        [void](Wait-ArchiveUiaText $reopenUi.Ui $reopenUi.Daemon $reopenUi.Window @('独立复核通过') 30)
+        Assert-ArchiveOutput $manual.Output $manual.Root $Prefix
+        $manifestBefore = (Get-FileHash -LiteralPath $manual.Manifest -Algorithm SHA256).Hash
+        $checksumsBefore = (Get-FileHash -LiteralPath $manual.Checksums -Algorithm SHA256).Hash
+        $selectionText = [IO.File]::ReadAllText($manual.Selection, $script:utf8)
+        $projectLine = '  "project": "project.toml",'
+        if ($selectionText.IndexOf($projectLine, [StringComparison]::Ordinal) -lt 0) {
+            throw 'Archive fixture selection.json is missing the expected project field'
+        }
+        $selectionText = $selectionText.Replace($projectLine, '  "project": "../escape.toml",')
+        [IO.File]::WriteAllText($manual.Selection, $selectionText, $script:utf8)
+        [void](Wait-ArchiveEnabled $reopenUi.Ui $reopenUi.Daemon $reopenUi.Window '读取并预览' $true)
+        Click-UiaLabel $reopenUi.Ui $reopenUi.Daemon $reopenUi.Window '读取并预览'
+        [void](Wait-ArchiveUiaText $reopenUi.Ui $reopenUi.Daemon $reopenUi.Window @('非法相对路径') 20)
+        [void](Wait-ArchiveEnabled $reopenUi.Ui $reopenUi.Daemon $reopenUi.Window '读取并预览' $true)
+        $publishButton = Wait-UiaElement $reopenUi.Ui $reopenUi.Daemon $reopenUi.Window '批准并发布'
+        if ([bool]$publishButton.Element.Current.IsEnabled) { throw 'Path traversal selection remained publishable' }
+        if ((Get-FileHash -LiteralPath $manual.Manifest -Algorithm SHA256).Hash -ne $manifestBefore -or
+            (Get-FileHash -LiteralPath $manual.Checksums -Algorithm SHA256).Hash -ne $checksumsBefore) {
+            throw 'Rejected path traversal changed the existing archive'
+        }
+        Close-ArchiveDialog $reopenUi.Ui $reopenUi.Daemon $reopenUi.Window
+    } finally {
+        Stop-VerifiedUi $reopenUi
+    }
+    Log -Level PASS -Message 'Archive reopened across processes and rejected traversal without rewriting output'
+
+    $mcpState = "$Prefix.archive-mcp-state"
+    if (Test-Path -LiteralPath $mcpState) { throw "Archive MCP state already exists: $mcpState" }
+    [void](New-Item -ItemType Directory -Path $mcpState)
+    $mcpFixture = New-ExperimentArchiveFixture $Prefix 'mcp'
+    $mcpUi = Start-VerifiedUi 'Archive MCP' $UiPath ('--demo --state-dir "{0}"' -f $mcpState) "$Prefix.archive-mcp"
+    try {
+        Open-ArchiveDialog $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window
+        Set-ArchivePathInput $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window '实验材料根目录' $mcpFixture.Root
+        Set-ArchivePathInput $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window '归档输出目录' $mcpFixture.Output
+        [void](Wait-ArchiveEnabled $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window '读取并预览' $true)
+        Click-UiaLabel $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window '读取并预览'
+        [void](Wait-ArchiveEnabled $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window '批准并发布' $true 30)
+        Close-ArchiveDialog $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window
+        [void](Wait-UiaElement $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window '允许一次请求')
+
+        $approval = Start-ArchiveMcpApproval $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window $CliPath $Prefix 'experiment-stale' 'experiment_publish' @{}
+        try {
+            [IO.File]::AppendAllText($mcpFixture.Script, '-- material changed before approval' + [Environment]::NewLine, $script:utf8)
+            $failed = Complete-ArchiveMcpApproval $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window $approval
+        } finally {
+            Stop-ArchiveMcpAttempt $approval
+        }
+        if (-not $failed.IsError -or $failed.Text -cnotmatch '^MCP_UNKNOWN:') {
+            throw "Stale experiment_publish approval was not rejected as MCP_UNKNOWN: $($failed.Text)"
+        }
+        Assert-ArchiveNoLocalPaths $failed.Raw @($mcpFixture.Root, $mcpFixture.Output, $Prefix, 'selection.json', 'check.lua', 'run.mf4') 'failed experiment_publish receipt'
+        if (Test-Path -LiteralPath $mcpFixture.Output) { throw 'Stale approval created an archive output directory' }
+        Wait-ArchiveApprovalReady $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window
+        Log -Level PASS -Message 'experiment_publish failed closed when material changed after preview'
+
+        [IO.File]::WriteAllBytes($mcpFixture.Script, [byte[]]$mcpFixture.ScriptBytes)
+        Open-ArchiveDialog $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window
+        [void](Wait-ArchiveEnabled $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window '读取并预览' $true)
+        Click-UiaLabel $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window '读取并预览'
+        [void](Wait-ArchiveEnabled $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window '批准并发布' $true 30)
+        Close-ArchiveDialog $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window
+        [void](Wait-UiaElement $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window '允许一次请求')
+
+        $approval = Start-ArchiveMcpApproval $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window $CliPath $Prefix 'experiment-success' 'experiment_publish' @{}
+        try {
+            $succeeded = Complete-ArchiveMcpApproval $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window $approval
+        } finally {
+            Stop-ArchiveMcpAttempt $approval
+        }
+        if ($succeeded.IsError -or $succeeded.Text -cnotmatch '^试验归档已发布并复核 · SHA-256 [0-9a-f]{64}$') {
+            throw "Unexpected experiment_publish success receipt: $($succeeded.Text)"
+        }
+        Assert-ArchiveNoLocalPaths $succeeded.Raw @($mcpFixture.Root, $mcpFixture.Output, $Prefix, 'selection.json', 'check.lua', 'run.mf4') 'experiment_publish success receipt'
+        Assert-ArchiveOutput $mcpFixture.Output $mcpFixture.Root $Prefix
+        Open-ArchiveDialog $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window
+        [void](Wait-ArchiveEnabled $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window '复核输出' $true)
+        Click-UiaLabel $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window '复核输出'
+        [void](Wait-ArchiveUiaText $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window @('独立复核通过') 30)
+        Assert-ArchiveOutput $mcpFixture.Output $mcpFixture.Root $Prefix
+        Close-ArchiveDialog $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window
+        [void](Wait-UiaElement $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window '允许一次请求')
+
+        $approval = Start-ArchiveMcpApproval $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window $CliPath $Prefix 'history' 'operation_history' @{}
+        try {
+            $historyResponse = Complete-ArchiveMcpApproval $mcpUi.Ui $mcpUi.Daemon $mcpUi.Window $approval
+        } finally {
+            Stop-ArchiveMcpAttempt $approval
+        }
+        if ($historyResponse.IsError) { throw "operation_history failed: $($historyResponse.Text)" }
+        $history = $historyResponse.Text | ConvertFrom-Json -ErrorAction Stop
+        $events = @(JsonProperty $history 'events')
+        $lastSeq = [int64](JsonProperty $history 'last_seq')
+        if ($events.Count -lt 2 -or [int64](JsonProperty $events[$events.Count - 1] 'seq') -ne $lastSeq) {
+            throw 'Archive operation history snapshot was incomplete'
+        }
+        for ($index = 1; $index -lt $events.Count; $index++) {
+            if ([int64](JsonProperty $events[$index] 'seq') -ne ([int64](JsonProperty $events[$index - 1] 'seq') + 1)) {
+                throw 'Archive operation history sequence contained a gap'
+            }
+        }
+        Assert-ArchiveNoLocalPaths $historyResponse.Raw @(
+            $mcpFixture.Root, $mcpFixture.Output, $Prefix, 'VehicleA', 'exp-001', 'B-01',
+            'selection.json', 'check.lua', 'run.mf4') 'archive operation history'
+    } finally {
+        Stop-VerifiedUi $mcpUi
+    }
+    Log -Level PASS -Message 'experiment_publish approved once, re-verified, and kept receipts/history path-free'
+}
 function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$StateDir, [string]$Prefix) {
     Assert-EditorWindow $UiRecord $DaemonRecord $Window
     Start-Sleep -Seconds 2
@@ -1148,6 +1654,233 @@ function WaitWindow([int]$ProcessId, [string]$FramePath) {
     } while ([DateTime]::UtcNow -lt $deadline)
     throw "Unable to verify rendered first frame for openape-ui-gpui.exe PID ${ProcessId}: $last"
 }
+function Assert-JsonKeys($Value, [string[]]$Expected, [string]$Label) {
+    if ($null -eq $Value) { throw "$Label is missing" }
+    $actual = @($Value.PSObject.Properties | ForEach-Object { $_.Name })
+    if ($actual.Count -ne $Expected.Count) {
+        throw "$Label has $($actual.Count) fields, expected $($Expected.Count): $($actual -join ',')"
+    }
+    foreach ($key in $Expected) {
+        if ($actual -cnotcontains $key) { throw "$Label is missing field $key; got $($actual -join ',')" }
+    }
+}
+function Assert-JsonString($Value, [string]$Label) {
+    if ($Value -isnot [string]) { throw "$Label must be a string" }
+}
+function Assert-JsonBoolean($Value, [string]$Label) {
+    if ($Value -isnot [bool]) { throw "$Label must be a boolean" }
+}
+function Assert-JsonInteger($Value, [string]$Label, [decimal]$Minimum = 0) {
+    if ($null -eq $Value -or $Value -is [bool] -or $Value -is [string]) { throw "$Label must be an integer" }
+    try { $number = [decimal]$Value } catch { throw "$Label must be an integer" }
+    if ([decimal]::Truncate($number) -ne $number -or $number -lt $Minimum) {
+        throw "$Label must be an integer >= $Minimum, got $Value"
+    }
+}
+function Assert-JsonNumber($Value, [string]$Label) {
+    if ($null -eq $Value -or $Value -is [bool] -or $Value -is [string]) { throw "$Label must be a finite number" }
+    try { $number = [double]$Value } catch { throw "$Label must be a finite number" }
+    if ([double]::IsNaN($number) -or [double]::IsInfinity($number)) { throw "$Label must be a finite number" }
+}
+function Assert-JsonArray($Value, [string]$Label) {
+    if ($null -eq $Value -or $Value -isnot [System.Array]) { throw "$Label must be an array" }
+}
+function Assert-JsonEnum($Value, [string[]]$Allowed, [string]$Label) {
+    Assert-JsonString $Value $Label
+    if ($Allowed -cnotcontains $Value) { throw "$Label has unexpected value $Value" }
+}
+function Assert-JsonIndexSequence($Items, [string]$Label) {
+    if ($Items.Count -eq 0) { return }
+    $first = [decimal]$Items[0].index
+    for ($index = 1; $index -lt $Items.Count; $index++) {
+        if ([decimal]$Items[$index].index -ne ($first + $index)) { throw "$Label has a non-contiguous index at $index" }
+    }
+}
+function Assert-AssistedRead([string]$Case, [string]$Text) {
+    try { $result = $Text | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw "$Case did not return JSON: $($_.Exception.Message)" }
+    Assert-JsonKeys $result @('schema_version','capability','truncated','redacted','data') "$Case envelope"
+    Assert-JsonInteger $result.schema_version "$Case.schema_version"
+    if ([decimal]$result.schema_version -ne 1) { throw "$Case schema_version=$($result.schema_version), expected 1" }
+    Assert-JsonString $result.capability "$Case.capability"
+    if ($result.capability.Replace('.','_') -cne $Case) { throw "$Case capability mismatch: $($result.capability)" }
+    Assert-JsonBoolean $result.truncated "$Case.truncated"
+    Assert-JsonBoolean $result.redacted "$Case.redacted"
+    if ($Text -match '(?i)(?:[A-Za-z]:\\|\\\\|/(?:home|root|tmp|etc|var|usr|dev|mnt|Users)/|token=|password=|secret=|bearer\s|0x[0-9a-f]{8,}|(?:\d{1,3}\.){3}\d{1,3}|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})') {
+        throw "$Case returned a private path, secret-like value, address, or identity"
+    }
+    $data = $result.data
+    if ($Case -in @('session_health','diagnostics_metrics','diagnostics_faults','project_catalog','daq_events_query')) { return }
+    switch ($Case) {
+        'session_channels_list' {
+            Assert-JsonKeys $data @('total','channels') "$Case.data"
+            Assert-JsonInteger $data.total "$Case.data.total"
+            Assert-JsonArray $data.channels "$Case.data.channels"
+            $items = @($data.channels)
+            if ([decimal]$items.Count -gt [decimal]$data.total) { throw "$Case channel count exceeds total" }
+            for ($index = 0; $index -lt $items.Count; $index++) { Assert-JsonString $items[$index] "$Case.data.channels[$index]" }
+        }
+        'session_report' {
+            Assert-JsonKeys $data @('channel','linked','capturing','info') "$Case.data"
+            Assert-JsonString $data.channel "$Case.data.channel"
+            Assert-JsonBoolean $data.linked "$Case.data.linked"
+            Assert-JsonBoolean $data.capturing "$Case.data.capturing"
+            if (-not $data.linked -or $null -eq $data.info) { throw "$Case expected a linked demo session without hardware" }
+            Assert-JsonKeys $data.info @('resource','comm_mode_basic','max_cto','max_dto','protocol_version','transport_version') "$Case.data.info"
+            foreach ($field in @('resource','comm_mode_basic','max_cto','max_dto')) {
+                Assert-JsonInteger (JsonProperty $data.info $field) "$Case.data.info.$field"
+            }
+            foreach ($field in @('protocol_version','transport_version')) {
+                $version = JsonProperty $data.info $field
+                if ($null -ne $version) {
+                    Assert-JsonKeys $version @('major','minor') "$Case.data.info.$field"
+                    Assert-JsonInteger $version.major "$Case.data.info.$field.major"
+                    Assert-JsonInteger $version.minor "$Case.data.info.$field.minor"
+                }
+            }
+        }
+        'calibration_audit_list' {
+            Assert-JsonKeys $data @('total','entries') "$Case.data"
+            Assert-JsonInteger $data.total "$Case.data.total"
+            Assert-JsonArray $data.entries "$Case.data.entries"
+            $items = @($data.entries)
+            if ([decimal]$items.Count -gt [decimal]$data.total) { throw "$Case audit count exceeds total" }
+            Assert-JsonIndexSequence $items "$Case.data.entries"
+            $seen = 0
+            for ($index = 0; $index -lt $items.Count; $index++) {
+                $entry = $items[$index]
+                Assert-JsonKeys $entry @('index','at','symbol','changed') "$Case.data.entries[$index]"
+                Assert-JsonInteger $entry.index "$Case.data.entries[$index].index"
+                Assert-JsonString $entry.at "$Case.data.entries[$index].at"
+                Assert-JsonString $entry.symbol "$Case.data.entries[$index].symbol"
+                Assert-JsonBoolean $entry.changed "$Case.data.entries[$index].changed"
+                if ($entry.symbol -ceq 'cal_kp' -and $entry.changed) { $seen += 1 }
+            }
+            if ($seen -ne 1) { throw "$Case did not report the accepted cal_kp write" }
+        }
+        'calibration_page_get' {
+            Assert-JsonKeys $data @('channel','page') "$Case.data"
+            Assert-JsonString $data.channel "$Case.data.channel"
+            if ([string]::IsNullOrWhiteSpace($data.channel)) { throw "$Case expected a non-empty demo channel without hardware" }
+            Assert-JsonInteger $data.page "$Case.data.page"
+            if ([decimal]$data.page -gt 255) { throw "$Case page is outside 0..=255" }
+        }
+        'adapter_capabilities' {
+            Assert-JsonKeys $data @('config_revision','connection_epoch','versions_total','versions','instance_present','active_source','sources_total','sources') "$Case.data"
+            foreach ($field in @('config_revision','connection_epoch','versions_total','sources_total')) {
+                Assert-JsonInteger (JsonProperty $data $field) "$Case.data.$field"
+            }
+            Assert-JsonBoolean $data.instance_present "$Case.data.instance_present"
+            if (-not $data.instance_present) { throw "$Case expected a live daemon instance" }
+            Assert-JsonString $data.active_source "$Case.data.active_source"
+            Assert-JsonArray $data.versions "$Case.data.versions"
+            $versions = @($data.versions)
+            if ($versions.Count -lt 1 -or [decimal]$versions.Count -gt [decimal]$data.versions_total) {
+                throw "$Case version count is outside 1..=$($data.versions_total)"
+            }
+            for ($index = 0; $index -lt $versions.Count; $index++) { Assert-JsonInteger $versions[$index] "$Case.data.versions[$index]" }
+            Assert-JsonArray $data.sources "$Case.data.sources"
+            $sources = @($data.sources)
+            if ($sources.Count -lt 1 -or [decimal]$sources.Count -gt [decimal]$data.sources_total) {
+                throw "$Case source count is outside 1..=$($data.sources_total)"
+            }
+            Assert-JsonIndexSequence $sources "$Case.data.sources"
+            for ($index = 0; $index -lt $sources.Count; $index++) {
+                $entry = $sources[$index]
+                $label = "$Case.data.sources[$index]"
+                Assert-JsonKeys $entry @('index','source_id','active','enumeration','capabilities_total','capabilities','channels_total','channels') $label
+                Assert-JsonInteger $entry.index "$label.index"
+                Assert-JsonString $entry.source_id "$label.source_id"
+                Assert-JsonBoolean $entry.active "$label.active"
+                Assert-JsonEnum $entry.enumeration @('unsupported','empty','channels','failed','unknown') "$label.enumeration"
+                Assert-JsonInteger $entry.capabilities_total "$label.capabilities_total"
+                Assert-JsonArray $entry.capabilities "$label.capabilities"
+                $capabilities = @($entry.capabilities)
+                if ([decimal]$capabilities.Count -gt [decimal]$entry.capabilities_total) { throw "$label capabilities exceed total" }
+                for ($cap = 0; $cap -lt $capabilities.Count; $cap++) {
+                    Assert-JsonEnum $capabilities[$cap] @('enumerate','raw_receive','raw_transmit','xcp_commands','dto_stream','signal_values','write','unknown') "$label.capabilities[$cap]"
+                }
+                Assert-JsonInteger $entry.channels_total "$label.channels_total"
+                Assert-JsonArray $entry.channels "$label.channels"
+                $channels = @($entry.channels)
+                if ([decimal]$channels.Count -gt [decimal]$entry.channels_total) { throw "$label channels exceed total" }
+                for ($channel = 0; $channel -lt $channels.Count; $channel++) { Assert-JsonString $channels[$channel] "$label.channels[$channel]" }
+            }
+        }
+        'configuration_read' {
+            Assert-JsonKeys $data @('schema_version','backend','connection','xcp_udp_headered','dto_header','tx_id','rx_id','daq_event','address_extension','daq_timestamp') "$Case.data"
+            Assert-JsonInteger $data.schema_version "$Case.data.schema_version"
+            if ([decimal]$data.schema_version -lt 1) { throw "$Case schema_version must be positive" }
+            Assert-JsonEnum $data.backend @('socketcan','zlg','udp','idle','unknown') "$Case.data.backend"
+            Assert-JsonEnum $data.connection @('idle','channel','replay','xcp_udp','socketcand','invalid') "$Case.data.connection"
+            Assert-JsonBoolean $data.xcp_udp_headered "$Case.data.xcp_udp_headered"
+            Assert-JsonEnum $data.dto_header @('none','standard','xcplite','unknown') "$Case.data.dto_header"
+            foreach ($field in @('tx_id','rx_id','daq_event','address_extension')) {
+                Assert-JsonInteger (JsonProperty $data $field) "$Case.data.$field"
+            }
+            Assert-JsonBoolean $data.daq_timestamp "$Case.data.daq_timestamp"
+        }
+        'adapter_config_effective' {
+            Assert-JsonKeys $data @('schema_version','config_revision','backend','channel_present','timeout_ms','reconnect_attempts','reconnect_delay_ms','fields_total','fields') "$Case.data"
+            Assert-JsonInteger $data.schema_version "$Case.data.schema_version"
+            if ([decimal]$data.schema_version -lt 1) { throw "$Case schema_version must be positive" }
+            Assert-JsonInteger $data.config_revision "$Case.data.config_revision"
+            Assert-JsonEnum $data.backend @('socketcan','zlg','udp','idle','unknown') "$Case.data.backend"
+            Assert-JsonBoolean $data.channel_present "$Case.data.channel_present"
+            if ($null -ne $data.timeout_ms) { Assert-JsonInteger $data.timeout_ms "$Case.data.timeout_ms" }
+            Assert-JsonInteger $data.reconnect_attempts "$Case.data.reconnect_attempts"
+            Assert-JsonInteger $data.reconnect_delay_ms "$Case.data.reconnect_delay_ms"
+            Assert-JsonInteger $data.fields_total "$Case.data.fields_total"
+            Assert-JsonArray $data.fields "$Case.data.fields"
+            $items = @($data.fields)
+            if ([decimal]$items.Count -gt [decimal]$data.fields_total) { throw "$Case field count exceeds total" }
+            Assert-JsonIndexSequence $items "$Case.data.fields"
+            for ($index = 0; $index -lt $items.Count; $index++) {
+                $entry = $items[$index]
+                $label = "$Case.data.fields[$index]"
+                Assert-JsonKeys $entry @('index','can_id','extended','frame_len','start_bit','width','endian','signed','scale','offset','has_mux','mux_value') $label
+                Assert-JsonInteger $entry.index "$label.index"
+                Assert-JsonInteger $entry.can_id "$label.can_id"
+                Assert-JsonBoolean $entry.extended "$label.extended"
+                Assert-JsonInteger $entry.frame_len "$label.frame_len"
+                Assert-JsonInteger $entry.start_bit "$label.start_bit"
+                Assert-JsonInteger $entry.width "$label.width"
+                Assert-JsonEnum $entry.endian @('little','big','unknown') "$label.endian"
+                Assert-JsonBoolean $entry.signed "$label.signed"
+                if ($null -ne $entry.scale) { Assert-JsonNumber $entry.scale "$label.scale" }
+                if ($null -ne $entry.offset) { Assert-JsonNumber $entry.offset "$label.offset" }
+                Assert-JsonBoolean $entry.has_mux "$label.has_mux"
+                if ($null -ne $entry.mux_value) {
+                    Assert-JsonInteger $entry.mux_value "$label.mux_value" ([decimal]::MinValue)
+                    if (-not $entry.has_mux) { throw "$label mux_value requires has_mux" }
+                }
+            }
+        }
+        'adapter_config_transactions' {
+            Assert-JsonKeys $data @('config_revision','frozen','transactions_total','transactions') "$Case.data"
+            Assert-JsonInteger $data.config_revision "$Case.data.config_revision"
+            Assert-JsonBoolean $data.frozen "$Case.data.frozen"
+            Assert-JsonInteger $data.transactions_total "$Case.data.transactions_total"
+            Assert-JsonArray $data.transactions "$Case.data.transactions"
+            $items = @($data.transactions)
+            if ([decimal]$items.Count -gt [decimal]$data.transactions_total) { throw "$Case transaction count exceeds total" }
+            Assert-JsonIndexSequence $items "$Case.data.transactions"
+            for ($index = 0; $index -lt $items.Count; $index++) {
+                $entry = $items[$index]
+                $label = "$Case.data.transactions[$index]"
+                Assert-JsonKeys $entry @('index','kind','outcome','device_state','open','reviewed','disconnect_required') $label
+                Assert-JsonInteger $entry.index "$label.index"
+                Assert-JsonEnum $entry.kind @('software','device','unknown') "$label.kind"
+                Assert-JsonEnum $entry.outcome @('pending','applied','restored','failed','unknown','aborted','expired_on_restart') "$label.outcome"
+                Assert-JsonEnum $entry.device_state @('unspecified','not_dispatched','confirmed','restored','unknown') "$label.device_state"
+                Assert-JsonBoolean $entry.open "$label.open"
+                Assert-JsonBoolean $entry.reviewed "$label.reviewed"
+                Assert-JsonBoolean $entry.disconnect_required "$label.disconnect_required"
+            }
+        }
+        default { throw "Unhandled assisted read query: $Case" }
+    }
+}
 $exitCode = 1
 try {
     $resolvedBin = [IO.Path]::GetFullPath($BinDir)
@@ -1166,14 +1899,14 @@ try {
         $a2lPath = Resolve-SmokeInput $resolvedBin 'elf-export-golden.a2l' 'fixtures\a2l\elf-export-golden.a2l'
     }
     $editorState = $null; $uiRecord = $null
-    if ($VerifyEditor -or $VerifyAssist) {
+    if ($VerifyEditor -or $VerifyAssist -or $VerifyArchive) {
         $editorState = "$prefix.editor-state"
         if (Test-Path -LiteralPath $editorState) { throw "Editor state directory already exists: $editorState" }
         [void](New-Item -ItemType Directory -Path $editorState)
         Log "VerifyEditor state directory $editorState"
     }
     Log "BinDir=$resolvedBin"; Add-WindowHelper
-    if ($VerifyAssist) {
+    if ($VerifyAssist -or $VerifyArchive) {
         Add-Type -AssemblyName UIAutomationClient
         Add-Type -AssemblyName UIAutomationTypes
         $cliPath = Join-Path $resolvedBin 'openape.exe'
@@ -1193,7 +1926,7 @@ try {
     try {
         [Environment]::SetEnvironmentVariable('OPENAPE_PORT', [string]$script:occupied, 'Process')
         [Environment]::SetEnvironmentVariable('OPENAPE_DAEMON', $null, 'Process'); [Environment]::SetEnvironmentVariable('OPENAPE_UI_DIR', $null, 'Process')
-        $uiArgs = if ($VerifyEditor -or $VerifyAssist) { '--demo --state-dir "{0}"' -f $editorState } else { '--demo' }
+        $uiArgs = if ($VerifyEditor -or $VerifyAssist -or $VerifyArchive) { '--demo --state-dir "{0}"' -f $editorState } else { '--demo' }
         $script:ui = Start-Process -FilePath $uiPath -ArgumentList $uiArgs -WorkingDirectory $resolvedBin `
             -RedirectStandardOutput "$prefix.ui.stdout.log" -RedirectStandardError "$prefix.ui.stderr.log" -PassThru
         # Windows PowerShell needs an open process handle to retrieve ExitCode after exit.
@@ -1202,7 +1935,7 @@ try {
         foreach ($name in @('OPENAPE_PORT', 'OPENAPE_DAEMON', 'OPENAPE_UI_DIR')) { [Environment]::SetEnvironmentVariable($name, $script:saved[$name], 'Process') }
     }
     Log -Level PASS -Message "Started UI PID $($script:ui.Id) with $uiArgs"
-    if ($VerifyEditor -or $VerifyAssist) {
+    if ($VerifyEditor -or $VerifyAssist -or $VerifyArchive) {
         $deadline = [DateTime]::UtcNow.AddSeconds(5)
         do {
             $owned = Proc $script:ui.Id $uiPath
@@ -1221,16 +1954,23 @@ try {
     if ($VerifyAssist) {
         $auditPath = Join-Path $editorState 'write-audit.jsonl'
         Click-UiaLabel $uiRecord $restarted.Record $script:win '本机诊断'
-        foreach ($title in @('健康状态','运行指标','最近故障','工程目录','DAQ 事件')) {
+        $localQueries = @('健康状态','运行指标','最近故障','工程目录','DAQ 事件','通道列表','会话参数','写入审计摘要','当前标定页','适配能力','配置摘要','适配有效值','配置事务')
+        # 13 个诊断按钮会折行；逐项按 UIA 矩形核验可见且位于客户区，不假定同一行或固定坐标。
+        foreach ($title in $localQueries) {
+            $hit = Wait-UiaElement $uiRecord $restarted.Record $script:win $title
+            [void](Convert-RectToClient $script:win $hit.Rect)
+        }
+        foreach ($title in $localQueries) {
             Click-UiaLabel $uiRecord $restarted.Record $script:win $title
             Click-UiaLabel $uiRecord $restarted.Record $script:win "清除${title}结果"
             Log -Level PASS -Message "Local query $title"
         }
+        Log -Level PASS -Message "Local queries verified across wrapped rows: $($localQueries.Count)"
         Click-UiaLabel $uiRecord $restarted.Record $script:win '收起诊断'
         Click-UiaLabel $uiRecord $restarted.Record $script:win '允许一次请求'
         Click-UiaLabel $uiRecord $restarted.Record $script:win '人工接管'
         [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '允许一次请求')
-        $readCases = @("session_health","diagnostics_metrics","diagnostics_faults","project_catalog","daq_events_query")
+        $readCases = @("session_health","diagnostics_metrics","diagnostics_faults","project_catalog","daq_events_query","session_channels_list","session_report","calibration_audit_list","calibration_page_get","adapter_capabilities","configuration_read","adapter_config_effective","adapter_config_transactions")
         $viewCases = @("workbench_pages","workbench_selection","workbench_timeline_cursors")
         foreach ($case in @("reject","disconnect","emergency","status","group","selection","invalid-marker","write","marker","history") + $readCases + $viewCases){
             if ($case -eq 'write') {
@@ -1315,8 +2055,7 @@ try {
                 }
             }
             if ($case -in $readCases) {
-                $result = $row.result.content[0].text | ConvertFrom-Json
-                if ($result.schema_version -ne 1 -or $result.capability.Replace('.','_') -ne $case) { throw "Invalid read result $case" }
+                Assert-AssistedRead $case ([string]$row.result.content[0].text)
             }
             if ($case -in $viewCases) {
                 $viewResult = $row.result.content[0].text | ConvertFrom-Json
@@ -1535,6 +2274,7 @@ try {
         }
         Log -Level PASS -Message 'Restored floating layout across processes without approval or writes'
     }
+    if ($VerifyArchive) { Verify-ExperimentArchive $uiPath $cliPath $prefix }
     if ($VerifyWorkspace) { Verify-Workspace $uiPath $cliPath $prefix $replayPath $dbcPath $a2lPath }
     if ($VerifyAdvanced) { Verify-Advanced $uiPath $cliPath $prefix }
     if (-not $script:listener.Server.IsBound -or ([Net.IPEndPoint]$script:listener.LocalEndpoint).Port -ne $script:occupied) { throw 'Occupied-port listener was affected' }

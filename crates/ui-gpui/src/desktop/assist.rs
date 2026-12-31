@@ -157,6 +157,7 @@ pub(super) struct Panel {
     safety: Safety,
     selection: Option<(Entity<editor::Form>, String)>,
     layout: Option<(openape_desktop_source::project::Layout, bool)>,
+    experiment: Option<(u64, String, PathBuf)>,
     export: Option<(openape_desktop_source::project::ExportPreview, PathBuf)>,
     report: Option<(Vec<PathBuf>, PathBuf)>,
 }
@@ -278,7 +279,7 @@ impl Workspace {
     pub(super) fn diagnostics_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         use gpui::component::button::Button;
         let panel = &self.assist;
-        let mut row = h_flex().gap_2().px_4().child("主通道 · 只读");
+        let mut row = h_flex().flex_wrap().gap_2().px_4().child("主通道 · 只读");
         if !panel.reading
             && panel.waiting.is_none()
             && panel.pending.is_none()
@@ -290,6 +291,14 @@ impl Workspace {
                 (ReadKind::DiagnosticsFaults, "最近故障"),
                 (ReadKind::ProjectCatalog, "工程目录"),
                 (ReadKind::DaqEventsQuery, "DAQ 事件"),
+                (ReadKind::AdapterConfigTransactions, "配置事务"),
+                (ReadKind::AdapterConfigEffective, "适配有效值"),
+                (ReadKind::ConfigurationRead, "配置摘要"),
+                (ReadKind::AdapterCapabilities, "适配能力"),
+                (ReadKind::CalibrationPageGet, "当前标定页"),
+                (ReadKind::CalibrationAuditList, "写入审计摘要"),
+                (ReadKind::SessionReport, "会话参数"),
+                (ReadKind::SessionChannelsList, "通道列表"),
             ] {
                 row = row.child(
                     Button::new(kind.capability())
@@ -477,6 +486,19 @@ impl Workspace {
                                 data.chart_hidden(),
                             ));
                         }
+                        if capability == "experiment.publish" {
+                            panel.experiment = view.archive.read(cx).approval(cx);
+                            if let Some((_, digest, path)) = &panel.experiment {
+                                label = format!("发布试验归档 · {} · {}", path.display(), digest);
+                                parameters.push(Parameter::new("sha256", digest.clone()));
+                                parameters.push(Parameter::new(
+                                    "destination",
+                                    path.display().to_string(),
+                                ));
+                            } else {
+                                failure = Some("请在试验归档中预览材料并填写输出目录".into());
+                            }
+                        }
                         if capability == "project.publish" {
                             if let Some((prepared, path)) =
                                 view.settings.read(cx).prepared_snapshot(cx)
@@ -542,7 +564,11 @@ impl Workspace {
                             assist_intent(
                                 id,
                                 capability,
-                                report || capability == "project.publish",
+                                report
+                                    || matches!(
+                                        capability,
+                                        "project.publish" | "experiment.publish"
+                                    ),
                                 label.clone(),
                                 parameters,
                                 intent.scalar_change(),
@@ -635,6 +661,18 @@ impl Workspace {
         let mut failure = None;
         let mut report_execution = None;
         let mut publish = None;
+        let mut experiment = None;
+        if accept && intent.capability() == "experiment.publish" {
+            experiment = panel.experiment.take().and_then(|snapshot| {
+                self.archive
+                    .update(cx, |archive, cx| archive.take_approved(&snapshot, cx))
+                    .map(|prepared| (prepared, snapshot.2))
+            });
+            if experiment.is_none() {
+                accept = false;
+                failure = Some("试验归档预览或路径已变化，请重新确认".into());
+            }
+        }
         let layout = panel.layout.take();
         let selection = panel.selection.take();
         if accept
@@ -839,6 +877,9 @@ impl Workspace {
         } else {
             tokio::spawn(async move {
                 if accept {
+                    if let Some((prepared, path)) = experiment {
+                        return intent.publish_experiment(prepared, path, rx).await;
+                    }
                     if let Some((prepared, path)) = publish {
                         return intent.publish(prepared, path, rx).await;
                     }

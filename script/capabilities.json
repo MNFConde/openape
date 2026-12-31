@@ -126,21 +126,106 @@
       "title": "通道列表",
       "summary": "列出本机总线通道，区分不支持枚举与空列表。",
       "human": [
-        {"kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "probe", "detail": "openape probe bus 列出本机通道"}
+        {
+          "kind": "cli",
+          "entry": "crates/cli/src/main.rs",
+          "symbol": "probe",
+          "detail": "openape probe bus 列出本机通道"
+        },
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/assist.rs",
+          "symbol": "Workspace::query_local",
+          "detail": "本机诊断 → 通道列表"
+        }
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "尚无 MCP 工具，登记至 P10.14 存量能力补齐。"},
+      "mcp": {
+        "status": "implemented",
+        "tool": "session_channels_list",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN",
+            "MCP_READ_ARGUMENT",
+            "MCP_READ_TIMEOUT",
+            "MCP_READ_UNAVAILABLE",
+            "MCP_READ_REJECTED",
+            "MCP_READ_TOO_LARGE",
+            "MCP_READ_FAILED"
+          ]
+        }
+      },
       "cli": [
-        {"command": "openape probe bus", "kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "probe", "detail": "列出本机通道"},
-        {"command": "openape probe bus --json", "kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "probe", "detail": "结构化通道列表"}
+        {
+          "command": "openape probe bus",
+          "kind": "cli",
+          "entry": "crates/cli/src/main.rs",
+          "symbol": "probe",
+          "detail": "列出本机通道"
+        },
+        {
+          "command": "openape probe bus --json",
+          "kind": "cli",
+          "entry": "crates/cli/src/main.rs",
+          "symbol": "probe",
+          "detail": "结构化通道列表"
+        }
       ],
-      "contract": {"input": "可省略 --channel；省略时只列本机通道。", "result": "通道清单；不支持枚举的后端明确标记而非返回空列表。", "errors": ["FaultCode 1xxx 总线域", "不支持枚举与空列表区分"]},
-      "permissions": {"interaction_lease": false, "write_lease": false, "human_confirmation": false, "notes": "只读；直连或经 daemon 探测，不碰 ECU。"},
-      "operation_events": {"status": "gap", "current": "无统一操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "只读能力事件与可见性按 P10.05b 接入。"},
-      "diagnostics": ["FaultCode 1xxx", "不支持枚举标记", "空列表与失败区分"],
-      "examples": ["openape probe bus", "openape --json probe bus"],
+      "contract": {
+        "input": "可省略 --channel；省略时只列本机通道。",
+        "result": "通道清单；不支持枚举的后端明确标记而非返回空列表。",
+        "errors": [
+          "FaultCode 1xxx 总线域",
+          "不支持枚举与空列表区分"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "只读；直连或经 daemon 探测，不碰 ECU。 MCP 仅查询主通道，逐次人工确认后返回脱敏摘要。"
+      },
+      "operation_events": {
+        "status": "partial",
+        "current": "本机协作栏显示来源、进度、历史与审计。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+      },
+      "diagnostics": [
+        "FaultCode 1xxx",
+        "不支持枚举标记",
+        "空列表与失败区分"
+      ],
+      "examples": [
+        "openape probe bus",
+        "openape --json probe bus",
+        "openape mcp → tools/call session_channels_list {}"
+      ],
       "tests": [
-        {"path": "crates/cli/tests/e2e.rs", "name": "probe_bus_lists_and_inspects_channels"},
-        {"path": "crates/daemon/src/service.rs", "name": "zlg_reports_unavailable_discovery_without_opening_hardware"}
+        {
+          "path": "crates/cli/tests/e2e.rs",
+          "name": "probe_bus_lists_and_inspects_channels"
+        },
+        {
+          "path": "crates/daemon/src/service.rs",
+          "name": "zlg_reports_unavailable_discovery_without_opening_hardware"
+        },
+        {
+          "path": "crates/desktop-source/src/assist_read.rs",
+          "name": "extra_query_ids_match_the_desktop_contract"
+        }
       ]
     },
     {
@@ -274,20 +359,97 @@
       "title": "会话报告",
       "summary": "返回当前连接、来源与工程状态报告。",
       "human": [
-        {"kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "doctor", "detail": "经 Session/GetSession 读取会话报告"}
+        {
+          "kind": "cli",
+          "entry": "crates/cli/src/main.rs",
+          "symbol": "doctor",
+          "detail": "经 Session/GetSession 读取会话报告"
+        },
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/assist.rs",
+          "symbol": "Workspace::query_local",
+          "detail": "本机诊断 → 会话参数"
+        }
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "尚无 MCP 工具，登记至 P10.14。"},
+      "mcp": {
+        "status": "implemented",
+        "tool": "session_report",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN",
+            "MCP_READ_ARGUMENT",
+            "MCP_READ_TIMEOUT",
+            "MCP_READ_UNAVAILABLE",
+            "MCP_READ_REJECTED",
+            "MCP_READ_TOO_LARGE",
+            "MCP_READ_FAILED"
+          ]
+        }
+      },
       "cli": [
-        {"command": "openape doctor --daemon", "kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "doctor", "detail": "读取 daemon 会话报告"}
+        {
+          "command": "openape doctor --daemon",
+          "kind": "cli",
+          "entry": "crates/cli/src/main.rs",
+          "symbol": "doctor",
+          "detail": "读取 daemon 会话报告"
+        }
       ],
-      "contract": {"input": "无参数。", "result": "SessionReport：连接状态、通道、来源和工程装载信息。", "errors": ["FaultCode 4000 段", "daemon 不可达"]},
-      "permissions": {"interaction_lease": false, "write_lease": false, "human_confirmation": false, "notes": "只读会话状态，不申请写权。"},
-      "operation_events": {"status": "gap", "current": "无统一操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "会话状态变化事件按 P10.05b 接入。"},
-      "diagnostics": ["SessionReport 字段", "FaultCode 4xxx"],
-      "examples": ["openape doctor --daemon"],
+      "contract": {
+        "input": "无参数。",
+        "result": "SessionReport：连接状态、通道、来源和工程装载信息。",
+        "errors": [
+          "FaultCode 4000 段",
+          "daemon 不可达"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "只读会话状态，不申请写权。 MCP 仅查询主通道，逐次人工确认后返回脱敏摘要。"
+      },
+      "operation_events": {
+        "status": "partial",
+        "current": "本机协作栏显示来源、进度、历史与审计。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+      },
+      "diagnostics": [
+        "SessionReport 字段",
+        "FaultCode 4xxx"
+      ],
+      "examples": [
+        "openape doctor --daemon",
+        "openape mcp → tools/call session_report {}"
+      ],
       "tests": [
-        {"path": "crates/daemon/tests/service.rs", "name": "the_service_answers_over_an_attached_channel"},
-        {"path": "crates/cli/tests/demo_diagnostics.rs", "name": "doctor_reports_independent_failures_without_contacting_hardware"}
+        {
+          "path": "crates/daemon/tests/service.rs",
+          "name": "the_service_answers_over_an_attached_channel"
+        },
+        {
+          "path": "crates/cli/tests/demo_diagnostics.rs",
+          "name": "doctor_reports_independent_failures_without_contacting_hardware"
+        },
+        {
+          "path": "crates/desktop-source/src/assist_read.rs",
+          "name": "extra_query_ids_match_the_desktop_contract"
+        }
       ]
     },
     {
@@ -887,20 +1049,97 @@
       "title": "查询当前标定页",
       "summary": "读取 ECU 当前标定页。",
       "human": [
-        {"kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "page", "detail": "openape page get"}
+        {
+          "kind": "cli",
+          "entry": "crates/cli/src/main.rs",
+          "symbol": "page",
+          "detail": "openape page get"
+        },
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/assist.rs",
+          "symbol": "Workspace::query_local",
+          "detail": "本机诊断 → 当前标定页"
+        }
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "尚无 MCP 工具，登记至 P10.14。"},
+      "mcp": {
+        "status": "implemented",
+        "tool": "calibration_page_get",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN",
+            "MCP_READ_ARGUMENT",
+            "MCP_READ_TIMEOUT",
+            "MCP_READ_UNAVAILABLE",
+            "MCP_READ_REJECTED",
+            "MCP_READ_TOO_LARGE",
+            "MCP_READ_FAILED"
+          ]
+        }
+      },
       "cli": [
-        {"command": "openape page get --channel <ch> ...", "kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "page", "detail": "查询当前页"}
+        {
+          "command": "openape page get --channel <ch> ...",
+          "kind": "cli",
+          "entry": "crates/cli/src/main.rs",
+          "symbol": "page",
+          "detail": "查询当前页"
+        }
       ],
-      "contract": {"input": "channel/tx-id/rx-id/timeout；经 daemon 时带写权。", "result": "当前标定页号与通道。", "errors": ["FaultCode 1xxx/2xxx", "写权占用"]},
-      "permissions": {"interaction_lease": true, "write_lease": true, "human_confirmation": false, "notes": "经 daemon 使用临时写权租约。"},
-      "operation_events": {"status": "gap", "current": "无统一操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "标定页查询事件按 P10.05b 接入。"},
-      "diagnostics": ["FaultCode 2xxx", "写权占用"],
-      "examples": ["openape page get --channel can0"],
+      "contract": {
+        "input": "CLI 指定直连参数或 daemon 地址，桌面与 MCP 固定主通道。",
+        "result": "当前标定页号与通道。",
+        "errors": [
+          "FaultCode 1xxx/2xxx",
+          "交互占用或设备不支持"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": true,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "daemon 持有独占链路并检查交互归属，向 ECU 发出读页命令。MCP 须逐次人工批准，不申请写权。"
+      },
+      "operation_events": {
+        "status": "partial",
+        "current": "本机协作栏显示来源、进度、历史与审计。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+      },
+      "diagnostics": [
+        "FaultCode 2xxx",
+        "写权占用"
+      ],
+      "examples": [
+        "openape page get --channel can0",
+        "openape mcp → tools/call calibration_page_get {}"
+      ],
       "tests": [
-        {"path": "crates/cli/tests/calibration_cli.rs", "name": "page_set_and_get_round_trip"},
-        {"path": "crates/cli/tests/lease_via_daemon.rs", "name": "page_set_and_diff_carry_and_release_their_leases"}
+        {
+          "path": "crates/cli/tests/calibration_cli.rs",
+          "name": "page_set_and_get_round_trip"
+        },
+        {
+          "path": "crates/cli/tests/lease_via_daemon.rs",
+          "name": "page_set_and_diff_carry_and_release_their_leases"
+        },
+        {
+          "path": "crates/desktop-source/src/assist_read.rs",
+          "name": "extra_query_ids_match_the_desktop_contract"
+        }
       ]
     },
     {
@@ -952,20 +1191,87 @@
       "domain": "calibration",
       "title": "写入审计列表",
       "summary": "列出 daemon 当前会话的写入审计记录。",
-      "human": [],
-      "human_gap": "P10.14",
+      "human": [
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/assist.rs",
+          "symbol": "Workspace::query_local",
+          "detail": "本机诊断 → 写入审计摘要"
+        }
+      ],
       "human_note": "daemon 暴露 Write/ListAudit，但当前 CLI/桌面未提供审计列表入口；登记至 P10.14。",
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "尚无 MCP 工具，登记至 P10.14。"},
+      "mcp": {
+        "status": "implemented",
+        "tool": "calibration_audit_list",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN",
+            "MCP_READ_ARGUMENT",
+            "MCP_READ_TIMEOUT",
+            "MCP_READ_UNAVAILABLE",
+            "MCP_READ_REJECTED",
+            "MCP_READ_TOO_LARGE",
+            "MCP_READ_FAILED"
+          ]
+        }
+      },
       "cli": [],
       "cli_note": "写回执只含当次审计；无独立 audit 子命令。",
-      "contract": {"input": "无参数。", "result": "AuditList：actor、symbol、address、before/after 与时刻。", "errors": ["状态目录不可写", "FaultCode 4xxx"]},
-      "permissions": {"interaction_lease": false, "write_lease": false, "human_confirmation": false, "notes": "只读审计列表。"},
-      "operation_events": {"status": "gap", "current": "审计写入存在，但列表查询无统一操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "审计回查事件按 P10.05b 接入。"},
-      "diagnostics": ["write-audit.jsonl", "快照目录", "重启保留历史"],
-      "examples": ["经 gRPC Write/ListAudit 读取当前审计"],
+      "contract": {
+        "input": "无参数。",
+        "result": "AuditList：actor、symbol、address、before/after 与时刻。",
+        "errors": [
+          "状态目录不可写",
+          "FaultCode 4xxx"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "只读审计列表。 MCP 仅查询主通道，逐次人工确认后返回脱敏摘要。"
+      },
+      "operation_events": {
+        "status": "partial",
+        "current": "本机协作栏显示来源、进度、历史与审计。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+      },
+      "diagnostics": [
+        "write-audit.jsonl",
+        "快照目录",
+        "重启保留历史"
+      ],
+      "examples": [
+        "经 gRPC Write/ListAudit 读取当前审计",
+        "openape mcp → tools/call calibration_audit_list {}"
+      ],
       "tests": [
-        {"path": "crates/daemon/tests/service.rs", "name": "write_memory_goes_through_the_daemon_and_leaves_an_audit_record"},
-        {"path": "crates/daemon/tests/demo.rs", "name": "restart_keeps_past_audit_without_replaying_its_write"}
+        {
+          "path": "crates/daemon/tests/service.rs",
+          "name": "write_memory_goes_through_the_daemon_and_leaves_an_audit_record"
+        },
+        {
+          "path": "crates/daemon/tests/demo.rs",
+          "name": "restart_keeps_past_audit_without_replaying_its_write"
+        },
+        {
+          "path": "crates/desktop-source/src/assist_read.rs",
+          "name": "extra_query_ids_match_the_desktop_contract"
+        }
       ]
     },
     {
@@ -1199,20 +1505,98 @@
       "title": "适配能力查询",
       "summary": "查询已装配来源声明的能力与版本化接入协商信息。",
       "human": [
-        {"kind": "cli", "entry": "crates/cli/src/interactive.rs", "symbol": "Session::call", "detail": "openape session op=capabilities"}
+        {
+          "kind": "cli",
+          "entry": "crates/cli/src/interactive.rs",
+          "symbol": "Session::call",
+          "detail": "openape session op=capabilities"
+        },
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/assist.rs",
+          "symbol": "Workspace::query_local",
+          "detail": "本机诊断 → 适配能力"
+        }
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "尚无 MCP 工具，登记至 P10.14。"},
+      "mcp": {
+        "status": "implemented",
+        "tool": "adapter_capabilities",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN",
+            "MCP_READ_ARGUMENT",
+            "MCP_READ_TIMEOUT",
+            "MCP_READ_UNAVAILABLE",
+            "MCP_READ_REJECTED",
+            "MCP_READ_TOO_LARGE",
+            "MCP_READ_FAILED"
+          ]
+        }
+      },
       "cli": [
-        {"command": "openape session（op=capabilities）", "kind": "cli", "entry": "crates/cli/src/interactive.rs", "symbol": "Session::call", "detail": "查询适配能力"}
+        {
+          "command": "openape session（op=capabilities）",
+          "kind": "cli",
+          "entry": "crates/cli/src/interactive.rs",
+          "symbol": "Session::call",
+          "detail": "查询适配能力"
+        }
       ],
-      "contract": {"input": "无参数。", "result": "AdapterCapabilities：来源能力、版本与协商结果。", "errors": ["未声明能力拒绝调用", "FaultCode 4xxx"]},
-      "permissions": {"interaction_lease": false, "write_lease": false, "human_confirmation": false, "notes": "只读能力声明。"},
-      "operation_events": {"status": "gap", "current": "无统一操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "能力查询事件按 P10.05b 接入。"},
-      "diagnostics": ["能力标签", "未声明拒绝", "协商版本"],
-      "examples": ["openape session → {\"request_id\":1,\"op\":\"capabilities\"}"],
+      "contract": {
+        "input": "无参数。",
+        "result": "AdapterCapabilities：来源能力、版本与协商结果。",
+        "errors": [
+          "未声明能力拒绝调用",
+          "FaultCode 4xxx"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "只读能力声明。 MCP 仅查询主通道，逐次人工确认后返回脱敏摘要。"
+      },
+      "operation_events": {
+        "status": "partial",
+        "current": "本机协作栏显示来源、进度、历史与审计。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+      },
+      "diagnostics": [
+        "能力标签",
+        "未声明拒绝",
+        "协商版本"
+      ],
+      "examples": [
+        "openape session → {\"request_id\":1,\"op\":\"capabilities\"}",
+        "openape mcp → tools/call adapter_capabilities {}"
+      ],
       "tests": [
-        {"path": "crates/daemon/tests/adapter.rs", "name": "a_new_service_declares_its_capabilities_and_negotiates"},
-        {"path": "crates/daemon/tests/adapter.rs", "name": "a_new_client_on_an_old_service_only_accepts_the_equivalent_projection"}
+        {
+          "path": "crates/daemon/tests/adapter.rs",
+          "name": "a_new_service_declares_its_capabilities_and_negotiates"
+        },
+        {
+          "path": "crates/daemon/tests/adapter.rs",
+          "name": "a_new_client_on_an_old_service_only_accepts_the_equivalent_projection"
+        },
+        {
+          "path": "crates/desktop-source/src/assist_read.rs",
+          "name": "extra_query_ids_match_the_desktop_contract"
+        }
       ]
     },
     {
@@ -1329,19 +1713,94 @@
       "title": "有效配置查询",
       "summary": "读取已发布有效配置、修订号、摘要与来源。",
       "human": [
-        {"kind": "cli", "entry": "crates/cli/src/interactive.rs", "symbol": "Session::call", "detail": "openape session op=effective"}
+        {
+          "kind": "cli",
+          "entry": "crates/cli/src/interactive.rs",
+          "symbol": "Session::call",
+          "detail": "openape session op=effective"
+        },
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/assist.rs",
+          "symbol": "Workspace::query_local",
+          "detail": "本机诊断 → 适配有效值"
+        }
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "尚无 MCP 工具，登记至 P10.14。"},
+      "mcp": {
+        "status": "implemented",
+        "tool": "adapter_config_effective",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN",
+            "MCP_READ_ARGUMENT",
+            "MCP_READ_TIMEOUT",
+            "MCP_READ_UNAVAILABLE",
+            "MCP_READ_REJECTED",
+            "MCP_READ_TOO_LARGE",
+            "MCP_READ_FAILED"
+          ]
+        }
+      },
       "cli": [
-        {"command": "openape session（op=effective）", "kind": "cli", "entry": "crates/cli/src/interactive.rs", "symbol": "Session::call", "detail": "读取有效配置与代次"}
+        {
+          "command": "openape session（op=effective）",
+          "kind": "cli",
+          "entry": "crates/cli/src/interactive.rs",
+          "symbol": "Session::call",
+          "detail": "读取有效配置与代次"
+        }
       ],
-      "contract": {"input": "无参数。", "result": "EffectiveAdapterConfig：配置、revision、digest、instance_id/epoch 与来源。", "errors": ["FaultCode 4xxx", "配置未初始化"]},
-      "permissions": {"interaction_lease": false, "write_lease": false, "human_confirmation": false, "notes": "只读配置视图。"},
-      "operation_events": {"status": "gap", "current": "无统一操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "有效配置查询事件按 P10.05b 接入。"},
-      "diagnostics": ["revision", "digest", "来源字段"],
-      "examples": ["openape session → {\"request_id\":2,\"op\":\"effective\"}"],
+      "contract": {
+        "input": "无参数。",
+        "result": "EffectiveAdapterConfig：配置、revision、digest、instance_id/epoch 与来源。",
+        "errors": [
+          "FaultCode 4xxx",
+          "配置未初始化"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "只读配置视图。 MCP 仅查询主通道，逐次人工确认后返回脱敏摘要。"
+      },
+      "operation_events": {
+        "status": "partial",
+        "current": "本机协作栏显示来源、进度、历史与审计。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+      },
+      "diagnostics": [
+        "revision",
+        "digest",
+        "来源字段"
+      ],
+      "examples": [
+        "openape session → {\"request_id\":2,\"op\":\"effective\"}",
+        "openape mcp → tools/call adapter_config_effective {}"
+      ],
       "tests": [
-        {"path": "crates/daemon/tests/config_tx.rs", "name": "concurrent_commits_and_effective_readbacks_stay_on_one_published_config"}
+        {
+          "path": "crates/daemon/tests/config_tx.rs",
+          "name": "concurrent_commits_and_effective_readbacks_stay_on_one_published_config"
+        },
+        {
+          "path": "crates/desktop-source/src/assist_read.rs",
+          "name": "extra_query_ids_match_the_desktop_contract"
+        }
       ]
     },
     {
@@ -1371,20 +1830,98 @@
       "title": "配置事务列表",
       "summary": "查询配置变更事务历史与状态。",
       "human": [
-        {"kind": "cli", "entry": "crates/cli/src/interactive.rs", "symbol": "Session::call", "detail": "openape session op=transactions"}
+        {
+          "kind": "cli",
+          "entry": "crates/cli/src/interactive.rs",
+          "symbol": "Session::call",
+          "detail": "openape session op=transactions"
+        },
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/assist.rs",
+          "symbol": "Workspace::query_local",
+          "detail": "本机诊断 → 配置事务"
+        }
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "尚无 MCP 工具，登记至 P10.14。"},
+      "mcp": {
+        "status": "implemented",
+        "tool": "adapter_config_transactions",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN",
+            "MCP_READ_ARGUMENT",
+            "MCP_READ_TIMEOUT",
+            "MCP_READ_UNAVAILABLE",
+            "MCP_READ_REJECTED",
+            "MCP_READ_TOO_LARGE",
+            "MCP_READ_FAILED"
+          ]
+        }
+      },
       "cli": [
-        {"command": "openape session（op=transactions）", "kind": "cli", "entry": "crates/cli/src/interactive.rs", "symbol": "Session::call", "detail": "查询配置事务"}
+        {
+          "command": "openape session（op=transactions）",
+          "kind": "cli",
+          "entry": "crates/cli/src/interactive.rs",
+          "symbol": "Session::call",
+          "detail": "查询配置事务"
+        }
       ],
-      "contract": {"input": "无参数。", "result": "ConfigTransactionList：事务、修订、操作 ID、状态与设备侧结果。", "errors": ["FaultCode 4xxx", "状态目录不可用"]},
-      "permissions": {"interaction_lease": false, "write_lease": false, "human_confirmation": false, "notes": "只读历史查询。"},
-      "operation_events": {"status": "gap", "current": "事务历史存在，无统一操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "事务回查事件按 P10.05b 接入。"},
-      "diagnostics": ["transaction 状态", "设备侧结果", "operation_id 去重"],
-      "examples": ["openape session → {\"request_id\":8,\"op\":\"transactions\"}"],
+      "contract": {
+        "input": "无参数。",
+        "result": "ConfigTransactionList：事务、修订、操作 ID、状态与设备侧结果。",
+        "errors": [
+          "FaultCode 4xxx",
+          "状态目录不可用"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "只读历史查询。 MCP 仅查询主通道，逐次人工确认后返回脱敏摘要。"
+      },
+      "operation_events": {
+        "status": "partial",
+        "current": "本机协作栏显示来源、进度、历史与审计。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+      },
+      "diagnostics": [
+        "transaction 状态",
+        "设备侧结果",
+        "operation_id 去重"
+      ],
+      "examples": [
+        "openape session → {\"request_id\":8,\"op\":\"transactions\"}",
+        "openape mcp → tools/call adapter_config_transactions {}"
+      ],
       "tests": [
-        {"path": "crates/daemon/tests/config_tx.rs", "name": "concurrent_commits_and_effective_readbacks_stay_on_one_published_config"},
-        {"path": "crates/daemon/tests/config_tx.rs", "name": "a_missing_state_dir_refuses_the_commit_instead_of_publishing_untracked"}
+        {
+          "path": "crates/daemon/tests/config_tx.rs",
+          "name": "concurrent_commits_and_effective_readbacks_stay_on_one_published_config"
+        },
+        {
+          "path": "crates/daemon/tests/config_tx.rs",
+          "name": "a_missing_state_dir_refuses_the_commit_instead_of_publishing_untracked"
+        },
+        {
+          "path": "crates/desktop-source/src/assist_read.rs",
+          "name": "extra_query_ids_match_the_desktop_contract"
+        }
       ]
     },
     {
@@ -1393,20 +1930,97 @@
       "title": "读取运行配置",
       "summary": "读取 daemon 当前有效连接与来源配置。",
       "human": [
-        {"kind": "desktop-source", "entry": "crates/desktop-source/src/settings.rs", "symbol": "execute", "detail": "Action::Inspect 读取有效配置"},
-        {"kind": "desktop-ui", "entry": "crates/ui-gpui/src/desktop/settings.rs", "symbol": "Settings::render", "detail": "配置面板展示"}
+        {
+          "kind": "desktop-source",
+          "entry": "crates/desktop-source/src/settings.rs",
+          "symbol": "execute",
+          "detail": "Action::Inspect 读取有效配置"
+        },
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/settings.rs",
+          "symbol": "Settings::render",
+          "detail": "配置面板展示"
+        },
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/assist.rs",
+          "symbol": "Workspace::query_local",
+          "detail": "本机诊断 → 配置摘要"
+        }
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "尚无 MCP 工具，登记至 P10.14。"},
+      "mcp": {
+        "status": "implemented",
+        "tool": "configuration_read",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN",
+            "MCP_READ_ARGUMENT",
+            "MCP_READ_TIMEOUT",
+            "MCP_READ_UNAVAILABLE",
+            "MCP_READ_REJECTED",
+            "MCP_READ_TOO_LARGE",
+            "MCP_READ_FAILED"
+          ]
+        }
+      },
       "cli": [],
       "cli_note": "无 get-config 子命令；桌面配置面板与 openape session effective 可查看配置。",
-      "contract": {"input": "无参数。", "result": "EffectiveConfig：后端、通道、XCP/UDP、DAQ 事件与地址扩展。", "errors": ["配置读取失败", "FaultCode 4xxx"]},
-      "permissions": {"interaction_lease": false, "write_lease": false, "human_confirmation": false, "notes": "只读配置。"},
-      "operation_events": {"status": "gap", "current": "无统一操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "配置读取事件按 P10.05b 接入。"},
-      "diagnostics": ["EffectiveConfig 字段", "配置来源"],
-      "examples": ["桌面打开配置面板刷新", "经 Configuration/GetConfig 读取"],
+      "contract": {
+        "input": "无参数。",
+        "result": "EffectiveConfig：后端、通道、XCP/UDP、DAQ 事件与地址扩展。",
+        "errors": [
+          "配置读取失败",
+          "FaultCode 4xxx"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "只读配置。 MCP 仅查询主通道，逐次人工确认后返回脱敏摘要。"
+      },
+      "operation_events": {
+        "status": "partial",
+        "current": "本机协作栏显示来源、进度、历史与审计。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+      },
+      "diagnostics": [
+        "EffectiveConfig 字段",
+        "配置来源"
+      ],
+      "examples": [
+        "桌面打开配置面板刷新",
+        "经 Configuration/GetConfig 读取",
+        "openape mcp → tools/call configuration_read {}"
+      ],
       "tests": [
-        {"path": "crates/desktop-source/tests/settings.rs", "name": "every_action_uses_the_expected_loopback_rpc_and_returns_project_details"},
-        {"path": "crates/daemon/src/configuration.rs", "name": "readback_honours_cli_and_rejection_is_atomic"}
+        {
+          "path": "crates/desktop-source/tests/settings.rs",
+          "name": "every_action_uses_the_expected_loopback_rpc_and_returns_project_details"
+        },
+        {
+          "path": "crates/daemon/src/configuration.rs",
+          "name": "readback_honours_cli_and_rejection_is_atomic"
+        },
+        {
+          "path": "crates/desktop-source/src/assist_read.rs",
+          "name": "extra_query_ids_match_the_desktop_contract"
+        }
       ]
     },
     {
@@ -2841,6 +3455,94 @@
         {
           "path": "crates/desktop-source/tests/dual_channel/assisted.rs",
           "name": "approved_files_use_local_targets_and_hide_paths"
+        }
+      ]
+    },
+    {
+      "id": "experiment.publish",
+      "domain": "experiment",
+      "title": "发布已预览的试验归档",
+      "summary": "复核材料、发布冻结快照并独立重开验证。",
+      "human": [
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/experiment.rs",
+          "symbol": "publish",
+          "detail": "试验归档批准并发布"
+        }
+      ],
+      "mcp": {
+        "status": "implemented",
+        "tool": "experiment_publish",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN"
+          ]
+        }
+      },
+      "cli": [],
+      "cli_note": "桌面持有预览清单和导出路径。",
+      "contract": {
+        "input": "无参数，必须有桌面已核对的导出预览。",
+        "result": "返回发布与复核状态及归档 SHA-256。",
+        "errors": [
+          "MCP_ARGUMENT",
+          "MCP_DENIED",
+          "MCP_OFFLINE",
+          "MCP_EXPIRED",
+          "MCP_STOP",
+          "MCP_UNKNOWN"
+        ]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "材料及输出目录仅由人工指定，重新验证审批快照并核对连接。"
+      },
+      "operation_events": {
+        "status": "partial",
+        "current": "桌面协作栏显示导出意图、人工确认与回执。",
+        "gap": "P10.05b",
+        "owner": "P10.05b",
+        "note": "统一操作事件、序号、历史回查与断连重同步按 P10.05b 补齐。"
+      },
+      "diagnostics": [
+        "MCP_ARGUMENT",
+        "MCP_DENIED",
+        "MCP_OFFLINE",
+        "MCP_EXPIRED",
+        "MCP_STOP",
+        "MCP_UNKNOWN"
+      ],
+      "examples": [
+        "试验归档 → 读取并预览 → 批准并发布",
+        "桌面预览后调用 experiment_publish {} 并人工批准"
+      ],
+      "tests": [
+        {
+          "path": "crates/desktop-source/src/archive/draft.rs",
+          "name": "assisted_publication_requires_live_approval_and_reopens_without_paths"
+        },
+        {
+          "path": "crates/desktop-source/src/archive/draft.rs",
+          "name": "selection_file_previews_and_publishes_exact_snapshot"
+        },
+        {
+          "path": "crates/desktop-source/src/archive/draft.rs",
+          "name": "blocks_unsupported_axes_and_post_approval_changes"
         }
       ]
     },

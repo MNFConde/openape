@@ -7,6 +7,7 @@
 //! 成功结果使用固定白名单字段的 JSON 信封，并对自由文本、路径、凭据样式文本做
 //! 稳定脱敏与截断。协议错误只返回固定错误码，不透传原始 gRPC 状态消息。
 
+mod extra;
 use openape_proto as p;
 use serde::Serialize;
 use std::time::Duration;
@@ -68,11 +69,27 @@ const SENSITIVE_KEYS: &[&str] = &[
     "x-openape-lease",
 ];
 
-/// 人工批准后可执行的五种固定只读查询。
+/// 人工批准后可执行的固定只读查询。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadKind {
     /// `Session/Health`。
     SessionHealth,
+    /// 配置事务。
+    AdapterConfigTransactions,
+    /// 适配有效值。
+    AdapterConfigEffective,
+    /// 配置摘要。
+    ConfigurationRead,
+    /// 适配能力。
+    AdapterCapabilities,
+    /// 当前标定页。
+    CalibrationPageGet,
+    /// 写入审计摘要。
+    CalibrationAuditList,
+    /// 会话参数。
+    SessionReport,
+    /// 通道列表。
+    SessionChannelsList,
     /// `Metrics/GetMetrics`。
     DiagnosticsMetrics,
     /// `Project/ListFaults`。
@@ -88,6 +105,14 @@ impl ReadKind {
     #[must_use]
     pub const fn capability(self) -> &'static str {
         match self {
+            Self::SessionChannelsList => "session.channels.list",
+            Self::SessionReport => "session.report",
+            Self::CalibrationAuditList => "calibration.audit_list",
+            Self::CalibrationPageGet => "calibration.page_get",
+            Self::AdapterCapabilities => "adapter.capabilities",
+            Self::ConfigurationRead => "configuration.read",
+            Self::AdapterConfigEffective => "adapter.config_effective",
+            Self::AdapterConfigTransactions => "adapter.config_transactions",
             Self::SessionHealth => "session.health",
             Self::DiagnosticsMetrics => "diagnostics.metrics",
             Self::DiagnosticsFaults => "diagnostics.faults",
@@ -168,6 +193,7 @@ async fn read_inner(port: u16, kind: ReadKind) -> Result<String, String> {
                 .into_inner();
             render_events(reply)
         }
+        other => extra::read(channel, other).await,
     }
 }
 
@@ -641,7 +667,12 @@ fn catalog_item(item: p::ProjectItem, sanitizer: &mut Sanitizer) -> CatalogItem 
         id: sanitizer.text(&item.id, MAX_IDENTIFIER_CHARS),
         name: sanitizer.text(&item.name, MAX_IDENTIFIER_CHARS),
         alias: sanitizer.text(&item.alias, MAX_IDENTIFIER_CHARS),
-        address: sanitizer.text(&item.address, MAX_SHORT_TEXT_CHARS),
+        address: if item.address.is_empty() {
+            String::new()
+        } else {
+            sanitizer.flags.redacted = true;
+            REDACTED.to_owned()
+        },
         data_type: sanitizer.text(&item.data_type, MAX_SHORT_TEXT_CHARS),
         conversion: sanitizer.text(&item.conversion, MAX_IDENTIFIER_CHARS),
         unit: sanitizer.text(&item.unit, MAX_SHORT_TEXT_CHARS),
@@ -721,6 +752,39 @@ mod tests {
 
     fn parse_json(result: Result<String, String>) -> serde_json::Value {
         serde_json::from_str(&result.expect("渲染结果")).expect("有效 JSON")
+    }
+
+    #[test]
+    fn extra_query_ids_match_the_desktop_contract() {
+        assert_eq!(
+            ReadKind::SessionChannelsList.capability(),
+            "session.channels.list"
+        );
+        assert_eq!(ReadKind::SessionReport.capability(), "session.report");
+        assert_eq!(
+            ReadKind::CalibrationAuditList.capability(),
+            "calibration.audit_list"
+        );
+        assert_eq!(
+            ReadKind::CalibrationPageGet.capability(),
+            "calibration.page_get"
+        );
+        assert_eq!(
+            ReadKind::AdapterCapabilities.capability(),
+            "adapter.capabilities"
+        );
+        assert_eq!(
+            ReadKind::ConfigurationRead.capability(),
+            "configuration.read"
+        );
+        assert_eq!(
+            ReadKind::AdapterConfigEffective.capability(),
+            "adapter.config_effective"
+        );
+        assert_eq!(
+            ReadKind::AdapterConfigTransactions.capability(),
+            "adapter.config_transactions"
+        );
     }
 
     #[test]
@@ -864,6 +928,8 @@ mod tests {
             .as_array()
             .expect("观测量");
         assert_eq!(measurements.len(), MAX_CATALOG_ITEMS);
+        assert!(measurements.iter().all(|item| item["address"] == REDACTED));
+        assert!(!json.to_string().contains("0x000000"));
         assert_eq!(
             measurements[0]["axis_names"]
                 .as_array()
