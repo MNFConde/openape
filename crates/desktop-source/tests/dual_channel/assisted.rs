@@ -656,3 +656,48 @@ async fn assisted_range_failure_keeps_typed_fields_and_zero_writes() {
     assert!(!diagnostic.auto_retry_allowed());
     assert!(local.contains("超出量程"));
 }
+
+#[tokio::test]
+async fn live_history_requires_explicit_duration_and_stops_on_revocation() {
+    use openape_desktop_source::assist::HistorySnapshot;
+    use openape_workbench::takeover::Safety;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let action = |n| p::AssistedAction::OperationHistory { follow_seconds: n };
+    for n in [0, 61, 255] {
+        assert!(p::validate_view_action(&action(Some(n))).is_err());
+    }
+    let (single, _peer) = file_or_device_request(action(None)).await;
+    assert!(single.history_duration().is_none());
+    let (intent, socket) = file_or_device_request(action(Some(5))).await;
+    let mut reader = BufReader::new(socket);
+    let mut safety = Safety::new();
+    safety.connect(1);
+    let (stop, rx) = oneshot::channel();
+    let (tx, updates) = tokio::sync::mpsc::channel(1);
+    let server =
+        tokio::spawn(intent.follow_history(HistorySnapshot::capture(&safety), updates, rx));
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert_eq!(line, "OPENAPE-FEED-1\n");
+    let request = p::assist_feed::SubscribeRequest::new(None);
+    let bytes = p::assist_feed::encode_json_line(&request, 65536).unwrap();
+    reader.get_mut().write_all(&bytes).await.unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"],
+        "snapshot"
+    );
+    safety.disconnect(2);
+    tx.send(HistorySnapshot::capture(&safety)).await.unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"],
+        "event"
+    );
+    stop.send(()).unwrap();
+    assert!(server.await.unwrap().unwrap_err().starts_with("MCP_STOP"));
+    assert!(tx.is_closed());
+    assert_eq!(reader.read_line(&mut line).await.unwrap(), 0);
+}

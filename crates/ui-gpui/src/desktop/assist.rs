@@ -758,7 +758,36 @@ impl Workspace {
         cx.notify();
         let context = panel.marker_context.take();
         let job = if let Some(snapshot) = panel.history_snapshot.take().filter(|_| accept) {
-            tokio::spawn(intent.share_history(snapshot, rx))
+            if let Some(duration) = intent.history_duration() {
+                let (tx, updates) = tokio::sync::mpsc::channel(1);
+                let until = std::time::Instant::now() + duration;
+                cx.spawn(async move |this, cx| {
+                    while !tx.is_closed() && std::time::Instant::now() < until {
+                        let Ok(active) = this.update(cx, |view, _| {
+                            let panel = &view.assist;
+                            if !matches!(panel.stop, Some(Some(_))) {
+                                return false;
+                            }
+                            if let Ok(slot) = tx.try_reserve() {
+                                slot.send(HistorySnapshot::capture(&panel.safety));
+                            }
+                            true
+                        }) else {
+                            break;
+                        };
+                        if !active {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(250))
+                            .await;
+                    }
+                })
+                .detach();
+                tokio::spawn(intent.follow_history(snapshot, updates, rx))
+            } else {
+                tokio::spawn(intent.share_history(snapshot, rx))
+            }
         } else if let Some(snapshot) = panel
             .view_snapshot
             .take()

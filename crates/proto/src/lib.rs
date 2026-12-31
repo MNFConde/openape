@@ -7,6 +7,9 @@
 
 #![forbid(unsafe_code)]
 
+/// 人工批准后的只读协作事件共享线协议。
+pub mod assist_feed;
+
 /// 契约的消息、服务与客户端/服务端桩。
 ///
 /// 内部模块允许 `missing_docs`：字段文档在 `.proto` 里，生成代码里的字段不
@@ -107,7 +110,11 @@ pub enum AssistedAction {
     /// 仅发布桌面冻结的离线试验归档，不接受远程路径。
     ExperimentPublish {},
     /// 当前工作台会话最近一页协作审计摘要。
-    OperationHistory {},
+    OperationHistory {
+        /// 显式请求持续共享的秒数。缺省仅取审批前的快照。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follow_seconds: Option<u8>,
+    },
     /// 当前写权和标定目录。
     SessionStatus {},
     /// 只读查询主通道DAQ 事件。
@@ -211,6 +218,9 @@ pub fn validate_view_action(action: &AssistedAction) -> Result<(), String> {
     };
 
     match action {
+        AssistedAction::OperationHistory {
+            follow_seconds: Some(n),
+        } if !(1..=60).contains(n) => return Err("MCP_ARGUMENT: 订阅时长须在 1～60 秒内".into()),
         AssistedAction::WorkbenchPages {
             operation,
             index,

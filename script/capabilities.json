@@ -5,7 +5,7 @@
       "id": "session.operation_history",
       "domain": "session",
       "title": "本次协作记录",
-      "summary": "桌面可翻页查看本次会话的协作记录，MCP 经单次确认后只能读取最近 32 条脱敏摘要。",
+      "summary": "桌面可翻页查看本次会话的协作记录，MCP 经单次确认后读取最近 32 条脱敏摘要，可显式限时订阅。",
       "human": [
         {
           "kind": "desktop-ui",
@@ -20,7 +20,7 @@
         "contract": {
           "input_schema": {
             "type": "object",
-            "properties": {},
+            "properties": {"follow_seconds": {"type":"integer","minimum":1,"maximum":60}},
             "additionalProperties": false
           },
           "result_type": "text",
@@ -38,8 +38,8 @@
       "cli": [],
       "cli_note": "只经工作台人工批准的 MCP 本机协作通道读取。",
       "contract": {
-        "input": "无参数，冻结审批前已经产生的事件。",
-        "result": "MCP text 内为 JSON，含 schema_version、last_seq、truncated 和按序排列的 events，仅含序号、时间、来源、任务、操作、动作及进度。",
+        "input": "省略参数冻结审批前的记录。follow_seconds 指定持续共享 1～60 秒，到期或停止后重新申请。",
+        "result": "MCP text 内为 JSON，含 schema_version、last_seq、truncated 和按序排列的 events，仅含序号、时间、来源、任务、操作、动作及进度。订阅返回 frames、watermark 和 gaps，可带 progressToken 逐帧接收通知。",
         "errors": [
           "MCP_ARGUMENT",
           "MCP_DENIED",
@@ -72,7 +72,8 @@
       ],
       "examples": [
         "桌面协作记录 → 更早记录 → 回到最新",
-        "openape mcp → tools/call operation_history {}"
+        "openape mcp → tools/call operation_history {}",
+        "openape mcp → tools/call operation_history {follow_seconds:5}"
       ],
       "tests": [
         {

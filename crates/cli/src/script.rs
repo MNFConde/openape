@@ -392,9 +392,15 @@ fn call_tool(request: &serde_json::Value) -> Result<String, ToolFailure> {
         | "calibration_selection"
         | "workbench_pages"
         | "workbench_selection"
-        | "workbench_timeline_cursors" => {
-            crate::assisted::call(name, arguments).map_err(ToolFailure::from_assisted)
-        }
+        | "workbench_timeline_cursors" => crate::assisted::call(
+            name,
+            arguments,
+            request
+                .pointer("/params/_meta/progressToken")
+                .filter(|v| v.is_number() || v.as_str().is_some_and(|s| s.len() <= 256))
+                .cloned(),
+        )
+        .map_err(ToolFailure::from_assisted),
         "script_capabilities" => Ok(capabilities()),
         "script_samples" => Ok(samples()),
         "adapter_vector_cases" => Ok(vector_cases_json()),

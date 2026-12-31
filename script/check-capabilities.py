@@ -14,6 +14,8 @@ CAPABILITIES = Path("script/capabilities.json")
 SCRIPT_REGISTRY = Path("crates/cli/src/script.rs")
 ASSISTED_REGISTRY = Path("crates/cli/src/assisted.rs")
 ACTION_REGISTRY = Path("crates/proto/src/lib.rs")
+ACTION_CAPABILITY_REGISTRY = Path("crates/desktop-source/src/assist.rs")
+READ_KIND_REGISTRY = Path("crates/desktop-source/src/assist_read.rs")
 
 ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$")
 TOOL_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -37,6 +39,14 @@ ASSISTED_HUMAN_KINDS = frozenset({"desktop-source", "desktop-ui"})
 TEST_ATTRIBUTE = re.compile(
     r"^#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*(?:test|rstest|test_case)\b",
     re.DOTALL,
+)
+IGNORE_ATTRIBUTE = re.compile(
+    r"^#\[\s*(?:ignore\b[^\]]*|cfg_attr\s*\(.*\bignore\b.*\))\s*\]$",
+    re.DOTALL,
+)
+READ_CAPABILITY_HELPER = re.compile(
+    r"^(?:crate\s*::\s*)?(?:assist_read\s*::\s*)?ReadKind\s*::\s*"
+    r"([A-Z][A-Za-z0-9_]*)\s*\.\s*capability\s*\(\s*\)$"
 )
 
 
@@ -383,21 +393,170 @@ def _match_name_dispatch_names(body):
     return dispatched
 
 
+def _mask_rust_tokens(text):
+    masked = list(_mask_rust(text, mask_strings=True))
+    literal_source = _mask_rust(text, mask_strings=False)
+    for index, char in enumerate(masked):
+        if char == " " and literal_source[index] != " ":
+            masked[index] = "x"
+    return "".join(masked)
+
+
+def _skip_rust_space(masked, index, limit):
+    while index < limit and masked[index].isspace():
+        index += 1
+    return index
+
+
+def _match_arms(body, scrutinee):
+    masked = _mask_rust_tokens(body)
+    match = re.search(rf"\bmatch\s+{re.escape(scrutinee)}\s*\{{", masked)
+    if match is None:
+        raise ValueError(f"找不到 match {scrutinee}")
+    open_brace = match.end() - 1
+    close_brace = _balanced_end(masked, open_brace, "{", "}")
+    arms = []
+    index = open_brace + 1
+    while True:
+        index = _skip_rust_space(masked, index, close_brace)
+        if index >= close_brace:
+            break
+        arm_start = index
+        delimiters = []
+        arrow = -1
+        while index < close_brace:
+            if not delimiters and masked.startswith("=>", index):
+                arrow = index
+                break
+            char = masked[index]
+            if char in "({[":
+                delimiters.append(char)
+            elif char in ")}]" and delimiters:
+                expected = {"}": "{", ")": "(", "]": "["}[char]
+                if delimiters[-1] == expected:
+                    delimiters.pop()
+            index += 1
+        if arrow < 0:
+            raise ValueError(f"match {scrutinee} 分支缺少 =>")
+        pattern = masked[arm_start:arrow].strip()
+        index = _skip_rust_space(masked, arrow + 2, close_brace)
+        expr_start = index
+        if index < close_brace and masked[index] == "{":
+            expr_end = _balanced_end(masked, index, "{", "}") + 1
+            index = expr_end
+        else:
+            delimiters = []
+            while index < close_brace:
+                char = masked[index]
+                if not delimiters and char == ",":
+                    break
+                if char in "({[":
+                    delimiters.append(char)
+                elif char in ")}]" and delimiters:
+                    expected = {"}": "{", ")": "(", "]": "["}[char]
+                    if delimiters[-1] == expected:
+                        delimiters.pop()
+                index += 1
+            expr_end = index
+        arms.append((
+            pattern,
+            body[expr_start:expr_end].strip(),
+            masked[expr_start:expr_end].strip(),
+        ))
+        index = _skip_rust_space(masked, index, close_brace)
+        if index < close_brace and masked[index] == ",":
+            index += 1
+    return arms
+
+
+def _rust_string_value(text):
+    masked = _mask_rust(text, mask_strings=False).strip()
+    if not masked.startswith('"') or not masked.endswith('"'):
+        return None
+    try:
+        value = json.loads(masked)
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, str) else None
+
+
+def _read_kind_capability_map(text):
+    body = _rust_function_body(text, "capability")
+    result = {}
+    for pattern, expression, _ in _match_arms(body, "self"):
+        if re.search(r"\bif\b", pattern):
+            raise ValueError("ReadKind::capability 不允许带守卫分支")
+        variants = re.findall(
+            r"\bSelf\s*::\s*([A-Z][A-Za-z0-9_]*)", pattern
+        )
+        if not variants:
+            raise ValueError("ReadKind::capability 含无法识别的匹配分支")
+        value = _rust_string_value(expression)
+        if not isinstance(value, str) or not ID_PATTERN.fullmatch(value):
+            raise ValueError("ReadKind::capability 必须直接返回稳定能力 ID")
+        for variant in variants:
+            if variant in result:
+                raise ValueError(f"ReadKind::capability 重复映射 {variant}")
+            result[variant] = value
+    if not result:
+        raise ValueError("ReadKind::capability 没有匹配分支")
+    return result
+
+
+def _action_capability_map(text, read_capabilities):
+    body = _rust_function_body(text, "capability")
+    result = {}
+    for pattern, expression, masked_expression in _match_arms(body, "self.action"):
+        if re.search(r"\bif\b", pattern):
+            raise ValueError("AssistedAction::capability 不允许带守卫分支")
+        variants = re.findall(
+            r"\bAssistedAction\s*::\s*([A-Z][A-Za-z0-9_]*)", pattern
+        )
+        if not variants:
+            raise ValueError("AssistedAction::capability 含无法识别的匹配分支")
+        value = _rust_string_value(expression)
+        if value is None:
+            compact = masked_expression
+            if compact.startswith("{") and compact.endswith("}"):
+                compact = compact[1:-1].strip()
+            helper = READ_CAPABILITY_HELPER.fullmatch(compact)
+            if helper is None or helper.group(1) not in read_capabilities:
+                raise ValueError("AssistedAction::capability 含无法解析的能力映射")
+            value = read_capabilities[helper.group(1)]
+        if not ID_PATTERN.fullmatch(value):
+            raise ValueError("AssistedAction::capability 必须映射稳定能力 ID")
+        for variant in variants:
+            if variant in result:
+                raise ValueError(f"AssistedAction::capability 重复映射 {variant}")
+            result[variant] = value
+    if not result:
+        raise ValueError("AssistedAction::capability 没有匹配分支")
+    return result
+
+
 def load_registry(root):
     root = Path(root)
     script_path = _resolve(root, SCRIPT_REGISTRY.as_posix())
     assisted_path = _resolve(root, ASSISTED_REGISTRY.as_posix())
     action_path = _resolve(root, ACTION_REGISTRY.as_posix())
+    capability_path = _resolve(root, ACTION_CAPABILITY_REGISTRY.as_posix())
+    read_kind_path = _resolve(root, READ_KIND_REGISTRY.as_posix())
     if script_path is None or not script_path.is_file():
         raise ValueError(f"找不到 MCP 注册表 {SCRIPT_REGISTRY.as_posix()}")
     if assisted_path is None or not assisted_path.is_file():
         raise ValueError(f"找不到协作注册表 {ASSISTED_REGISTRY.as_posix()}")
     if action_path is None or not action_path.is_file():
         raise ValueError(f"找不到业务动作注册表 {ACTION_REGISTRY.as_posix()}")
+    if capability_path is None or not capability_path.is_file():
+        raise ValueError(f"找不到动作能力映射 {ACTION_CAPABILITY_REGISTRY.as_posix()}")
+    if read_kind_path is None or not read_kind_path.is_file():
+        raise ValueError(f"找不到只读能力映射 {READ_KIND_REGISTRY.as_posix()}")
 
     script_text = script_path.read_text(encoding="utf-8")
     assisted_text = assisted_path.read_text(encoding="utf-8")
     action_text = action_path.read_text(encoding="utf-8")
+    capability_text = capability_path.read_text(encoding="utf-8")
+    read_kind_text = read_kind_path.read_text(encoding="utf-8")
     script_tools = _rust_function_body(script_text, "tool_list")
     assisted_tools = _rust_function_body(assisted_text, "tools")
     call_tool = _rust_function_body(script_text, "call_tool")
@@ -416,12 +575,25 @@ def load_registry(root):
         for name in assisted_names
     ):
         raise ValueError("assisted.rs tools 含无效工具名")
-    action_names = [_snake_case(name) for name in _action_variants(action_text)]
+    action_variants = _action_variants(action_text)
+    action_names = [_snake_case(name) for name in action_variants]
+    read_capabilities = _read_kind_capability_map(read_kind_text)
+    variant_capabilities = _action_capability_map(
+        capability_text,
+        read_capabilities,
+    )
+    if set(variant_capabilities) != set(action_variants):
+        raise ValueError("AssistedAction::capability 映射与协议动作枚举不一致")
+    action_capabilities = {
+        _snake_case(variant): capability
+        for variant, capability in variant_capabilities.items()
+    }
     dispatched = _match_name_dispatch_names(call_tool)
     return {
         "tools": [*script_objects, *assisted_objects],
         "assisted_tools": assisted_names,
         "action_tools": action_names,
+        "action_capabilities": action_capabilities,
         "dispatched": dispatched,
     }
 
@@ -457,14 +629,15 @@ def _symbol_present_masked(masked, symbol):
     )
 
 
-def _has_preceding_test_attribute(masked_prefix, start):
+def _preceding_attributes(masked_prefix, start):
+    attributes = []
     position = start
     while True:
-        end = position
         while position > 0 and masked_prefix[position - 1].isspace():
             position -= 1
         if position == 0 or masked_prefix[position - 1] != "]":
-            return False
+            return attributes
+        end = position
         depth = 1
         cursor = position - 1
         while cursor > 0 and depth:
@@ -474,20 +647,22 @@ def _has_preceding_test_attribute(masked_prefix, start):
             elif masked_prefix[cursor] == "[":
                 depth -= 1
         if depth or cursor == 0 or masked_prefix[cursor - 1] != "#":
-            return False
-        attribute = masked_prefix[cursor - 1:end]
-        if TEST_ATTRIBUTE.match(attribute):
-            return True
+            return attributes
+        attributes.append(masked_prefix[cursor - 1:end])
         position = cursor - 1
 
 
-def _test_present(text, name):
-    return _test_present_masked(_mask_rust(text, mask_strings=True), name)
+def _has_preceding_test_attribute(masked_prefix, start):
+    return any(
+        TEST_ATTRIBUTE.match(attribute)
+        for attribute in _preceding_attributes(masked_prefix, start)
+    )
 
 
-def _test_present_masked(masked, name):
+def _test_state_masked(masked, name):
     if not isinstance(name, str) or not TEST_PATTERN.fullmatch(name):
-        return False
+        return None
+    ignored = False
     for match in re.finditer(rf"\bfn\s+{re.escape(name)}\b", masked):
         line_start = masked.rfind("\n", 0, match.start()) + 1
         modifiers = masked[line_start:match.start()].strip()
@@ -497,9 +672,22 @@ def _test_present_masked(masked, name):
         ):
             continue
         prefix = masked[:line_start].rstrip()
-        if _has_preceding_test_attribute(prefix, len(prefix)):
-            return True
-    return False
+        attributes = _preceding_attributes(prefix, len(prefix))
+        if not any(TEST_ATTRIBUTE.match(attribute) for attribute in attributes):
+            continue
+        if any(IGNORE_ATTRIBUTE.match(attribute) for attribute in attributes):
+            ignored = True
+            continue
+        return "present"
+    return "ignored" if ignored else None
+
+
+def _test_present(text, name):
+    return _test_present_masked(_mask_rust(text, mask_strings=True), name)
+
+
+def _test_present_masked(masked, name):
+    return _test_state_masked(masked, name) == "present"
 
 
 def _canonical(value):
@@ -549,7 +737,10 @@ def _validate_test(root, test, label, errors):
     except OSError as exc:
         errors.append(f"{label}: 无法读取 {test.get('path')}: {exc}")
         return
-    if not _test_present_masked(masked, name):
+    state = _test_state_masked(masked, name)
+    if state == "ignored":
+        errors.append(f"{label}: {test.get('path')} 中测试 {name} 被忽略")
+    elif state != "present":
         errors.append(f"{label}: {test.get('path')} 中找不到测试 {name}")
 
 
@@ -790,6 +981,10 @@ def _validate_capability(root, cap, seen_ids, declared_tools, errors):
                 errors.append(f"{label}: 纯视觉豁免必须逐项写明理由")
             if mcp.get("gap") is not None:
                 errors.append(f"{label}: 豁免能力不得再登记 MCP 缺口")
+            if isinstance(permissions, dict):
+                for key in ("interaction_lease", "write_lease"):
+                    if permissions.get(key) is True:
+                        errors.append(f"{label}: 纯视觉豁免不得申请 {key}")
 
 
 def _parse_tools(tools, errors, label="tools/list"):
@@ -821,6 +1016,37 @@ def _parse_tools(tools, errors, label="tools/list"):
 
 def _check_registry_capability_policy(registry, capabilities, errors):
     assisted = set(registry.get("assisted_tools", []))
+    action_capabilities = registry.get("action_capabilities")
+    if not isinstance(action_capabilities, dict):
+        errors.append("协作注册表缺少稳定能力 ID 映射")
+        action_capabilities = {}
+    declared = {}
+    for cap in capabilities:
+        if not isinstance(cap, dict):
+            continue
+        mcp = cap.get("mcp")
+        if (
+            isinstance(mcp, dict)
+            and mcp.get("status") == "implemented"
+            and isinstance(mcp.get("tool"), str)
+        ):
+            declared[mcp["tool"]] = cap
+    for tool in sorted(assisted - set(action_capabilities)):
+        errors.append(f"协作动作 {tool} 缺少稳定能力 ID 映射")
+    for tool in sorted(set(action_capabilities) - assisted):
+        errors.append(f"协作动作 {tool} 未在协作 MCP 注册表登记")
+    for tool, mapped in sorted(action_capabilities.items()):
+        cap = declared.get(tool)
+        if cap is None:
+            errors.append(
+                f"协作动作 {tool} 的稳定能力 ID 未对应能力清单中的已实现 MCP 工具"
+            )
+            continue
+        expected = cap.get("id")
+        if mapped != expected:
+            errors.append(
+                f"协作动作 {tool} 的稳定能力 ID {mapped!r} 与能力清单 {expected!r} 不一致"
+            )
     for cap in capabilities:
         if not isinstance(cap, dict):
             continue

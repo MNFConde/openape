@@ -1972,7 +1972,7 @@ try {
         [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '允许一次请求')
         $readCases = @("session_health","diagnostics_metrics","diagnostics_faults","project_catalog","daq_events_query","session_channels_list","session_report","calibration_audit_list","calibration_page_get","adapter_capabilities","configuration_read","adapter_config_effective","adapter_config_transactions")
         $viewCases = @("workbench_pages","workbench_selection","workbench_timeline_cursors")
-        foreach ($case in @("reject","disconnect","emergency","status","group","selection","invalid-marker","range","write","marker","history") + $readCases + $viewCases){
+        foreach ($case in @("reject","disconnect","emergency","status","group","selection","invalid-marker","range","write","marker","history","follow") + $readCases + $viewCases){
             if ($case -eq 'write') {
                 Click-UiaLabel $uiRecord $restarted.Record $script:win 'xcp:obs_rpm'
                 Start-Sleep -Milliseconds 500
@@ -1996,6 +1996,7 @@ try {
             if ($case -eq 'selection') { $params=@{name='calibration_selection';arguments=@{channel='A'}} }
             if ($case -eq 'marker') { $params=@{name='marker_preview';arguments=@{number=1;time_us=$readbackUs}} }
             if ($case -eq 'invalid-marker') { $params=@{name='marker_preview';arguments=@{number=99;time_us=123456}} }
+            if ($case -eq 'follow') { $params=@{name='operation_history';arguments=@{follow_seconds=2};_meta=@{progressToken='feed'}} }
             if ($case -eq 'history') { $params=@{name='operation_history';arguments=@{}} }
             if ($case -in $viewCases) { $params=@{name=$case;arguments=@{operation='snapshot'}} }
             if ($case -eq 'workbench_pages') { $params.arguments = @{operation='add_page';name='MCP Preview'} }
@@ -2030,6 +2031,20 @@ try {
             }
             if (-not $mcp.WaitForExit(12000)) { throw 'mcp timeout' }
             $row=Get-Content -Encoding UTF8 "$prefix.$case.out" |ConvertFrom-Json
+            if ($case -eq 'follow') {
+                $lines = @(Get-Content -Encoding UTF8 "$prefix.$case.out" | ForEach-Object { $_ | ConvertFrom-Json })
+                $row = $lines[-1]
+                $feed = $row.result.content[0].text | ConvertFrom-Json
+                if ($feed.frames[0].type -ne 'snapshot' -or $feed.frames.Count -lt 2 -or
+                    $feed.frames[-1].type -ne 'event' -or $feed.gaps -ne 0 -or
+                    $feed.watermark -ne $feed.frames[-1].event.seq -or
+                    $lines.Count -ne ($feed.frames.Count + 1) -or
+                    $row.result.content[0].text -match 'cal_kp|expected|before|after|write-audit') {throw 'Invalid live history feed'}
+                for ($i=0; $i -lt $feed.frames.Count; $i++) {
+                    if ($lines[$i].method -ne 'notifications/progress' -or $lines[$i].params.progressToken -ne 'feed' -or
+                        $lines[$i].params.progress -ne ($i+1)) {throw 'Invalid progress notification'}
+                }
+            }
             if ($row.id -ne 1 -or $row.result.isError -ne ($case -in @('reject','emergency','invalid-marker','range'))) {throw "unexpected result $case"}
             if ($case -eq 'range') {
                 $diagnostic = $row.result.structuredContent
@@ -2079,7 +2094,7 @@ try {
                 if ($viewResult.schema_version -ne 1 -or $viewResult.pages[$viewResult.active_page].name -ne 'MCP Preview') { throw "Unexpected page $case" }
                 if ($case -eq 'workbench_timeline_cursors' -and ($null -ne $viewResult.cursors[0] -or $null -ne $viewResult.cursors[1])) { throw "Cursors not cleared" }
             }
-            if ($case -notin @('write','marker','history') -and $case -notin $readCases -and $case -notin $viewCases){if (Test-Path $auditPath) { throw "unexpected audit $case" }}
+            if ($case -notin @('write','marker','history','follow') -and $case -notin $readCases -and $case -notin $viewCases){if (Test-Path $auditPath) { throw "unexpected audit $case" }}
             if ($case -eq 'selection') {
                 if ($row.result.content[0].text -notmatch 'cal_kp') { throw 'Missing selected symbol in receipt' }
                 [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '✓  cal_kp')

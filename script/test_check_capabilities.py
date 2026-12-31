@@ -88,6 +88,14 @@ class CapabilityGateTests(unittest.TestCase):
             set(registry["action_tools"]),
         )
         self.assertEqual(
+            set(registry["action_capabilities"]),
+            set(registry["assisted_tools"]),
+        )
+        self.assertEqual(
+            registry["action_capabilities"]["workbench_pages"],
+            "workbench.pages",
+        )
+        self.assertEqual(
             {tool["name"] for tool in self.tools},
             set(registry["dispatched"]),
         )
@@ -161,6 +169,20 @@ class CapabilityGateTests(unittest.TestCase):
             registry=registry,
         )
 
+        registry = registry_for()
+        registry["action_capabilities"]["workbench_pages"] = "workbench.selection"
+        self.assertViolation(
+            "协作动作 workbench_pages 的稳定能力 ID",
+            registry=registry,
+        )
+
+        registry = registry_for()
+        registry["action_capabilities"].pop("workbench_pages")
+        self.assertViolation(
+            "协作动作 workbench_pages 缺少稳定能力 ID 映射",
+            registry=registry,
+        )
+
     def test_dispatch_only_accepts_literal_match_name_arms(self):
         body = r"""
             let decoy = "calibration_write";
@@ -177,6 +199,48 @@ class CapabilityGateTests(unittest.TestCase):
             checker._match_name_dispatch_names(body),
             {"first", "second", "session_status", "workbench_group"},
         )
+
+    def test_capability_mapping_requires_explicit_match_arms(self):
+        read_source = r"""
+            fn capability(self) -> &'static str {
+                let decoy = "wrong.id";
+                match self {
+                    Self::First => "session.report",
+                    Self::Second => "diagnostics.faults",
+                }
+            }
+        """
+        read_map = checker._read_kind_capability_map(read_source)
+        self.assertEqual(
+            read_map,
+            {"First": "session.report", "Second": "diagnostics.faults"},
+        )
+
+        action_source = r"""
+            fn capability(&self) -> &'static str {
+                let decoy = "wrong.id";
+                match self.action {
+                    AssistedAction::Literal { .. } => "workbench.pages",
+                    AssistedAction::Helper {} => {
+                        crate::assist_read::ReadKind::First.capability()
+                    },
+                }
+            }
+        """
+        self.assertEqual(
+            checker._action_capability_map(action_source, read_map),
+            {"Literal": "workbench.pages", "Helper": "session.report"},
+        )
+
+        malformed = """
+            fn capability(&self) -> &'static str {
+                match self.action {
+                    _ => "workbench.pages",
+                }
+            }
+        """
+        with self.assertRaises(ValueError):
+            checker._action_capability_map(malformed, read_map)
 
     def test_desktop_mcp_requires_confirmation_and_desktop_entry(self):
         data = copy.deepcopy(self.data)
@@ -432,6 +496,31 @@ class CapabilityGateTests(unittest.TestCase):
                 mutate(by_id(data, "session.channels.list"))
                 self.assertViolation(needle, data=data)
 
+    def test_ignored_test_mapping_is_rejected(self):
+        (ROOT / "tmp").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(
+            dir=ROOT / "tmp", prefix="check-capabilities-test-"
+        ) as temp:
+            mapped = Path(temp) / "mapped.rs"
+            mapped.write_text(
+                "#[test]\n#[ignore]\nfn skipped_mapping() {}\n",
+                encoding="utf-8",
+            )
+            errors = []
+            checker._validate_test(
+                ROOT,
+                {
+                    "path": mapped.relative_to(ROOT.resolve()).as_posix(),
+                    "name": "skipped_mapping",
+                },
+                "能力 demo",
+                errors,
+            )
+            self.assertTrue(
+                any("测试 skipped_mapping 被忽略" in error for error in errors),
+                errors,
+            )
+
     def test_symbols_and_tests_must_be_real_definitions(self):
         self.assertTrue(
             checker._symbol_present(
@@ -466,6 +555,18 @@ class CapabilityGateTests(unittest.TestCase):
         )
         self.assertFalse(
             checker._test_present("#[cfg(test)]\nfn helper() {}", "helper")
+        )
+        self.assertFalse(
+            checker._test_present(
+                "#[test]\n#[ignore]\nfn skipped() {}", "skipped"
+            )
+        )
+        self.assertFalse(
+            checker._test_present(
+                '#[test]\n#[cfg_attr(not(target_os = "linux"), ignore)]\n'
+                "fn skipped() {}",
+                "skipped",
+            )
         )
 
     def test_operation_events_contract_and_diagnostics_must_be_complete(self):
@@ -793,6 +894,18 @@ class CapabilityGateTests(unittest.TestCase):
                 "workbench.visual.hover",
                 lambda cap: cap["mcp"].__setitem__("gap", "P10.14"),
                 "豁免能力不得再登记 MCP 缺口",
+            ),
+            (
+                "workbench.visual.hover",
+                lambda cap: cap["permissions"].__setitem__("write_lease", True),
+                "纯视觉豁免不得申请 write_lease",
+            ),
+            (
+                "workbench.visual.hover",
+                lambda cap: cap["permissions"].__setitem__(
+                    "interaction_lease", True
+                ),
+                "纯视觉豁免不得申请 interaction_lease",
             ),
             (
                 "session.channels.list",

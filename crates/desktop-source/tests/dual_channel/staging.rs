@@ -339,3 +339,97 @@ async fn dual_channel_pages_stage_and_audit_without_crossing() {
     daemon_a.stop().await;
     daemon_b.stop().await;
 }
+
+#[tokio::test]
+async fn independent_and_batch_commits_each_emit_one_verified_notification() {
+    let daemon = DemoHarness::start("staging-commit-notices").await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (timed_tx, mut timed_rx) = mpsc::unbounded_channel();
+    let mut editor = acquired(&daemon)
+        .await
+        .with_commits(tx)
+        .with_timed_commits(timed_tx);
+
+    assert_eq!(
+        call(&mut editor, Action::Read("cal_kp".to_owned()))
+            .await
+            .expect("首次读取 cal_kp"),
+        "cal_kp = 1.5"
+    );
+    assert!(rx.try_recv().is_err(), "读取不得发送提交通知");
+    assert!(timed_rx.try_recv().is_err(), "读取不得发送回读通知");
+
+    let first = call(&mut editor, Action::Commit("cal_kp = 2.5".to_owned()))
+        .await
+        .expect("第一次独立提交");
+    assert!(first.contains("批量提交成功"), "{first}");
+    let first_detail = rx.try_recv().expect("第一次提交只发一条普通通知");
+    let (first_time, first_timed) = timed_rx.try_recv().expect("第一次提交应带回读时间");
+    assert!(first_time.is_some(), "第一次提交缺少最后一项回读时间");
+    assert_eq!(first_timed, first_detail);
+    assert!(rx.try_recv().is_err(), "第一次提交不得重复通知");
+    assert!(timed_rx.try_recv().is_err(), "第一次提交不得重复回读通知");
+
+    assert_eq!(
+        call(&mut editor, Action::Read("cal_kp".to_owned()))
+            .await
+            .expect("第二次读取 cal_kp"),
+        "cal_kp = 2.5"
+    );
+    assert!(rx.try_recv().is_err(), "重读不得发送提交通知");
+    assert!(timed_rx.try_recv().is_err(), "重读不得发送回读通知");
+
+    let second = call(&mut editor, Action::Commit("cal_kp = 2.25".to_owned()))
+        .await
+        .expect("第二次独立提交");
+    assert!(second.contains("批量提交成功"), "{second}");
+    let second_detail = rx.try_recv().expect("第二次提交只发一条普通通知");
+    let (second_time, second_timed) = timed_rx.try_recv().expect("第二次提交应带回读时间");
+    assert!(second_time.is_some(), "第二次提交缺少最后一项回读时间");
+    assert_eq!(second_timed, second_detail);
+    assert!(rx.try_recv().is_err(), "第二次提交不得重复通知");
+    assert!(timed_rx.try_recv().is_err(), "第二次提交不得重复回读通知");
+
+    assert_eq!(
+        call(&mut editor, Action::Read("cal_kp cal_axis_x".to_owned()))
+            .await
+            .expect("批量前读取"),
+        "cal_kp = 2.25\ncal_axis_x = 0 0.5 1"
+    );
+    assert_eq!(editor.stage("cal_kp = 2.5").expect("暂存 cal_kp"), 1);
+    assert_eq!(
+        editor
+            .stage("cal_axis_x = 0.25 0.75 1.25")
+            .expect("暂存 cal_axis_x"),
+        2
+    );
+    let staged = editor.staged_text();
+    let batch = call(&mut editor, Action::Commit(staged))
+        .await
+        .expect("批量提交");
+    assert!(batch.contains("批量提交成功"), "{batch}");
+    let batch_detail = rx.try_recv().expect("整批提交只发一条普通通知");
+    let (batch_time, batch_timed) = timed_rx.try_recv().expect("批量提交应带回读时间");
+    assert!(batch_time.is_some(), "批量提交缺少最后一项回读时间");
+    assert_eq!(batch_timed, batch_detail);
+    assert!(
+        batch_detail.contains("cal_kp[0]") && batch_detail.contains("cal_axis_x[0]"),
+        "{batch_detail}"
+    );
+    assert!(rx.try_recv().is_err(), "批量提交不得按写入项拆分通知");
+    assert!(timed_rx.try_recv().is_err(), "批量提交不得拆分回读通知");
+
+    let failed = call(&mut editor, Action::Commit("cal_kp = 3.0".to_owned()))
+        .await
+        .expect_err("成功后草稿已清空，未重读的提交必须失败");
+    assert!(failed.contains("尚未读取符号"), "{failed}");
+    assert!(rx.try_recv().is_err(), "失败提交不得通知");
+    assert!(timed_rx.try_recv().is_err(), "失败提交不得通知回读时间");
+
+    assert_eq!(
+        audits(daemon.port).await.len(),
+        4,
+        "两次单项提交加一次双项批次"
+    );
+    daemon.stop().await;
+}

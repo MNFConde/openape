@@ -563,3 +563,15 @@ P10.13 软件验收通过。tmp/p10dec31/round5/independent.log 在 WSL 和 Wind
 e423593 普通 CI 52884352449 成功。后续工作区对越界、写权过期、提交超时、恢复失败增加共享诊断。越界场景用模拟 ECU 对 cal_kp 请求 2e10，核对 4015、values[0]、期望与实测，检查没有写入审计。工作台须先核对结果再发邀请。CLI 新增批写响应解析适配，尚无独立批写命令。注入测试不能作为所有入口实窗联验的证据。
 
 本批本机证据在 tmp/p10dec31/round6。gate.log 工作区 1626 项通过、3 项忽略，另跑两项互通专项，能力门核对 80 项与 30 个工具。win2.log Windows GNU 定向回归 453 项通过。ui-final.log 实窗 13 项本机查询、27 个 MCP 场景通过，包括越界拒绝、核对后恢复邀请和正常写入，退出无残留。该轮未做原包或长时验收。
+
+### 限时共享协作记录
+
+通过桌面发出一次邀请，再由 MCP 调用 operation_history。参数为空时只返回审批前的历史。需要持续跟踪时可发送以下请求。
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"operation_history","arguments":{"follow_seconds":5},"_meta":{"progressToken":"history-1"}}}
+```
+
+核对桌面上的期限后确认。首帧为最近 32 项以内的摘要，后续通过 notifications/progress 推送按序事件、缺口和空闲心跳。结束时核对 frames、watermark、gaps。发现缺口须暂停后续操作并由人工核对。可在桌面随时停止，断开后重新邀请。当前操作记录仅覆盖已进入协作审计的动作。
+
+c5fd303 普通 CI 52918920756 成功。本批工作区 tmp/p10dec31/round7 中 gate.log 为 1642 项通过、3 项忽略，win.log 为 Windows GNU 定向 214 项通过。ui.log 为 13 项本机查询、28 个 MCP 场景通过，其中 follow 校验原连接的初始快照、增量事件、最终水位和逐帧进度通知。双端另验撤回后发送通道与连接关闭、连续单项及整批提交只发一次通知、预览摘要与实际工程依赖一致，以及多录制标记保留不同详情。以上均为专项证据。

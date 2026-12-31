@@ -27,7 +27,7 @@ pub(crate) fn tools() -> [Value; 25] {
         json!({"name":"diagnostics_faults","description":"人工批准后共享主通道最近故障脱敏摘要，返回版本化 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"project_catalog","description":"人工批准后共享主通道工程目录脱敏摘要，返回版本化 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"daq_events_query","description":"人工批准后共享主通道DAQ 事件脱敏摘要，返回版本化 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
-        json!({"name":"operation_history","description":"请求人工批准，查看本次工作台会话最近 32 条协作事件的序号、时间、任务、来源、动作与进度，不含参数、路径或设备值。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"operation_history","description":"请求人工批准，查看本次工作台会话最近 32 条协作事件，可用 follow_seconds 持续订阅 1～60 秒的序号、时间、任务、来源、动作与进度，不含参数、路径或设备值。","inputSchema":{"type":"object","properties":{"follow_seconds":{"type":"integer","minimum":1,"maximum":60}},"additionalProperties":false}}),
         json!({"name":"session_status","description":"请求桌面确认并查询主通道写权和标定目录","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"calibration_write","description":"请求人工确认主通道单个标量写入并回读。原值须匹配，未知结果禁止重试。","inputSchema":{"type":"object","properties":{"symbol":{"type":"string"},"expected":{"type":"number"},"value":{"type":"number"}},"required":["symbol","expected","value"],"additionalProperties":false}}),
         json!({"name":"calibration_selection","description":"请求人工确认，按通道汇总当前工程各页去重标定符号并载入桌面选量；不读写设备。","inputSchema":{"type":"object","properties":{"channel":{"type":"string","enum":["A","B"]}},"required":["channel"],"additionalProperties":false}}),
@@ -57,7 +57,11 @@ impl From<&str> for Failure {
     }
 }
 
-pub(crate) fn call(name: &str, arguments: Value) -> Result<String, Failure> {
+pub(crate) fn call(
+    name: &str,
+    arguments: Value,
+    progress: Option<Value>,
+) -> Result<String, Failure> {
     let action: AssistedAction = serde_json::from_value(json!({"name":name,"arguments":arguments}))
         .map_err(|e| format!("MCP_ARGUMENT: {e}"))?;
     openape_proto::validate_view_action(&action)?;
@@ -76,8 +80,58 @@ pub(crate) fn call(name: &str, arguments: Value) -> Result<String, Failure> {
         Duration::from_secs(2),
     )
     .map_err(|e| format!("MCP_OFFLINE: {e}"))?;
+    if let AssistedAction::OperationHistory {
+        follow_seconds: Some(seconds),
+    } = action
+    {
+        return follow(stream, &action, seconds, progress)
+            .map_err(|_| "MCP_STOP: 订阅已断开，需重新批准".to_owned())?;
+    }
     exchange(stream, &action)
         .map_err(|e| format!("MCP_UNKNOWN: {e}，请核对桌面记录，禁止自动重试"))?
+}
+
+fn follow(
+    mut stream: TcpStream,
+    action: &AssistedAction,
+    seconds: u8,
+    progress: Option<Value>,
+) -> std::io::Result<Result<String, Failure>> {
+    use crate::assist_feed::{self, FeedError};
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(35)))?;
+    serde_json::to_writer(&stream, action)?;
+    stream.write_all(b"\n")?;
+    let mut line = String::new();
+    BufReader::new((&stream).take(4096)).read_line(&mut line)?;
+    if line != "OPENAPE-FEED-1\n" {
+        return Ok(serde_json::from_str(&line)?);
+    }
+    stream.set_nonblocking(true)?;
+    let result = std::thread::Builder::new().name("mcp-history".into()).spawn(move || -> std::io::Result<_> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async {
+            let socket = tokio::net::TcpStream::from_std(stream)?;
+            let (_owner, stop) = assist_feed::stop_channel();
+            let mut frames=Vec::new();
+            let mut bytes=0;
+            let receive=assist_feed::follow_approved(socket,None,stop,Default::default(),|frame| {
+                let value=json!(frame);
+                bytes+=value.to_string().len();
+                if bytes>512*1024 {return Err(FeedError::Output)}
+                if let Some(token)=progress.as_ref() {
+                    let msg=json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":token,"progress":frames.len()+1,"message":value.to_string()}});
+                    let mut out=std::io::stdout().lock();
+                    writeln!(out,"{msg}").and_then(|_|out.flush()).map_err(|_|FeedError::Output)?;
+                }
+                frames.push(value);
+                Ok(())
+            });
+            let summary=tokio::time::timeout(Duration::from_secs(u64::from(seconds)+4),receive).await.map_err(std::io::Error::other)?.map_err(std::io::Error::other)?;
+            Ok(json!({"watermark":summary.watermark,"gaps":summary.gaps,"frames":frames}).to_string())
+        })
+    })?.join().map_err(|_|std::io::Error::other("订阅线程退出"))??;
+    Ok(Ok(result))
 }
 
 fn exchange(

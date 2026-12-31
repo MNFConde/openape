@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+/// 人工批准后的只读协作事件 CLI 接收端。
+pub mod assist_feed;
 mod assisted;
 pub mod calibration;
 pub mod commands;

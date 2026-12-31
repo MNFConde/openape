@@ -9,6 +9,7 @@ use openape_desktop_source::{
     },
 };
 use openape_workbench::Workbench;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     num::NonZeroUsize,
@@ -331,6 +332,94 @@ fn migration_preview_export_and_empty_import_round_trip_without_original_paths()
         b"keep"
     );
     assert_no_temporary_items(root.path());
+}
+
+#[test]
+fn export_preview_hashes_match_payload_and_dependency_changes() {
+    let root = TempDir::new("preview-hash");
+    let source = source_tree(root.path());
+    let layout = openape_desktop_source::project::Layout::capture(&sample_workbench());
+    let digest = |bytes: &[u8]| {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+
+    let prepared = prepare_export(
+        SOURCE_CONFIG,
+        &layout,
+        &source,
+        ExportPurpose::FullMigration,
+    )
+    .expect("准备完整迁移");
+    let expected = [
+        ("project.toml", prepared.package.config.as_bytes()),
+        ("dependencies/ecu.a2l", A2L_BYTES),
+        ("dependencies/car.dbc", DBC_BYTES),
+        ("dependencies/ecu.elf", ELF_BYTES),
+    ];
+    assert_eq!(prepared.preview.files.len(), expected.len());
+    for (path, bytes) in expected {
+        let file = prepared
+            .preview
+            .files
+            .iter()
+            .find(|file| file.path == path)
+            .unwrap_or_else(|| panic!("预览缺少 {path}"));
+        assert_eq!(file.size, bytes.len() as u64, "{path}");
+        assert_eq!(file.sha256, digest(bytes), "{path}");
+    }
+
+    let signal = prepare_export(
+        SOURCE_CONFIG,
+        &layout,
+        &source,
+        ExportPurpose::SignalProfile,
+    )
+    .expect("准备仅信号配置");
+    assert_eq!(signal.preview.files.len(), 1);
+    assert_eq!(signal.preview.files[0].path, "project.toml");
+    assert_eq!(
+        signal.preview.files[0].sha256,
+        digest(signal.package.config.as_bytes())
+    );
+
+    let original = prepared
+        .preview
+        .files
+        .iter()
+        .find(|file| file.path == "dependencies/ecu.a2l")
+        .expect("完整迁移 A2L 摘要")
+        .sha256
+        .clone();
+    let changed = b"ASAP2_VERSION 1 61\nchanged\n";
+    fs::write(source.join("inputs/ecu.a2l"), changed).expect("修改依赖内容");
+    let updated = prepare_export(
+        SOURCE_CONFIG,
+        &layout,
+        &source,
+        ExportPurpose::FullMigration,
+    )
+    .expect("依赖变化后重新准备");
+    let file = updated
+        .preview
+        .files
+        .iter()
+        .find(|file| file.path == "dependencies/ecu.a2l")
+        .expect("更新后的 A2L 预览");
+    assert_eq!(file.size, changed.len() as u64);
+    assert_eq!(file.sha256, digest(changed));
+    assert_ne!(file.sha256, original);
+    assert_eq!(
+        updated
+            .package
+            .file("dependencies/ecu.a2l")
+            .expect("更新后的包内 A2L")
+            .bytes
+            .as_slice(),
+        changed
+    );
 }
 
 #[test]

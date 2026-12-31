@@ -10,6 +10,9 @@ use tokio::{
     time::timeout,
 };
 
+/// 显式人工批准后复用原回环连接发送脱敏协作事件。
+pub mod assist_feed;
+
 /// 尚未执行的请求。由界面持有，关闭即拒绝。
 pub struct Intent {
     action: AssistedAction,
@@ -113,9 +116,12 @@ impl Intent {
             AssistedAction::ExperimentPublish {} => "发布已预览的试验归档".into(),
             AssistedAction::ProjectPublish {} => "发布已预览的工程包".into(),
             AssistedAction::ReplayReport {} => "导出当前回放的原始 MF4 和多格式报告到本机".into(),
-            AssistedAction::OperationHistory {} => {
-                "共享本次会话最近 32 条协作事件摘要（不含参数、路径或设备值）".into()
-            }
+            AssistedAction::OperationHistory {
+                follow_seconds: Some(n),
+            } => format!("持续共享协作摘要 {n} 秒 · 最近 32 条及后续事件 · 可随时停止"),
+            AssistedAction::OperationHistory {
+                follow_seconds: None,
+            } => "共享本次会话最近 32 条协作事件摘要（不含参数、路径或设备值）".into(),
             AssistedAction::WorkbenchPages { .. }
             | AssistedAction::WorkbenchSelection { .. }
             | AssistedAction::WorkbenchTimelineCursors { .. } => format!(
@@ -182,7 +188,7 @@ impl Intent {
             AssistedAction::ExperimentPublish {} => "experiment.publish",
             AssistedAction::ProjectPublish {} => "project.publish",
             AssistedAction::ReplayReport {} => "replay.report",
-            AssistedAction::OperationHistory {} => "session.operation_history",
+            AssistedAction::OperationHistory { .. } => "session.operation_history",
             AssistedAction::WorkbenchPages { .. } => "workbench.pages",
             AssistedAction::WorkbenchSelection { .. } => "workbench.selection",
             AssistedAction::WorkbenchTimelineCursors { .. } => "workbench.timeline_cursors",
@@ -518,6 +524,45 @@ impl Intent {
         self.reply_with_diagnostic(result, diagnostic).await
     }
 
+    /// 持续授权仅适用于显式订阅请求。
+    pub fn history_duration(&self) -> Option<Duration> {
+        match self.action {
+            AssistedAction::OperationHistory {
+                follow_seconds: Some(n),
+            } => Some(Duration::from_secs(n.into())),
+            _ => None,
+        }
+    }
+
+    /// 仅在批准后升级原回环连接。断连、撤回和截止时间均终止本次授权。
+    pub async fn follow_history(
+        self,
+        initial: HistorySnapshot,
+        updates: tokio::sync::mpsc::Receiver<HistorySnapshot>,
+        mut stop: oneshot::Receiver<()>,
+    ) -> Result<String, String> {
+        let duration = self.history_duration().ok_or("MCP_ARGUMENT: 非订阅请求")?;
+        self.connected(&mut stop)?;
+        let mut socket = TcpStream::from_std(self.socket).map_err(|_| "MCP_STOP: 连接失效")?;
+        let (_handle, signal) = assist_feed::stop_channel();
+        let run = async {
+            socket
+                .write_all(b"OPENAPE-FEED-1\n")
+                .await
+                .map_err(|_| "MCP_STOP: 对端断开")?;
+            let summary =
+                assist_feed::serve_approved(socket, initial, updates, signal, Default::default())
+                    .await
+                    .map_err(|_| "MCP_STOP: 订阅中断，需重新授权")?;
+            Ok(format!("协作订阅结束 · 水位 {}", summary.watermark))
+        };
+        tokio::select! {
+            biased;
+            _ = &mut stop => Err("MCP_STOP: 已停止共享".into()),
+            result = timeout(duration + Duration::from_secs(1),run) => result.map_err(|_|"MCP_STOP: 订阅超时")?,
+        }
+    }
+
     /// 在人工批准后回复审批前冻结的脱敏摘要。不连接设备。
     pub async fn share_history(
         self,
@@ -525,7 +570,12 @@ impl Intent {
         mut stop: oneshot::Receiver<()>,
     ) -> Result<String, String> {
         let result = self.connected(&mut stop).and_then(|()| {
-            if matches!(self.action, AssistedAction::OperationHistory {}) {
+            if matches!(
+                self.action,
+                AssistedAction::OperationHistory {
+                    follow_seconds: None
+                }
+            ) {
                 Ok(history.0)
             } else {
                 Err("MCP_ARGUMENT: 非协作记录请求".into())

@@ -1096,6 +1096,66 @@ mod tests {
     }
 
     #[test]
+    fn replay_markers_merges_recordings_without_ignoring_explicit_details()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "openape-report-markers-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        std::fs::create_dir(&root)?;
+        let first = save_window_with_events(
+            &root,
+            "xcp:rpm",
+            &[(0, 1000.), (1_000_000, 2000.)],
+            "rpm",
+            &[
+                Event::marker(100, "7").with_comment("first"),
+                Event::marker(200, "pause").with_comment("non-numeric"),
+                Event::marker(500, "2").with_comment("after"),
+            ],
+        )?;
+        let second = save_window_with_events(
+            &root,
+            "can:rpm",
+            &[(0, 1500.), (1_000_000, 2500.)],
+            "rpm",
+            &[
+                Event::marker(250, "7").with_comment("first"),
+                Event::marker(300, "3").with_comment("second"),
+                Event::marker(400, "2").with_comment("later"),
+            ],
+        )?;
+        let expected = vec![
+            (100, 7, "first".to_owned()),
+            (300, 3, "second".to_owned()),
+            (400, 2, "later".to_owned()),
+            (500, 2, "after".to_owned()),
+        ];
+        assert_eq!(
+            replay_markers(&[first.path.clone(), second.path.clone()])?,
+            expected
+        );
+
+        let dir = export_replay(&[first.path, second.path], &root)?;
+        let archive = ExperimentArchive::open(&dir)?;
+        let exported = archive
+            .events
+            .iter()
+            .filter_map(|event| {
+                event
+                    .kind
+                    .strip_prefix("标定 #")
+                    .and_then(|number| number.parse::<u64>().ok())
+                    .map(|number| (event.time_us, number, event.detail.clone()))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(exported, expected);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn report_limits_fail_with_actionable_messages() {
         let root = std::env::temp_dir().join(format!(
             "openape-report-limits-{}-{}",
