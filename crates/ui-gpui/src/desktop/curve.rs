@@ -1447,6 +1447,9 @@ impl Render for CurvePanel {
             div()
                 .text_sm()
                 .text_color(theme.muted_foreground)
+                .id("curve-selected-count")
+                .role(gpui::accesskit::Role::Label)
+                .aria_value(format!("已选 {selected_count} 路"))
                 .child(format!("已选 {selected_count} 路")),
         );
         if selected_count > 0 {
@@ -1789,6 +1792,9 @@ fn marker_nav_controls(
                 .truncate()
                 .text_xs()
                 .text_color(muted)
+                .id("curve-marker-navigation-title")
+                .role(gpui::accesskit::Role::Label)
+                .aria_value(title.clone())
                 .child(title),
         )
         .child(
@@ -2568,24 +2574,35 @@ fn readout_bar(
         .w_full()
         .max_h(px(HOVER_LIST_MAX_HEIGHT))
         .overflow_y_scroll()
-        .child(v_flex().w_full().gap_1().children(rows.iter().map(|row| {
-            h_flex()
+        .child(
+            v_flex()
                 .w_full()
-                .items_center()
                 .gap_1()
-                .child(
-                    div()
-                        .size_2()
-                        .flex_none()
-                        .rounded_md()
-                        .bg(curve_color(row.color_index, colors.dark)),
-                )
-                .child(div().flex_1().min_w_0().truncate().child(format!(
-                    "{}: {}",
-                    row.id,
-                    hover_value(row)
-                )))
-        })));
+                .children(rows.iter().enumerate().map(|(index, row)| {
+                    let label = format!("{}: {}", row.id, hover_value(row));
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .size_2()
+                                .flex_none()
+                                .rounded_md()
+                                .bg(curve_color(row.color_index, colors.dark)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .id((list_id, index))
+                                .role(gpui::accesskit::Role::Label)
+                                .aria_value(label.clone())
+                                .child(label),
+                        )
+                })),
+        );
     let mut readout = v_flex()
         .w_full()
         .gap_1()
@@ -2600,10 +2617,20 @@ fn readout_bar(
             h_flex()
                 .items_center()
                 .gap_2()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .id((list_id, rows.len()))
+                        .role(gpui::accesskit::Role::Label)
+                        .aria_value(title.clone())
+                        .child(title),
+                )
                 .child(
                     div()
                         .text_color(colors.foreground)
+                        .id((list_id, rows.len() + 1))
+                        .role(gpui::accesskit::Role::Label)
+                        .aria_value(format!("{} 路 · 按信号顺序", rows.len()))
                         .child(format!("{} 路 · 按信号顺序", rows.len())),
                 ),
         );

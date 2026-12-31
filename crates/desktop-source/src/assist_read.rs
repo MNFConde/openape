@@ -2,7 +2,8 @@
 //!
 //! 本模块只连接固定回环地址 `127.0.0.1:{port}`，不接受 URL、主机名或文件路径。
 //! 调用方必须已完成人工批准并核对断连/接管状态，再把有限的 [`ReadKind`] 交给
-//! [`read`]。每次调用只发送 `Empty` 请求，不申请写权或交互租约。
+//! [`read`]。`memory_read` 仅发送受限地址和长度的 `ReadRequest`，其余调用发送
+//! `Empty`，均不申请写权或交互租约。
 //!
 //! 成功结果使用固定白名单字段的 JSON 信封，并对自由文本、路径、凭据样式文本做
 //! 稳定脱敏与截断。协议错误只返回固定错误码，不透传原始 gRPC 状态消息。
@@ -98,6 +99,13 @@ pub enum ReadKind {
     ProjectCatalog,
     /// `DaqEvents/Query`。
     DaqEventsQuery,
+    /// `Session/ReadMemory`，仅执行经人工确认的地址与长度。
+    MemoryRead {
+        /// 已通过协议校验的 32 位地址。
+        address: u32,
+        /// 已通过协议校验的 1～256 字节长度。
+        len: u16,
+    },
 }
 
 impl ReadKind {
@@ -118,6 +126,7 @@ impl ReadKind {
             Self::DiagnosticsFaults => "diagnostics.faults",
             Self::ProjectCatalog => "project.catalog",
             Self::DaqEventsQuery => "daq.events.query",
+            Self::MemoryRead { .. } => "memory.read",
         }
     }
 }
@@ -127,7 +136,15 @@ impl ReadKind {
 /// `port` 只用于拼接固定回环地址。返回值是稳定字段顺序的脱敏 JSON 字符串；
 /// 错误只返回本模块的 `MCP_READ_*` 固定码。
 pub async fn read(port: u16, kind: ReadKind) -> Result<String, String> {
-    if port == 0 {
+    if port == 0
+        || matches!(
+            kind,
+            ReadKind::MemoryRead { address, len }
+                if len == 0
+                    || len > p::MEMORY_READ_MAX_BYTES
+                    || address.checked_add(u32::from(len - 1)).is_none()
+        )
+    {
         return Err(ERR_ARGUMENT.to_owned());
     }
     tokio::time::timeout(OVERALL_TIMEOUT, read_inner(port, kind))
@@ -241,7 +258,7 @@ fn map_status(status: tonic::Status) -> String {
 }
 
 #[derive(Clone, Copy, Default)]
-struct OutputFlags {
+pub(crate) struct OutputFlags {
     truncated: bool,
     redacted: bool,
 }
@@ -275,7 +292,7 @@ struct Envelope<T> {
     data: T,
 }
 
-fn encode<T: Serialize>(
+pub(crate) fn encode<T: Serialize>(
     capability: &'static str,
     flags: OutputFlags,
     data: T,
@@ -802,6 +819,14 @@ mod tests {
             ReadKind::AdapterConfigTransactions.capability(),
             "adapter.config_transactions"
         );
+        assert_eq!(
+            (ReadKind::MemoryRead {
+                address: 0x1000,
+                len: 16,
+            })
+            .capability(),
+            "memory.read"
+        );
     }
 
     #[test]
@@ -1083,5 +1108,25 @@ mod tests {
             check_config(1, "schema_version = 2\n\u{1b}TOPSECRET").await,
             Err(ERR_ARGUMENT.to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn memory_read_rejects_invalid_bounds_before_connecting() {
+        for kind in [
+            ReadKind::MemoryRead {
+                address: 0x1000,
+                len: 0,
+            },
+            ReadKind::MemoryRead {
+                address: 0x1000,
+                len: p::MEMORY_READ_MAX_BYTES + 1,
+            },
+            ReadKind::MemoryRead {
+                address: u32::MAX,
+                len: 2,
+            },
+        ] {
+            assert_eq!(read(1, kind).await, Err(ERR_ARGUMENT.to_owned()));
+        }
     }
 }

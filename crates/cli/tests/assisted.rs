@@ -434,3 +434,228 @@ fn adapter_config_check_validates_schema_and_uses_check_handshake() {
     assert_eq!(rows[5]["result"]["isError"], false);
     assert_eq!(rows[5]["result"]["content"][0]["text"], payload);
 }
+
+#[test]
+fn project_descriptor_probe_rejects_paths_and_uses_check_handshake() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("监听");
+    let mut process = Command::new(env!("CARGO_BIN_EXE_openape"))
+        .arg("mcp")
+        .env(
+            "OPENAPE_ASSIST_PORT",
+            listener.local_addr().expect("端口").port().to_string(),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("MCP");
+    let mut stdin = process.stdin.take().expect("stdin");
+    let secret = "/home/alice/private-ecu.a2l";
+    for request in [
+        json!({"id":1,"method":"tools/list"}),
+        json!({"id":2,"method":"tools/call","params":{"name":"project_descriptor_probe","arguments":{"path":secret}}}),
+        json!({"id":3,"method":"tools/call","params":{"name":"project_descriptor_probe","arguments":{"elf":secret}}}),
+        json!({"id":4,"method":"tools/call","params":{"name":"project_descriptor_probe","arguments":[]}}),
+        json!({"id":5,"method":"tools/call","params":{"name":"project_descriptor_probe","arguments":{}}}),
+    ] {
+        writeln!(stdin, "{request}").expect("下发");
+    }
+    drop(stdin);
+    listener.set_nonblocking(true).expect("非阻塞");
+    let start = std::time::Instant::now();
+    let mut socket = loop {
+        if let Ok((socket, _)) = listener.accept() {
+            break socket;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "未收到请求");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    socket.set_nonblocking(false).expect("阻塞");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("限时");
+    let mut line = String::new();
+    BufReader::new(&socket).read_line(&mut line).expect("请求");
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).expect("JSON"),
+        json!({"name":"project_descriptor_probe","arguments":{}})
+    );
+    let probe = "OPENAPE-CHECK 0123456789abcdef";
+    writeln!(socket, "{probe}").expect("探测");
+    line.clear();
+    BufReader::new(&socket).read_line(&mut line).expect("回执");
+    assert_eq!(line, format!("{probe}\n"));
+    let payload = json!({
+        "schema_version": 1,
+        "capability": "project.descriptor_probe",
+        "truncated": false,
+        "redacted": false,
+        "data": {"read_only": true}
+    })
+    .to_string();
+    writeln!(socket, "{}", json!({"Ok": payload})).expect("返回");
+    drop(socket);
+    drop(listener);
+    let output = process.wait_with_output().expect("结束");
+    assert!(output.status.success());
+    let rows: Vec<Value> = output
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(&line.expect("输出")).expect("JSON"))
+        .collect();
+    assert_eq!(rows.len(), 5);
+    let tools = rows[0]["result"]["tools"].as_array().expect("工具列表");
+    assert_eq!(
+        tools
+            .iter()
+            .filter(|tool| tool["name"] == "project_descriptor_probe")
+            .count(),
+        1
+    );
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "project_descriptor_probe")
+        .expect("project_descriptor_probe");
+    assert_eq!(
+        tool["inputSchema"],
+        json!({"type":"object","properties":{},"additionalProperties":false})
+    );
+    for row in &rows[1..4] {
+        assert_eq!(row["result"]["isError"], true, "{row}");
+        assert_eq!(
+            row["result"]["structuredContent"]["mcp_code"], "MCP_ARGUMENT",
+            "{row}"
+        );
+        let text = row["result"]["content"][0]["text"]
+            .as_str()
+            .expect("错误文本");
+        assert!(text.starts_with("MCP_ARGUMENT"), "{row}");
+        assert!(!text.contains(secret), "错误不得回显路径：{row}");
+    }
+    assert_eq!(rows[4]["result"]["isError"], false);
+    assert_eq!(rows[4]["result"]["content"][0]["text"], payload);
+}
+
+#[test]
+fn memory_read_validates_bounds_and_uses_check_handshake() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("监听");
+    let mut process = Command::new(env!("CARGO_BIN_EXE_openape"))
+        .arg("mcp")
+        .env(
+            "OPENAPE_ASSIST_PORT",
+            listener.local_addr().expect("端口").port().to_string(),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("MCP");
+    let mut stdin = process.stdin.take().expect("stdin");
+    let private = "/private/memory-secret";
+    for request in [
+        json!({"id":1,"method":"tools/list"}),
+        json!({"id":2,"method":"tools/call","params":{"name":"memory_read","arguments":{"address":private,"len":4}}}),
+        json!({"id":3,"method":"tools/call","params":{"name":"memory_read","arguments":{"address":"0x100000000","len":4}}}),
+        json!({"id":4,"method":"tools/call","params":{"name":"memory_read","arguments":{"address":"1000","len":4}}}),
+        json!({"id":5,"method":"tools/call","params":{"name":"memory_read","arguments":{"address":"0x00001000","len":0}}}),
+        json!({"id":6,"method":"tools/call","params":{"name":"memory_read","arguments":{"address":"0x00001000","len":257}}}),
+        json!({"id":7,"method":"tools/call","params":{"name":"memory_read","arguments":{"address":"0x00001000","len":65536}}}),
+        json!({"id":8,"method":"tools/call","params":{"name":"memory_read","arguments":{"address":"0xffffffff","len":2}}}),
+        json!({"id":9,"method":"tools/call","params":{"name":"memory_read","arguments":{"address":"0x00001000","len":16,"path":private}}}),
+        json!({"id":10,"method":"tools/call","params":{"name":"memory_read","arguments":{"address":"0X00001000","len":16}}}),
+    ] {
+        writeln!(stdin, "{request}").expect("下发");
+    }
+    drop(stdin);
+    listener.set_nonblocking(true).expect("非阻塞");
+    let start = std::time::Instant::now();
+    let mut socket = loop {
+        if let Ok((socket, _)) = listener.accept() {
+            break socket;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "未收到请求");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    socket.set_nonblocking(false).expect("限时阻塞读写");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("限时");
+    let mut line = String::new();
+    BufReader::new(&socket).read_line(&mut line).expect("请求");
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).expect("JSON"),
+        json!({"name":"memory_read","arguments":{"address":"0X00001000","len":16}})
+    );
+    let probe = "OPENAPE-CHECK 0123456789abcdef";
+    writeln!(socket, "{probe}").expect("写前探测");
+    line.clear();
+    BufReader::new(&socket)
+        .read_line(&mut line)
+        .expect("写前回执");
+    assert_eq!(line, format!("{probe}\n"));
+    let payload = json!({
+        "schema_version": 1,
+        "capability": "memory.read",
+        "truncated": false,
+        "redacted": false,
+        "data": {
+            "channel": "vcan0",
+            "address": "0x00001000",
+            "len": 16,
+            "data_hex": "00".repeat(16)
+        }
+    })
+    .to_string();
+    writeln!(socket, "{}", json!({"Ok": payload})).expect("返回内存");
+    drop(socket);
+    drop(listener);
+    let output = process.wait_with_output().expect("结束");
+    assert!(output.status.success());
+    let rows: Vec<Value> = output
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(&line.expect("输出")).expect("JSON"))
+        .collect();
+    assert_eq!(rows.len(), 10);
+    let tools = rows[0]["result"]["tools"].as_array().expect("工具列表");
+    assert_eq!(
+        tools
+            .iter()
+            .filter(|tool| tool["name"] == "memory_read")
+            .count(),
+        1
+    );
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "memory_read")
+        .expect("memory_read");
+    assert_eq!(
+        tool["inputSchema"],
+        json!({
+            "type": "object",
+            "properties": {
+                "address": {
+                    "type": "string",
+                    "minLength": 3,
+                    "maxLength": 10,
+                    "pattern": "^0[xX][0-9a-fA-F]{1,8}$"
+                },
+                "len": {"type": "integer", "minimum": 1, "maximum": 256}
+            },
+            "required": ["address", "len"],
+            "additionalProperties": false
+        })
+    );
+    for row in &rows[1..9] {
+        assert_eq!(row["result"]["isError"], true, "{row}");
+        let diagnostic = &row["result"]["structuredContent"];
+        assert_eq!(diagnostic["mcp_code"], "MCP_ARGUMENT");
+        assert_eq!(diagnostic["auto_retry_allowed"], false);
+        let text = row["result"]["content"][0]["text"]
+            .as_str()
+            .expect("错误文本");
+        assert!(text.starts_with("MCP_ARGUMENT"), "{row}");
+        assert!(!text.contains(private), "错误不得回显输入：{row}");
+        assert!(!text.contains("100000000"), "错误不得回显输入：{row}");
+    }
+    assert_eq!(rows[9]["result"]["isError"], false);
+    assert_eq!(rows[9]["result"]["content"][0]["text"], payload);
+}

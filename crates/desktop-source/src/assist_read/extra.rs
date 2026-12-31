@@ -1,7 +1,8 @@
 //! 人工批准后的补充只读协作查询。
 //!
 //! 本模块复用父模块的固定时限、大小上限、稳定信封与脱敏器。输出只保留白名单
-//! 标量和枚举，不返回路径、凭据、地址、署名、原始值、令牌或恢复材料。
+//! 标量和枚举；除 `memory_read` 返回人工确认的规范地址与有界原始字节外，不返回
+//! 路径、凭据、地址、署名、原始值、令牌或恢复材料。
 
 use super::{
     MAX_CATALOG_ITEMS, MAX_FAULT_ITEMS, MAX_IDENTIFIER_CHARS, MAX_LABEL_CHARS,
@@ -44,6 +45,19 @@ pub(super) async fn read(
                 .map_err(map_status)?
                 .into_inner();
             render_session(reply)
+        }
+        ReadKind::MemoryRead { address, len } => {
+            let mut client = p::session_client::SessionClient::new(channel)
+                .max_decoding_message_size(MAX_RPC_MESSAGE_BYTES);
+            let reply = client
+                .read_memory(p::ReadRequest {
+                    address: format!("0x{address:08x}"),
+                    len: u32::from(len),
+                })
+                .await
+                .map_err(map_status)?
+                .into_inner();
+            render_memory(reply, address, len)
         }
         ReadKind::CalibrationAuditList => {
             let mut client = p::write_client::WriteClient::new(channel)
@@ -224,6 +238,24 @@ fn normalized_hex(raw: &str) -> String {
         .collect()
 }
 
+fn memory_hex(raw: &str, expected: u16) -> Result<String, String> {
+    let expected_bytes = usize::from(expected);
+    if raw.len() > expected_bytes.saturating_mul(3) {
+        return Err(super::ERR_FAILED.to_owned());
+    }
+    let compact: String = raw
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    if compact.len() != expected_bytes.saturating_mul(2)
+        || !compact.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(super::ERR_FAILED.to_owned());
+    }
+    Ok(compact)
+}
+
 #[derive(Serialize)]
 struct ChannelsData {
     total: usize,
@@ -307,6 +339,34 @@ fn render_session(report: p::SessionReport) -> Result<String, String> {
             linked,
             capturing,
             info,
+        },
+    )
+}
+
+#[derive(Serialize)]
+struct MemoryReadData {
+    channel: String,
+    address: String,
+    len: u16,
+    data_hex: String,
+}
+
+fn render_memory(reply: p::ReadResponse, address: u32, len: u16) -> Result<String, String> {
+    if p::parse_memory_read_address(&reply.address) != Some(address) || reply.len != u32::from(len)
+    {
+        return Err(super::ERR_FAILED.to_owned());
+    }
+    let data_hex = memory_hex(&reply.data_hex, len)?;
+    let mut sanitizer = Sanitizer::default();
+    let channel = bounded_identifier(&mut sanitizer, &reply.channel, MAX_IDENTIFIER_CHARS);
+    encode(
+        (ReadKind::MemoryRead { address, len }).capability(),
+        sanitizer.flags,
+        MemoryReadData {
+            channel,
+            address: format!("0x{address:08x}"),
+            len,
+            data_hex,
         },
     )
 }
@@ -1340,5 +1400,60 @@ mod tests {
         assert_eq!(json["data"]["change_class"], "mapping");
         assert!(!bad_digest.contains("DIGEST_SECRET"));
         assert!(!bad_digest.contains("alice"));
+    }
+
+    #[test]
+    fn memory_read_render_normalizes_bounds_and_rejects_mismatch() {
+        let reply = |address: &str, len: u32, data_hex: &str| p::ReadResponse {
+            channel: "vcan0".to_owned(),
+            address: address.to_owned(),
+            len,
+            data_hex: data_hex.to_owned(),
+        };
+        let raw =
+            render_memory(reply("0X00001000", 4, "00 aA FF 7f"), 0x1000, 4).expect("内存读取");
+        let json: serde_json::Value = serde_json::from_str(&raw).expect("有效 JSON");
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["capability"], "memory.read");
+        assert_eq!(json["truncated"], false);
+        assert_eq!(json["redacted"], false);
+        assert_eq!(
+            json["data"],
+            serde_json::json!({
+                "channel": "vcan0",
+                "address": "0x00001000",
+                "len": 4,
+                "data_hex": "00aaff7f"
+            })
+        );
+
+        for (address, len, data_hex) in [
+            ("0x00002000", 4, "00 aa ff 7f"),
+            ("0x00001000", 3, "00 aa ff 7f"),
+            ("0x00001000", 4, "00 aa zz 7f"),
+            ("0x00001000", 4, "00 aa ff"),
+            ("0x00001000", 4, "00 aa ff 7f 00"),
+        ] {
+            assert_eq!(
+                render_memory(reply(address, len, data_hex), 0x1000, 4),
+                Err(crate::assist_read::ERR_FAILED.to_owned())
+            );
+        }
+
+        let raw = render_memory(
+            p::ReadResponse {
+                channel: "/home/alice/can token=MEM_SECRET".into(),
+                ..reply("0x1000", 4, "00 aa ff 7f")
+            },
+            0x1000,
+            4,
+        )
+        .expect("脱敏通道");
+        let json: serde_json::Value = serde_json::from_str(&raw).expect("有效 JSON");
+        assert_eq!(json["redacted"], true);
+        assert_eq!(json["data"]["channel"], REDACTED);
+        assert_eq!(json["data"].as_object().expect("内存字段").len(), 4);
+        assert!(!raw.contains("alice"));
+        assert!(!raw.contains("MEM_SECRET"));
     }
 }

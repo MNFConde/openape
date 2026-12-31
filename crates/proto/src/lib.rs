@@ -13,6 +13,9 @@ pub mod assist_feed;
 /// 单条本机协作意图的 JSON 行字节预算，包含换行符。
 pub const ASSIST_LINE_LIMIT: usize = 128 * 1024;
 
+/// `memory_read` 单次允许读取的最大字节数。
+pub const MEMORY_READ_MAX_BYTES: u16 = 256;
+
 /// 配置校验内联 TOML 的最大字符数和 UTF-8 字节数。
 pub const CONFIG_CHECK_MAX_CHARS: usize = 65_536;
 
@@ -164,6 +167,8 @@ pub enum AssistedAction {
         /// 显式对象映射文本；不含任何本机路径。
         objects: String,
     },
+    /// 只读探测桌面已选并冻结的 ELF/A2L 内存快照；不接受路径。
+    ProjectDescriptorProbe {},
     /// 仅发布桌面冻结的离线试验归档，不接受远程路径。
     ExperimentPublish {},
     /// 当前工作台会话最近一页协作审计摘要。
@@ -184,6 +189,13 @@ pub enum AssistedAction {
     DiagnosticsMetrics {},
     /// 只读查询主通道健康状态。
     SessionHealth {},
+    /// 人工确认后按受限地址和长度读取主通道原始内存；不申请写权。
+    MemoryRead {
+        /// `0x` 加 1～8 位十六进制 32 位地址。
+        address: String,
+        /// 读取字节数，1～256。
+        len: u16,
+    },
     /// 人工确认后查询配置事务。
     AdapterConfigTransactions {},
     /// 人工确认后只读预校验一份内联配置 TOML。
@@ -318,6 +330,19 @@ pub fn validate_config_check_input(toml: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 解析 `memory_read` 的严格十六进制地址；拒绝十进制、空白和越界输入。
+#[must_use]
+pub fn parse_memory_read_address(address: &str) -> Option<u32> {
+    let digits = address
+        .strip_prefix("0x")
+        .or_else(|| address.strip_prefix("0X"))?;
+    if digits.is_empty() || digits.len() > 8 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
 /// 校验工况、标定只读组等协作请求的固定参数组合。其他请求由各自入口校验。
 pub fn validate_view_action(action: &AssistedAction) -> Result<(), String> {
     use crate::{
@@ -328,6 +353,17 @@ pub fn validate_view_action(action: &AssistedAction) -> Result<(), String> {
     match action {
         AssistedAction::AdapterConfigCheck { toml } => {
             validate_config_check_input(toml)?;
+        }
+        AssistedAction::MemoryRead { address, len } => {
+            let Some(address) = parse_memory_read_address(address) else {
+                return Err("MCP_ARGUMENT: memory_read.address 须为 0x 加 1～8 位十六进制".into());
+            };
+            if !(1..=MEMORY_READ_MAX_BYTES).contains(len) {
+                return Err("MCP_ARGUMENT: memory_read.len 须在 1～256 字节内".into());
+            }
+            if address.checked_add(u32::from(*len - 1)).is_none() {
+                return Err("MCP_ARGUMENT: memory_read 地址范围超出 32 位地址空间".into());
+            }
         }
         AssistedAction::OperationHistory {
             follow_seconds: Some(n),
@@ -788,5 +824,95 @@ mod config_check_action_tests {
                     .into()
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod descriptor_probe_action_tests {
+    use super::*;
+
+    #[test]
+    fn descriptor_probe_action_has_no_path_fields() {
+        let action: AssistedAction =
+            serde_json::from_str(r#"{"name":"project_descriptor_probe","arguments":{}}"#)
+                .expect("无参数动作");
+        assert_eq!(action, AssistedAction::ProjectDescriptorProbe {});
+        assert!(validate_view_action(&action).is_ok());
+
+        let secret = "/private/ecus/secret.a2l";
+        let error = serde_json::from_str::<AssistedAction>(
+            r#"{"name":"project_descriptor_probe","arguments":{"path":"/private/ecus/secret.a2l"}}"#,
+        )
+        .expect_err("路径参数必须拒绝");
+        assert!(!error.to_string().contains(secret));
+    }
+}
+
+#[cfg(test)]
+mod memory_read_action_tests {
+    use super::*;
+
+    #[test]
+    fn memory_read_action_limits_address_and_len_without_echo() {
+        assert_eq!(parse_memory_read_address("0x0"), Some(0));
+        assert_eq!(parse_memory_read_address("0XFFFFFFFF"), Some(u32::MAX));
+        assert_eq!(parse_memory_read_address("1000"), None);
+        assert_eq!(parse_memory_read_address("0x100000000"), None);
+
+        for (address, len) in [
+            ("0x0", 1),
+            ("0XFFFFFFFF", 1),
+            ("0xFFFFFF00", MEMORY_READ_MAX_BYTES),
+            ("0xFFFFFF01", 255),
+        ] {
+            let valid = AssistedAction::MemoryRead {
+                address: address.into(),
+                len,
+            };
+            assert!(validate_view_action(&valid).is_ok());
+        }
+
+        let zero = validate_view_action(&AssistedAction::MemoryRead {
+            address: "0x00001000".into(),
+            len: 0,
+        })
+        .expect_err("零长度必须拒绝");
+        assert_eq!(zero, "MCP_ARGUMENT: memory_read.len 须在 1～256 字节内");
+
+        let oversized = AssistedAction::MemoryRead {
+            address: "0x00001000".into(),
+            len: MEMORY_READ_MAX_BYTES + 1,
+        };
+        assert_eq!(
+            validate_view_action(&oversized),
+            Err("MCP_ARGUMENT: memory_read.len 须在 1～256 字节内".into())
+        );
+
+        for (address, len) in [("0xFFFFFFFF", 2), ("0xFFFFFF01", 256)] {
+            let overflow = AssistedAction::MemoryRead {
+                address: address.into(),
+                len,
+            };
+            assert_eq!(
+                validate_view_action(&overflow),
+                Err("MCP_ARGUMENT: memory_read 地址范围超出 32 位地址空间".into())
+            );
+        }
+
+        let private = "/private/memory-secret";
+        let bad_address = AssistedAction::MemoryRead {
+            address: private.into(),
+            len: 4,
+        };
+        let error = validate_view_action(&bad_address).expect_err("路径不得作为地址");
+        assert!(!error.contains(private));
+        for address in ["1000", "0x100000000"] {
+            let action = AssistedAction::MemoryRead {
+                address: address.into(),
+                len: 4,
+            };
+            let error = validate_view_action(&action).expect_err("非法地址");
+            assert!(!error.contains(address));
+        }
     }
 }

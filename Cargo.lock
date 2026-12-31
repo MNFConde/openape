@@ -4901,9 +4901,12 @@ name = "openape-desktop-source"
 version = "0.5.0"
 dependencies = [
  "axum",
+ "openape-assembly",
  "openape-cal-core",
  "openape-daemon",
  "openape-diag",
+ "openape-format-a2l",
+ "openape-format-elf",
  "openape-format-mf4",
  "openape-proto",
  "openape-sim-ecu",

@@ -71,7 +71,7 @@ pub struct Intent {
 impl Intent {
     fn read_kind(&self) -> Option<crate::assist_read::ReadKind> {
         use crate::assist_read::ReadKind;
-        match self.action {
+        match &self.action {
             AssistedAction::DaqEventsQuery {} => Some(ReadKind::DaqEventsQuery),
             AssistedAction::ProjectCatalog {} => Some(ReadKind::ProjectCatalog),
             AssistedAction::DiagnosticsFaults {} => Some(ReadKind::DiagnosticsFaults),
@@ -87,6 +87,10 @@ impl Intent {
                 Some(ReadKind::AdapterConfigTransactions)
             }
             AssistedAction::SessionHealth {} => Some(ReadKind::SessionHealth),
+            AssistedAction::MemoryRead { address, len } => {
+                openape_proto::parse_memory_read_address(address)
+                    .map(|address| ReadKind::MemoryRead { address, len: *len })
+            }
             _ => None,
         }
     }
@@ -189,6 +193,9 @@ impl Intent {
             AssistedAction::ProjectBindingPreview { .. } => {
                 "共享人工生成的绑定预览（只读校验，不导入或写设备）".into()
             }
+            AssistedAction::ProjectDescriptorProbe {} => {
+                "本地 · 探测已选 ELF/A2L 内存快照并交叉校验（不读取路径、不访问设备）".into()
+            }
             AssistedAction::ReplayReport {} => "导出当前回放的原始 MF4 和多格式报告到本机".into(),
             AssistedAction::ReplayAnalysis {} => {
                 "只读汇总当前回放的离线分析结果（不导出文件）".into()
@@ -207,6 +214,11 @@ impl Intent {
             ),
             AssistedAction::SessionChannelsList {} => "主通道 · 共享通道列表脱敏摘要".into(),
             AssistedAction::SessionReport {} => "主通道 · 共享会话参数脱敏摘要".into(),
+            AssistedAction::MemoryRead { address, len } => {
+                let address = openape_proto::parse_memory_read_address(address)
+                    .map_or_else(|| "无效地址".to_owned(), |value| format!("0x{value:08x}"));
+                format!("主通道 · 只读 ECU 内存 {address} · {len} 字节（不申请写权）")
+            }
             AssistedAction::CalibrationAuditList {} => "主通道 · 共享写入审计摘要脱敏摘要".into(),
             AssistedAction::CalibrationPageGet {} => {
                 "主通道 · 向 ECU 发送读页命令并共享脱敏摘要".into()
@@ -273,6 +285,7 @@ impl Intent {
             AssistedAction::ExperimentPublish {} => "experiment.publish",
             AssistedAction::ProjectPublish {} => "project.publish",
             AssistedAction::ProjectBindingPreview { .. } => "project.binding_preview",
+            AssistedAction::ProjectDescriptorProbe {} => "project.descriptor_probe",
             AssistedAction::ReplayReport {} => "replay.report",
             AssistedAction::ReplayAnalysis {} => "replay.analysis",
             AssistedAction::OperationHistory { .. } => "session.operation_history",
@@ -285,6 +298,7 @@ impl Intent {
             AssistedAction::SessionReport {} => {
                 crate::assist_read::ReadKind::SessionReport.capability()
             }
+            AssistedAction::MemoryRead { .. } => "memory.read",
             AssistedAction::CalibrationAuditList {} => {
                 crate::assist_read::ReadKind::CalibrationAuditList.capability()
             }
@@ -728,6 +742,11 @@ impl Intent {
         matches!(self.action, AssistedAction::ProjectBindingPreview { .. })
     }
 
+    /// 是否为人工已冻结描述文件快照的只读探测请求。
+    pub fn is_descriptor_probe(&self) -> bool {
+        matches!(self.action, AssistedAction::ProjectDescriptorProbe {})
+    }
+
     /// 人工确认后归档，MCP 回执不泄露本机绝对路径。
     pub async fn export_report(
         self,
@@ -771,6 +790,32 @@ impl Intent {
                     .map_err(|_| {
                         "MCP_READ_FAILED: 当前回放无法生成分析摘要，请在桌面核对".to_owned()
                     })?;
+            self.connected(&mut stop)?;
+            Ok(summary)
+        }
+        .await;
+        self.reply(result).await
+    }
+
+    /// 人工批准后只探测界面冻结的 ELF/A2L 内存快照；不重新读取路径。
+    pub async fn share_descriptor_probe(
+        self,
+        input: Arc<crate::descriptor::DescriptorProbeInput>,
+        mut stop: oneshot::Receiver<()>,
+    ) -> Result<String, String> {
+        let result = async {
+            if !self.is_descriptor_probe() {
+                return Err("MCP_ARGUMENT: 意图不匹配".into());
+            }
+            self.confirm_peer(&mut stop).await?;
+            let summary = tokio::task::spawn_blocking(move || {
+                crate::descriptor::probe_descriptors(input.as_ref())
+            })
+            .await
+            .map_err(|_| "MCP_READ_FAILED: 描述文件探测任务异常退出，请在桌面重新选择".to_owned())?
+            .map_err(|_| {
+                "MCP_READ_FAILED: 已选描述文件快照无法完成探测，请在桌面重新选择并核对".to_owned()
+            })?;
             self.connected(&mut stop)?;
             Ok(summary)
         }
@@ -943,6 +988,7 @@ impl Intent {
             Err(error)
                 if (self.is_report()
                     || self.is_binding_preview()
+                    || self.is_descriptor_probe()
                     || matches!(
                         self.action,
                         AssistedAction::ProjectPublish {} | AssistedAction::ExperimentPublish {}
@@ -1060,6 +1106,7 @@ impl Intent {
             || self.is_report()
             || self.is_analysis()
             || self.is_binding_preview()
+            || self.is_descriptor_probe()
             || matches!(
                 self.action,
                 AssistedAction::ProjectPublish {} | AssistedAction::ExperimentPublish {}
@@ -1323,6 +1370,88 @@ mod tests {
                 .expect("监视任务应发出停止信号");
             assert!(watch.peer_lost());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn descriptor_probe_consumes_frozen_memory_snapshot() -> std::io::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let input = Arc::new(
+            crate::descriptor::DescriptorProbeInput::new(vec![
+                crate::descriptor::DescriptorFile::new(
+                    crate::portable::DependencyKind::A2l,
+                    include_bytes!("../../../fixtures/a2l/elf-export-golden.a2l").to_vec(),
+                )
+                .map_err(std::io::Error::other)?,
+                crate::descriptor::DescriptorFile::new(
+                    crate::portable::DependencyKind::Elf,
+                    include_bytes!("../../../fixtures/elf/test.elf").to_vec(),
+                )
+                .map_err(std::io::Error::other)?,
+            ])
+            .map_err(std::io::Error::other)?,
+        );
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let mut client = TcpStream::connect(address).await?;
+        client
+            .write_all(b"{\"name\":\"project_descriptor_probe\",\"arguments\":{}}\n")
+            .await?;
+        let intent = Intent::accept(listener)
+            .await
+            .map_err(std::io::Error::other)?;
+        assert_eq!(intent.capability(), "project.descriptor_probe");
+        let (_stop, rx) = oneshot::channel();
+        let (result, ()) = tokio::join!(intent.share_descriptor_probe(input, rx), async {
+            let mut reader = BufReader::new(&mut client);
+            let mut probe = String::new();
+            reader.read_line(&mut probe).await.expect("连接确认");
+            assert!(probe.starts_with("OPENAPE-CHECK "));
+            reader
+                .get_mut()
+                .write_all(probe.as_bytes())
+                .await
+                .expect("连接确认回执");
+        });
+        let text = result.map_err(std::io::Error::other)?;
+        assert!(text.contains("\"capability\":\"project.descriptor_probe\""));
+        assert!(text.contains("\"consistent\":true"));
+        assert!(!text.contains("fixtures"));
+        assert!(!text.contains("elf-export-golden"));
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).await?;
+        assert_eq!(
+            serde_json::from_str::<Result<String, String>>(&wire).map_err(std::io::Error::other)?,
+            Ok(text)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn memory_read_summary_maps_capability_and_read_kind() -> std::io::Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let action = serde_json::json!({
+            "name": "memory_read",
+            "arguments": {"address": "0X00001000", "len": 16}
+        });
+        let mut client = TcpStream::connect(address).await?;
+        client.write_all(format!("{action}\n").as_bytes()).await?;
+        let intent = Intent::accept(listener)
+            .await
+            .map_err(std::io::Error::other)?;
+        assert_eq!(intent.capability(), "memory.read");
+        assert_eq!(
+            intent.read_kind(),
+            Some(crate::assist_read::ReadKind::MemoryRead {
+                address: 0x1000,
+                len: 16,
+            })
+        );
+        let summary = intent.summary();
+        assert!(summary.contains("0x00001000"));
+        assert!(summary.contains("16 字节"));
+        assert!(summary.contains("不申请写权"));
         Ok(())
     }
 }

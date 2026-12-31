@@ -6,11 +6,12 @@ param(
     [switch]$VerifyWorkspace,
     [switch]$VerifyAssist,
     [switch]$VerifyArchive,
-    [switch]$VerifyAdvanced
+    [switch]$VerifyAdvanced,
+    [switch]$VerifyTimeline
 )
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
-if ($VerifyAssist -and ($VerifyEditor -or $VerifyAdvanced -or $VerifyWorkspace)) { throw 'VerifyAssist requires a separate demo session' }
+if ($VerifyAssist -and ($VerifyEditor -or $VerifyAdvanced -or $VerifyWorkspace -or $VerifyTimeline)) { throw 'VerifyAssist requires a separate demo session' }
 if ($VerifyEditor) { $VerifyWorkspace = $true }
 if ($VerifyAdvanced) { $VerifyWorkspace = $true }
 $script:utf8 = New-Object System.Text.UTF8Encoding($false)
@@ -874,6 +875,86 @@ function Wait-UiaText($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$Needle
         Start-Sleep -Milliseconds 120
     } while ([DateTime]::UtcNow -lt $deadline)
     throw "Missing or hidden UIA text: $Needle"
+}
+
+function Get-UiaTextEntries([IntPtr]$Window) {
+    [SmokeWindow]::DpiAware()
+    $root = Get-UiaRoot $Window
+    if ($null -eq $root) { return @() }
+    $entries = @()
+    try {
+        $found = $root.FindAll(
+            [System.Windows.Automation.TreeScope]::Descendants,
+            [System.Windows.Automation.Condition]::TrueCondition)
+        foreach ($element in $found) {
+            try {
+                $current = $element.Current
+                $rect = $current.BoundingRectangle
+                if ($current.IsOffscreen -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
+                $name = [string]$current.Name
+                $value = ''
+                try {
+                    $pattern = $element.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+                    if ($null -ne $pattern) { $value = [string]$pattern.Current.Value }
+                } catch {
+                }
+                if (-not [string]::IsNullOrEmpty($name)) {
+                    $entries += [pscustomobject]@{
+                        Element = $element; Rect = $rect; Text = $name
+                        Enabled = [bool]$current.IsEnabled
+                    }
+                }
+                if (-not [string]::IsNullOrEmpty($value) -and $value -cne $name) {
+                    $entries += [pscustomobject]@{
+                        Element = $element; Rect = $rect; Text = $value
+                        Enabled = [bool]$current.IsEnabled
+                    }
+                }
+            } catch {
+            }
+        }
+    } catch {
+    }
+    return $entries
+}
+
+function Find-UiaTextMatch([IntPtr]$Window, [string]$Pattern) {
+    foreach ($entry in @(Get-UiaTextEntries $Window)) {
+        if ([regex]::IsMatch($entry.Text, $Pattern)) { return $entry }
+    }
+    return $null
+}
+
+function Wait-UiaTextMatch($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$Pattern, [string]$Description, [int]$Seconds = 8) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        Assert-EditorWindow $UiRecord $DaemonRecord $Window
+        $hit = Find-UiaTextMatch $Window $Pattern
+        if ($null -ne $hit) { return $hit }
+        Start-Sleep -Milliseconds 120
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Missing or hidden UIA text matching: $Description"
+}
+
+function Wait-UiaTextAbsent($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$Pattern, [string]$Description, [int]$Seconds = 8) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        Assert-EditorWindow $UiRecord $DaemonRecord $Window
+        if ($null -eq (Find-UiaTextMatch $Window $Pattern)) { return }
+        Start-Sleep -Milliseconds 120
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Unexpected visible UIA text matching: $Description"
+}
+
+function Wait-UiaEnabledState($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$Label, [bool]$Enabled, [int]$Seconds = 8) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        Assert-EditorWindow $UiRecord $DaemonRecord $Window
+        $hit = Find-UiaElement $Window $Label
+        if ($null -ne $hit -and ([bool]$hit.Element.Current.IsEnabled) -eq $Enabled) { return $hit }
+        Start-Sleep -Milliseconds 120
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "UIA element $Label did not become enabled=$Enabled"
 }
 
 function Wait-UiaEnabled($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$Label, [int]$Seconds = 10) {
@@ -2089,6 +2170,221 @@ function Verify-Advanced([string]$UiPath, [string]$CliPath, [string]$Prefix) {
         Stop-VerifiedUi $advanced
     }
 }
+function Get-TimelineReadbackTime([string]$Text, [string]$Label) {
+    $match = [regex]::Match($Text, '(?m)^回读时间: ([0-9]+) µs\r?$')
+    if (-not $match.Success) { throw "$Label did not return a verified readback timestamp" }
+    return [int64]$match.Groups[1].Value
+}
+
+function Invoke-TimelineApprovedWrite($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$CliPath, [string]$Prefix, [string]$Name, [string]$Symbol, [double]$Expected, [double]$Value, [string]$BeforeHex, [string]$AfterHex, [string]$AuditPath, [string]$ActorPattern, [int]$AuditCount) {
+    $approval = Start-ArchiveMcpApproval $UiRecord $DaemonRecord $Window $CliPath $Prefix $Name 'calibration_write' @{
+        symbol = $Symbol; expected = $Expected; value = $Value
+    }
+    try {
+        $response = Complete-ArchiveMcpApproval $UiRecord $DaemonRecord $Window $approval
+    } finally {
+        Stop-ArchiveMcpAttempt $approval
+    }
+    if ($response.IsError) { throw "Timeline $Name calibration_write failed: $($response.Text)" }
+    $readbackUs = Get-TimelineReadbackTime $response.Text $Name
+    $deadline = [DateTime]::UtcNow.AddSeconds(10); $entries = @()
+    do {
+        try { $entries = @(Read-Audit $AuditPath) } catch { $entries = @() }
+        if ($entries.Count -ge $AuditCount) { break }
+        Assert-EditorWindow $UiRecord $DaemonRecord $Window
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+    $entries = @(Read-Audit $AuditPath)
+    if ($entries.Count -ne $AuditCount) {
+        throw "Timeline $Name expected $AuditCount write audit entries, got $($entries.Count)"
+    }
+    $entry = $entries[$AuditCount - 1]
+    if ((JsonField $entry 'actor') -cnotlike $ActorPattern -or
+        (JsonField $entry 'symbol') -cne $Symbol -or
+        (JsonField $entry 'before') -cne $BeforeHex -or
+        (JsonField $entry 'after') -cne $AfterHex) {
+        throw "Timeline $Name audit mismatch: actor=$(JsonField $entry 'actor') symbol=$(JsonField $entry 'symbol') before=$(JsonField $entry 'before') after=$(JsonField $entry 'after')"
+    }
+    return $readbackUs
+}
+
+function Wait-TimelineSignalReadout($UiRecord, $DaemonRecord, [IntPtr]$Window, [int64]$TimeUs, [string]$Phase) {
+    $number = '-?(?:[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)'
+    $flagsPattern = '\Axcp:obs_flags: ' + $number + ' / ' + $number + '(?: [^@\r\n]+)? @ (?<time>[0-9]+) µs\z'
+    $rpmPattern = '\Axcp:obs_rpm: ' + $number + ' / ' + $number + '(?: [^@\r\n]+)? @ (?<time>[0-9]+) µs\z'
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    do {
+        Assert-EditorWindow $UiRecord $DaemonRecord $Window
+        $flags = Find-UiaTextMatch $Window $flagsPattern
+        $rpm = Find-UiaTextMatch $Window $rpmPattern
+        if ($null -ne $flags -and $null -ne $rpm) {
+            if ($flags.Rect.Top -ge $rpm.Rect.Top) {
+                throw "$Phase readout did not keep selected channel order xcp:obs_flags then xcp:obs_rpm"
+            }
+            $flagsTime = [int64]([regex]::Match($flags.Text, $flagsPattern).Groups['time'].Value)
+            $rpmTime = [int64]([regex]::Match($rpm.Text, $rpmPattern).Groups['time'].Value)
+            if ($flagsTime -gt $TimeUs -or $rpmTime -gt $TimeUs) {
+                throw "$Phase readout sampled after event time: event=$TimeUs flags=$flagsTime rpm=$rpmTime"
+            }
+            if (($TimeUs - $flagsTime) -gt 2000000 -or ($TimeUs - $rpmTime) -gt 2000000) {
+                throw "$Phase readout is stale at event time: event=$TimeUs flags=$flagsTime rpm=$rpmTime"
+            }
+            return [pscustomobject]@{
+                FlagsText = $flags.Text; RpmText = $rpm.Text
+                FlagsTime = $flagsTime; RpmTime = $rpmTime
+            }
+        }
+        Start-Sleep -Milliseconds 120
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "$Phase marker preview did not expose both selected channel readouts"
+}
+
+function Assert-TimelineMarkerPreview($UiRecord, $DaemonRecord, [IntPtr]$Window, [int]$Number, [int64]$TimeUs, [string]$Actor, [string]$Before, [string]$After, [string]$Phase) {
+    $title = '\A标定标记 #' + $Number + ' · ' + $TimeUs + ' µs · 共 2 个\z'
+    $detail = '\A事件 #' + $Number + ' · ' + $TimeUs + ' µs · 主通道 · ' + [regex]::Escape($Actor) + ' · [^\r\n]+ · 1 项\r?\ncal_kp\[0\]  ' + [regex]::Escape($Before) + ' → ' + [regex]::Escape($After) + '\z'
+    $previewTitle = '\A标记预览 · ' + $TimeUs + ' µs\z'
+    [void](Wait-UiaTextMatch $UiRecord $DaemonRecord $Window $title "$Phase marker title" 10)
+    [void](Wait-UiaTextMatch $UiRecord $DaemonRecord $Window $detail "$Phase marker detail" 10)
+    [void](Wait-UiaTextMatch $UiRecord $DaemonRecord $Window $previewTitle "$Phase preview title" 10)
+    [void](Wait-UiaTextMatch $UiRecord $DaemonRecord $Window '\A2 路 · 按信号顺序\z' "$Phase preview channel count" 10)
+    return (Wait-TimelineSignalReadout $UiRecord $DaemonRecord $Window $TimeUs $Phase)
+}
+
+function Invoke-TimelineTool($Session, [string]$CliPath, [string]$Prefix, [string]$Name, [string]$Tool, [hashtable]$Arguments) {
+    $approval = Start-ArchiveMcpApproval $Session.Ui $Session.Daemon $Session.Window $CliPath $Prefix $Name $Tool $Arguments
+    try {
+        $response = Complete-ArchiveMcpApproval $Session.Ui $Session.Daemon $Session.Window $approval
+    } finally {
+        Stop-ArchiveMcpAttempt $approval
+    }
+    if ($response.IsError) { throw "Timeline $Tool rejected: $($response.Text)" }
+    return ($response.Text | ConvertFrom-Json -ErrorAction Stop)
+}
+
+function Verify-Timeline([string]$UiPath, [string]$CliPath, [string]$Prefix) {
+    $timelineState = "$Prefix.timeline-state"
+    if (Test-Path -LiteralPath $timelineState) { throw "VerifyTimeline state directory already exists: $timelineState" }
+    [void](New-Item -ItemType Directory -Path $timelineState)
+    $auditPath = Join-Path $timelineState 'write-audit.jsonl'
+    $timeline = Start-VerifiedUi 'VerifyTimeline demo' $UiPath ('--demo --state-dir "{0}"' -f $timelineState) "$Prefix.timeline"
+    try {
+        Assert-EditorWindow $timeline.Ui $timeline.Daemon $timeline.Window
+        $deadline = [DateTime]::UtcNow.AddSeconds(20); $frames = [int64]0
+        do {
+            $progress = Get-AdvancedMetrics $CliPath $timeline.Port 'VerifyTimeline warmup'
+            $frames = $progress.Frames
+            if ($frames -ge 300) { break }
+            Assert-EditorWindow $timeline.Ui $timeline.Daemon $timeline.Window
+            Start-Sleep -Milliseconds 150
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if ($frames -lt 300) { throw "VerifyTimeline demo produced only $frames DAQ frames during warmup" }
+
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window 'xcp:obs_flags'
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window 'xcp:obs_rpm'
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '已选 2 路')
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '标定页'
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '筛选标定量')
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '观测'
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '已选 2 路')
+        Log -Level PASS -Message 'VerifyTimeline kept two selected channels while switching observation and calibration pages'
+
+        $check = Invoke-TimelineTool $timeline $CliPath $Prefix 'config-invalid' 'adapter_config_check' @{toml='schema_version = "PRIVATE_SENTINEL"'}
+        if ($check.capability -ne 'adapter.config_check' -or $check.data.valid -ne $false -or
+            ($check | ConvertTo-Json -Depth 8) -match 'PRIVATE_SENTINEL') { throw 'Invalid configuration check mismatch' }
+        $beforePage = Invoke-TimelineTool $timeline $CliPath $Prefix 'page-before' 'calibration_page_get' @{}
+        $diff = Invoke-TimelineTool $timeline $CliPath $Prefix 'page-diff' 'calibration_page_diff' @{reference=0;working=1}
+        $afterPage = Invoke-TimelineTool $timeline $CliPath $Prefix 'page-after' 'calibration_page_get' @{}
+        if ($diff.kind -ne 'calibration_page_diff' -or $diff.read_only -ne $false -or
+            $diff.data.reference_page -ne 0 -or $diff.data.working_page -ne 1 -or
+            $beforePage.data.page -ne 0 -or $afterPage.data.page -ne $beforePage.data.page) { throw 'Calibration page restore mismatch' }
+        $raw = Invoke-TimelineTool $timeline $CliPath $Prefix 'read-kp' 'memory_read' @{address='0x2090';len=4}
+        if ($raw.capability -ne 'memory.read' -or $raw.data.address -ne '0x00002090' -or
+            $raw.data.len -ne 4 -or $raw.data.data_hex -ne '0000c03f') { throw 'Unexpected cal_kp memory read' }
+        if (@(Read-Audit $auditPath).Count -ne 0) { throw 'Unexpected calibration write before timeline commits' }
+        Log -Level PASS -Message 'Configuration rejection redacted, calibration page restored, raw cal_kp verified without writes'
+
+        $firstUs = Invoke-TimelineApprovedWrite $timeline.Ui $timeline.Daemon $timeline.Window $CliPath $Prefix 'write-1' 'cal_kp' 1.5 2.5 '0000c03f' '00002040' $auditPath 'ai:mcp@*' 1
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '标定 #1 已回读' 12)
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\A标定标记 1 个 · 可前后跳转预览\z' 'one marker after first commit' 10)
+        Log -Level PASS -Message "VerifyTimeline recorded first commit as marker #1 at $firstUs µs"
+
+        $secondUs = Invoke-TimelineApprovedWrite $timeline.Ui $timeline.Daemon $timeline.Window $CliPath $Prefix 'write-2' 'cal_kp' 2.5 3.5 '00002040' '00006040' $auditPath 'ai:mcp@*' 2
+        if ($secondUs -le $firstUs) { throw "VerifyTimeline marker time did not advance: $firstUs -> $secondUs" }
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '标定 #2 已回读' 12)
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\A标定标记 2 个 · 可前后跳转预览\z' 'two markers after second commit' 10)
+        Log -Level PASS -Message "VerifyTimeline recorded separate second commit as marker #2 at $secondUs µs"
+
+        $auditBeforeNavigation = (Get-FileHash -LiteralPath $auditPath -Algorithm SHA256).Hash
+        $framesBeforeNavigation = (Get-AdvancedMetrics $CliPath $timeline.Port 'VerifyTimeline before navigation').Frames
+        Wait-UiaEnabledState $timeline.Ui $timeline.Daemon $timeline.Window '上一标记' $true | Out-Null
+        Wait-UiaEnabledState $timeline.Ui $timeline.Daemon $timeline.Window '下一标记' $true | Out-Null
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '下一标记'
+        $first = Assert-TimelineMarkerPreview $timeline.Ui $timeline.Daemon $timeline.Window 1 $firstUs 'mcp' '1.5' '2.5' 'marker #1'
+        Wait-UiaEnabledState $timeline.Ui $timeline.Daemon $timeline.Window '上一标记' $false | Out-Null
+        Wait-UiaEnabledState $timeline.Ui $timeline.Daemon $timeline.Window '下一标记' $true | Out-Null
+        Capture-AdvancedWindow $timeline.Ui $timeline.Daemon $timeline.Window "$Prefix.timeline-marker1.png"
+
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '下一标记'
+        $second = Assert-TimelineMarkerPreview $timeline.Ui $timeline.Daemon $timeline.Window 2 $secondUs 'mcp' '2.5' '3.5' 'marker #2'
+        if ($second.FlagsTime -le $first.FlagsTime -or $second.RpmTime -le $first.RpmTime) {
+            throw "VerifyTimeline marker readouts did not advance with event time: #1=$($first.FlagsTime)/$($first.RpmTime) #2=$($second.FlagsTime)/$($second.RpmTime)"
+        }
+        Wait-UiaEnabledState $timeline.Ui $timeline.Daemon $timeline.Window '下一标记' $false | Out-Null
+        Wait-UiaEnabledState $timeline.Ui $timeline.Daemon $timeline.Window '上一标记' $true | Out-Null
+        Capture-AdvancedWindow $timeline.Ui $timeline.Daemon $timeline.Window "$Prefix.timeline-marker2.png"
+        Log -Level PASS -Message 'VerifyTimeline navigated next through #1 then #2 and checked channel, time, cell and before/after values'
+
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '上一标记'
+        $firstAgain = Assert-TimelineMarkerPreview $timeline.Ui $timeline.Daemon $timeline.Window 1 $firstUs 'mcp' '1.5' '2.5' 'marker #1 reversed'
+        if ($firstAgain.FlagsTime -ne $first.FlagsTime -or $firstAgain.RpmTime -ne $first.RpmTime -or
+            $firstAgain.FlagsText -cne $first.FlagsText -or $firstAgain.RpmText -cne $first.RpmText) {
+            throw 'VerifyTimeline previous-marker readout differed from the first visit'
+        }
+        Log -Level PASS -Message 'VerifyTimeline previous navigation restored identical event-time readouts'
+
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '暂停预览'
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '恢复预览')
+        $pausedBefore = (Get-AdvancedMetrics $CliPath $timeline.Port 'VerifyTimeline preview paused').Frames
+        Start-Sleep -Milliseconds 700
+        $pausedAfter = (Get-AdvancedMetrics $CliPath $timeline.Port 'VerifyTimeline preview paused later').Frames
+        if ($pausedAfter -le $pausedBefore + 10) {
+            throw "VerifyTimeline preview pause stopped DAQ reception: $pausedBefore -> $pausedAfter"
+        }
+        $pausedFirst = Assert-TimelineMarkerPreview $timeline.Ui $timeline.Daemon $timeline.Window 1 $firstUs 'mcp' '1.5' '2.5' 'marker #1 paused'
+        if ($pausedFirst.FlagsText -cne $first.FlagsText -or $pausedFirst.RpmText -cne $first.RpmText) {
+            throw 'VerifyTimeline preview pause changed the frozen event-time readout'
+        }
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '下一标记'
+        $pausedSecond = Assert-TimelineMarkerPreview $timeline.Ui $timeline.Daemon $timeline.Window 2 $secondUs 'mcp' '2.5' '3.5' 'marker #2 paused'
+        if ($pausedSecond.FlagsText -cne $second.FlagsText -or $pausedSecond.RpmText -cne $second.RpmText) {
+            throw 'VerifyTimeline preview pause changed marker #2 readout'
+        }
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '上一标记'
+        [void](Assert-TimelineMarkerPreview $timeline.Ui $timeline.Daemon $timeline.Window 1 $firstUs 'mcp' '1.5' '2.5' 'marker #1 paused return')
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '恢复预览'
+        [void](Wait-UiaElement $timeline.Ui $timeline.Daemon $timeline.Window '暂停预览')
+        Log -Level PASS -Message "VerifyTimeline kept marker jumps usable while preview paused; DAQ advanced $pausedBefore->$pausedAfter"
+
+        Click-UiaLabel $timeline.Ui $timeline.Daemon $timeline.Window '取消预览'
+        [void](Wait-UiaTextMatch $timeline.Ui $timeline.Daemon $timeline.Window '\A标定标记 2 个 · 可前后跳转预览\z' 'marker controls after cancel' 10)
+        [void](Wait-UiaTextAbsent $timeline.Ui $timeline.Daemon $timeline.Window '\A标记预览 · [0-9]+ µs\z' 'marker preview after cancel')
+        [void](Wait-UiaTextAbsent $timeline.Ui $timeline.Daemon $timeline.Window '\A事件 #[0-9]+ · [0-9]+ µs · 主通道 ·' 'marker detail after cancel')
+        Capture-AdvancedWindow $timeline.Ui $timeline.Daemon $timeline.Window "$Prefix.timeline-cancel.png"
+
+        if ((Get-FileHash -LiteralPath $auditPath -Algorithm SHA256).Hash -ne $auditBeforeNavigation) {
+            throw 'VerifyTimeline marker navigation changed the write audit'
+        }
+        $framesAfterNavigation = (Get-AdvancedMetrics $CliPath $timeline.Port 'VerifyTimeline after navigation').Frames
+        if ($framesAfterNavigation -le $framesBeforeNavigation + 10) {
+            throw "VerifyTimeline marker navigation stopped DAQ reception: $framesBeforeNavigation -> $framesAfterNavigation"
+        }
+        [void](Wait-UiaText $timeline.Ui $timeline.Daemon $timeline.Window '已选 2 路')
+        Log -Level PASS -Message "VerifyTimeline navigation, pause and cancel changed no write audit; DAQ advanced $framesBeforeNavigation->$framesAfterNavigation; screenshots are under $Prefix.timeline-*.png"
+    } finally {
+        Stop-VerifiedUi $timeline
+    }
+}
+
 function FrameColors([IntPtr]$Window, [string]$Path) {
     [SmokeWindow]::DpiAware(); $size = [SmokeWindow]::ClientSize($Window); if ($size.Length -ne 2) { throw 'GetClientRect failed' }
     $width = [int]$size[0]; $height = [int]$size[1]; if ($width -le 0 -or $height -le 0) { throw "Invalid client size $width x $height" }
@@ -2377,14 +2673,16 @@ try {
         Log "VerifyEditor state directory $editorState"
     }
     Log "BinDir=$resolvedBin"; Add-WindowHelper
-    if ($VerifyAssist -or $VerifyArchive) {
+    if ($VerifyAssist -or $VerifyArchive -or $VerifyTimeline) {
         Add-Type -AssemblyName UIAutomationClient
         Add-Type -AssemblyName UIAutomationTypes
         $cliPath = Join-Path $resolvedBin 'openape.exe'
-        $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
-        $probe.Start()
-        $env:OPENAPE_ASSIST_PORT = [string]$probe.LocalEndpoint.Port
-        $probe.Stop()
+        if ($VerifyAssist -or $VerifyArchive -or $VerifyTimeline) {
+            $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+            $probe.Start()
+            $env:OPENAPE_ASSIST_PORT = [string]$probe.LocalEndpoint.Port
+            $probe.Stop()
+        }
     }
     do {
         $script:listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -2876,6 +3174,7 @@ try {
     if ($VerifyArchive) { Verify-ExperimentArchive $uiPath $cliPath $prefix }
     if ($VerifyWorkspace) { Verify-Workspace $uiPath $cliPath $prefix $replayPath $dbcPath $a2lPath }
     if ($VerifyAdvanced) { Verify-Advanced $uiPath $cliPath $prefix }
+    if ($VerifyTimeline) { Verify-Timeline $uiPath $cliPath $prefix }
     if (-not $script:listener.Server.IsBound -or ([Net.IPEndPoint]$script:listener.LocalEndpoint).Port -ne $script:occupied) { throw 'Occupied-port listener was affected' }
     $client = New-Object Net.Sockets.TcpClient
     try { $client.Connect('127.0.0.1', $script:occupied) } catch { throw 'Occupied port no longer accepts connections' } finally { $client.Close() }

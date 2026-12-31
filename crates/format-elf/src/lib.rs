@@ -332,7 +332,22 @@ pub enum Error {
 pub fn load(path: &Path) -> Result<ElfSource, Error> {
     let debug = a2ltool_dwarf::debuginfo::DebugData::load_dwarf(path.as_os_str(), false)
         .map_err(classify)?;
+    build_source(debug, header_bytes(path)?)
+}
 
+/// 从调用方已冻结且有界的 ELF 字节抽取变量；不接触文件系统或本机路径。
+pub fn load_bytes(bytes: &[u8]) -> Result<ElfSource, Error> {
+    let header = header_bytes_from_slice(bytes)?;
+    let debug =
+        a2ltool_dwarf::debuginfo::DebugData::load_dwarf_from_slice("内存 ELF", bytes, false)
+            .map_err(classify)?;
+    build_source(debug, header)
+}
+
+fn build_source(
+    debug: a2ltool_dwarf::debuginfo::DebugData,
+    header: [u8; 6],
+) -> Result<ElfSource, Error> {
     let mut notes = Vec::new();
     if debug.variables.is_empty() {
         return Err(Error::NoDebugInfo(
@@ -340,7 +355,7 @@ pub fn load(path: &Path) -> Result<ElfSource, Error> {
         ));
     }
 
-    let byte_order = byte_order_of(&header_bytes(path)?)?;
+    let byte_order = byte_order_of(&header)?;
 
     let mut vars = Vec::new();
     let mut project_variables = Vec::new();
@@ -381,6 +396,13 @@ fn header_bytes(path: &Path) -> Result<[u8; 6], Error> {
     let mut header = [0u8; 6];
     std::fs::File::open(path)?.read_exact(&mut header)?;
     Ok(header)
+}
+
+fn header_bytes_from_slice(bytes: &[u8]) -> Result<[u8; 6], Error> {
+    bytes
+        .get(..6)
+        .and_then(|header| header.try_into().ok())
+        .ok_or_else(|| Error::Parse("ELF 文件头不完整".to_owned()))
 }
 
 /// 从 ELF 头判断字节序：`e_ident[EI_DATA]` 为 1 是小端，2 是大端。
@@ -718,6 +740,11 @@ mod tests {
             classify("not an object file".to_owned()),
             Error::Parse(_)
         ));
+    }
+
+    #[test]
+    fn memory_loader_rejects_short_header_without_file_io() {
+        assert!(matches!(load_bytes(b"ELF"), Err(Error::Parse(_))));
     }
 
     #[test]

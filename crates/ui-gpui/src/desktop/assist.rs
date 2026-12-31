@@ -1,5 +1,5 @@
 //! 默认关闭。每次开放只接收一个请求，确认按钮绑定这一条请求的序号。
-use super::settings::BindingApprovalSnapshot;
+use super::settings::{BindingApprovalSnapshot, DescriptorApprovalSnapshot};
 use super::*;
 use openape_desktop_source::assist::{CalibrationApproval, HistorySnapshot, Intent};
 use openape_desktop_source::assist_read::{self, ReadKind};
@@ -102,6 +102,11 @@ fn assist_intent(
         vec![Step::new("人工确认后调整当前工况视图", StepKind::Local)]
     } else if capability == "project.binding_preview" {
         vec![Step::new("人工确认后共享只读绑定预览", StepKind::Local)]
+    } else if capability == "project.descriptor_probe" {
+        vec![Step::new(
+            "人工确认后探测已选描述文件内存快照",
+            StepKind::Local,
+        )]
     } else if capability == "session.operation_history" {
         vec![Step::new("人工确认后共享协作摘要", StepKind::Local)]
     } else if capability == "replay.analysis" {
@@ -153,6 +158,17 @@ fn binding_preview_is_approved(
     current == Some(approved) && requested == Some(&approved.remap)
 }
 
+fn descriptor_probe_is_approved(
+    approved: &DescriptorApprovalSnapshot,
+    current: Option<&DescriptorApprovalSnapshot>,
+) -> bool {
+    current.is_some_and(|current| {
+        approved.config == current.config
+            && approved.base_dir == current.base_dir
+            && std::sync::Arc::ptr_eq(&approved.input, &current.input)
+    })
+}
+
 fn unknown_result(error: &str) -> bool {
     error.starts_with("MCP_UNKNOWN")
         || error.starts_with("MCP_DISCONNECTED")
@@ -189,6 +205,7 @@ pub(super) struct Panel {
     experiment: Option<(u64, String, PathBuf)>,
     export: Option<(openape_desktop_source::project::ExportPreview, PathBuf)>,
     binding_preview: Option<BindingApprovalSnapshot>,
+    descriptor_probe: Option<DescriptorApprovalSnapshot>,
     report: Option<(Vec<PathBuf>, PathBuf)>,
     analysis: Option<Vec<PathBuf>>,
     calibration: Option<CalibrationContext>,
@@ -426,6 +443,7 @@ impl Workspace {
                 panel.calibration = None;
                 panel.export = None;
                 panel.binding_preview = None;
+                panel.descriptor_probe = None;
                 panel.report = None;
                 panel.analysis = None;
                 if let Some(stop) = panel.stop.as_mut() {
@@ -612,6 +630,30 @@ impl Workspace {
                                 }
                             }
                         }
+                        if capability == "project.descriptor_probe" {
+                            if let Some(snapshot) =
+                                view.settings.read(cx).descriptor_probe_snapshot(cx)
+                            {
+                                let files = snapshot.input.files();
+                                label = format!(
+                                    "探测已选描述文件内存快照 · {} 份 · 仅内存解析",
+                                    files.len()
+                                );
+                                parameters
+                                    .push(Parameter::new("sources", files.len().to_string()));
+                                for (index, file) in files.iter().enumerate() {
+                                    parameters.push(Parameter::new(
+                                        format!("source_{}", index + 1),
+                                        format!("{}:{}", file.kind().as_str(), file.sha256()),
+                                    ));
+                                }
+                                panel.descriptor_probe = Some(snapshot);
+                            } else {
+                                failure = Some(
+                                    "请先在工程配置中生成当前描述文件探测快照".into(),
+                                );
+                            }
+                        }
                         if report {
                             match recording_root() {
                                 Ok(root) => {
@@ -768,6 +810,7 @@ impl Workspace {
                         panel.analysis = None;
                         panel.export = None;
                         panel.binding_preview = None;
+                        panel.descriptor_probe = None;
                         panel.marker_context = None;
                         panel.generation += 1;
                         panel.label = "审批连接中断或收到额外数据，未执行，请重新授权".into();
@@ -809,6 +852,7 @@ impl Workspace {
         let analysis = panel.analysis.take();
         let calibration = panel.calibration.take();
         let binding_preview = panel.binding_preview.take();
+        let descriptor_probe = panel.descriptor_probe.take();
         let _ = panel.safety.resume(&human(), now_ms());
         let now = now_ms();
         let operation = OperationId::new(id);
@@ -823,6 +867,7 @@ impl Workspace {
         let mut publish = None;
         let mut experiment = None;
         let mut binding_preview_execution = None;
+        let mut descriptor_probe_execution = None;
         if accept && intent.capability() == "experiment.publish" {
             experiment = panel.experiment.take().and_then(|snapshot| {
                 self.archive
@@ -877,6 +922,19 @@ impl Workspace {
                 _ => {
                     accept = false;
                     failure = Some("绑定预览、映射或本机定义已变化，请重新生成预览".into());
+                }
+            }
+        }
+        if accept && intent.capability() == "project.descriptor_probe" {
+            let current = self.settings.read(cx).descriptor_probe_snapshot(cx);
+            match descriptor_probe {
+                Some(approved) if descriptor_probe_is_approved(&approved, current.as_ref()) => {
+                    descriptor_probe_execution = Some(approved.input);
+                }
+                _ => {
+                    accept = false;
+                    failure =
+                        Some("描述文件快照、工程目录或配置草稿已变化，请重新生成并确认".into());
                 }
             }
         }
@@ -1251,6 +1309,9 @@ impl Workspace {
                             .share_binding_preview(package, local, remap, preview, rx)
                             .await;
                     }
+                    if let Some(input) = descriptor_probe_execution {
+                        return intent.share_descriptor_probe(input, rx).await;
+                    }
                     if let Some((paths, root)) = report_execution {
                         intent.export_report(paths, root, rx).await
                     } else if let Some(paths) = analysis_execution {
@@ -1449,6 +1510,7 @@ impl Workspace {
                             panel.analysis = None;
                             panel.export = None;
                             panel.binding_preview = None;
+                            panel.descriptor_probe = None;
                             panel.restart = None;
                             panel.label = if let Some(stop) = panel.stop.as_mut() {
                                 if let Some(tx) = stop.take() {
@@ -1791,5 +1853,56 @@ mod tests {
         assert!(error.contains("必须先核对"), "{error}");
         assert!(!panel.safety.synced());
         assert_eq!(panel.safety.unresolved_current(), Some(OperationId::new(1)));
+    }
+
+    fn descriptor_snapshot(bytes: &[u8]) -> super::DescriptorApprovalSnapshot {
+        use openape_desktop_source::descriptor::{DescriptorFile, DescriptorProbeInput};
+        use openape_desktop_source::portable::DependencyKind;
+        let file = DescriptorFile::new(DependencyKind::A2l, bytes.to_vec()).expect("描述文件");
+        let input = DescriptorProbeInput::new(vec![file]).expect("快照");
+        super::DescriptorApprovalSnapshot {
+            config: "schema_version = 2".into(),
+            base_dir: std::path::PathBuf::from("/private/selected-project"),
+            input: std::sync::Arc::new(input),
+        }
+    }
+
+    #[test]
+    fn descriptor_probe_approval_checks_current_snapshot() {
+        let approved = descriptor_snapshot(b"ASAP2_VERSION 1 0\n");
+        assert!(super::descriptor_probe_is_approved(
+            &approved,
+            Some(&approved)
+        ));
+
+        let recaptured = descriptor_snapshot(b"ASAP2_VERSION 1 0\n");
+        assert!(!super::descriptor_probe_is_approved(
+            &approved,
+            Some(&recaptured)
+        ));
+
+        let changed = descriptor_snapshot(b"ASAP2_VERSION 1 1\n");
+        assert!(!super::descriptor_probe_is_approved(
+            &approved,
+            Some(&changed)
+        ));
+        assert!(!super::descriptor_probe_is_approved(&approved, None));
+    }
+
+    #[test]
+    fn project_descriptor_probe_intent_is_local_and_gated() {
+        let intent = assist_intent(
+            12,
+            "project.descriptor_probe",
+            false,
+            "探测已选描述文件内存快照".into(),
+            Vec::new(),
+            None,
+        );
+        assert_eq!(intent.class, OperationClass::Gated);
+        assert!(intent.targets.is_empty());
+        assert_eq!(intent.steps.len(), 1);
+        assert_eq!(intent.steps[0].kind, StepKind::Local);
+        assert!(intent.steps[0].label.contains("描述文件"));
     }
 }

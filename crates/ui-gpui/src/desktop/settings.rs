@@ -7,6 +7,7 @@ use gpui::component::{
 };
 use location::locate_config_issue;
 use openape_desktop_source::{
+    descriptor::{DescriptorProbeInput, prepare_descriptor_probe_input},
     project::{
         BindingPreview, BindingReport, DEFAULT_LOGICAL_CHANNEL, DeviceRemap, ExportPreview,
         ExportPurpose, ImportedProject, Layout, LocalCatalog, LocalChannel, LocalObject,
@@ -16,7 +17,7 @@ use openape_desktop_source::{
     settings::{Action, EventDirectory, Snapshot as ProjectSnapshot, execute},
 };
 use openape_workbench::AccessScope;
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -26,6 +27,7 @@ enum Pending {
     Events,
     Preview,
     BindingPreview,
+    DescriptorProbe,
     Export,
     Import,
 }
@@ -65,6 +67,13 @@ pub(super) struct BindingApprovalSnapshot {
     pub(super) preview: BindingPreview,
 }
 
+#[derive(Clone)]
+pub(super) struct DescriptorApprovalSnapshot {
+    pub(super) config: String,
+    pub(super) base_dir: PathBuf,
+    pub(super) input: Arc<DescriptorProbeInput>,
+}
+
 pub(super) struct Settings {
     model: Entity<WorkspaceModel>,
     document: Entity<TextareaState>,
@@ -81,6 +90,7 @@ pub(super) struct Settings {
     remap_channels: Entity<InputState>,
     remap_objects: Entity<InputState>,
     binding_preview: Option<BindingApprovalSnapshot>,
+    descriptor_probe: Option<DescriptorApprovalSnapshot>,
     binding_report: Option<BindingReport>,
     page_name: Entity<InputState>,
     directory: EventDirectory,
@@ -139,6 +149,7 @@ impl Settings {
             remap_channels,
             remap_objects,
             binding_preview: None,
+            descriptor_probe: None,
             binding_report: None,
             page_name: cx.new(|cx| InputState::new(window, cx).placeholder("当前工况的新名称")),
             directory: Default::default(),
@@ -211,6 +222,7 @@ impl Settings {
             .update(cx, |input, cx| input.set_value(applied, window, cx));
         self.config_issue = None;
         self.export_preview = None;
+        self.descriptor_probe = None;
     }
 
     fn cancel_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -336,6 +348,74 @@ impl Settings {
         self.binding_preview_is_current(cx)
             .then(|| self.binding_preview.clone())
             .flatten()
+    }
+
+    fn descriptor_probe_is_current(&self, cx: &App) -> bool {
+        if self.busy() {
+            return false;
+        }
+        let Some(state) = self.descriptor_probe.as_ref() else {
+            return false;
+        };
+        let base_dir = PathBuf::from(self.folder.read(cx).value().trim());
+        state.config == self.draft_text(cx) && state.base_dir == base_dir
+    }
+
+    pub(super) fn descriptor_probe_snapshot(&self, cx: &App) -> Option<DescriptorApprovalSnapshot> {
+        self.descriptor_probe_is_current(cx)
+            .then(|| self.descriptor_probe.clone())
+            .flatten()
+    }
+
+    fn prepare_descriptor_probe(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        let base_dir = PathBuf::from(self.folder.read(cx).value().trim());
+        if !base_dir.is_absolute() {
+            self.descriptor_probe = None;
+            self.message = "描述文件探测快照需要已选的工程目录绝对路径".into();
+            cx.notify();
+            return;
+        }
+        let config = self.draft_text(cx);
+        let input_config = config.clone();
+        let input_base_dir = base_dir.clone();
+        self.pending = Pending::DescriptorProbe;
+        self.descriptor_probe = None;
+        self.message = "正在读取当前工程配置引用的描述文件并冻结内存快照；不写磁盘…".into();
+        cx.notify();
+        let task = tokio::task::spawn_blocking(move || {
+            prepare_descriptor_probe_input(&input_config, &input_base_dir)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            let _ = this.update(cx, |panel, cx| {
+                panel.pending = Pending::None;
+                match result {
+                    Ok(input) => {
+                        panel.message = format!(
+                            "已冻结 {} 份已选描述文件的内存快照；仅供人工确认后只读探测，不暴露路径。",
+                            input.files().len()
+                        );
+                        panel.descriptor_probe = Some(DescriptorApprovalSnapshot {
+                            config,
+                            base_dir,
+                            input: Arc::new(input),
+                        });
+                    }
+                    Err(error) => {
+                        panel.descriptor_probe = None;
+                        panel.message = format!("描述文件快照生成失败：{error}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn preview_bindings(&mut self, cx: &mut Context<Self>) {
@@ -815,6 +895,60 @@ impl Settings {
             .into_any_element()
     }
 
+    fn descriptor_probe_section(&self, cx: &App) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let warning = cx.theme().warning;
+        let Some(state) = self.descriptor_probe.as_ref() else {
+            return div()
+                .text_xs()
+                .text_color(muted)
+                .child("先选择工程目录并在配置草稿中引用 ELF/A2L，再生成描述文件探测快照；快照只在内存中冻结字节，不写盘。MCP 不能提交路径，只能在人工确认后探测这份快照。")
+                .into_any_element();
+        };
+        if !self.descriptor_probe_is_current(cx) {
+            return div()
+                .text_xs()
+                .text_color(warning)
+                .child("描述文件快照已过期：工程目录或配置草稿已变化。请重新生成后再授权共享。")
+                .into_any_element();
+        }
+        let lines = state
+            .input
+            .files()
+            .iter()
+            .enumerate()
+            .map(|(index, file)| {
+                format!(
+                    "源 {} · {} · {} 字节 · SHA-256 {}…",
+                    index + 1,
+                    file.kind().as_str(),
+                    file.byte_len(),
+                    file.sha256().chars().take(12).collect::<String>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        v_flex()
+            .gap_1()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded_md()
+            .px_2()
+            .py_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("描述文件内存快照 · 不含来源路径；内容固定，MCP 审批后只读探测并返回计数与固定分类。"),
+            )
+            .child(
+                v_flex()
+                    .id("descriptor-probe-snapshot")
+                    .gap_1()
+                    .children(lines.into_iter().map(|line| div().text_xs().child(line))),
+            )
+            .into_any_element()
+    }
+
     fn binding_preview_section(&self, cx: &App) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let warning = cx.theme().warning;
@@ -974,6 +1108,19 @@ impl Settings {
                     .child("完整迁移按“工程目录”解析相对 a2l、dbc、elf 引用并内嵌；仅信号配置不读取工程目录与源文件。预览阶段不写磁盘。"),
             )
             .child(self.export_preview_section(cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().w(px(96.)).child("描述文件"))
+                    .child(
+                        Button::new("prepare-descriptor-probe")
+                            .label("生成描述文件快照")
+                            .disabled(busy)
+                            .loading(self.pending == Pending::DescriptorProbe)
+                            .on_click(cx.listener(|this, _, _, cx| this.prepare_descriptor_probe(cx))),
+                    ),
+            )
+            .child(self.descriptor_probe_section(cx))
             .child(
                 div()
                     .text_xs()

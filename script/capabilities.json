@@ -596,24 +596,81 @@
       "id": "memory.read",
       "domain": "memory",
       "title": "读取 ECU 内存",
-      "summary": "按地址和长度读取原始字节，直连或经 daemon。",
+      "summary": "按地址和长度读取原始字节，直连或经 daemon；MCP 仅经人工确认后复用 daemon 只读路径。",
       "human": [
-        {"kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "read", "detail": "openape read"}
+        {"kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "read", "detail": "openape read"},
+        {
+          "kind": "desktop-ui",
+          "entry": "crates/ui-gpui/src/desktop/assist.rs",
+          "symbol": "Workspace::assist_bar",
+          "detail": "本机协作栏逐次确认 memory_read 的目标地址和长度"
+        }
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "尚无 MCP 工具，登记至 P10.14。"},
+      "mcp": {
+        "status": "implemented",
+        "tool": "memory_read",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "address": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 10,
+                "pattern": "^0[xX][0-9a-fA-F]{1,8}$"
+              },
+              "len": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 256
+              }
+            },
+            "required": [
+              "address",
+              "len"
+            ],
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_UNKNOWN",
+            "MCP_READ_ARGUMENT",
+            "MCP_READ_TIMEOUT",
+            "MCP_READ_UNAVAILABLE",
+            "MCP_READ_REJECTED",
+            "MCP_READ_TOO_LARGE",
+            "MCP_READ_FAILED"
+          ]
+        }
+      },
       "cli": [
         {"command": "openape read --channel <ch> --address <addr> --len <n>", "kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "read", "detail": "直连读内存"},
         {"command": "openape --via-daemon=<url> read ...", "kind": "cli", "entry": "crates/cli/src/main.rs", "symbol": "read", "detail": "经 daemon 读内存"}
       ],
-      "contract": {"input": "channel/address/len/tx-id/rx-id/timeout；经 daemon 复用会话。", "result": "原始字节十六进制、通道、地址和长度。", "errors": ["FaultCode 1xxx", "FaultCode 2xxx", "FaultCode 4xxx", "无会话"]},
-      "permissions": {"interaction_lease": true, "write_lease": false, "human_confirmation": false, "notes": "只读；经 daemon 时受独占交互守卫。"},
+      "contract": {
+        "input": "人工界面输入 channel/address/len/tx-id/rx-id/timeout 并经 daemon 复用会话；MCP 只接受 0x 加 1～8 位十六进制的 32 位地址与 1～256 字节长度，且起始地址加长度末字节不得越过 0xFFFFFFFF（0xffffffff 仅允许 1 字节），不接受 channel、路径、URL 或租约。",
+        "result": "人工界面返回原始字节、通道、地址和长度；MCP 逐次人工确认后调用同一 Session/ReadMemory，只返回有界结构化 JSON（仅通道名脱敏，含规范地址、len 与连续小写 data_hex），响应地址、长度或字节数不一致即失败，不返回任意自由文本。",
+        "errors": ["FaultCode 1xxx", "FaultCode 2xxx", "FaultCode 4xxx", "无会话"]
+      },
+      "permissions": {"interaction_lease": true, "write_lease": false, "human_confirmation": true, "notes": "人工读取沿用现有只读流程；MCP 逐次人工确认后经固定本机回环调用同一 Session/ReadMemory，继承 daemon 交互守卫与只读权限，不申请写权、不直连设备、不复用授权。"},
       "operation_events": {"status": "gap", "current": "无统一操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "读取事件与脱敏参数按 P10.05b 接入。"},
-      "diagnostics": ["FaultCode 1xxx", "FaultCode 2xxx", "FaultCode 4xxx"],
-      "examples": ["openape --json --via-daemon=http://127.0.0.1:47711 read --channel demo --address 0x2090 --len 4"],
+      "diagnostics": ["FaultCode 1xxx", "FaultCode 2xxx", "FaultCode 4xxx", "MCP_ARGUMENT", "MCP_READ_ARGUMENT", "MCP_READ_TIMEOUT", "MCP_READ_UNAVAILABLE", "MCP_READ_REJECTED", "MCP_READ_TOO_LARGE", "MCP_READ_FAILED"],
+      "examples": ["openape --json --via-daemon=http://127.0.0.1:47711 read --channel demo --address 0x2090 --len 4", "openape mcp → tools/call memory_read {\"address\":\"0x00001000\",\"len\":16}"],
       "tests": [
         {"path": "crates/cli/tests/e2e.rs", "name": "read_returns_the_ecus_memory"},
         {"path": "crates/cli/tests/via_daemon.rs", "name": "cli_reads_through_the_daemon_without_stealing_the_lock"},
-        {"path": "crates/daemon/tests/service.rs", "name": "an_idle_daemon_refuses_to_read_on_behalf_of_anyone"}
+        {"path": "crates/daemon/tests/service.rs", "name": "an_idle_daemon_refuses_to_read_on_behalf_of_anyone"},
+        {"path": "crates/proto/src/lib.rs", "name": "memory_read_action_limits_address_and_len_without_echo"},
+        {"path": "crates/cli/tests/assisted.rs", "name": "memory_read_validates_bounds_and_uses_check_handshake"},
+        {"path": "crates/desktop-source/src/assist.rs", "name": "memory_read_summary_maps_capability_and_read_kind"},
+        {"path": "crates/desktop-source/src/assist_read.rs", "name": "memory_read_rejects_invalid_bounds_before_connecting"},
+        {"path": "crates/desktop-source/src/assist_read/extra.rs", "name": "memory_read_render_normalizes_bounds_and_rejects_mismatch"}
       ]
     },
     {
@@ -750,20 +807,59 @@
       "title": "描述文件探测与交叉校验",
       "summary": "解析 ELF/A2L 并报告变量、缺失元数据与地址/类型冲突。",
       "human": [
-        {"kind": "cli", "entry": "crates/cli/src/commands.rs", "symbol": "probe_source", "detail": "openape probe source"}
+        {"kind": "cli", "entry": "crates/cli/src/commands.rs", "symbol": "probe_source", "detail": "openape probe source"},
+        {"kind": "desktop-source", "entry": "crates/desktop-source/src/descriptor.rs", "symbol": "probe_descriptors", "detail": "只探测界面冻结的 ELF/A2L 内存字节并输出计数与固定分类"},
+        {"kind": "desktop-ui", "entry": "crates/ui-gpui/src/desktop/settings.rs", "symbol": "Settings::prepare_descriptor_probe", "detail": "工程面板显式冻结当前配置引用的 ELF/A2L 快照"}
       ],
-      "mcp": {"status": "gap", "tool": null, "gap": "P10.14", "owner": "P10.14", "reason": "尚无 MCP 工具，登记至 P10.14。"},
+      "mcp": {
+        "status": "implemented",
+        "tool": "project_descriptor_probe",
+        "contract": {
+          "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "result_type": "text",
+          "scalar_only": false,
+          "errors": [
+            "MCP_ARGUMENT",
+            "MCP_DENIED",
+            "MCP_OFFLINE",
+            "MCP_EXPIRED",
+            "MCP_STOP",
+            "MCP_READ_FAILED"
+          ]
+        }
+      },
       "cli": [
         {"command": "openape probe source --elf <f> --a2l <f>", "kind": "cli", "entry": "crates/cli/src/commands.rs", "symbol": "probe_source", "detail": "读描述文件并交叉校验"}
       ],
-      "contract": {"input": "ELF 与/或 A2L 路径。", "result": "变量清单、缺失元数据与冲突字段；JSON 与文本同源。", "errors": ["FaultCode 3xxx", "无可读来源", "地址/类型冲突"]},
-      "permissions": {"interaction_lease": false, "write_lease": false, "human_confirmation": false, "notes": "只读本地文件，不碰设备。"},
+      "contract": {
+        "input": "CLI 接收 ELF 与/或 A2L 路径；MCP 无参数，只允许桌面已选并冻结的内存快照，不接受路径或重新读盘。",
+        "result": "CLI 输出变量、缺失元数据与冲突详情；MCP 仅返回计数与固定分类，不返回符号、自由文本、路径、原始值、内容摘要或解析错误。",
+        "errors": ["FaultCode 3xxx", "无可读来源", "地址/类型冲突", "MCP_READ_FAILED", "MCP_ARGUMENT"]
+      },
+      "permissions": {
+        "interaction_lease": false,
+        "write_lease": false,
+        "human_confirmation": true,
+        "notes": "只读本地输入，不碰设备；MCP 必须逐次人工确认并绑定界面冻结的 ELF/A2L 字节，不接受任意路径。"
+      },
       "operation_events": {"status": "gap", "current": "无统一操作事件。", "gap": "P10.05b", "owner": "P10.05b", "note": "描述文件探测事件按 P10.05b 接入。"},
-      "diagnostics": ["FaultCode 3xxx", "缺失元数据说明", "地址/类型冲突"],
-      "examples": ["openape probe source --elf fixtures/elf/test.elf --a2l fixtures/a2l/elf-export-golden.a2l"],
+      "diagnostics": ["FaultCode 3xxx", "缺失元数据说明", "地址/类型冲突", "MCP_READ_FAILED"],
+      "examples": [
+        "openape probe source --elf fixtures/elf/test.elf --a2l fixtures/a2l/elf-export-golden.a2l",
+        "在工程配置中生成描述文件快照后，调用 openape mcp → tools/call project_descriptor_probe {} 并在桌面确认"
+      ],
       "tests": [
         {"path": "crates/cli/tests/probe_source.rs", "name": "two_sources_agree_and_say_so"},
-        {"path": "crates/assembly/tests/cross_check.rs", "name": "a_moved_address_is_reported_with_both_values"}
+        {"path": "crates/assembly/tests/cross_check.rs", "name": "a_moved_address_is_reported_with_both_values"},
+        {"path": "crates/proto/src/lib.rs", "name": "descriptor_probe_action_has_no_path_fields"},
+        {"path": "crates/cli/tests/assisted.rs", "name": "project_descriptor_probe_rejects_paths_and_uses_check_handshake"},
+        {"path": "crates/desktop-source/src/descriptor.rs", "name": "descriptor_probe_is_read_only_bounded_and_hides_paths"},
+        {"path": "crates/desktop-source/src/assist.rs", "name": "descriptor_probe_consumes_frozen_memory_snapshot"},
+        {"path": "crates/ui-gpui/src/desktop/assist.rs", "name": "descriptor_probe_approval_checks_current_snapshot"}
       ]
     },
     {

@@ -7,17 +7,19 @@ use std::{
     time::Duration,
 };
 
-pub(crate) fn tools() -> [Value; 33] {
+pub(crate) fn tools() -> [Value; 35] {
     [
         json!({"name":"marker_preview","description":"请求人工确认，在当前图表定位指定编号和微秒时刻的标记。仅调整视图。","inputSchema":{"type":"object","properties":{"number":{"type":"integer","minimum":0},"time_us":{"type":"integer","minimum":0}},"required":["number","time_us"],"additionalProperties":false}}),
         json!({"name":"workbench_group","description":"人工批准后操作当前页分组。assign 覆盖该组成员，其他操作 members 须为空。图表显隐 group 须为空。","inputSchema":{"type": "object", "properties": {"page": {"type": "string", "minLength": 1, "maxLength": 64}, "operation": {"type": "string", "enum": ["create", "remove", "collapse", "expand", "share", "split", "assign", "sort", "hide_chart", "show_chart"]}, "group": {"type": "string", "maxLength": 64}, "members": {"type": "array", "items": {"type": "string"}, "maxItems": 32, "uniqueItems": true}}, "required": ["page", "operation", "group", "members"], "additionalProperties": false}}),
         json!({"name":"experiment_publish","description":"请求发布桌面已预览的试验归档。仅本机选择材料和目标，逐次审批，复核后返回摘要。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"project_publish","description":"请求桌面发布已预览的工程包。用途、清单、路径均由人工指定和确认。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"project_binding_preview","description":"人工批准后共享桌面已生成的只读绑定预览。仅传显式映射文本，不接受路径；不导入、不写盘或设备。","inputSchema":{"type":"object","properties":{"channels":{"type":"string","maxLength":16384},"objects":{"type":"string","maxLength":16384}},"required":["channels","objects"],"additionalProperties":false}}),
+        json!({"name":"project_descriptor_probe","description":"逐次人工批准后只读探测桌面已选并冻结的 ELF/A2L 内存快照并交叉校验。无参数，不接受路径，只返回计数与固定分类，不返回符号、自由文本、路径、原始值或解析错误。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"replay_report","description":"请求人工确认，将桌面当前回放的 MF4、统计图及可配对的样本密度、等高线、曲面和录制对比图保存在本机。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"replay_analysis","description":"经人工批准只读汇总桌面当前回放的离线分析结果，返回有界脱敏 JSON；不导出文件、不访问设备。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"session_channels_list","description":"逐次人工批准后查询主通道通道列表，只返回有界脱敏 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"session_report","description":"逐次人工批准后查询主通道会话参数，只返回有界脱敏 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"memory_read","description":"逐次人工批准后通过主通道按 32 位地址读取 1～256 字节原始内存（末字节不得越过 0xffffffff），只返回有界结构化 JSON，不申请写权。","inputSchema":{"type":"object","properties":{"address":{"type":"string","minLength":3,"maxLength":10,"pattern":"^0[xX][0-9a-fA-F]{1,8}$"},"len":{"type":"integer","minimum":1,"maximum":256}},"required":["address","len"],"additionalProperties":false}}),
         json!({"name":"calibration_audit_list","description":"逐次人工批准后查询主通道写入审计摘要，只返回有界脱敏 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"calibration_page_get","description":"逐次人工批准后通过主通道向 ECU 发送读页命令，只返回有界脱敏 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"adapter_capabilities","description":"逐次人工批准后查询主通道适配能力，只返回有界脱敏 JSON，不申请写权。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
@@ -69,11 +71,13 @@ fn is_fixed_readonly_tool(name: &str) -> bool {
     matches!(
         name,
         "adapter_config_check"
+            | "project_descriptor_probe"
             | "calibration_read_values"
             | "calibration_prepare"
             | "calibration_stage_preview"
             | "calibration_page_diff"
             | "calibration_dataset_diff"
+            | "memory_read"
     )
 }
 
@@ -182,6 +186,7 @@ fn exchange(
             | AssistedAction::WorkbenchTimelineCursors { .. }
             | AssistedAction::SessionChannelsList {}
             | AssistedAction::SessionReport {}
+            | AssistedAction::MemoryRead { .. }
             | AssistedAction::CalibrationAuditList {}
             | AssistedAction::CalibrationPageGet {}
             | AssistedAction::AdapterCapabilities {}
@@ -191,6 +196,7 @@ fn exchange(
             | AssistedAction::AdapterConfigCheck { .. }
             | AssistedAction::ExperimentPublish {}
             | AssistedAction::ProjectBindingPreview { .. }
+            | AssistedAction::ProjectDescriptorProbe {}
             | AssistedAction::SessionHealth {}
             | AssistedAction::DiagnosticsMetrics {}
             | AssistedAction::DiagnosticsFaults {}

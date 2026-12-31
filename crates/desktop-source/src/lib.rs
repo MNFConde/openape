@@ -5,6 +5,7 @@ pub mod assist;
 pub mod assist_read;
 mod assist_view;
 mod calibration_tools;
+pub mod descriptor;
 pub mod editor;
 pub mod portable;
 pub mod project;
