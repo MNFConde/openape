@@ -103,20 +103,45 @@ impl Device {
     }
 
     pub(crate) fn recv(&self, timeout: Duration) -> Result<CanFrame, BusError> {
-        let wait_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-        let deadline = Instant::now() + timeout;
+        let start = Instant::now();
+        self.recv_with_clock(timeout, || start.elapsed(), std::thread::sleep)
+    }
+
+    fn recv_with_clock(
+        &self,
+        timeout: Duration,
+        mut elapsed: impl FnMut() -> Duration,
+        mut sleep: impl FnMut(Duration),
+    ) -> Result<CanFrame, BusError> {
+        // 厂商调用必须串行，长超时分片，让发送方有机会在两次接收之间拿锁。
+        const SLICE: Duration = Duration::from_millis(5);
+        const MIN_INTERVAL: Duration = Duration::from_millis(1);
+        let timed_out = || BusError::Timeout {
+            waited_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        };
         loop {
-            let received = {
+            let (before, received) = {
                 let _guard = self.io.lock().map_err(|_| BusError::Closed)?;
-                self.api.receive(self.channel, wait_ms)
+                let before = elapsed();
+                let remaining = timeout.saturating_sub(before);
+                // 零时限仍向驱动查询一次。重试时把等锁时间也计入预算。
+                if remaining.is_zero() && !timeout.is_zero() {
+                    return Err(timed_out());
+                }
+                let wait_ms = remaining.min(SLICE).as_millis() as i32;
+                (before, self.api.receive(self.channel, wait_ms))
             };
             if let Some(raw) = received {
                 return wire::decode(raw);
             }
-            if Instant::now() >= deadline {
-                return Err(BusError::Timeout {
-                    waited_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                });
+            let after = elapsed();
+            if after >= timeout {
+                return Err(timed_out());
+            }
+            // 驱动可能立即空返，且不足一毫秒时只能轮询。在锁外补足最小间隔。
+            let pause = MIN_INTERVAL.saturating_sub(after.saturating_sub(before));
+            if !pause.is_zero() {
+                sleep(pause.min(timeout - after));
             }
         }
     }
@@ -176,7 +201,7 @@ mod tests {
         transmit_result: u32,
         close_calls: AtomicUsize,
         transmit_calls: AtomicUsize,
-        receive_calls: AtomicUsize,
+        waits: Mutex<Vec<i32>>,
         events: Mutex<Vec<String>>,
         sent: Mutex<Vec<WireFrame>>,
         inbound: Mutex<VecDeque<WireFrame>>,
@@ -195,7 +220,7 @@ mod tests {
                 transmit_result: 1,
                 close_calls: AtomicUsize::new(0),
                 transmit_calls: AtomicUsize::new(0),
-                receive_calls: AtomicUsize::new(0),
+                waits: Mutex::new(Vec::new()),
                 events: Mutex::new(Vec::new()),
                 sent: Mutex::new(Vec::new()),
                 inbound: Mutex::new(VecDeque::new()),
@@ -265,8 +290,8 @@ mod tests {
             self.transmit_result
         }
 
-        fn receive(&self, _channel: usize, _wait_ms: i32) -> Option<WireFrame> {
-            self.receive_calls.fetch_add(1, Ordering::SeqCst);
+        fn receive(&self, _channel: usize, wait_ms: i32) -> Option<WireFrame> {
+            self.waits.lock().expect("测试锁未中毒").push(wait_ms);
             self.overlap_window();
             self.inbound.lock().expect("测试锁未中毒").pop_front()
         }
@@ -289,6 +314,16 @@ mod tests {
             mock.events(),
             ["open:41:0", "init:256:0:500000:true", "start:512"]
         );
+    }
+
+    #[test]
+    fn a_null_device_handle_is_neither_initialized_nor_closed() {
+        let mock = Arc::new(MockDriver {
+            device_handle: 0,
+            ..MockDriver::new()
+        });
+        open(&mock).expect_err("空句柄应拒绝打开");
+        assert_eq!(mock.events(), ["open:41:0"]);
     }
 
     #[test]
@@ -378,7 +413,78 @@ mod tests {
 
         let error = device.recv(Duration::ZERO).expect_err("队列已空，应当超时");
         assert!(matches!(error, BusError::Timeout { waited_ms: 0 }));
-        assert_eq!(mock.receive_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*mock.waits.lock().expect("测试锁未中毒"), [0, 0]);
+    }
+
+    #[test]
+    fn zero_timeout_polls_once_even_when_the_clock_does_not_advance() {
+        let mock = driver();
+        let device = open(&mock).expect("打开成功");
+        let mut times = [Duration::ZERO; 2].into_iter();
+        let result = device.recv_with_clock(
+            Duration::ZERO,
+            || times.next().expect("零时限不应重试"),
+            |_| panic!("零时限不应休眠"),
+        );
+        assert!(matches!(result, Err(BusError::Timeout { waited_ms: 0 })));
+        assert_eq!(*mock.waits.lock().expect("测试锁未中毒"), [0]);
+    }
+
+    #[test]
+    fn recv_max_duration_limits_each_driver_wait_and_accepts_a_frame() {
+        let mock = driver();
+        let device = open(&mock).expect("打开成功");
+        let frame = CanFrame::new(CanId::Standard(0x201), vec![7]).expect("合法帧");
+        mock.inbound
+            .lock()
+            .expect("测试锁未中毒")
+            .push_back(wire::encode(&frame).expect("编码成功"));
+        assert_eq!(device.recv(Duration::MAX).expect("收到一帧").data, [7]);
+        assert_eq!(*mock.waits.lock().expect("测试锁未中毒"), [5]);
+    }
+
+    #[test]
+    fn recv_charges_driver_and_lock_time_and_stops_at_exact_timeout() {
+        let mock = driver();
+        let device = open(&mock).expect("打开成功");
+        // 首轮耗时 3 ms，再次拿锁时又过去 1 ms，第二轮只能等 2 ms。
+        let mut times = [0, 3, 4, 6].into_iter().map(Duration::from_millis);
+        let result = device.recv_with_clock(
+            Duration::from_millis(6),
+            || times.next().expect("到期后不应重试"),
+            |_| panic!("驱动已阻塞，无需补眠"),
+        );
+        assert!(matches!(result, Err(BusError::Timeout { waited_ms: 6 })));
+        assert_eq!(*mock.waits.lock().expect("测试锁未中毒"), [5, 2]);
+    }
+
+    #[test]
+    fn early_empty_reads_sleep_outside_the_lock_and_preserve_submillisecond_budget() {
+        let mock = driver();
+        let device = open(&mock).expect("打开成功");
+        let now = std::cell::Cell::new(Duration::ZERO);
+        let mut reads = 0;
+        let mut sleeps = Vec::new();
+        let result = device.recv_with_clock(
+            Duration::from_micros(1500),
+            || {
+                reads += 1;
+                assert!(reads <= 5, "空返后不应忙等");
+                now.get()
+            },
+            |delay| {
+                assert!(device.io.try_lock().is_ok());
+                assert!(sleeps.len() < 2, "到期后不应继续等待");
+                sleeps.push(delay);
+                now.set(now.get() + delay);
+            },
+        );
+        assert!(matches!(result, Err(BusError::Timeout { waited_ms: 1 })));
+        assert_eq!(
+            sleeps,
+            [Duration::from_millis(1), Duration::from_micros(500)]
+        );
+        assert_eq!(*mock.waits.lock().expect("测试锁未中毒"), [1, 0]);
     }
 
     #[test]

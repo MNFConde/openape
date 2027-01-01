@@ -119,7 +119,7 @@ impl MeasurementId {
     /// 把它当不透明键：读得回来不等于认得里面的名字。
     pub fn from_wire(raw: &str) -> Option<Self> {
         if let Some(symbol) = raw.strip_prefix("xcp:") {
-            return (!symbol.is_empty()).then(|| Self(raw.to_owned()));
+            return super::check_name(symbol).then(|| Self(raw.to_owned()));
         }
         let rest = raw.strip_prefix("can:")?;
         let (message, signal) = rest.split_once(':')?;
@@ -345,6 +345,7 @@ mod tests {
         for key in [
             MeasurementKey::xcp(symbol("EngineSpeed")),
             MeasurementKey::can(256, "EngineSpeed"),
+            MeasurementKey::can(0x1abc_def0, "Torque"),
             MeasurementKey::can(0x8000_0100, "Value"),
         ] {
             let id = key.id();
@@ -358,8 +359,12 @@ mod tests {
             "",
             "EngineSpeed",
             "xcp:",
+            "xcp: RPM",
+            "xcp:RPM ",
             "can:100:Value",
             "can:0000010:V",
+            "can:1ABCDEF0:Torque",
+            "can:1abcdeg0:Torque",
             "can:00000100:",
         ] {
             assert!(

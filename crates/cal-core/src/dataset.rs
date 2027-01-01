@@ -104,10 +104,11 @@ impl Dataset {
                 .cmp(&right.address)
                 .then_with(|| left.symbol.cmp(&right.symbol))
         });
-        for pair in sorted.windows(2) {
-            if pair[0].symbol == pair[1].symbol {
+        let mut names = std::collections::BTreeSet::new();
+        for entry in &sorted {
+            if !names.insert(&entry.symbol) {
                 return Err(DatasetError::DuplicateSymbol {
-                    symbol: pair[0].symbol.clone(),
+                    symbol: entry.symbol.clone(),
                 });
             }
         }
@@ -427,7 +428,11 @@ mod tests {
         let err = Dataset::new(
             SourceMode::ElfOnly,
             Timestamp::from_unix_ms(1),
-            vec![entry("kp", 0x1000, &[1]), entry("kp", 0x1004, &[2])],
+            vec![
+                entry("kp", 0x1000, &[1]),
+                entry("other", 0x1002, &[0]),
+                entry("kp", 0x1004, &[2]),
+            ],
         )
         .expect_err("重复符号");
         assert!(matches!(err, DatasetError::DuplicateSymbol { .. }));

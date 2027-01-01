@@ -647,6 +647,14 @@ mod tests {
     }
 
     #[test]
+    fn singleton_range_contains_only_its_shared_endpoint() {
+        let range = Range::new(1.0, 1.0).expect("闭区间允许上下限相同");
+        assert!(range.contains(1.0));
+        assert!(!range.contains(1.0_f64.next_down()));
+        assert!(!range.contains(1.0_f64.next_up()));
+    }
+
+    #[test]
     fn range_rejects_inverted_and_nan() {
         assert!(Range::new(5.0, 1.0).is_none());
         assert!(Range::new(f64::NAN, 1.0).is_none());

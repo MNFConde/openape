@@ -61,14 +61,15 @@ pub fn encode(value: f64, elem: ElemType, order: ByteOrder) -> Option<Vec<u8>> {
             .to_vec(),
         ElemType::U64 => {
             let rounded = value.round();
-            if !rounded.is_finite() || rounded < 0.0 || rounded > u64::MAX as f64 {
+            // f64 无法精确表示 64 位整数上限，使用精确的二次幂作为开区间端点。
+            if !(0.0..2_f64.powi(64)).contains(&rounded) {
                 return None;
             }
             (rounded as u64).to_be_bytes().to_vec()
         }
         ElemType::I64 => {
             let rounded = value.round();
-            if !rounded.is_finite() || rounded < i64::MIN as f64 || rounded > i64::MAX as f64 {
+            if !(i64::MIN as f64..2_f64.powi(63)).contains(&rounded) {
                 return None;
             }
             (rounded as i64).to_be_bytes().to_vec()
@@ -223,6 +224,47 @@ mod tests {
             assert_eq!(decode(&bytes, elem, ByteOrder::Big), Some(f64::INFINITY));
         }
         assert!(encode(f64::NAN, ElemType::U16, ByteOrder::Big).is_none());
+    }
+
+    #[test]
+    fn integer64_encoding_preserves_representable_limits_and_rejects_overflow() {
+        // 2^64 和 2^63 的前一个 f64 分别比它们小 2048 和 1024。
+        let unsigned_end = (u64::MAX as f64).next_down();
+        let signed_end = (i64::MAX as f64).next_down();
+        for (elem, value, expected) in [
+            (ElemType::U64, 0.0, [0; 8]),
+            (ElemType::U64, unsigned_end, (u64::MAX - 2047).to_be_bytes()),
+            (ElemType::I64, i64::MIN as f64, i64::MIN.to_be_bytes()),
+            (ElemType::I64, signed_end, (i64::MAX - 1023).to_be_bytes()),
+        ] {
+            assert_eq!(encode(value, elem, ByteOrder::Big), Some(expected.to_vec()));
+        }
+
+        for (elem, below, above) in [
+            (ElemType::U64, -0.5, (u64::MAX as f64).next_up()),
+            (
+                ElemType::I64,
+                (i64::MIN as f64).next_down(),
+                (i64::MAX as f64).next_up(),
+            ),
+        ] {
+            for value in [below, above] {
+                assert_eq!(
+                    encode(value, elem, ByteOrder::Big),
+                    None,
+                    "{elem:?} {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn powers_beyond_the_integer_range_are_not_saturated() {
+        assert_eq!(
+            encode(2_f64.powi(64), ElemType::U64, ByteOrder::Little),
+            None
+        );
+        assert_eq!(encode(2_f64.powi(63), ElemType::I64, ByteOrder::Big), None);
     }
 
     #[test]

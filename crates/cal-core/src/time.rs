@@ -99,6 +99,27 @@ mod tests {
     }
 
     #[test]
+    fn century_february_ends_on_the_correct_utc_day() {
+        // 2000 年是闰年，2100 年是平年。
+        for (march_start, last_february, march) in [
+            (
+                951_868_800_000,
+                "2000-02-29T23:59:59.999Z",
+                "2000-03-01T00:00:00.000Z",
+            ),
+            (
+                4_107_542_400_000,
+                "2100-02-28T23:59:59.999Z",
+                "2100-03-01T00:00:00.000Z",
+            ),
+        ] {
+            let before = Timestamp::from_unix_ms(march_start - 1);
+            assert_eq!(before.to_iso8601(), last_february);
+            assert_eq!(Timestamp::from_unix_ms(march_start).to_iso8601(), march);
+        }
+    }
+
+    #[test]
     fn now_is_after_the_epoch_and_round_trips_through_ms() {
         let now = Timestamp::now();
         assert!(now.unix_ms() > 1_600_000_000_000, "本机时钟应晚于 2020");

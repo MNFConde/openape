@@ -146,15 +146,16 @@ pub fn parse_frame_message(message: &str) -> Option<Result<CanFrame, BusError>> 
     // 第二段是内核时间戳（秒.微秒），只用于排序，跳过。
     let _timestamp = words.next()?;
     let data = words.next().unwrap_or("");
-    if !data.is_empty() && (data.len() % 2 != 0 || data.len() > 16) {
-        return Some(Err(BusError::Transport(format!(
-            "frame 报文的数据段 {data} 不是偶数长度或超出经典帧"
-        ))));
+    let (pairs, remainder) = data.as_bytes().as_chunks::<2>();
+    if data.len() > 16 || !remainder.is_empty() || !data.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(Err(BusError::Transport(
+            "frame 数据须为偶数个十六进制字符，最多 8 字节".to_owned(),
+        )));
     }
-    let mut bytes = Vec::with_capacity(data.len() / 2);
-    for index in (0..data.len()).step_by(2) {
-        bytes.push(u8::from_str_radix(&data[index..index + 2], 16).ok()?);
-    }
+    let bytes = pairs
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect::<Option<Vec<_>>>()?;
     let id = if id_text.len() > 3 {
         CanId::extended(id_value)?
     } else {
@@ -215,7 +216,10 @@ impl Bus for SocketcandBus {
     async fn recv(&self, timeout: Duration) -> Result<CanFrame, BusError> {
         let mut reader = self.reader.lock().await;
         let mut buffer = self.buffer.lock().await;
-        let deadline = tokio::time::Instant::now() + timeout;
+        let start = tokio::time::Instant::now();
+        let timed_out = || BusError::Timeout {
+            waited_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        };
         loop {
             if let Some(message) = extract_message(&mut buffer) {
                 if let Some(parsed) = parse_frame_message(&message) {
@@ -225,11 +229,9 @@ impl Bus for SocketcandBus {
                 // 在帧流里的噪声。
                 continue;
             }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
-                return Err(BusError::Timeout {
-                    waited_ms: timeout.as_millis() as u64,
-                });
+                return Err(timed_out());
             }
             let mut chunk = [0u8; 1024];
             let read = tokio::time::timeout(remaining, reader.read(&mut chunk)).await;
@@ -238,11 +240,7 @@ impl Bus for SocketcandBus {
                 Ok(Err(err)) => {
                     return Err(BusError::Transport(format!("socketcand 连接断开：{err}")));
                 }
-                Err(_) => {
-                    return Err(BusError::Timeout {
-                        waited_ms: timeout.as_millis() as u64,
-                    });
-                }
+                Err(_) => return Err(timed_out()),
             };
             if count == 0 {
                 return Err(BusError::Closed);
@@ -289,7 +287,10 @@ mod tests {
             BusCapabilities::CLASSIC_SOFT_TIMESTAMP_UNPADDED
         );
         let timeout = Duration::from_secs(3);
-        let frame = bus.recv(timeout).await.expect("握手后第一帧");
+        let frame = tokio::time::timeout(timeout, bus.recv(Duration::MAX))
+            .await
+            .expect("第一帧不能挂起")
+            .expect("握手后第一帧");
         assert_eq!(frame.data, [0xab]);
         assert!(matches!(
             bus.recv(Duration::ZERO).await,
@@ -304,10 +305,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closed_peer_during_greeting_reports_eof() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("监听");
+        let addr = listener.local_addr().expect("端口");
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("连接");
+            stream.shutdown().await.expect("结束问候");
+        });
+        let result =
+            tokio::time::timeout(Duration::from_secs(3), SocketcandBus::open(addr, "can0"))
+                .await
+                .expect("应立即识别 EOF");
+        assert!(matches!(result, Err(BusError::Closed)));
+        peer.await.expect("对端退出");
+    }
+
+    #[tokio::test]
     async fn handshake_rejects_each_invalid_protocol_stage() {
         for (channel, reply, reason) in [
             ("can0", "< bye >", "问候"),
             ("01234567890123456", "< hi >", "16"),
+            ("0123456789012345", "< hi >< error >", "open"),
             ("can0", "< hi >< error >", "open"),
             ("can0", "< hi >< ok >< error >", "RAW"),
         ] {
@@ -371,15 +391,24 @@ mod tests {
     }
 
     #[test]
-    fn extended_ids_and_broken_data_are_named() {
+    fn malformed_frame_data_is_a_transport_error() {
+        for data in ["A", "A中", "GG", "+1", "000102030405060708"] {
+            assert!(
+                matches!(
+                    parse_frame_message(&format!("< frame 123 0 {data} >")),
+                    Some(Err(BusError::Transport(_)))
+                ),
+                "{data}"
+            );
+        }
+    }
+
+    #[test]
+    fn extended_ids_are_preserved() {
         let parsed = parse_frame_message("< frame 1AAAAAAA 0 1A >")
             .expect("是帧报文")
             .expect("扩展帧解析成功");
         assert!(matches!(parsed.id, CanId::Extended(_)));
-        assert!(
-            parse_frame_message("< frame 123 0 1 >").is_some(),
-            "奇数长度报错"
-        );
     }
 
     #[test]
