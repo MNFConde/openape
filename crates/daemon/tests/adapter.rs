@@ -402,9 +402,13 @@ async fn an_old_client_keeps_its_legacy_shape_on_the_new_service() {
     .await
     .expect("流要收尾");
     assert_eq!(seen.len(), 2, "旧观测仍只有 daq 与 can 两种样本");
+    // 两个独立订阅同时就绪时 select! 可以先返回任一来源。旧协议保证采集时标，
+    // 不保证跨队列的唤醒顺序。按时标对齐后仍逐条核对来源、信号和值。
+    seen.sort_by_key(|sample| sample.4);
     assert_eq!(seen[0].0, "can");
     assert_eq!(seen[0].1, "can:00000100:EngineSpeed");
     assert_eq!(seen[0].2, 10_000, "旧字段的原值不变");
+    assert!((seen[0].3 - 2500.0).abs() < 1e-9, "旧字段的物理值不变");
     assert_eq!(seen[0].4, 150_000);
     assert_eq!(seen[1].0, "daq");
     assert_eq!(seen[1].4, 200_000);

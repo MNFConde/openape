@@ -26,6 +26,14 @@ def positive(x):
     return type(x) in (int, float) and math.isfinite(x) and x > 0
 
 
+def sim_startup_mask(cores, measured):
+    """Allow both siblings of the same reserved physical core before the first DTO."""
+    for siblings in cores:
+        if len(set(siblings)) == 2 and measured in (1 << cpu for cpu in siblings):
+            return sum(1 << cpu for cpu in set(siblings))
+    raise ValueError("sim measurement needs one reserved logical processor")
+
+
 def measure(row, masks, duration):
     """Rebuild time from per-processor QPC ticks, independently of rounded CPU fields."""
     etw = row["etw"]

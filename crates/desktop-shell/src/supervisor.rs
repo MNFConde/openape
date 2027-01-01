@@ -78,14 +78,20 @@ pub enum Beat {
     Stopped,
 }
 
+enum Lifecycle {
+    Idle,
+    Running(Box<dyn Sidecar>),
+    Backoff(Instant),
+    Exhausted,
+    Stopped,
+}
+
 /// sidecar 的看护者。每次心跳调一次 [`Supervisor::tick`]。
 pub struct Supervisor<L: Launcher> {
     launcher: L,
     policy: Policy,
-    child: Option<Box<dyn Sidecar>>,
+    state: Lifecycle,
     restarts: u8,
-    next_start: Option<Instant>,
-    stopping: bool,
 }
 
 impl<L: Launcher> Supervisor<L> {
@@ -94,19 +100,23 @@ impl<L: Launcher> Supervisor<L> {
         Self {
             launcher,
             policy,
-            child: None,
+            state: Lifecycle::Idle,
             restarts: 0,
-            next_start: None,
-            stopping: false,
         }
     }
 
     /// 起第一个进程。失败也记一次"崩"：后面的 `tick` 会按预算重试，
     /// 调用方只需要把错误记进日志，不必自己写重试。
     pub fn start(&mut self) -> io::Result<()> {
+        if !matches!(self.state, Lifecycle::Idle) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "看护者已经启动或停止",
+            ));
+        }
         match self.launcher.spawn() {
             Ok(child) => {
-                self.child = Some(child);
+                self.state = Lifecycle::Running(child);
                 Ok(())
             }
             Err(err) => {
@@ -118,79 +128,68 @@ impl<L: Launcher> Supervisor<L> {
 
     /// 心跳一次。
     pub fn tick(&mut self, now: Instant) -> Beat {
-        if self.stopping {
-            return Beat::Stopped;
-        }
-        if let Some(child) = self.child.as_mut() {
-            match child.try_wait() {
-                // 还活着。
-                Ok(None) => return Beat::Healthy,
-                // 自己退了，或者问不出状态（管道断了这类）——都按崩处理。
-                Ok(Some(_)) | Err(_) => self.child = None,
+        match &mut self.state {
+            Lifecycle::Idle => return Beat::Waiting,
+            Lifecycle::Stopped => return Beat::Stopped,
+            Lifecycle::Exhausted => return Beat::GaveUp,
+            Lifecycle::Running(child) => {
+                if matches!(child.try_wait(), Ok(None)) {
+                    return Beat::Healthy;
+                }
+                self.note_crash(now);
             }
-            self.note_crash(now);
+            Lifecycle::Backoff(_) => {}
         }
-        let Some(at) = self.next_start else {
-            // 没有待起的进程：要么从没起过（调用方漏了 `start`），要么已放弃。
-            return if self.restarts == 0 {
-                Beat::Waiting
-            } else {
-                Beat::GaveUp
-            };
+        self.restart_if_due(now)
+    }
+
+    fn restart_if_due(&mut self, now: Instant) -> Beat {
+        let Lifecycle::Backoff(at) = self.state else {
+            return Beat::GaveUp;
         };
         if now < at {
             return Beat::Waiting;
         }
         match self.launcher.spawn() {
             Ok(child) => {
-                self.child = Some(child);
-                self.next_start = None;
+                self.state = Lifecycle::Running(child);
                 Beat::Restarted
             }
-            Err(_) => {
-                // 起不来跟崩了同样处理：继续按预算退避重试。
-                self.note_crash(now);
-                if self.next_start.is_none() {
-                    Beat::GaveUp
-                } else {
-                    Beat::Waiting
-                }
-            }
+            Err(_) => self.note_crash(now),
         }
     }
 
     /// 停：杀掉子进程并从此不再重起。
     pub fn stop(&mut self) {
-        self.stopping = true;
-        self.next_start = None;
-        if let Some(child) = self.child.as_mut() {
+        if let Lifecycle::Running(child) = &mut self.state {
             let _ = child.kill();
         }
-        self.child = None;
+        self.state = Lifecycle::Stopped;
     }
 
     /// 仅在已退出且仍有重启预算时允许调整下次启动参数。
     pub fn pending_launcher(&mut self) -> Option<&mut L> {
-        self.next_start.map(|_| &mut self.launcher)
+        matches!(self.state, Lifecycle::Backoff(_)).then_some(&mut self.launcher)
     }
 
-    /// 已经重起过几次。
+    /// 已消耗的重启预算。
     pub fn restarts(&self) -> u8 {
         self.restarts
     }
 
     /// 是否已喊停。
     pub fn is_stopping(&self) -> bool {
-        self.stopping
+        matches!(self.state, Lifecycle::Stopped)
     }
 
-    fn note_crash(&mut self, now: Instant) {
+    fn note_crash(&mut self, now: Instant) -> Beat {
         if self.restarts >= self.policy.max_restarts {
-            self.next_start = None;
-            return;
+            self.state = Lifecycle::Exhausted;
+            return Beat::GaveUp;
         }
         self.restarts += 1;
-        self.next_start = Some(now + self.policy.backoff);
+        self.state = Lifecycle::Backoff(now + self.policy.backoff);
+        Beat::Waiting
     }
 }
 
@@ -229,6 +228,10 @@ fn healthz_once(addr: &str) -> io::Result<bool> {
         stream,
         "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
     )?;
+    read_health_status(stream)
+}
+
+fn read_health_status(mut stream: impl Read) -> io::Result<bool> {
     // 固定长度读取协议和状态码，允许 TCP 分段，忽略原因短语中的数字。
     let mut head = [0u8; 13];
     if let Err(e) = stream.read_exact(&mut head) {
@@ -246,7 +249,7 @@ fn healthz_once(addr: &str) -> io::Result<bool> {
 
 /// 轮询到健康为止。超时返回最后一次失败的原因，调用方原样记日志。
 pub fn wait_healthy(addr: &str, timeout: Duration, pause: Duration) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
     let mut last;
     loop {
         match healthz_once(addr) {
@@ -254,11 +257,16 @@ pub fn wait_healthy(addr: &str, timeout: Duration, pause: Duration) -> Result<()
             Ok(false) => last = String::from("健康检查没有返回 2xx"),
             Err(err) => last = err.to_string(),
         }
-        if Instant::now() >= deadline {
+        let Some(delay) = retry_pause(timeout, started.elapsed(), pause) else {
             return Err(format!("{addr} 在 {timeout:?} 内没起来：{last}"));
-        }
-        std::thread::sleep(pause);
+        };
+        std::thread::sleep(delay);
     }
+}
+
+fn retry_pause(timeout: Duration, elapsed: Duration, pause: Duration) -> Option<Duration> {
+    let remaining = timeout.saturating_sub(elapsed);
+    (!remaining.is_zero()).then_some(pause.min(remaining))
 }
 
 #[cfg(test)]
@@ -334,6 +342,35 @@ mod tests {
             max_restarts: 2,
             backoff: Duration::from_millis(100),
         }
+    }
+
+    #[test]
+    fn no_restart_budget_distinguishes_idle_from_exhausted() {
+        let mut sup = Supervisor::new(
+            FakeLauncher::new(vec![Some(1)]),
+            Policy {
+                max_restarts: 0,
+                ..policy()
+            },
+        );
+        let now = Instant::now();
+        assert_eq!(sup.tick(now), Beat::Waiting);
+        sup.start().expect("允许初次启动");
+        assert_eq!(sup.tick(now), Beat::GaveUp);
+        assert_eq!(sup.tick(now + policy().backoff), Beat::GaveUp);
+        assert_eq!(sup.restarts(), 0);
+        assert!(sup.pending_launcher().is_none());
+    }
+
+    #[test]
+    fn repeated_start_does_not_orphan_a_live_process_or_undo_stop() {
+        let mut sup = Supervisor::new(FakeLauncher::new(vec![None]), policy());
+        sup.start().expect("启动");
+        assert!(sup.start().is_err());
+        sup.stop();
+        assert!(sup.start().is_err());
+        assert_eq!(sup.launcher.spawned, 1);
+        assert_eq!(sup.launcher.killed.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -448,13 +485,16 @@ mod tests {
 
     impl StubDaemon {
         fn start(status: &'static str) -> Self {
+            Self::reply(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n"))
+        }
+
+        fn reply(body: String) -> Self {
             let listener = StdListener::bind(("127.0.0.1", 0)).expect("能绑");
             let addr = listener.local_addr().expect("有地址").to_string();
             listener.set_nonblocking(true).expect("能设非阻塞");
             let stop = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&stop);
             let handle = std::thread::spawn(move || {
-                let body = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
                 while !flag.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
@@ -535,6 +575,12 @@ mod tests {
     }
 
     #[test]
+    fn truncated_status_is_unhealthy_even_if_it_starts_with_200() {
+        let daemon = StubDaemon::reply("HTTP/1.1 200".to_owned());
+        assert!(!healthz_once(&daemon.addr).expect("短读不应当作连接错误"));
+    }
+
+    #[test]
     fn healthz_needs_a_2xx() {
         for (status, want) in [
             ("200 OK", true),
@@ -576,6 +622,16 @@ mod tests {
     fn an_address_that_is_not_ip_and_port_is_rejected_at_once() {
         assert!(healthz_once("localhost").is_err(), "只认字面 IP:端口");
         assert!(healthz_once("127.0.0.1").is_err());
+    }
+
+    #[test]
+    fn retries_stop_at_the_deadline_and_never_overflow_or_oversleep() {
+        let step = Duration::from_millis(10);
+        let short = Duration::from_millis(2);
+        assert_eq!(retry_pause(Duration::MAX, step, step), Some(step));
+        assert_eq!(retry_pause(step + short, step, step), Some(short));
+        assert_eq!(retry_pause(step, step, step), None);
+        assert_eq!(retry_pause(short, step, step), None);
     }
 
     #[test]

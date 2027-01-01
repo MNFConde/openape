@@ -160,6 +160,8 @@ mod tests {
                 .dto_header,
             ""
         );
+        drop(service);
+        std::fs::remove_dir_all(&dir).expect("清理");
     }
 
     #[tokio::test]
@@ -172,7 +174,12 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         state.bind_state_dir(&dir).expect("状态目录可用");
-        let state = Arc::new(state);
+        // 让固定的请求 future 和所有状态引用先离开作用域，等待历史库关闭。
+        check_queued_set_config(Arc::new(state), &dir).await;
+        std::fs::remove_dir_all(&dir).expect("清理");
+    }
+
+    async fn check_queued_set_config(state: Arc<AppState>, dir: &std::path::Path) {
         let service = OpenApeService::new(state.clone());
         let before = service
             .get_config(Request::new(proto::Empty {}))
@@ -225,7 +232,7 @@ mod tests {
                 .is_none(),
             "排队等待后的拒绝不得先写快照"
         );
-        let ledger = openape_session::ConfigLedger::open(&dir).expect("账本");
+        let ledger = openape_session::ConfigLedger::open(dir).expect("账本");
         assert!(
             ledger.records().expect("读回账本").is_empty(),
             "拒绝不得写入意图或结果"
@@ -233,7 +240,6 @@ mod tests {
 
         drop(permit);
         takeover.await.expect("接管成功");
-        std::fs::remove_dir_all(&dir).expect("清理");
     }
 
     #[tokio::test]
@@ -269,6 +275,7 @@ mod tests {
                 .is_ok(),
             "只读配置查询仍可用"
         );
+        drop(service);
         std::fs::remove_dir_all(&dir).expect("清理");
     }
 }

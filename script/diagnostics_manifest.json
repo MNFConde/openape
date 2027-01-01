@@ -189,10 +189,10 @@
         {
           "path": "crates/daemon/tests/config_tx.rs",
           "format": "text",
-          "sha256": "231d6de3ef20b0131a13429ea55773f01aca601ff835d524c497e3492ebe50be"
+          "sha256": "3a92e2dfb91f047d511720d8909edff4bddbc380f4a47e8a082837c58f7f2498"
         }
       ],
-      "fixture_sha256": "5a96a6bc338a2c9e9bf0c0cc4843b0670e0637140554b37e78d4d8f6357a990b",
+      "fixture_sha256": "cf381053f49527485173a87fd3b28318e5ec1d24d8d225fb81f658917ceba03d",
       "injection": "AppState::idle 绑定临时 state dir 后调用 AdapterConfig.Check 执行 V2 dry-run",
       "expectation": {
         "verdict": "passed",
@@ -221,10 +221,10 @@
         {
           "path": "crates/daemon/tests/config_tx.rs",
           "format": "text",
-          "sha256": "231d6de3ef20b0131a13429ea55773f01aca601ff835d524c497e3492ebe50be"
+          "sha256": "3a92e2dfb91f047d511720d8909edff4bddbc380f4a47e8a082837c58f7f2498"
         }
       ],
-      "fixture_sha256": "5a96a6bc338a2c9e9bf0c0cc4843b0670e0637140554b37e78d4d8f6357a990b",
+      "fixture_sha256": "cf381053f49527485173a87fd3b28318e5ec1d24d8d225fb81f658917ceba03d",
       "injection": "同一实例依次提交旧基线、错误实例标识的 V2 配置",
       "expectation": {
         "verdict": "passed",
@@ -253,10 +253,10 @@
         {
           "path": "crates/daemon/tests/config_tx.rs",
           "format": "text",
-          "sha256": "231d6de3ef20b0131a13429ea55773f01aca601ff835d524c497e3492ebe50be"
+          "sha256": "3a92e2dfb91f047d511720d8909edff4bddbc380f4a47e8a082837c58f7f2498"
         }
       ],
-      "fixture_sha256": "5a96a6bc338a2c9e9bf0c0cc4843b0670e0637140554b37e78d4d8f6357a990b",
+      "fixture_sha256": "cf381053f49527485173a87fd3b28318e5ec1d24d8d225fb81f658917ceba03d",
       "injection": "无历史快照时先 rollback，再 apply V2 后带 expected_revision=1 回滚",
       "expectation": {
         "verdict": "passed",
@@ -285,10 +285,10 @@
         {
           "path": "crates/daemon/tests/config_tx.rs",
           "format": "text",
-          "sha256": "231d6de3ef20b0131a13429ea55773f01aca601ff835d524c497e3492ebe50be"
+          "sha256": "3a92e2dfb91f047d511720d8909edff4bddbc380f4a47e8a082837c58f7f2498"
         }
       ],
-      "fixture_sha256": "5a96a6bc338a2c9e9bf0c0cc4843b0670e0637140554b37e78d4d8f6357a990b",
+      "fixture_sha256": "cf381053f49527485173a87fd3b28318e5ec1d24d8d225fb81f658917ceba03d",
       "injection": "以同名目录占住 config-snapshots/op-blocked.json 使快照原子落盘失败",
       "expectation": {
         "verdict": "passed",
@@ -317,10 +317,10 @@
         {
           "path": "crates/daemon/tests/config_tx.rs",
           "format": "text",
-          "sha256": "231d6de3ef20b0131a13429ea55773f01aca601ff835d524c497e3492ebe50be"
+          "sha256": "3a92e2dfb91f047d511720d8909edff4bddbc380f4a47e8a082837c58f7f2498"
         }
       ],
-      "fixture_sha256": "5a96a6bc338a2c9e9bf0c0cc4843b0670e0637140554b37e78d4d8f6357a990b",
+      "fixture_sha256": "cf381053f49527485173a87fd3b28318e5ec1d24d8d225fb81f658917ceba03d",
       "injection": "状态目录账本预置 Software/Device 两条未闭合意图后重新构建 daemon",
       "expectation": {
         "verdict": "passed",
@@ -748,10 +748,10 @@
         {
           "path": "crates/daemon/tests/control.rs",
           "format": "text",
-          "sha256": "fe3bae1bfa44b6999cad8dc11b88338022b2d64e41f0fc1e03bd0bba99956eef"
+          "sha256": "d85a930ad7ffb096e7b7ba5edf3c969b8078197e49125403c9e22f9efe665d15"
         }
       ],
-      "fixture_sha256": "a4483cf6c2d2747952280c057f4bac03dd5f903bd82242d977a999f2c3533d9e",
+      "fixture_sha256": "9c752c42c706ad8f33bc76a46bef10d68833939f6dc3006401c294eef519eaef",
       "injection": "回环 UDP 对端只接收 CONNECT 不应答；等待首次 ECU 应答期间调用 Disconnect",
       "expectation": {
         "verdict": "passed",
@@ -2888,7 +2888,7 @@
         {
           "path": "crates/daemon/tests/adapter.rs",
           "format": "text",
-          "sha256": "331c90c281a5865e5950216896d853ec2e45ff2e902124923fa0d0837c6d18c6"
+          "sha256": "b94da310e0c965b8c175b29055df0213ca049a4903fc8b0be96789bef29cd971"
         },
         {
           "path": "fixtures/dbc/typical.dbc",
@@ -2896,7 +2896,7 @@
           "sha256": "2735a056a27fadcfee46be25ba706d219e0657edd239c37cd00f467aa04d9640"
         }
       ],
-      "fixture_sha256": "50a1b489feb8e6eda82c3c35f102efeb72a2c49eecb9945f3854f37d1b6f319f",
+      "fixture_sha256": "19c422de9dc783d5ada055a2a0cfcd7122e95f195b795857da2250bb9f323629",
       "injection": "回放夹具 + fixtures/dbc/typical.dbc；查询能力后用 VersionedSubscribeRequest 注入空版本、无共同版本、缺失来源、未知/空能力、缺写能力、控制命令 xcp_commands 与陈旧代次",
       "expectation": {
         "verdict": "passed",
@@ -2926,7 +2926,7 @@
         {
           "path": "crates/daemon/tests/control.rs",
           "format": "text",
-          "sha256": "fe3bae1bfa44b6999cad8dc11b88338022b2d64e41f0fc1e03bd0bba99956eef"
+          "sha256": "d85a930ad7ffb096e7b7ba5edf3c969b8078197e49125403c9e22f9efe665d15"
         },
         {
           "path": "fixtures/a2l/elf-export-golden.a2l",
@@ -2934,7 +2934,7 @@
           "sha256": "dd90c4a3b7a42ce352b75aecd609ae7d16c2fa9f7899f1db4c0b46f92a373573"
         }
       ],
-      "fixture_sha256": "bffea97fbf4b9c1741a794bb07a9a96713d3ae836353b080f2562113c1a1a057",
+      "fixture_sha256": "079eb9fbdb0d2b54ae1eb77557ef1a0e89bbd0a161d6934e5119f40f43819e9d",
       "injection": "回环 UDP SimEcu + fixtures/a2l/elf-export-golden.a2l；建链后订阅 samples、values 与 x-openape-segments=1 分段流，两次 SetCapture 切换信号和 prescaler，再断开重连",
       "expectation": {
         "verdict": "passed",
@@ -2965,7 +2965,7 @@
         {
           "path": "crates/daemon/tests/control.rs",
           "format": "text",
-          "sha256": "fe3bae1bfa44b6999cad8dc11b88338022b2d64e41f0fc1e03bd0bba99956eef"
+          "sha256": "d85a930ad7ffb096e7b7ba5edf3c969b8078197e49125403c9e22f9efe665d15"
         },
         {
           "path": "fixtures/a2l/elf-export-golden.a2l",
@@ -2973,7 +2973,7 @@
           "sha256": "dd90c4a3b7a42ce352b75aecd609ae7d16c2fa9f7899f1db4c0b46f92a373573"
         }
       ],
-      "fixture_sha256": "bffea97fbf4b9c1741a794bb07a9a96713d3ae836353b080f2562113c1a1a057",
+      "fixture_sha256": "079eb9fbdb0d2b54ae1eb77557ef1a0e89bbd0a161d6934e5119f40f43819e9d",
       "injection": "回环 UDP SimEcu + fixtures/a2l/elf-export-golden.a2l；SetCapture 配置双列表后断开重连，再离线改配置为 daq_event=1 后重连",
       "expectation": {
         "verdict": "passed",
@@ -3003,10 +3003,10 @@
         {
           "path": "crates/daemon/tests/control.rs",
           "format": "text",
-          "sha256": "fe3bae1bfa44b6999cad8dc11b88338022b2d64e41f0fc1e03bd0bba99956eef"
+          "sha256": "d85a930ad7ffb096e7b7ba5edf3c969b8078197e49125403c9e22f9efe665d15"
         }
       ],
-      "fixture_sha256": "a4483cf6c2d2747952280c057f4bac03dd5f903bd82242d977a999f2c3533d9e",
+      "fixture_sha256": "9c752c42c706ad8f33bc76a46bef10d68833939f6dc3006401c294eef519eaef",
       "injection": "回环 UDP 只接收 CONNECT 不应答；reconnect_attempts=1、reconnect_delay_ms=20 后调用 ConnectEcu",
       "expectation": {
         "verdict": "passed",
@@ -3036,10 +3036,10 @@
         {
           "path": "crates/daemon/tests/control.rs",
           "format": "text",
-          "sha256": "fe3bae1bfa44b6999cad8dc11b88338022b2d64e41f0fc1e03bd0bba99956eef"
+          "sha256": "d85a930ad7ffb096e7b7ba5edf3c969b8078197e49125403c9e22f9efe665d15"
         }
       ],
-      "fixture_sha256": "a4483cf6c2d2747952280c057f4bac03dd5f903bd82242d977a999f2c3533d9e",
+      "fixture_sha256": "9c752c42c706ad8f33bc76a46bef10d68833939f6dc3006401c294eef519eaef",
       "injection": "回环 UDP 不应答 ConnectEcu，reconnect_attempts=2、reconnect_delay_ms=5000；首次 CONNECT 进入退避后调用 Disconnect",
       "expectation": {
         "verdict": "passed",
@@ -3734,10 +3734,10 @@
         {
           "path": "crates/daemon/tests/config_tx.rs",
           "format": "text",
-          "sha256": "231d6de3ef20b0131a13429ea55773f01aca601ff835d524c497e3492ebe50be"
+          "sha256": "3a92e2dfb91f047d511720d8909edff4bddbc380f4a47e8a082837c58f7f2498"
         }
       ],
-      "fixture_sha256": "5a96a6bc338a2c9e9bf0c0cc4843b0670e0637140554b37e78d4d8f6357a990b",
+      "fixture_sha256": "cf381053f49527485173a87fd3b28318e5ec1d24d8d225fb81f658917ceba03d",
       "injection": "提交将 V2 端序改为 middle 的非法配置文档",
       "expectation": {
         "verdict": "passed",
@@ -3766,10 +3766,10 @@
         {
           "path": "crates/daemon/tests/config_tx.rs",
           "format": "text",
-          "sha256": "231d6de3ef20b0131a13429ea55773f01aca601ff835d524c497e3492ebe50be"
+          "sha256": "3a92e2dfb91f047d511720d8909edff4bddbc380f4a47e8a082837c58f7f2498"
         }
       ],
-      "fixture_sha256": "5a96a6bc338a2c9e9bf0c0cc4843b0670e0637140554b37e78d4d8f6357a990b",
+      "fixture_sha256": "cf381053f49527485173a87fd3b28318e5ec1d24d8d225fb81f658917ceba03d",
       "injection": "AppState::idle 未绑定状态目录时提交 V2 配置",
       "expectation": {
         "verdict": "passed",
@@ -3798,10 +3798,10 @@
         {
           "path": "crates/daemon/tests/config_tx.rs",
           "format": "text",
-          "sha256": "231d6de3ef20b0131a13429ea55773f01aca601ff835d524c497e3492ebe50be"
+          "sha256": "3a92e2dfb91f047d511720d8909edff4bddbc380f4a47e8a082837c58f7f2498"
         }
       ],
-      "fixture_sha256": "5a96a6bc338a2c9e9bf0c0cc4843b0670e0637140554b37e78d4d8f6357a990b",
+      "fixture_sha256": "cf381053f49527485173a87fd3b28318e5ec1d24d8d225fb81f658917ceba03d",
       "injection": "依次探测不存在的 openape-no-such-can9 通道、UDP 来源配置与非法 TOML",
       "expectation": {
         "verdict": "passed",
@@ -4123,10 +4123,10 @@
         {
           "path": "crates/daemon/tests/config_tx.rs",
           "format": "text",
-          "sha256": "231d6de3ef20b0131a13429ea55773f01aca601ff835d524c497e3492ebe50be"
+          "sha256": "3a92e2dfb91f047d511720d8909edff4bddbc380f4a47e8a082837c58f7f2498"
         }
       ],
-      "fixture_sha256": "5a96a6bc338a2c9e9bf0c0cc4843b0670e0637140554b37e78d4d8f6357a990b",
+      "fixture_sha256": "cf381053f49527485173a87fd3b28318e5ec1d24d8d225fb81f658917ceba03d",
       "injection": "建链并持有写权时尝试探测另一通道",
       "expectation": {
         "verdict": "passed",
@@ -4226,7 +4226,7 @@
         {
           "path": "crates/daemon/tests/control.rs",
           "format": "text",
-          "sha256": "fe3bae1bfa44b6999cad8dc11b88338022b2d64e41f0fc1e03bd0bba99956eef"
+          "sha256": "d85a930ad7ffb096e7b7ba5edf3c969b8078197e49125403c9e22f9efe665d15"
         },
         {
           "path": "crates/daemon/tests/control/online_reconfiguration.rs",
@@ -4239,7 +4239,7 @@
           "sha256": "092d164b5d4d976002b682bf6592f2d7556994f9f4041e1a5c6eab4cc38ddb36"
         }
       ],
-      "fixture_sha256": "32aaf8bb891f7a1d3b2be29dc0570723b4abe165a9256fe3b6ec71e5ee5aad49",
+      "fixture_sha256": "cad599d4a295c78d01fd043568c3ce8f2cd85a905f8ee5d3df48627216a1da6e",
       "injection": "真实回环 UDP 模拟 ECU 拒绝新表，恢复旧表后重试",
       "expectation": {
         "verdict": "passed",
@@ -4269,7 +4269,7 @@
         {
           "path": "crates/daemon/tests/control.rs",
           "format": "text",
-          "sha256": "fe3bae1bfa44b6999cad8dc11b88338022b2d64e41f0fc1e03bd0bba99956eef"
+          "sha256": "d85a930ad7ffb096e7b7ba5edf3c969b8078197e49125403c9e22f9efe665d15"
         },
         {
           "path": "crates/daemon/tests/control/online_reconfiguration.rs",
@@ -4282,7 +4282,7 @@
           "sha256": "092d164b5d4d976002b682bf6592f2d7556994f9f4041e1a5c6eab4cc38ddb36"
         }
       ],
-      "fixture_sha256": "32aaf8bb891f7a1d3b2be29dc0570723b4abe165a9256fe3b6ec71e5ee5aad49",
+      "fixture_sha256": "cad599d4a295c78d01fd043568c3ce8f2cd85a905f8ee5d3df48627216a1da6e",
       "injection": "真实回环 UDP 模拟 ECU 拒绝新表及恢复旧表",
       "expectation": {
         "verdict": "passed",
@@ -4312,10 +4312,10 @@
         {
           "path": "crates/daemon/tests/config_tx.rs",
           "format": "text",
-          "sha256": "231d6de3ef20b0131a13429ea55773f01aca601ff835d524c497e3492ebe50be"
+          "sha256": "3a92e2dfb91f047d511720d8909edff4bddbc380f4a47e8a082837c58f7f2498"
         }
       ],
-      "fixture_sha256": "5a96a6bc338a2c9e9bf0c0cc4843b0670e0637140554b37e78d4d8f6357a990b",
+      "fixture_sha256": "cf381053f49527485173a87fd3b28318e5ec1d24d8d225fb81f658917ceba03d",
       "injection": "在线切换事件，注入过期请求、错误实例、快照写入故障及需要断连的配置，再回滚",
       "expectation": {
         "verdict": "passed",

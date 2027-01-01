@@ -197,6 +197,17 @@ mod tests {
             dir.join("nested").is_dir(),
             "目录要先建出来，否则日志写不了"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(launcher.spec.log.is_file(), "首次启动失败也要创建日志");
+        std::fs::write(&launcher.spec.log, b"first run").expect("模拟上次运行");
+        let error = match launcher.spawn() {
+            Err(error) => error,
+            Ok(_) => panic!("不存在的程序不能启动"),
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            std::fs::read(&launcher.spec.log).expect("保留日志"),
+            b"first run"
+        );
+        std::fs::remove_dir_all(&dir).expect("清理日志");
     }
 }

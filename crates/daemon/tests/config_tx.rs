@@ -1187,7 +1187,9 @@ async fn a_failed_probe_keeps_config_revision_write_lease_and_audit() {
         .expect("断开模拟 ECU");
     slave.abort();
     let _ = slave.await;
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(service);
+    drop(state);
+    std::fs::remove_dir_all(&dir).expect("清理状态目录");
 }
 
 #[tokio::test]

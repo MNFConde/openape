@@ -302,6 +302,7 @@ async fn disconnect_cancels_connect_waiting_for_first_ecu_reply_without_restorin
         service.release(release).await.is_err(),
         "旧写权令牌应已失效"
     );
+    drop(service);
     drop(ecu);
     std::fs::remove_dir_all(dir).expect("清理");
 }
@@ -523,6 +524,7 @@ async fn reconnect_exhaustion_stays_offline_after_configured_attempts() {
         .into_inner()
         .connection_epoch;
     assert_eq!(after_epoch, before_epoch, "失败尝试不能推进建链代次");
+    drop(service);
     drop(ecu);
     std::fs::remove_dir_all(dir).expect("清理");
 }
@@ -574,6 +576,7 @@ async fn disconnect_during_reconnect_backoff_cancels_immediately() {
         .expect_err("退避中的重连应被取消");
     assert_eq!(err.code(), Code::Cancelled);
     assert_eq!(err.message(), "已取消重连");
+    drop(service);
     drop(ecu);
     std::fs::remove_dir_all(dir).expect("清理");
 }

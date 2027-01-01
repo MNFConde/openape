@@ -69,6 +69,7 @@ pin = {
 pin["recorder"] = pin["worker"]  # mutually exclusive
 mask = {role: 1 << cpu for role, cpu in pin.items()}
 mask["daemon"] |= 1 << cores[4][0]
+startup_mask = perf_etw.sim_startup_mask(cores, mask["sim"])
 openproc = fn("OpenProcess", h, d, d, d)
 close = fn("CloseHandle", d, h)
 setmask = fn("SetProcessAffinityMask", d, h, u)
@@ -88,9 +89,9 @@ def handle(pid):
         close(p)
 
 
-def bind(pid, role):
+def bind(pid, role, *, startup=False):
     with handle(pid) as p:
-        ok(setmask(p, mask[role]))
+        ok(setmask(p, startup_mask if startup else mask[role]))
         ok(setprio(p, 0x8000))
 
 
@@ -254,10 +255,15 @@ def bench(root, dest, options):
     bind(os.getpid(), "client")
     os.environ["TOKIO_WORKER_THREADS"] = "2"
 
+    sim_pid = None
+
     def spawn(role, args):
+        nonlocal sim_pid
         proc = m.base.spawn(args)
         try:
-            bind(proc.pid, role)
+            bind(proc.pid, role, startup=role == "sim")
+            if role == "sim":
+                sim_pid = proc.pid
             if role == "daemon":
                 active[:] = [proc.pid, "--script-worker" in args]
             return proc
@@ -269,6 +275,10 @@ def bench(root, dest, options):
 
     def wait_pinned(*args):
         status = m.wait_for_capture(metrics, *args)
+        # 只在建链期间允许同物理核的第二个线程。预热和两个采样边界均用原掩码。
+        assert sim_pid is not None
+        bind(sim_pid, "sim")
+        stats(sim_pid, "sim")
         if active[1]:
             time.sleep(0.25)
             for i in range(80):
@@ -376,6 +386,7 @@ def bench(root, dest, options):
             etw_helper=sha(here / "perf_fixed/timing.py"),
             paths=hashes,
             affinity_masks=mask,
+            sim_startup_mask=startup_mask,
             tokio_threads=2,
             topology=cores,
             tempdir=str(root),

@@ -36,6 +36,14 @@ class WindowsTiming(unittest.TestCase):
                                    stats=dict(received=30, written=30, dropped_backpressure=0,
                                               decode_errors=0)))
 
+    def test_startup_uses_only_the_siblings_of_the_reserved_sim_core(self):
+        cores = [[0, 6], [1, 7], [2, 8]]
+        self.assertEqual(gate.sim_startup_mask(cores, 4), 4 | 256)
+        with self.assertRaises(ValueError):
+            gate.sim_startup_mask(cores, 5)
+        with self.assertRaises(ValueError):
+            gate.sim_startup_mask(cores, 16)
+
     def test_only_scheduling_time_enters_cpu_ratios(self):
         row = self.sample(tier="record")
         data = gate.measure(row, self.masks, 10)

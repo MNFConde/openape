@@ -3661,6 +3661,7 @@ try {
             }
             if ($case -eq 'selection') {
                 Click-UiaLabel $uiRecord $restarted.Record $script:win '标定页'
+                [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '申请写权')
                 [void](FrameColors $script:win "$prefix.assist-calibration.png")
                 Click-UiaLabel $uiRecord $restarted.Record $script:win 'cal_kp'
                 Click-UiaLabel $uiRecord $restarted.Record $script:win '保存本页选量'
@@ -3787,6 +3788,8 @@ try {
                 [void](Wait-UiaElement $uiRecord $restarted.Record $script:win '删除目标组')
                 [void](FrameColors $script:win "$prefix.approved-group.png")
                 Key-EditorWindow $uiRecord $restarted.Record $script:win 27
+                Wait-UiaTextAbsent $uiRecord $restarted.Record $script:win '删除目标组' 'group panel after Escape'
+                [void](Wait-UiaText $uiRecord $restarted.Record $script:win '动力 · 0 路')
             }
             Log -Level PASS -Message "MCP $case"
         }

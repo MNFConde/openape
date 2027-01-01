@@ -198,7 +198,8 @@ page_echo = \"short\"
 
     slave.abort();
     let _ = slave.await;
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(service);
+    std::fs::remove_dir_all(&dir).expect("清理状态目录");
 }
 
 #[tokio::test]
