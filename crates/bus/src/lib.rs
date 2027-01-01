@@ -130,7 +130,31 @@ pub(crate) mod test_support {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::CanId;
+        use crate::{BackendFactory, CanId};
+        use std::sync::Arc;
+
+        #[test]
+        fn default_factory_supports_discovery_with_no_online_channels() {
+            struct Offline;
+
+            impl BackendFactory for Offline {
+                fn name(&self) -> &'static str {
+                    "offline"
+                }
+
+                fn enumerate(&self) -> Vec<String> {
+                    Vec::new()
+                }
+
+                fn open(&self, _: &str) -> Result<Arc<dyn Bus>, openape_diag::Fault> {
+                    panic!("枚举不得试开设备")
+                }
+            }
+
+            let factory: &dyn BackendFactory = &Offline;
+            assert!(factory.supports_enumeration());
+            assert!(factory.enumerate().is_empty());
+        }
 
         #[tokio::test]
         async fn fake_bus_round_trips_and_is_boxable_as_dyn() {

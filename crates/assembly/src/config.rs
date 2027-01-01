@@ -1472,6 +1472,10 @@ fn validate_socket_addr(raw: &str, field: &'static str, example: &str) -> Result
 }
 
 #[cfg(test)]
+#[path = "config/tests/boundaries.rs"]
+mod boundaries;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1521,24 +1525,6 @@ daq_timestamp = true
         let path = dir.join("daemon.toml");
         std::fs::write(&path, text).expect("写临时配置");
         path
-    }
-
-    #[test]
-    fn defaults_are_spec_defaults() {
-        let config = BootConfig::default();
-        assert_eq!(config.schema_version(), SCHEMA_VERSION);
-        assert_eq!(config.connection(), &ConnectionConfig::Idle);
-        assert_eq!(
-            config.xcp(),
-            &XcpConfig {
-                tx_id: DEFAULT_TX_ID,
-                rx_id: DEFAULT_RX_ID,
-                daq_event: 0,
-                address_extension: 0,
-                daq_timestamp: false,
-            }
-        );
-        assert_eq!(config.daq_options(), DaqOptions::default());
     }
 
     #[test]

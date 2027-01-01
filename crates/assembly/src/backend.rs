@@ -328,6 +328,25 @@ mod tests {
     }
 
     #[test]
+    fn zlg_reports_unsupported_discovery_even_when_the_channel_list_is_empty() {
+        assert!(Backend::Zlg.enumerate().is_empty());
+        assert!(matches!(
+            Backend::Zlg.enumerate_outcome(),
+            EnumerationOutcome::Unsupported { source, reason }
+                if source == "zlg" && !reason.trim().is_empty()
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn socketcan_reports_discovery_regardless_of_online_channel_count() {
+        assert!(matches!(
+            Backend::SocketCan.enumerate_outcome(),
+            EnumerationOutcome::Channels { source, .. } if source == "socketcan"
+        ));
+    }
+
+    #[test]
     fn backend_labels_are_the_crate_names() {
         assert_eq!(Backend::SocketCan.label(), "socketcan");
         assert_eq!(Backend::Zlg.label(), "zlg");

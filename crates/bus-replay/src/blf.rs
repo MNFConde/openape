@@ -48,13 +48,11 @@ fn replay_frame(
     timestamp_ns: u64,
     data: Vec<u8>,
 ) -> Result<ReplayFrame, ReplayError> {
-    let id_value = id & 0x1FFF_FFFF;
+    let id_value = id & CanId::EXTENDED_MAX;
     let extended = id & 0x8000_0000 != 0;
     let can_id = if extended {
-        CanId::extended(id_value).ok_or_else(|| ReplayError::Parse {
-            line: 0,
-            detail: format!("扩展 ID {id_value:#x} 超出 29 位"),
-        })?
+        // 掩码已限定为 29 位，位 31 只决定帧类型。
+        CanId::Extended(id_value)
     } else {
         let narrow = u16::try_from(id_value).map_err(|_| ReplayError::Parse {
             line: 0,
@@ -104,6 +102,15 @@ mod tests {
         assert_eq!(
             replay.frame,
             CanFrame::new(CanId::extended(1).expect("合法"), vec![0xAA]).expect("帧合法")
+        );
+    }
+
+    #[test]
+    fn extended_identifier_keeps_all_29_bits_and_discards_flags() {
+        let replay = replay_frame(0, u32::MAX, 0, vec![]).expect("最大扩展帧");
+        assert_eq!(
+            replay.frame,
+            CanFrame::new(CanId::extended(0x1FFF_FFFF).expect("合法"), vec![]).expect("帧合法")
         );
     }
 
