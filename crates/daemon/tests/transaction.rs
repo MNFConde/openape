@@ -37,9 +37,14 @@ struct Harness {
 
 impl Harness {
     async fn stop(self) {
+        self.stop_and_inspect(|_| {}).await;
+    }
+
+    async fn stop_and_inspect(self, inspect: impl FnOnce(&std::path::Path)) {
         self.server.stop().await;
         self.slave.abort();
         let _ = self.slave.await;
+        inspect(&self.dir);
         std::fs::remove_dir_all(self.dir).expect("清理临时目录");
     }
 }

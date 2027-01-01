@@ -1,7 +1,8 @@
 //! 独占交互期间的权限、写入审计与故障隔离。
 use super::*;
 
-fn assert_state_dir_omits_tokens(dir: &std::path::Path, secrets: &[&str]) {
+// 等待连接退出及历史写入线程排空，避免在 Windows 上读到 SQLite 的字节范围锁。
+async fn check_persisted_tokens(harness: Harness, secrets: &[&str]) {
     fn visit(path: &std::path::Path, secrets: &[&str]) {
         if path.is_dir() {
             for entry in std::fs::read_dir(path).expect("读取状态目录") {
@@ -22,7 +23,15 @@ fn assert_state_dir_omits_tokens(dir: &std::path::Path, secrets: &[&str]) {
             );
         }
     }
-    visit(dir, secrets);
+    harness
+        .stop_and_inspect(|dir| {
+            assert!(
+                dir.join("tasks.sqlite3").is_file(),
+                "历史库必须参与脱敏检查"
+            );
+            visit(dir, secrets);
+        })
+        .await;
 }
 
 #[test]
@@ -341,11 +350,12 @@ fn batched_receipts_keep_item_audit_request_summary_and_logs_token_free() {
                         && row["actor"].as_str() == Some(holder_actor.as_str())
                 }));
 
-                assert_state_dir_omits_tokens(
-                    &harness.dir,
+                drop((clients, interaction));
+                check_persisted_tokens(
+                    harness,
                     &[&interaction_token, &lease_token, &forged_interaction],
-                );
-                harness.stop().await;
+                )
+                .await;
                 (interaction_token, lease_token, forged_interaction)
             })
         });
@@ -471,8 +481,8 @@ pub(super) async fn failed_batch_rollback_audit_is_separate_and_redacts_tokens()
         Some(holder_actor.as_str())
     );
 
-    assert_state_dir_omits_tokens(&harness.dir, &[&interaction_token, &lease_token]);
-    harness.stop().await;
+    drop((clients, interaction));
+    check_persisted_tokens(harness, &[&interaction_token, &lease_token]).await;
 }
 
 pub(super) async fn journal_result_failure_keeps_later_takeover_quarantined() {
