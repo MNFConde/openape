@@ -4,9 +4,8 @@
 //! 补齐缺口、刷新空闲超时并消费脱敏帧。本模块不连接新端口，也不自动重连。
 
 use openape_proto::assist_feed::{
-    FeedEvent, FeedFrame, GapReason, MAX_FRAME_BYTES, MIN_FRAME_BYTES, SCHEMA_VERSION,
-    SubscribeRequest, WireError, decode_json_line, encode_json_line, validate_frame,
-    validate_subscribe_request,
+    FeedEvent, FeedFrame, GapReason, JsonLine, MAX_FRAME_BYTES, MIN_FRAME_BYTES, SCHEMA_VERSION,
+    SubscribeRequest, WireError, encode_json_line, validate_frame, validate_subscribe_request,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -270,7 +269,7 @@ pub fn write_frame_line<W: std::io::Write>(
     if !(MIN_FRAME_BYTES..=MAX_FRAME_BYTES).contains(&max_frame_bytes) {
         return Err(FeedError::InvalidConfig);
     }
-    let bytes = encode_json_line(frame, max_frame_bytes).map_err(map_write_error)?;
+    let bytes = encode_json_line(frame, max_frame_bytes).map_err(map_wire_error)?;
     writer.write_all(&bytes).map_err(|_| FeedError::Output)?;
     writer.flush().map_err(|_| FeedError::Output)
 }
@@ -493,58 +492,11 @@ impl ClientState {
     }
 }
 
-fn map_write_error(error: WireError) -> FeedError {
+fn map_wire_error(error: WireError) -> FeedError {
     match error {
         WireError::InvalidLimit => FeedError::InvalidConfig,
         WireError::FrameTooLarge => FeedError::FrameTooLarge,
         _ => FeedError::Protocol,
-    }
-}
-
-fn map_read_error(error: WireError) -> FeedError {
-    match error {
-        WireError::InvalidLimit => FeedError::InvalidConfig,
-        WireError::FrameTooLarge => FeedError::FrameTooLarge,
-        _ => FeedError::Protocol,
-    }
-}
-
-enum LineError {
-    Eof,
-    Incomplete,
-    TooLarge,
-    Io,
-}
-
-async fn read_line_bounded<R>(reader: &mut R, limit: usize) -> Result<Vec<u8>, LineError>
-where
-    R: AsyncBufRead + Unpin,
-{
-    let mut line = Vec::new();
-    loop {
-        let available = reader.fill_buf().await.map_err(|_| LineError::Io)?;
-        if available.is_empty() {
-            return if line.is_empty() {
-                Err(LineError::Eof)
-            } else {
-                Err(LineError::Incomplete)
-            };
-        }
-        if let Some(position) = available.iter().position(|byte| *byte == b'\n') {
-            let count = position + 1;
-            if line.len().saturating_add(count) > limit {
-                return Err(LineError::TooLarge);
-            }
-            line.extend_from_slice(&available[..count]);
-            reader.consume(count);
-            return Ok(line);
-        }
-        let count = available.len();
-        if line.len().saturating_add(count) > limit {
-            return Err(LineError::TooLarge);
-        }
-        line.extend_from_slice(available);
-        reader.consume(count);
     }
 }
 
@@ -553,13 +505,21 @@ where
     R: AsyncBufRead + Unpin,
     T: DeserializeOwned,
 {
-    let line = read_line_bounded(reader, limit)
-        .await
-        .map_err(|error| match error {
-            LineError::TooLarge => FeedError::FrameTooLarge,
-            LineError::Eof | LineError::Incomplete | LineError::Io => FeedError::Disconnected,
-        })?;
-    decode_json_line(&line, limit).map_err(map_read_error)
+    let mut line = JsonLine::new(limit).map_err(map_wire_error)?;
+    loop {
+        let input = reader
+            .fill_buf()
+            .await
+            .map_err(|_| FeedError::Disconnected)?;
+        if input.is_empty() {
+            return Err(FeedError::Disconnected);
+        }
+        let (used, value) = line.push(input).map_err(map_wire_error)?;
+        reader.consume(used);
+        if let Some(value) = value {
+            return Ok(value);
+        }
+    }
 }
 
 async fn write_async_line<W, T>(
@@ -572,7 +532,7 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let bytes = encode_json_line(value, max_frame_bytes).map_err(map_write_error)?;
+    let bytes = encode_json_line(value, max_frame_bytes).map_err(map_wire_error)?;
     match tokio::time::timeout(write_timeout, async {
         writer.write_all(&bytes).await?;
         writer.flush().await

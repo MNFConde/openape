@@ -16,19 +16,22 @@
 //! [`ReproducibleExperimentInput`] 严格构建，清单类别明确区分为
 //! [`ArchiveKind::ReplayReport`] 与 [`ArchiveKind::ReproducibleExperiment`]。
 
-use crate::portable::{DependencyKind, PortableFile, PortableProject, dependency_config};
+use crate::package::{
+    Destination, create_unique, join_relative, parent_dir, read_limited, validate_path_set,
+    validate_relative_path, write_new,
+};
+use crate::portable::{
+    DependencyKind, PortableFile, PortableProject, dependency_config, sha256_hex,
+};
 use openape_format_mf4::Reader;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
-    fs::{self, OpenOptions},
-    io::{Read as _, Write as _},
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    fs,
+    path::Path,
 };
 
 mod complete;
@@ -805,7 +808,7 @@ impl ExperimentArchive {
     pub fn export(&self, destination: &Path) -> BoxResult<()> {
         self.validate()?;
         let parent = parent_dir(destination)?;
-        let existed = prepare_empty_target(destination)?;
+        let output = Destination::Archive.prepare(destination)?;
         let (staging, ()) = create_unique(parent, ".openape-archive", |path| fs::create_dir(path))?;
         let result = (|| {
             let payloads = self.build_payloads()?;
@@ -865,7 +868,7 @@ impl ExperimentArchive {
                 ));
             }
             write_new(&staging.join(CHECKSUM_FILE), &checksum_text)?;
-            publish_directory(&staging, destination, existed)
+            output.publish(&staging).map_err(String::from)
         })();
         if result.is_err() {
             let _ = fs::remove_dir_all(&staging);
@@ -979,7 +982,7 @@ impl ExperimentArchive {
         for reference in &self.axis_references {
             reference.validate()?;
         }
-        let mut paths = vec![EVENTS_PATH.to_owned()];
+        let mut paths = vec![EVENTS_PATH];
         if let Some(cdfx) = &self.cdfx {
             if cdfx.before.is_empty() || cdfx.after.is_empty() {
                 return Err("前后 CDFX 不能为空".into());
@@ -989,11 +992,7 @@ impl ExperimentArchive {
             if CdfxDiff::compute(&cdfx.before, &cdfx.after) != cdfx.diff {
                 return Err("CDFX 差异与前后文件不一致".into());
             }
-            paths.extend([
-                CDFX_BEFORE_PATH.to_owned(),
-                CDFX_AFTER_PATH.to_owned(),
-                CDFX_DIFF_PATH.to_owned(),
-            ]);
+            paths.extend([CDFX_BEFORE_PATH, CDFX_AFTER_PATH, CDFX_DIFF_PATH]);
         }
         let mut total = 0u64;
         for file in &self.files {
@@ -1015,14 +1014,14 @@ impl ExperimentArchive {
             total = total
                 .checked_add(file.bytes.len() as u64)
                 .ok_or("归档大小溢出")?;
-            paths.push(file.path.clone());
+            paths.push(file.path.as_str());
         }
         if total > MAX_ARCHIVE_BYTES {
             return Err(format!(
                 "归档载荷总大小 {total} 字节超过上限 {MAX_ARCHIVE_BYTES}"
             ));
         }
-        validate_path_set(&paths)?;
+        validate_path_set(paths)?;
         self.validate_project()?;
         complete::ensure_complete(self)?;
         Ok(())
@@ -1284,12 +1283,8 @@ fn read_archive(dir: &Path) -> Result<(ExperimentArchive, Verification), String>
             ),
         );
     }
-    if !manifest_valid_paths.is_empty() {
-        let mut paths: Vec<String> = manifest_valid_paths.iter().cloned().collect();
-        paths.sort();
-        if let Err(error) = validate_path_set(&paths) {
-            push_invalid(&mut invalid, MANIFEST_FILE, error);
-        }
+    if let Err(error) = validate_path_set(manifest_valid_paths) {
+        push_invalid(&mut invalid, MANIFEST_FILE, error);
     }
 
     for path in &expected_paths {
@@ -1549,6 +1544,7 @@ fn read_archive(dir: &Path) -> Result<(ExperimentArchive, Verification), String>
     let mut recording_manifest: BTreeMap<&str, &RecordingSummary> = BTreeMap::new();
     for summary in &manifest.recordings {
         if let Err(error) = validate_relative_path(&summary.path)
+            .map_err(String::from)
             .and_then(|()| validate_role_path(Role::Recording, &summary.path))
         {
             push_invalid(
@@ -1865,7 +1861,7 @@ fn read_manifest_bytes(dir: &Path) -> BoxResult<Vec<u8>> {
             return Err(format!("无法读取 {}：{error}", path.display()));
         }
     }
-    read_limited(&path, MAX_MANIFEST_BYTES, "归档清单")
+    read_limited(&path, MAX_MANIFEST_BYTES, "归档清单").map_err(String::from)
 }
 
 fn parse_manifest(bytes: &[u8]) -> Result<Manifest, String> {
@@ -2577,15 +2573,6 @@ fn is_sensitive_key(key: &str) -> bool {
         || lower.contains("credential")
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut text = String::with_capacity(64);
-    for byte in digest {
-        let _ = write!(&mut text, "{byte:02x}");
-    }
-    text
-}
-
 fn is_sha256(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -2633,32 +2620,6 @@ fn path_conflicts(left: &str, right: &str) -> bool {
         || right
             .strip_prefix(&left)
             .is_some_and(|rest| rest.starts_with('/'))
-}
-
-fn validate_path_set(paths: &[String]) -> BoxResult<()> {
-    let mut seen = BTreeSet::new();
-    for path in paths {
-        validate_relative_path(path)?;
-        let lower = path.to_ascii_lowercase();
-        if !seen.insert(lower) {
-            return Err(format!("重复路径：{path}"));
-        }
-    }
-    for path in paths {
-        let lower = path.to_ascii_lowercase();
-        let segments: Vec<&str> = lower.split('/').collect();
-        let mut prefix = String::new();
-        for segment in &segments[..segments.len().saturating_sub(1)] {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(segment);
-            if seen.contains(&prefix) {
-                return Err(format!("路径冲突：{prefix} 与 {path}"));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn validate_role_path(role: Role, path: &str) -> BoxResult<()> {
@@ -2725,177 +2686,6 @@ fn validate_role_kind(role: Role, kind: Option<DependencyKind>) -> BoxResult<()>
     Ok(())
 }
 
-fn validate_relative_path(path: &str) -> BoxResult<()> {
-    if path.is_empty()
-        || path.len() > 512
-        || path.starts_with('/')
-        || path.ends_with('/')
-        || path.contains('\\')
-        || path.contains('\0')
-    {
-        return Err(format!("非法相对路径 {path:?}：只允许 / 分隔的相对路径"));
-    }
-    for part in path.split('/') {
-        if part.is_empty()
-            || part == "."
-            || part == ".."
-            || part.len() > 255
-            || part.ends_with('.')
-            || part.ends_with(' ')
-            || part
-                .chars()
-                .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
-            || is_windows_reserved(part)
-        {
-            return Err(format!("非法相对路径 {path:?}：包含越界或跨平台不安全片段"));
-        }
-    }
-    Ok(())
-}
-
-fn is_windows_reserved(part: &str) -> bool {
-    let stem = part.split('.').next().unwrap_or(part).to_ascii_uppercase();
-    matches!(
-        stem.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
-}
-
-fn join_relative(root: &Path, relative: &str) -> PathBuf {
-    relative
-        .split('/')
-        .fold(root.to_path_buf(), |path, part| path.join(part))
-}
-
-fn read_limited(path: &Path, limit: u64, label: &str) -> BoxResult<Vec<u8>> {
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|error| format!("读取{label} {} 失败：{error}", path.display()))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(format!("{label} {} 必须是普通文件", path.display()));
-    }
-    if metadata.len() > limit {
-        return Err(format!(
-            "{label}过大：{} 字节，上限 {limit}",
-            metadata.len()
-        ));
-    }
-    let mut bytes = Vec::new();
-    fs::File::open(path)
-        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
-        .map_err(|error| format!("读取{label} {} 失败：{error}", path.display()))?;
-    if bytes.len() as u64 > limit {
-        return Err(format!("{label}过大：{} 字节，上限 {limit}", bytes.len()));
-    }
-    Ok(bytes)
-}
-
-fn parent_dir(path: &Path) -> BoxResult<&Path> {
-    if path.file_name().is_none() {
-        return Err(format!("路径 {} 缺少文件名", path.display()));
-    }
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let metadata = fs::symlink_metadata(parent)
-        .map_err(|error| format!("无法访问父目录 {}：{error}", parent.display()))?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(format!("父目录 {} 必须是真实目录", parent.display()));
-    }
-    Ok(parent)
-}
-
-fn prepare_empty_target(destination: &Path) -> BoxResult<bool> {
-    match fs::symlink_metadata(destination) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(format!("目标归档 {} 必须是真实目录", destination.display()));
-            }
-            let mut entries = fs::read_dir(destination)
-                .map_err(|error| format!("无法检查目标归档 {}：{error}", destination.display()))?;
-            if entries.next().is_some() {
-                return Err(format!(
-                    "仅允许导出到不存在或空的目录：{} 非空",
-                    destination.display()
-                ));
-            }
-            Ok(true)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(format!(
-            "无法检查目标归档 {}：{error}",
-            destination.display()
-        )),
-    }
-}
-
-fn publish_directory(staging: &Path, destination: &Path, existed: bool) -> BoxResult<()> {
-    if let Err(first) = fs::rename(staging, destination) {
-        if !existed {
-            return Err(format!("发布归档目录失败：{first}"));
-        }
-        fs::remove_dir(destination).map_err(|error| format!("替换空归档目录失败：{error}"))?;
-        if let Err(second) = fs::rename(staging, destination) {
-            let _ = fs::create_dir(destination);
-            return Err(format!("发布归档目录失败：{second}"));
-        }
-    }
-    Ok(())
-}
-
-fn create_unique<T>(
-    parent: &Path,
-    prefix: &str,
-    create: impl Fn(&Path) -> std::io::Result<T>,
-) -> Result<(PathBuf, T), String> {
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
-    for _ in 0..32 {
-        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!("{prefix}-{}-{serial}.tmp", std::process::id()));
-        match create(&path) {
-            Ok(value) => return Ok((path, value)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(format!("无法创建临时项 {}：{error}", path.display()));
-            }
-        }
-    }
-    Err("无法创建唯一临时项".into())
-}
-
-fn write_new(path: &Path, bytes: &[u8]) -> BoxResult<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|error| format!("创建 {} 失败：{error}", path.display()))?;
-    file.write_all(bytes)
-        .map_err(|error| format!("写入 {} 失败：{error}", path.display()))?;
-    file.sync_all()
-        .map_err(|error| format!("同步 {} 失败：{error}", path.display()))
-}
-
 fn push_tampered(issues: &mut Vec<VerificationIssue>, path: &str, detail: impl Into<String>) {
     if !issues.iter().any(|issue| issue.path == path) {
         issues.push(VerificationIssue {
@@ -2920,6 +2710,39 @@ mod tests {
     use super::*;
     use openape_format_mf4::{ChannelSpec, Writer};
     use serde_json::json;
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    #[test]
+    fn archive_publish_rechecks_missing_and_empty_targets() {
+        let root = temp_dir("publish-race");
+        let staging = root.join("staging");
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("payload"), b"pending").unwrap();
+        let target = root.join("target");
+
+        let initial = Destination::Archive.prepare(&target).unwrap();
+        fs::create_dir(&target).unwrap();
+        let error = initial.publish(&staging).unwrap_err();
+        assert!(
+            matches!(&error, crate::package::PackageError::Created(Destination::Archive, path) if path == &target)
+        );
+        assert!(error.to_string().contains("被创建"), "{error}");
+        assert!(fs::read_dir(&target).unwrap().next().is_none());
+
+        let initial = Destination::Archive.prepare(&target).unwrap();
+        fs::remove_dir(&target).unwrap();
+        let error = initial.publish(&staging).unwrap_err();
+        assert!(
+            matches!(&error, crate::package::PackageError::Removed(Destination::Archive, path) if path == &target)
+        );
+        assert!(error.to_string().contains("被移除"), "{error}");
+        assert!(!target.exists());
+        assert_eq!(fs::read(staging.join("payload")).unwrap(), b"pending");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         static SERIAL: AtomicU64 = AtomicU64::new(0);

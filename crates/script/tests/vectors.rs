@@ -481,6 +481,17 @@ fn snapshot_and_options_roundtrip() {
     };
     let bytes = wire::encode_state(&snapshot).expect("编码状态");
     assert_eq!(wire::decode_state(&bytes).expect("解码状态"), snapshot);
+    // 固定协议字节，避免编解码同时改动时往返测试漏报。
+    let entries = b"\x03\0\0\0\x01\0\0\0a\x01\xfb\xff\xff\xff\xff\xff\xff\xff\
+                    \x01\0\0\0b\x02\0\0\0\0\0\0\xe0\x3f\
+                    \x01\0\0\0c\x03\x01\0\0\0x";
+    assert_eq!(bytes, [3u32.to_le_bytes().as_slice(), entries].concat());
+    let out = openape_script::BatchOut::with_state(snapshot.entries);
+    let zero = [0u8; 4];
+    assert_eq!(
+        wire::encode_out(&out).expect("编码候选状态"),
+        [zero.as_slice(), entries, &zero].concat()
+    );
     let options = LoadOptions {
         abi: 1,
         entry: "main".into(),
@@ -506,7 +517,13 @@ fn snapshot_and_options_roundtrip() {
         fields: 0,
         limits: Limits::default(),
     };
-    let _ = ScriptError::new(openape_script::Phase::Host, Code::Busy, "占位");
+}
+
+#[test]
+fn busy_error_uses_stable_code_and_default_advice() {
+    let busy = ScriptError::new(openape_script::Phase::Host, Code::Busy, "忙");
+    assert_eq!(busy.code().as_str(), "busy");
+    assert_eq!(busy.next_step(), "等未决事务收尾后再切换");
 }
 
 #[test]
@@ -519,4 +536,47 @@ fn fixture_reference_script_matches_vectors() {
     )
     .expect("读夹具");
     assert_eq!(fixture.trim(), vectors::VECTOR_SCRIPT.trim());
+}
+
+#[test]
+fn state_budget_counts_key_and_utf8_bytes_in_both_encoders() {
+    use openape_script::abi::limits;
+    use openape_script::{BatchOut, Phase, StateEntry};
+
+    // 256 项，每项 3 字节键和 253 字节值。再加 1 字节仍符合单项限制。
+    let mut state = StateSnapshot {
+        version: 1,
+        entries: (0..limits::STATE_ENTRIES)
+            .map(|i| StateEntry {
+                key: format!("{i:03}"),
+                value: StateValue::Text("测".repeat(84) + "x"),
+            })
+            .collect(),
+    };
+    let mut bytes = wire::encode_state(&state).expect("恰好 64 KiB");
+    assert_eq!(wire::decode_state(&bytes).expect("解码满额状态"), state);
+    // 版本、条目数之后是首键的长度前缀。拉长首键，保留合法的后续字段。
+    bytes[8..12].copy_from_slice(&4u32.to_le_bytes());
+    bytes.insert(12, b'x');
+    let error = wire::decode_state(&bytes).expect_err("解码时也要拒绝超预算状态");
+    assert_eq!(
+        (error.phase(), error.code()),
+        (Phase::Step, Code::StateTooLarge)
+    );
+
+    let out = BatchOut::with_state(state.entries.clone());
+    let bytes = wire::encode_out(&out).expect("满额候选状态");
+    assert_eq!(wire::decode_out(&bytes).expect("解码满额输出"), out);
+
+    state.entries[0].key.push('x');
+    for result in [
+        wire::encode_state(&state),
+        wire::encode_out(&BatchOut::with_state(state.entries)),
+    ] {
+        let error = result.expect_err("超过总预算 1 字节");
+        assert_eq!(
+            (error.phase(), error.code()),
+            (Phase::Step, Code::StateTooLarge)
+        );
+    }
 }

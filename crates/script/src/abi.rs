@@ -191,29 +191,34 @@ impl Code {
     /// 没写修复建议时的默认下一步。诊断不允许只报错不给路。
     pub const fn default_next_step(self) -> &'static str {
         match self {
+            // 修改脚本源码或入口。
             Self::AbiUnknown => "按 ABI 1 重写脚本头，或升级到支持该 ABI 的版本",
-            Self::LimitsExceeded => "减少每拍工作量或缩小循环，必要时调整宿主登记的限额",
             Self::SourceTooLarge => "把脚本拆小，源码上限见 abi::limits::SOURCE_BYTES",
             Self::SyntaxError => "按 location 给出的行列修正语法",
             Self::MissingEntry => "补上 `init(config)` 与 `step(state, batch)` 两个入口",
             Self::CompileFailed => "查看 location 指向的语句并简化",
             Self::RuntimeError => "按 location 检查该行的取值与分支",
+            // 校正输入数据与状态。
             Self::TypeError => "把逻辑字段按声明的整数或浮点类型传入",
-            Self::BadBatchNo => "宿主按批号顺序投递，不要跳批或重放",
-            Self::StaleGeneration => "按新代次重新 init，不要沿用旧代次状态",
             Self::NonFinite => "换算结果必须是有限数，检查除以零与非有限系数",
-            Self::StateTooLarge => "状态表只放标量且控制在状态字节上限内",
             Self::DuplicateKey => "同名键只保留一个",
             Self::OutOfRange => "按逻辑字段宽度与地址范围取值",
             Self::MalformedFrame => "按帧长与 DTO 载荷长度校验后再解析",
-            Self::UnauthorizedIntent => "只对声明过的可写地址发意图，或去掉该写入",
+            Self::StateTooLarge => "状态表只放标量且控制在状态字节上限内",
+            // 调整资源预算与执行时限。
+            Self::LimitsExceeded => "减少每拍工作量或缩小循环，必要时调整宿主登记的限额",
             Self::Timeout => "缩短单拍工作量；宿主已终止超限实例并回退",
+            Self::DeadlineMissed => "放宽截止期或降低负载；迟到结果已被丢弃",
+            // 核对宿主投递顺序和事务权限。
+            Self::BadBatchNo => "宿主按批号顺序投递，不要跳批或重放",
+            Self::StaleGeneration => "按新代次重新 init，不要沿用旧代次状态",
+            Self::UnauthorizedIntent => "只对声明过的可写地址发意图，或去掉该写入",
+            Self::Busy => "等未决事务收尾后再切换",
+            // 检查工作进程与编译制品。
             Self::WorkerCrash => "宿主已重启工作进程；检查脚本是否触发引擎缺陷",
             Self::WorkerUnavailable => "检查工作进程可执行文件是否随包存在",
             Self::CacheCorrupt => "宿主已弃用该制品并按源码重编",
-            Self::DeadlineMissed => "放宽截止期或降低负载；迟到结果已被丢弃",
             Self::NotCompiled => "先调用 load 编译源码",
-            Self::Busy => "等未决事务收尾后再切换",
         }
     }
 }

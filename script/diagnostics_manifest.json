@@ -1333,10 +1333,10 @@
         {
           "path": "crates/script/tests/vectors.rs",
           "format": "text",
-          "sha256": "ce19e30ebf063e54a5ef78bd6ac5cd0e759757cff9226029a742e20b8d2f278b"
+          "sha256": "aec7c55c6c969446514c5584afe59581759d53445430a6917214b21df4de5b6f"
         }
       ],
-      "fixture_sha256": "57ee87090786c3fb9194849124082b8845fb6c9f99b748ee479bb2a696bf88cf",
+      "fixture_sha256": "1a366d6df7bbfcafc2bc3f71d77b8a346a63028ec549fe3039eaa65612bf854f",
       "injection": "LuaEngine::load 接收语法错误脚本",
       "expectation": {
         "verdict": "passed",
@@ -1365,10 +1365,10 @@
         {
           "path": "crates/script/tests/vectors.rs",
           "format": "text",
-          "sha256": "ce19e30ebf063e54a5ef78bd6ac5cd0e759757cff9226029a742e20b8d2f278b"
+          "sha256": "aec7c55c6c969446514c5584afe59581759d53445430a6917214b21df4de5b6f"
         }
       ],
-      "fixture_sha256": "57ee87090786c3fb9194849124082b8845fb6c9f99b748ee479bb2a696bf88cf",
+      "fixture_sha256": "1a366d6df7bbfcafc2bc3f71d77b8a346a63028ec549fe3039eaa65612bf854f",
       "injection": "LuaEngine::load 接收只有 init、缺 step 入口的脚本",
       "expectation": {
         "verdict": "passed",
@@ -1397,10 +1397,10 @@
         {
           "path": "crates/script/tests/vectors.rs",
           "format": "text",
-          "sha256": "ce19e30ebf063e54a5ef78bd6ac5cd0e759757cff9226029a742e20b8d2f278b"
+          "sha256": "aec7c55c6c969446514c5584afe59581759d53445430a6917214b21df4de5b6f"
         }
       ],
-      "fixture_sha256": "57ee87090786c3fb9194849124082b8845fb6c9f99b748ee479bb2a696bf88cf",
+      "fixture_sha256": "1a366d6df7bbfcafc2bc3f71d77b8a346a63028ec549fe3039eaa65612bf854f",
       "injection": "线格式编解码器输入批/输出、NaN、尾随字节、超长帧、重复键与未知 ABI",
       "expectation": {
         "verdict": "passed",
@@ -1429,10 +1429,10 @@
         {
           "path": "crates/script/tests/vectors.rs",
           "format": "text",
-          "sha256": "ce19e30ebf063e54a5ef78bd6ac5cd0e759757cff9226029a742e20b8d2f278b"
+          "sha256": "aec7c55c6c969446514c5584afe59581759d53445430a6917214b21df4de5b6f"
         }
       ],
-      "fixture_sha256": "57ee87090786c3fb9194849124082b8845fb6c9f99b748ee479bb2a696bf88cf",
+      "fixture_sha256": "1a366d6df7bbfcafc2bc3f71d77b8a346a63028ec549fe3039eaa65612bf854f",
       "injection": "ScriptHost 依次提交错代次、正常批、重放批号与建链代次回退批",
       "expectation": {
         "verdict": "passed",
@@ -1461,10 +1461,10 @@
         {
           "path": "crates/script/tests/vectors.rs",
           "format": "text",
-          "sha256": "ce19e30ebf063e54a5ef78bd6ac5cd0e759757cff9226029a742e20b8d2f278b"
+          "sha256": "aec7c55c6c969446514c5584afe59581759d53445430a6917214b21df4de5b6f"
         }
       ],
-      "fixture_sha256": "57ee87090786c3fb9194849124082b8845fb6c9f99b748ee479bb2a696bf88cf",
+      "fixture_sha256": "1a366d6df7bbfcafc2bc3f71d77b8a346a63028ec549fe3039eaa65612bf854f",
       "injection": "IntentGate 仅允许声明地址，宿主执行返回越权地址意图的脚本",
       "expectation": {
         "verdict": "passed",
@@ -1493,10 +1493,10 @@
         {
           "path": "crates/script/tests/vectors.rs",
           "format": "text",
-          "sha256": "ce19e30ebf063e54a5ef78bd6ac5cd0e759757cff9226029a742e20b8d2f278b"
+          "sha256": "aec7c55c6c969446514c5584afe59581759d53445430a6917214b21df4de5b6f"
         }
       ],
-      "fixture_sha256": "57ee87090786c3fb9194849124082b8845fb6c9f99b748ee479bb2a696bf88cf",
+      "fixture_sha256": "1a366d6df7bbfcafc2bc3f71d77b8a346a63028ec549fe3039eaa65612bf854f",
       "injection": "线格式编解码器输入多类型 StateSnapshot、LoadOptions 与超长状态",
       "expectation": {
         "verdict": "passed",
@@ -2888,7 +2888,7 @@
         {
           "path": "crates/daemon/tests/adapter.rs",
           "format": "text",
-          "sha256": "b94da310e0c965b8c175b29055df0213ca049a4903fc8b0be96789bef29cd971"
+          "sha256": "484d111578411d7a77a650f570b7d6fa6c5453b4e3c3e9c1fd10cc592a115f73"
         },
         {
           "path": "fixtures/dbc/typical.dbc",
@@ -2896,7 +2896,7 @@
           "sha256": "2735a056a27fadcfee46be25ba706d219e0657edd239c37cd00f467aa04d9640"
         }
       ],
-      "fixture_sha256": "19c422de9dc783d5ada055a2a0cfcd7122e95f195b795857da2250bb9f323629",
+      "fixture_sha256": "155df7554dcafcccd990f7dd493baa5954e88e69f9f948cd7481c770f3043847",
       "injection": "回放夹具 + fixtures/dbc/typical.dbc；查询能力后用 VersionedSubscribeRequest 注入空版本、无共同版本、缺失来源、未知/空能力、缺写能力、控制命令 xcp_commands 与陈旧代次",
       "expectation": {
         "verdict": "passed",
@@ -3606,10 +3606,10 @@
         {
           "path": "crates/script/tests/vectors.rs",
           "format": "text",
-          "sha256": "ce19e30ebf063e54a5ef78bd6ac5cd0e759757cff9226029a742e20b8d2f278b"
+          "sha256": "aec7c55c6c969446514c5584afe59581759d53445430a6917214b21df4de5b6f"
         }
       ],
-      "fixture_sha256": "57ee87090786c3fb9194849124082b8845fb6c9f99b748ee479bb2a696bf88cf",
+      "fixture_sha256": "1a366d6df7bbfcafc2bc3f71d77b8a346a63028ec549fe3039eaa65612bf854f",
       "injection": "对共享向量脚本注入端序错用后与独立手算向量比对",
       "expectation": {
         "verdict": "passed",
@@ -3638,10 +3638,10 @@
         {
           "path": "crates/script/tests/vectors.rs",
           "format": "text",
-          "sha256": "ce19e30ebf063e54a5ef78bd6ac5cd0e759757cff9226029a742e20b8d2f278b"
+          "sha256": "aec7c55c6c969446514c5584afe59581759d53445430a6917214b21df4de5b6f"
         }
       ],
-      "fixture_sha256": "57ee87090786c3fb9194849124082b8845fb6c9f99b748ee479bb2a696bf88cf",
+      "fixture_sha256": "1a366d6df7bbfcafc2bc3f71d77b8a346a63028ec549fe3039eaa65612bf854f",
       "injection": "对共享向量脚本注入复用条件错用后与独立手算向量比对",
       "expectation": {
         "verdict": "passed",
@@ -3670,10 +3670,10 @@
         {
           "path": "crates/script/tests/vectors.rs",
           "format": "text",
-          "sha256": "ce19e30ebf063e54a5ef78bd6ac5cd0e759757cff9226029a742e20b8d2f278b"
+          "sha256": "aec7c55c6c969446514c5584afe59581759d53445430a6917214b21df4de5b6f"
         }
       ],
-      "fixture_sha256": "57ee87090786c3fb9194849124082b8845fb6c9f99b748ee479bb2a696bf88cf",
+      "fixture_sha256": "1a366d6df7bbfcafc2bc3f71d77b8a346a63028ec549fe3039eaa65612bf854f",
       "injection": "注入选择器缺失时仍产出信号的错法并运行共享向量",
       "expectation": {
         "verdict": "passed",
@@ -3702,10 +3702,10 @@
         {
           "path": "crates/script/tests/vectors.rs",
           "format": "text",
-          "sha256": "ce19e30ebf063e54a5ef78bd6ac5cd0e759757cff9226029a742e20b8d2f278b"
+          "sha256": "aec7c55c6c969446514c5584afe59581759d53445430a6917214b21df4de5b6f"
         }
       ],
-      "fixture_sha256": "57ee87090786c3fb9194849124082b8845fb6c9f99b748ee479bb2a696bf88cf",
+      "fixture_sha256": "1a366d6df7bbfcafc2bc3f71d77b8a346a63028ec549fe3039eaa65612bf854f",
       "injection": "对带非单位缩放或偏置的选择器注入按物理值比较的错法",
       "expectation": {
         "verdict": "passed",

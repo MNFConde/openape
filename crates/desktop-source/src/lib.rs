@@ -16,6 +16,7 @@ pub mod descriptor;
 pub mod editor;
 pub mod history;
 pub mod layout_export;
+mod package;
 pub mod portable;
 pub mod project;
 pub mod recording;

@@ -46,28 +46,29 @@ impl Writer {
         self.u8(u8::from(value))
     }
 
+    fn append(&mut self, bytes: &[u8]) -> &mut Self {
+        self.buf.extend_from_slice(bytes);
+        self
+    }
+
     /// 写 2 字节小端。
     pub fn u16(&mut self, value: u16) -> &mut Self {
-        self.buf.extend_from_slice(&value.to_le_bytes());
-        self
+        self.append(&value.to_le_bytes())
     }
 
     /// 写 4 字节小端。
     pub fn u32(&mut self, value: u32) -> &mut Self {
-        self.buf.extend_from_slice(&value.to_le_bytes());
-        self
+        self.append(&value.to_le_bytes())
     }
 
     /// 写 8 字节小端。
     pub fn u64(&mut self, value: u64) -> &mut Self {
-        self.buf.extend_from_slice(&value.to_le_bytes());
-        self
+        self.append(&value.to_le_bytes())
     }
 
     /// 写 8 字节小端有符号整数。
     pub fn i64(&mut self, value: i64) -> &mut Self {
-        self.buf.extend_from_slice(&value.to_le_bytes());
-        self
+        self.append(&value.to_le_bytes())
     }
 
     /// 写有限浮点（8 字节小端）。非有限值在这里就拒收。
@@ -75,8 +76,7 @@ impl Writer {
         if !value.is_finite() {
             return Err(wire_error("浮点必须有限，收到非有限值"));
         }
-        self.buf.extend_from_slice(&value.to_le_bytes());
-        Ok(self)
+        Ok(self.append(&value.to_le_bytes()))
     }
 
     /// 写长度前缀字节串。
@@ -88,9 +88,7 @@ impl Writer {
                 data.len()
             )));
         }
-        self.u32(len);
-        self.buf.extend_from_slice(data);
-        Ok(self)
+        Ok(self.u32(len).append(data))
     }
 
     /// 写长度前缀 UTF-8 字符串。
@@ -315,24 +313,7 @@ pub fn encode_out(out: &BatchOut) -> WireResult<Vec<u8>> {
         w.text(&signal.key, limits::KEY_BYTES)?;
         w.f64(signal.physical)?;
     }
-    check_state_budget(&out.state)?;
-    w.u32(out.state.len() as u32);
-    for entry in &out.state {
-        w.text(&entry.key, limits::KEY_BYTES)?;
-        match &entry.value {
-            StateValue::Int(v) => {
-                w.u8(1).i64(*v);
-            }
-            StateValue::Float(v) => {
-                w.u8(2);
-                w.f64(*v)?;
-            }
-            StateValue::Text(v) => {
-                w.u8(3);
-                w.text(v, limits::TEXT_BYTES)?;
-            }
-        }
-    }
+    encode_state_entries(&mut w, &out.state)?;
     w.u32(out.intents.len() as u32);
     for intent in &out.intents {
         w.u32(intent.id).u64(intent.address);
@@ -391,6 +372,28 @@ pub fn decode_out(bytes: &[u8]) -> WireResult<BatchOut> {
     })
 }
 
+fn encode_state_entries(w: &mut Writer, entries: &[StateEntry]) -> WireResult<()> {
+    check_state_budget(entries)?;
+    w.u32(entries.len() as u32);
+    for entry in entries {
+        w.text(&entry.key, limits::KEY_BYTES)?;
+        match &entry.value {
+            StateValue::Int(v) => {
+                w.u8(1).i64(*v);
+            }
+            StateValue::Float(v) => {
+                w.u8(2);
+                w.f64(*v)?;
+            }
+            StateValue::Text(v) => {
+                w.u8(3);
+                w.text(v, limits::TEXT_BYTES)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn decode_state_entries(r: &mut Reader<'_>) -> WireResult<Vec<StateEntry>> {
     let count = r.u32()? as usize;
     if count > limits::STATE_ENTRIES {
@@ -416,18 +419,8 @@ fn decode_state_entries(r: &mut Reader<'_>) -> WireResult<Vec<StateEntry>> {
                 ));
             }
         };
-        total += key.len()
-            + match &value {
-                StateValue::Text(v) => v.len(),
-                _ => 8,
-            };
-        if total > limits::STATE_BYTES {
-            return Err(ScriptError::new(
-                Phase::Step,
-                Code::StateTooLarge,
-                format!("状态字节总量 {total} 超过上限 {}", limits::STATE_BYTES),
-            ));
-        }
+        total += state_entry_bytes(&key, &value);
+        check_state_bytes(total)?;
         entries.push(StateEntry { key, value });
     }
     Ok(entries)
@@ -435,26 +428,9 @@ fn decode_state_entries(r: &mut Reader<'_>) -> WireResult<Vec<StateEntry>> {
 
 /// 编码状态快照。超长状态在编码阶段就拒收，不写进任何通道。
 pub fn encode_state(state: &StateSnapshot) -> WireResult<Vec<u8>> {
-    check_state_budget(&state.entries)?;
     let mut w = Writer::new();
     w.u32(state.version);
-    w.u32(state.entries.len() as u32);
-    for entry in &state.entries {
-        w.text(&entry.key, limits::KEY_BYTES)?;
-        match &entry.value {
-            StateValue::Int(v) => {
-                w.u8(1).i64(*v);
-            }
-            StateValue::Float(v) => {
-                w.u8(2);
-                w.f64(*v)?;
-            }
-            StateValue::Text(v) => {
-                w.u8(3);
-                w.text(v, limits::TEXT_BYTES)?;
-            }
-        }
-    }
+    encode_state_entries(&mut w, &state.entries)?;
     Ok(w.into_vec())
 }
 
@@ -480,16 +456,23 @@ fn check_state_budget(entries: &[StateEntry]) -> WireResult<()> {
             ),
         ));
     }
-    let total: usize = entries
-        .iter()
-        .map(|entry| {
-            entry.key.len()
-                + match &entry.value {
-                    StateValue::Text(v) => v.len(),
-                    _ => 8,
-                }
-        })
-        .sum();
+    check_state_bytes(
+        entries
+            .iter()
+            .map(|entry| state_entry_bytes(&entry.key, &entry.value))
+            .sum(),
+    )
+}
+
+fn state_entry_bytes(key: &str, value: &StateValue) -> usize {
+    key.len()
+        + match value {
+            StateValue::Text(text) => text.len(),
+            StateValue::Int(_) | StateValue::Float(_) => 8,
+        }
+}
+
+fn check_state_bytes(total: usize) -> WireResult<()> {
     if total > limits::STATE_BYTES {
         return Err(ScriptError::new(
             Phase::Step,

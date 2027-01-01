@@ -542,8 +542,14 @@ async fn the_real_router_exposes_adapter_config_effective_over_grpc() {
         .await
         .expect("gRPC 绑端口");
     let url = format!("http://{}", listener.local_addr().expect("gRPC 地址"));
+    let (stop, stopped) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("gRPC 服务");
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stopped.await;
+            })
+            .await
+            .expect("gRPC 服务");
     });
 
     let mut client = AdapterConfigClient::connect(url)
@@ -580,9 +586,15 @@ async fn the_real_router_exposes_adapter_config_effective_over_grpc() {
         effective.channel
     );
 
-    server.abort();
-    let _ = server.await;
+    // 终止监听任务不会等待已接受的连接。连接还持有路由和历史库，
+    // Windows 会拒绝删除仍在使用的 SQLite 文件。
     drop(client);
+    stop.send(()).expect("发送停服请求");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("等待所有连接退出")
+        .expect("路由任务退出");
+    let state = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("仍有路由持有状态"));
     drop(state);
     std::fs::remove_dir_all(dir).expect("清理");
 }

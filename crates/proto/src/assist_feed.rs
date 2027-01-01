@@ -79,6 +79,44 @@ pub fn decode_json_line<T: DeserializeOwned>(
     serde_json::from_slice(&line[..end]).map_err(|_| WireError::InvalidJson)
 }
 
+/// 按换行符切分协作帧。只保存尚未完成的一帧，传输端负责处理 EOF 和超时。
+pub struct JsonLine {
+    pending: Vec<u8>,
+    limit: usize,
+}
+
+impl JsonLine {
+    /// 校验包含换行符在内的帧大小上限。
+    pub fn new(limit: usize) -> Result<Self, WireError> {
+        if !valid_limit(limit) {
+            return Err(WireError::InvalidLimit);
+        }
+        Ok(Self {
+            pending: Vec::new(),
+            limit,
+        })
+    }
+
+    /// 返回消费的字节数和至多一条已解码的帧。超过限额时不追加当前片段。
+    pub fn push<T: DeserializeOwned>(
+        &mut self,
+        input: &[u8],
+    ) -> Result<(usize, Option<T>), WireError> {
+        let end = input.iter().position(|byte| *byte == b'\n');
+        let used = end.map_or(input.len(), |pos| pos + 1);
+        if used > self.limit - self.pending.len() {
+            return Err(WireError::FrameTooLarge);
+        }
+        self.pending.extend_from_slice(&input[..used]);
+        if end.is_none() {
+            return Ok((used, None));
+        }
+        let value = decode_json_line(&self.pending, self.limit);
+        self.pending.clear();
+        value.map(|frame| (used, Some(frame)))
+    }
+}
+
 /// 脱敏事件来源，未知值按协议错误拒绝。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -364,6 +402,39 @@ mod tests {
             operation: None,
             progress: None,
         }
+    }
+
+    #[test]
+    fn fragmented_json_counts_the_newline_and_leaves_the_next_frame() {
+        for split in 0..=3 {
+            let mut frame = JsonLine::new(4).expect("有效上限");
+            let bytes = b"42\r\n73\n";
+            if split != 0 {
+                assert_eq!(frame.push::<u32>(&bytes[..split]), Ok((split, None)));
+            }
+            assert_eq!(
+                frame.push::<u32>(&bytes[split..]),
+                Ok((4 - split, Some(42)))
+            );
+            assert_eq!(frame.push::<u32>(&bytes[4..]), Ok((3, Some(73))));
+        }
+    }
+
+    #[test]
+    fn oversized_fragments_fail_before_being_appended() {
+        assert!(matches!(JsonLine::new(0), Err(WireError::InvalidLimit)));
+        assert!(matches!(
+            JsonLine::new(MAX_FRAME_BYTES + 1),
+            Err(WireError::InvalidLimit)
+        ));
+        let mut frame = JsonLine::new(3).expect("有效上限");
+        assert_eq!(frame.push::<u32>(b"123"), Ok((3, None)));
+        assert_eq!(frame.push::<u32>(b"\n"), Err(WireError::FrameTooLarge));
+        let mut frame = JsonLine::new(3).expect("有效上限");
+        assert_eq!(frame.push::<u32>(b"123456"), Err(WireError::FrameTooLarge));
+        assert_eq!(frame.push::<u32>(b"12\n"), Ok((3, Some(12))));
+        assert_eq!(frame.push::<u32>(b"x\n"), Err(WireError::InvalidJson));
+        assert_eq!(frame.push::<u32>(b"5\n"), Ok((2, Some(5))));
     }
 
     #[test]

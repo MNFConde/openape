@@ -6,8 +6,8 @@
 
 use super::HistorySnapshot;
 use openape_proto::assist_feed::{
-    FeedEvent, FeedFrame, GapReason, MAX_EVENTS, MAX_FRAME_BYTES, MIN_FRAME_BYTES, SCHEMA_VERSION,
-    SubscribeRequest, WireError, decode_json_line, encode_json_line, events_are_valid,
+    FeedEvent, FeedFrame, GapReason, JsonLine, MAX_EVENTS, MAX_FRAME_BYTES, MIN_FRAME_BYTES,
+    SCHEMA_VERSION, SubscribeRequest, WireError, encode_json_line, events_are_valid,
     validate_frame, validate_subscribe_request,
 };
 use serde::de::DeserializeOwned;
@@ -527,45 +527,6 @@ fn map_read_error(error: WireError, parse_error: FeedError) -> FeedError {
     }
 }
 
-enum LineError {
-    Eof,
-    Incomplete,
-    TooLarge,
-    Io,
-}
-
-async fn read_line_bounded<R>(reader: &mut R, limit: usize) -> Result<Vec<u8>, LineError>
-where
-    R: AsyncBufRead + Unpin,
-{
-    let mut line = Vec::new();
-    loop {
-        let available = reader.fill_buf().await.map_err(|_| LineError::Io)?;
-        if available.is_empty() {
-            return if line.is_empty() {
-                Err(LineError::Eof)
-            } else {
-                Err(LineError::Incomplete)
-            };
-        }
-        if let Some(position) = available.iter().position(|byte| *byte == b'\n') {
-            let count = position + 1;
-            if line.len().saturating_add(count) > limit {
-                return Err(LineError::TooLarge);
-            }
-            line.extend_from_slice(&available[..count]);
-            reader.consume(count);
-            return Ok(line);
-        }
-        let count = available.len();
-        if line.len().saturating_add(count) > limit {
-            return Err(LineError::TooLarge);
-        }
-        line.extend_from_slice(available);
-        reader.consume(count);
-    }
-}
-
 async fn read_json_line<R, T>(
     reader: &mut R,
     limit: usize,
@@ -575,13 +536,23 @@ where
     R: AsyncBufRead + Unpin,
     T: DeserializeOwned,
 {
-    let line = read_line_bounded(reader, limit)
-        .await
-        .map_err(|error| match error {
-            LineError::TooLarge => FeedError::FrameTooLarge,
-            LineError::Eof | LineError::Incomplete | LineError::Io => FeedError::Disconnected,
-        })?;
-    decode_json_line(&line, limit).map_err(|error| map_read_error(error, parse_error))
+    let mut line = JsonLine::new(limit).map_err(map_write_error)?;
+    loop {
+        let input = reader
+            .fill_buf()
+            .await
+            .map_err(|_| FeedError::Disconnected)?;
+        if input.is_empty() {
+            return Err(FeedError::Disconnected);
+        }
+        let (used, value) = line
+            .push(input)
+            .map_err(|error| map_read_error(error, parse_error))?;
+        reader.consume(used);
+        if let Some(value) = value {
+            return Ok(value);
+        }
+    }
 }
 
 async fn write_async_line<W, T>(

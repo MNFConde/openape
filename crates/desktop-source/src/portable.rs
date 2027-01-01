@@ -4,6 +4,10 @@
 //! A2L/DBC/ELF 内嵌在后；清单记录逐文件长度与 SHA-256。解析只返回内存结构，
 //! 不自动展开到磁盘；落盘由显式导出/导入函数完成。
 
+use crate::package::{
+    Destination, Operation, PackageError, create_unique, join_relative, parent_dir, read_limited,
+    validate_path_set, validate_relative_path, write_new,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -13,7 +17,6 @@ use std::{
     fs::{self, OpenOptions},
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// 当前包格式版本。v2 清单携带导出用途与用途格式版本。
@@ -234,9 +237,10 @@ impl PortableProject {
             ));
         }
         let mut total = self.config.len() as u64;
-        let mut names = vec![CONFIG_FILE.to_owned()];
+        validate_path_set(
+            std::iter::once(CONFIG_FILE).chain(self.files.iter().map(|file| file.path.as_str())),
+        )?;
         for file in &self.files {
-            validate_relative_path(&file.path)?;
             if file.bytes.is_empty() {
                 return Err(format!("依赖文件 {} 为空", file.path));
             }
@@ -248,21 +252,11 @@ impl PortableProject {
             total = total
                 .checked_add(file.bytes.len() as u64)
                 .ok_or("工程包大小溢出")?;
-            names.push(file.path.to_ascii_lowercase());
         }
         if total > MAX_PACKAGE_BYTES {
             return Err(format!(
                 "工程内容总大小 {total} 字节超过上限 {MAX_PACKAGE_BYTES}"
             ));
-        }
-        names.sort();
-        for pair in names.windows(2) {
-            if pair[0] == pair[1] {
-                return Err(format!("重复路径：{}", pair[0]));
-            }
-            if pair[1].starts_with(&format!("{}/", pair[0])) {
-                return Err(format!("路径冲突：{} 与 {}", pair[0], pair[1]));
-            }
         }
         Ok(())
     }
@@ -617,24 +611,19 @@ pub fn export(project: &PortableProject, destination: &Path) -> Result<(), Strin
 
 /// 读取并校验包文件，仅返回内存结构，不展开到磁盘。
 pub fn read_package(package: &Path) -> Result<PortableProject, String> {
-    let metadata = fs::symlink_metadata(package)
-        .map_err(|error| format!("无法读取便携包 {}：{error}", package.display()))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(format!(
-            "便携包 {} 必须是普通文件，不能是符号链接或目录",
-            package.display()
-        ));
-    }
-    if metadata.len() > MAX_PACKAGE_BYTES {
-        return Err(format!(
-            "便携包过大：{} 字节，上限 {MAX_PACKAGE_BYTES}",
-            metadata.len()
-        ));
-    }
-    let mut bytes = Vec::new();
-    fs::File::open(package)
-        .and_then(|file| file.take(MAX_PACKAGE_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|error| format!("读取便携包 {} 失败：{error}", package.display()))?;
+    let bytes =
+        read_limited(package, MAX_PACKAGE_BYTES, "便携包").map_err(|error| match error {
+            PackageError::Io {
+                operation: Operation::Metadata(_),
+                path,
+                source,
+            } => format!("无法读取便携包 {}：{source}", path.display()),
+            PackageError::NotFile { path, .. } => format!(
+                "便携包 {} 必须是普通文件，不能是符号链接或目录",
+                path.display()
+            ),
+            other => other.to_string(),
+        })?;
     decode(&bytes)
 }
 
@@ -642,7 +631,7 @@ pub fn read_package(package: &Path) -> Result<PortableProject, String> {
 pub fn import(package: &Path, empty_project: &Path) -> Result<PortableProject, String> {
     // 先检查目标，确保非空工程即使面对损坏包也稳定地拒绝覆盖。
     // materialize 会在发布前再次检查，以防读取包期间目标发生变化。
-    inspect_empty_target(empty_project)?;
+    Destination::Project.prepare(empty_project)?;
     let project = read_package(package)?;
     materialize(&project, empty_project)?;
     Ok(project)
@@ -664,12 +653,12 @@ pub(crate) fn materialize_guarded(
 fn materialize_with(
     project: &PortableProject,
     empty_project: &Path,
-    mut write: impl FnMut(&Path, &[u8]) -> Result<(), String>,
+    mut write: impl FnMut(&Path, &[u8]) -> Result<(), PackageError>,
     before_publish: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     project.validate()?;
     let parent = parent_dir(empty_project)?;
-    let initial = inspect_empty_target(empty_project)?;
+    let initial = Destination::Project.prepare(empty_project)?;
     let (staging, ()) = create_unique(parent, ".openape-import", |path| fs::create_dir(path))?;
     let result = (|| {
         write(&staging.join(CONFIG_FILE), project.config.as_bytes())?;
@@ -682,7 +671,7 @@ fn materialize_with(
             write(&destination, &file.bytes)?;
         }
         before_publish()?;
-        publish_staging(&staging, empty_project, initial)
+        initial.publish(&staging).map_err(String::from)
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&staging);
@@ -690,103 +679,8 @@ fn materialize_with(
     result
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TargetState {
-    Missing,
-    EmptyDir,
-}
-
-fn inspect_empty_target(path: &Path) -> Result<TargetState, String> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(format!("目标工程 {} 必须是真实目录", path.display()));
-            }
-            let mut entries = fs::read_dir(path)
-                .map_err(|error| format!("无法检查目标工程 {}：{error}", path.display()))?;
-            if entries.next().is_some() {
-                return Err(format!("仅允许导入空工程：{} 非空", path.display()));
-            }
-            Ok(TargetState::EmptyDir)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(TargetState::Missing),
-        Err(error) => Err(format!("无法检查目标工程 {}：{error}", path.display())),
-    }
-}
-
-fn publish_staging(staging: &Path, target: &Path, initial: TargetState) -> Result<(), String> {
-    let current =
-        inspect_empty_target(target).map_err(|error| format!("发布前目标工程发生变化：{error}"))?;
-    match (initial, current) {
-        (TargetState::Missing, TargetState::Missing) => {
-            fs::rename(staging, target).map_err(|error| format!("发布工程目录失败：{error}"))
-        }
-        (TargetState::EmptyDir, TargetState::EmptyDir) => {
-            replace_empty_import_target(staging, target)
-        }
-        (TargetState::Missing, TargetState::EmptyDir) => Err(format!(
-            "目标工程 {} 在导入期间被创建，拒绝覆盖",
-            target.display()
-        )),
-        (TargetState::EmptyDir, TargetState::Missing) => Err(format!(
-            "目标工程 {} 在导入期间被移除，拒绝发布",
-            target.display()
-        )),
-    }
-}
-
-fn replace_empty_import_target(staging: &Path, target: &Path) -> Result<(), String> {
-    #[cfg(not(windows))]
-    {
-        fs::rename(staging, target).map_err(|error| format!("发布工程目录失败：{error}"))
-    }
-    #[cfg(windows)]
-    {
-        match inspect_empty_target(target) {
-            Ok(TargetState::EmptyDir) => {}
-            Ok(TargetState::Missing) => {
-                return Err(format!(
-                    "目标工程 {} 在导入期间被移除，拒绝发布",
-                    target.display()
-                ));
-            }
-            Err(error) => return Err(format!("发布前目标工程发生变化：{error}")),
-        }
-        fs::remove_dir(target).map_err(|error| format!("替换空工程目录失败：{error}"))?;
-        match fs::rename(staging, target) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                if matches!(inspect_empty_target(target), Ok(TargetState::Missing)) {
-                    let _ = fs::create_dir(target);
-                }
-                Err(format!("发布工程目录失败：{error}"))
-            }
-        }
-    }
-}
-
 pub(crate) fn read_config_file(path: &Path) -> Result<String, String> {
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|error| format!("读取工程配置 {} 失败：{error}", path.display()))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(format!("工程配置 {} 必须是普通文件", path.display()));
-    }
-    if metadata.len() > MAX_CONFIG_BYTES {
-        return Err(format!(
-            "工程配置过大：{} 字节，上限 {MAX_CONFIG_BYTES}",
-            metadata.len()
-        ));
-    }
-    let mut bytes = Vec::new();
-    fs::File::open(path)
-        .and_then(|file| file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|error| format!("读取工程配置 {} 失败：{error}", path.display()))?;
-    if bytes.len() as u64 > MAX_CONFIG_BYTES {
-        return Err(format!(
-            "工程配置过大：{} 字节，上限 {MAX_CONFIG_BYTES}",
-            bytes.len()
-        ));
-    }
+    let bytes = read_limited(path, MAX_CONFIG_BYTES, "工程配置")?;
     String::from_utf8(bytes).map_err(|_| format!("工程配置 {} 不是有效 UTF-8 文本", path.display()))
 }
 
@@ -973,63 +867,6 @@ fn check_size(label: &str, size: u64, max: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_relative_path(path: &str) -> Result<(), String> {
-    if path.is_empty()
-        || path.len() > 512
-        || path.starts_with('/')
-        || path.ends_with('/')
-        || path.contains('\\')
-        || path.contains('\0')
-    {
-        return Err(format!("非法相对路径 {path:?}：只允许 / 分隔的相对路径"));
-    }
-    for part in path.split('/') {
-        if part.is_empty()
-            || part == "."
-            || part == ".."
-            || part.len() > 255
-            || part.ends_with('.')
-            || part.ends_with(' ')
-            || part
-                .chars()
-                .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
-            || is_windows_reserved(part)
-        {
-            return Err(format!("非法相对路径 {path:?}：包含越界或跨平台不安全片段"));
-        }
-    }
-    Ok(())
-}
-
-fn is_windows_reserved(part: &str) -> bool {
-    let stem = part.split('.').next().unwrap_or(part).to_ascii_uppercase();
-    matches!(
-        stem.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
-}
-
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut text = String::with_capacity(64);
@@ -1039,63 +876,58 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     text
 }
 
-fn parent_dir(path: &Path) -> Result<&Path, String> {
-    if path.file_name().is_none() {
-        return Err(format!("路径 {} 缺少文件名", path.display()));
-    }
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let metadata = fs::symlink_metadata(parent)
-        .map_err(|error| format!("无法访问父目录 {}：{error}", parent.display()))?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(format!("父目录 {} 必须是真实目录", parent.display()));
-    }
-    Ok(parent)
-}
-
-fn create_unique<T>(
-    parent: &Path,
-    prefix: &str,
-    create: impl Fn(&Path) -> std::io::Result<T>,
-) -> Result<(PathBuf, T), String> {
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
-    for _ in 0..32 {
-        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!("{prefix}-{}-{serial}.tmp", std::process::id()));
-        match create(&path) {
-            Ok(value) => return Ok((path, value)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(format!("无法创建临时项 {}：{error}", path.display()));
-            }
-        }
-    }
-    Err("无法创建唯一临时项".into())
-}
-
-fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|error| format!("创建 {} 失败：{error}", path.display()))?;
-    file.write_all(bytes)
-        .map_err(|error| format!("写入 {} 失败：{error}", path.display()))?;
-    file.sync_all()
-        .map_err(|error| format!("同步 {} 失败：{error}", path.display()))
-}
-
-fn join_relative(root: &Path, relative: &str) -> PathBuf {
-    relative
-        .split('/')
-        .fold(root.to_path_buf(), |path, part| path.join(part))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn rejects_non_adjacent_file_directory_conflicts_including_config() {
+        let file = |path: &str| PortableFile::new(path, DependencyKind::Elf, b"x");
+        for files in [
+            vec![file("deps/x/a"), file("deps/x-1"), file("DEPS/X")],
+            vec![file("project.toml.bak"), file("PROJECT.TOML/sub/file")],
+        ] {
+            let error = PortableProject::new("x", files).unwrap_err();
+            assert!(error.contains("路径冲突"), "{error}");
+        }
+        PortableProject::new("x", vec![file("deps/x"), file("deps/x-1/a")]).unwrap();
+    }
+
+    #[test]
+    fn package_and_config_keep_distinct_file_diagnostics() {
+        let root = temp_dir("file-diagnostics");
+        let missing = root.join("missing");
+        let source = fs::symlink_metadata(&missing).unwrap_err();
+        assert_eq!(
+            read_package(&missing).unwrap_err(),
+            format!("无法读取便携包 {}：{source}", missing.display())
+        );
+        assert_eq!(
+            read_package(&root).unwrap_err(),
+            format!(
+                "便携包 {} 必须是普通文件，不能是符号链接或目录",
+                root.display()
+            )
+        );
+        assert_eq!(
+            read_config_file(&root).unwrap_err(),
+            format!("工程配置 {} 必须是普通文件", root.display())
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn config_read_accepts_exact_limit_and_rejects_one_more_byte() {
+        let root = temp_dir("config-limit");
+        let path = root.join(CONFIG_FILE);
+        let text = "x".repeat(MAX_CONFIG_BYTES as usize);
+        fs::write(&path, &text).unwrap();
+        assert_eq!(read_config_file(&path).unwrap().len(), text.len());
+        fs::write(&path, text + "x").unwrap();
+        assert!(read_config_file(&path).unwrap_err().contains("过大"));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -1344,6 +1176,14 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn injected_write_failure(path: &Path) -> PackageError {
+        PackageError::Io {
+            operation: Operation::Write,
+            path: path.to_owned(),
+            source: std::io::Error::other("注入写入失败"),
+        }
+    }
+
     #[test]
     fn materialize_write_failure_cleans_staging_and_preserves_target() {
         let root = temp_dir("write-failure");
@@ -1358,7 +1198,7 @@ mod tests {
                 |path, bytes| {
                     writes += 1;
                     if writes == fail_on {
-                        Err(format!("注入写入失败 {fail_on}：{}", path.display()))
+                        Err(injected_write_failure(path))
                     } else {
                         write_new(path, bytes)
                     }
@@ -1380,7 +1220,7 @@ mod tests {
             |path, bytes| {
                 writes += 1;
                 if writes == 2 {
-                    Err(format!("注入写入失败：{}", path.display()))
+                    Err(injected_write_failure(path))
                 } else {
                     write_new(path, bytes)
                 }

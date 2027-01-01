@@ -18,7 +18,10 @@
 // 夹具里的 expect 是"环境不对就退"的断言手段，不是生产路径。
 #![allow(clippy::expect_used)]
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use common::{RunArgs, quantile, value};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use openape_script::cache::{ArtifactCache, CacheKey, sha256_hex};
@@ -82,54 +85,23 @@ end
 "#;
 
 struct Args {
+    run: RunArgs,
     mode: String,
-    worker: PathBuf,
-    ticks: usize,
-    warmup_ms: u64,
-    cache_dir: Option<PathBuf>,
     signals: usize,
 }
 
-fn parse_args() -> Args {
+fn parse_args(mut argv: impl Iterator<Item = String>) -> Args {
     let mut args = Args {
+        run: RunArgs::new(1_000),
         mode: "empty".to_owned(),
-        worker: PathBuf::from("openape-script-worker"),
-        ticks: 1_000,
-        warmup_ms: 2_000,
-        cache_dir: None,
         signals: 96,
     };
-    let argv: Vec<String> = std::env::args().collect();
-    let mut index = 1;
-    while index < argv.len() {
-        match argv[index].as_str() {
-            "--mode" => {
-                args.mode = argv[index + 1].clone();
-                index += 1;
-            }
-            "--worker" => {
-                args.worker = PathBuf::from(&argv[index + 1]);
-                index += 1;
-            }
-            "--ticks" => {
-                args.ticks = argv[index + 1].parse().expect("ticks");
-                index += 1;
-            }
-            "--warmup-ms" => {
-                args.warmup_ms = argv[index + 1].parse().expect("warmup-ms");
-                index += 1;
-            }
-            "--signals" => {
-                args.signals = argv[index + 1].parse().expect("signals");
-                index += 1;
-            }
-            "--cache-dir" => {
-                args.cache_dir = Some(PathBuf::from(&argv[index + 1]));
-                index += 1;
-            }
-            other => panic!("未知参数 {other}"),
+    while let Some(flag) = argv.next() {
+        match flag.as_str() {
+            "--mode" => args.mode = value(&mut argv),
+            "--signals" => args.signals = value(&mut argv).parse().expect("signals"),
+            other => args.run.parse_option(other, &mut argv),
         }
-        index += 1;
     }
     args
 }
@@ -214,16 +186,8 @@ fn warmup(
     batches
 }
 
-fn quantile(sorted: &[u64], p: f64) -> u64 {
-    if sorted.is_empty() {
-        return 0;
-    }
-    let index = (p * sorted.len() as f64).ceil() as usize;
-    sorted[index.clamp(1, sorted.len()) - 1]
-}
-
 fn main() {
-    let args = parse_args();
+    let args = parse_args(std::env::args().skip(1));
     let started = Instant::now();
     match args.mode.as_str() {
         "empty" => mode_empty(&args, started),
@@ -236,7 +200,7 @@ fn main() {
 
 /// 空进程：起工作进程 + 一条最小脚本，量最低开销。
 fn mode_empty(args: &Args, started: Instant) {
-    let mut host = host_of(&args.worker, Duration::from_secs(5), Limits::default());
+    let mut host = host_of(&args.run.worker, Duration::from_secs(5), Limits::default());
     let load_started = Instant::now();
     host.load(EMPTY_SCRIPT, &LoadOptions::default())
         .expect("空脚本编译");
@@ -258,9 +222,10 @@ fn mode_empty(args: &Args, started: Instant) {
 
 /// 冷编译 / 缓存命中 / 稳态：装载（或命中缓存）→ init → 预热 → 测量。
 fn mode_loaded(args: &Args, started: Instant) {
-    let mut host = host_of(&args.worker, Duration::from_secs(5), Limits::default());
+    let mut host = host_of(&args.run.worker, Duration::from_secs(5), Limits::default());
     let options = LoadOptions::default();
     let cache_dir = args
+        .run
         .cache_dir
         .clone()
         .unwrap_or_else(|| std::env::temp_dir().join("openape-calibrate-cache"));
@@ -278,12 +243,12 @@ fn mode_loaded(args: &Args, started: Instant) {
 
     let warm_started = Instant::now();
     let mut cursor = 0u64;
-    let warm_batches = warmup(&mut host, args.signals, args.warmup_ms, 0, &mut cursor);
+    let warm_batches = warmup(&mut host, args.signals, args.run.warmup_ms, 0, &mut cursor);
     let warm_us = warm_started.elapsed().as_micros() as u64;
 
-    let mut latencies = Vec::with_capacity(args.ticks);
+    let mut latencies = Vec::with_capacity(args.run.ticks);
     let measure_started = Instant::now();
-    for _ in 0..args.ticks {
+    for _ in 0..args.run.ticks {
         cursor += 1;
         latencies.push(tick(&mut host, cursor, 0, args.signals));
     }
@@ -299,7 +264,7 @@ fn mode_loaded(args: &Args, started: Instant) {
         args.mode,
         args.signals,
         hit,
-        args.ticks,
+        args.run.ticks,
         load_us,
         warm_batches,
         warm_us,
@@ -319,6 +284,7 @@ fn mode_loaded(args: &Args, started: Instant) {
 fn mode_coexist(args: &Args, started: Instant) {
     let options = LoadOptions::default();
     let cache_dir = args
+        .run
         .cache_dir
         .clone()
         .unwrap_or_else(|| std::env::temp_dir().join("openape-calibrate-cache"));
@@ -333,8 +299,8 @@ fn mode_coexist(args: &Args, started: Instant) {
         .compile(&key_new, CALIBRATE_SCRIPT_V2, &options, &mut engine)
         .expect("新版编译失败");
 
-    let mut first = host_of(&args.worker, Duration::from_secs(5), Limits::default());
-    let mut second = host_of(&args.worker, Duration::from_secs(5), Limits::default());
+    let mut first = host_of(&args.run.worker, Duration::from_secs(5), Limits::default());
+    let mut second = host_of(&args.run.worker, Duration::from_secs(5), Limits::default());
     first.install(old.clone());
     first
         .init("coexist", 0, args.signals as u32)
@@ -348,23 +314,23 @@ fn mode_coexist(args: &Args, started: Instant) {
     warmup(
         &mut first,
         args.signals,
-        args.warmup_ms,
+        args.run.warmup_ms,
         0,
         &mut first_cursor,
     );
     warmup(
         &mut second,
         args.signals,
-        args.warmup_ms,
+        args.run.warmup_ms,
         0,
         &mut second_cursor,
     );
     let coexist_ready = started.elapsed().as_micros() as u64;
 
     // 并存期：新旧两个进程交替跑，内存峰值就在这里。
-    let mut latencies = Vec::with_capacity(args.ticks);
+    let mut latencies = Vec::with_capacity(args.run.ticks);
     let coexist_started = Instant::now();
-    for index in 0..args.ticks {
+    for index in 0..args.run.ticks {
         if index % 2 == 0 {
             first_cursor += 1;
             latencies.push(tick(&mut first, first_cursor, 0, args.signals));
@@ -393,7 +359,7 @@ fn mode_coexist(args: &Args, started: Instant) {
          \"tree_rss_kb\":{},\"tree_procs\":{}}}",
         switched && after_ok,
         args.signals,
-        args.ticks,
+        args.run.ticks,
         coexist_ready,
         coexist_us,
         quantile(&latencies, 0.5),
@@ -415,7 +381,7 @@ fn mode_limit(args: &Args, started: Instant) {
         step_instructions: 20_000,
         ..Limits::default()
     };
-    let mut budget_host = host_of(&args.worker, Duration::from_secs(5), tight);
+    let mut budget_host = host_of(&args.run.worker, Duration::from_secs(5), tight);
     budget_host
         .load(SPIN_SCRIPT, &LoadOptions::default())
         .expect("自旋脚本编译");
@@ -436,7 +402,7 @@ fn mode_limit(args: &Args, started: Instant) {
         step_instructions: u64::MAX / 4,
         ..Limits::default()
     };
-    let mut watchdog_host = host_of(&args.worker, Duration::from_millis(400), loose);
+    let mut watchdog_host = host_of(&args.run.worker, Duration::from_millis(400), loose);
     watchdog_host
         .load(SPIN_SCRIPT, &LoadOptions::default())
         .expect("自旋脚本编译");
@@ -454,7 +420,7 @@ fn mode_limit(args: &Args, started: Instant) {
 
     // 3) 回收核对走裸引擎：拿得到 PID，才验得了"死了没有"。
     let mut engine = WorkerEngine::new(
-        WorkerConfig::new(args.worker.clone()).with_watchdog(Duration::from_millis(400)),
+        WorkerConfig::new(args.run.worker.clone()).with_watchdog(Duration::from_millis(400)),
     );
     let spin = engine
         .load(SPIN_SCRIPT, &LoadOptions::default())
@@ -668,4 +634,30 @@ Write-Output (\"PEAK_KB=\" + [math]::Round($peak/1024) + \" RSS_KB=\" + [math]::
         }
         Err(_) => ("unavailable".to_owned(), 0, 0, 0),
     }
+}
+
+#[test]
+fn calibration_keeps_its_own_defaults_and_worker_options() {
+    let args = parse_args(
+        [
+            "--mode",
+            "steady",
+            "--worker",
+            "bin/w",
+            "--signals",
+            "12",
+            "--warmup-ms",
+            "0",
+            "--cache-dir",
+            "cache",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    assert_eq!(args.mode, "steady");
+    assert_eq!(args.signals, 12);
+    assert_eq!(args.run.ticks, 1_000);
+    assert_eq!(args.run.warmup_ms, 0);
+    assert_eq!(args.run.worker, Path::new("bin/w"));
+    assert_eq!(args.run.cache_dir.as_deref(), Some(Path::new("cache")));
 }

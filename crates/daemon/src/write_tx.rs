@@ -149,45 +149,58 @@ impl JournalEntry {
     }
 
     fn from_json(value: Value) -> Option<Self> {
-        if value.get("schema_version")?.as_u64()? != u64::from(SCHEMA_VERSION) {
+        if value["schema_version"].as_u64()? != u64::from(SCHEMA_VERSION) {
             return None;
         }
-        match value.get("kind")?.as_str()? {
-            "intent" => {
-                let mut items = Vec::new();
-                for item in value.get("items")?.as_array()? {
-                    items.push(ItemIntent {
-                        symbol: item.get("symbol")?.as_str()?.to_owned(),
-                        address: u32::try_from(item.get("address")?.as_u64()?).ok()?,
-                        len: usize::try_from(item.get("len")?.as_u64()?).ok()?,
-                    });
-                }
-                Some(Self::Intent {
-                    tx_id: value.get("tx_id")?.as_str()?.to_owned(),
-                    actor: value.get("actor")?.as_str()?.to_owned(),
-                    mode: match value.get("mode")?.as_str()? {
-                        "elf_only" => SourceMode::ElfOnly,
-                        "with_a2l" => SourceMode::WithA2l,
-                        _ => return None,
-                    },
-                    started_at_ms: value.get("started_at_ms")?.as_u64()?,
-                    items,
-                })
-            }
-            "result" => Some(Self::Result {
-                tx_id: value.get("tx_id")?.as_str()?.to_owned(),
-                committed: value.get("committed")?.as_bool()?,
-                failure: value.get("failure")?.as_str()?.to_owned(),
-                unrestored: value
-                    .get("unrestored")?
-                    .as_array()?
-                    .iter()
-                    .map(|entry| entry.as_str().map(str::to_owned))
-                    .collect::<Option<Vec<_>>>()?,
-                at_unix_ms: value.get("at_unix_ms")?.as_u64()?,
-            }),
+        let tx_id = value["tx_id"].as_str()?.to_owned();
+        match value["kind"].as_str()? {
+            "intent" => Self::intent_from_json(tx_id, &value),
+            "result" => Self::result_from_json(tx_id, &value),
             _ => None,
         }
+    }
+
+    fn intent_from_json(tx_id: String, value: &Value) -> Option<Self> {
+        let mode = match value["mode"].as_str()? {
+            "elf_only" => SourceMode::ElfOnly,
+            "with_a2l" => SourceMode::WithA2l,
+            _ => return None,
+        };
+        Some(Self::Intent {
+            tx_id,
+            actor: value["actor"].as_str()?.to_owned(),
+            mode,
+            started_at_ms: value["started_at_ms"].as_u64()?,
+            items: value["items"]
+                .as_array()?
+                .iter()
+                .map(ItemIntent::from_json)
+                .collect::<Option<_>>()?,
+        })
+    }
+
+    fn result_from_json(tx_id: String, value: &Value) -> Option<Self> {
+        Some(Self::Result {
+            tx_id,
+            committed: value["committed"].as_bool()?,
+            failure: value["failure"].as_str()?.to_owned(),
+            unrestored: value["unrestored"]
+                .as_array()?
+                .iter()
+                .map(|entry| entry.as_str().map(str::to_owned))
+                .collect::<Option<_>>()?,
+            at_unix_ms: value["at_unix_ms"].as_u64()?,
+        })
+    }
+}
+
+impl ItemIntent {
+    fn from_json(item: &Value) -> Option<Self> {
+        Some(Self {
+            symbol: item["symbol"].as_str()?.to_owned(),
+            address: u32::try_from(item["address"].as_u64()?).ok()?,
+            len: usize::try_from(item["len"].as_u64()?).ok()?,
+        })
     }
 }
 
@@ -405,6 +418,47 @@ fn io_fault(path: &Path, err: &std::io::Error) -> Fault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_journal_records_round_trip_and_require_all_fields() {
+        for row in [
+            json!({"schema_version":SCHEMA_VERSION,"kind":"intent","tx_id":"id","actor":"local",
+                 "mode":"elf_only","started_at_ms":1,"items":[{"symbol":"a","address":u32::MAX,"len":4}]}),
+            json!({"schema_version":SCHEMA_VERSION,"kind":"intent","tx_id":"id","actor":"local",
+                 "mode":"with_a2l","started_at_ms":0,"items":[]}),
+            json!({"schema_version":SCHEMA_VERSION,"kind":"result","tx_id":"id","committed":false,
+                "failure":"mismatch","unrestored":["a","b"],"at_unix_ms":2}),
+        ] {
+            let entry = JournalEntry::from_json(row.clone()).expect("旧格式完整记录");
+            assert_eq!(entry.to_json(), row);
+            for field in row.as_object().expect("记录").keys() {
+                let mut incomplete = row.clone();
+                incomplete.as_object_mut().expect("记录").remove(field);
+                assert!(JournalEntry::from_json(incomplete).is_none(), "{field}");
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_journal_never_returns_a_partial_batch() {
+        let valid = json!({"symbol":"a","address":0,"len":4});
+        let mut row = json!({"schema_version":SCHEMA_VERSION,"kind":"intent","tx_id":"id","actor":"local",
+              "mode":"elf_only","started_at_ms":1,"items":[valid,valid]});
+        for (field, bad) in [
+            ("symbol", json!(null)),
+            ("address", json!(4294967296_u64)),
+            ("len", json!(-1)),
+        ] {
+            let mut broken = row.clone();
+            broken["items"][1][field] = bad;
+            assert!(JournalEntry::from_json(broken).is_none());
+        }
+        row["mode"] = json!("unrecognized");
+        assert!(JournalEntry::from_json(row).is_none());
+        let result = json!({"schema_version":SCHEMA_VERSION,"kind":"result","tx_id":"id","committed":true,
+            "failure":"","unrestored":["a",1],"at_unix_ms":2});
+        assert!(JournalEntry::from_json(result).is_none());
+    }
 
     #[test]
     fn pending_fault_omits_snapshot_path() {

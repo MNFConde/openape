@@ -14,7 +14,9 @@
 // 基准示例里的 expect 是参数或环境不对就退出的断言手段，不是生产路径。
 #![allow(clippy::expect_used)]
 
-use std::path::PathBuf;
+mod common;
+
+use common::{RunArgs, quantile, value};
 use std::time::{Duration, Instant};
 
 use openape_script::cache::{ArtifactCache, CacheKey, sha256_hex};
@@ -60,63 +62,29 @@ end
 "#;
 
 struct Args {
+    run: RunArgs,
     tier: String,
     frame: bool,
     engine: String,
-    ticks: usize,
-    warmup_ms: u64,
-    cache_dir: Option<PathBuf>,
-    worker: PathBuf,
     batch_writes: usize,
 }
 
-fn parse_args() -> Args {
+fn parse_args(mut argv: impl Iterator<Item = String>) -> Args {
     let mut args = Args {
+        run: RunArgs::new(10_000),
         tier: "bench".to_owned(),
         frame: false,
         engine: "inproc".to_owned(),
-        ticks: 10_000,
-        warmup_ms: 2_000,
-        cache_dir: None,
-        worker: PathBuf::from("openape-script-worker"),
         batch_writes: 0,
     };
-    let argv: Vec<String> = std::env::args().collect();
-    let mut index = 1;
-    while index < argv.len() {
-        match argv[index].as_str() {
-            "--tier" => {
-                args.tier = argv[index + 1].clone();
-                index += 1;
-            }
+    while let Some(flag) = argv.next() {
+        match flag.as_str() {
+            "--tier" => args.tier = value(&mut argv),
             "--frame" => args.frame = true,
-            "--engine" => {
-                args.engine = argv[index + 1].clone();
-                index += 1;
-            }
-            "--ticks" => {
-                args.ticks = argv[index + 1].parse().expect("ticks");
-                index += 1;
-            }
-            "--warmup-ms" => {
-                args.warmup_ms = argv[index + 1].parse().expect("warmup-ms");
-                index += 1;
-            }
-            "--cache-dir" => {
-                args.cache_dir = Some(PathBuf::from(&argv[index + 1]));
-                index += 1;
-            }
-            "--worker" => {
-                args.worker = PathBuf::from(&argv[index + 1]);
-                index += 1;
-            }
-            "--batch-writes" => {
-                args.batch_writes = argv[index + 1].parse().expect("batch-writes");
-                index += 1;
-            }
-            other => panic!("未知参数 {other}"),
+            "--engine" => args.engine = value(&mut argv),
+            "--batch-writes" => args.batch_writes = value(&mut argv).parse().expect("batch-writes"),
+            other => args.run.parse_option(other, &mut argv),
         }
-        index += 1;
     }
     args
 }
@@ -131,13 +99,15 @@ fn tier_of(name: &str) -> (usize, u64, f64) {
 }
 
 fn main() {
-    let args = parse_args();
+    let args = parse_args(std::env::args().skip(1));
     let (signals, period_us, target_tps) = tier_of(&args.tier);
     let per_call = if args.frame { 1 } else { signals };
 
     // 引擎：进程内或经受限工作进程。
     let engine: Box<dyn Engine> = if args.engine == "worker" {
-        Box::new(WorkerEngine::new(WorkerConfig::new(args.worker.clone())))
+        Box::new(WorkerEngine::new(WorkerConfig::new(
+            args.run.worker.clone(),
+        )))
     } else {
         Box::new(LuaEngine::new())
     };
@@ -154,7 +124,7 @@ fn main() {
 
     let options = LoadOptions::default();
     let cold_start = Instant::now();
-    let cache_state = if let Some(dir) = &args.cache_dir {
+    let cache_state = if let Some(dir) = &args.run.cache_dir {
         let cache = ArtifactCache::open(dir).expect("打开缓存");
         let key = CacheKey {
             source_digest: sha256_hex(BENCH_SCRIPT.as_bytes()),
@@ -185,7 +155,7 @@ fn main() {
     // 预热：按逻辑拍推进到预热时长。
     let warm_start = Instant::now();
     let mut warm_batch = 0u64;
-    while warm_start.elapsed() < Duration::from_millis(args.warmup_ms) {
+    while warm_start.elapsed() < Duration::from_millis(args.run.warmup_ms) {
         warm_batch += 1;
         run_tick(&mut host, warm_batch, 0, signals, per_call, period_us);
     }
@@ -193,7 +163,7 @@ fn main() {
     // 测量区。压力档叠加两倍突发（M9-03.14）：每 200 拍里有 20 拍按 2000 拍/秒到达，
     // 即那一拍要吃掉两批；突发拍与常速拍共用同一份延迟样本，突发拍另存一份看尾部。
     let burst_enabled = args.tier == "pressure";
-    let mut latencies: Vec<u64> = Vec::with_capacity(args.ticks + 256);
+    let mut latencies: Vec<u64> = Vec::with_capacity(args.run.ticks + 256);
     let mut burst_latencies: Vec<u64> = Vec::new();
     let mut burst_ticks = 0u64;
     let mut ticks_run = 0u64;
@@ -204,7 +174,7 @@ fn main() {
     let measured = Instant::now();
     let base_batch = warm_batch;
     let mut batch_cursor = base_batch;
-    for tick in 0..args.ticks as u64 {
+    for tick in 0..args.run.ticks as u64 {
         let in_burst = burst_enabled && (tick % 200) < 20;
         let repeats = if in_burst { 2u64 } else { 1u64 };
         let mut tick_latency = 0u64;
@@ -277,10 +247,10 @@ fn main() {
     let baseline_input = baseline_buffer(signals, 0);
     let baseline_start = Instant::now();
     let mut baseline_sum = 0.0;
-    for tick in 0..args.ticks as u64 {
+    for tick in 0..args.run.ticks as u64 {
         baseline_sum += std::hint::black_box(baseline_step(&baseline_input, tick));
     }
-    let baseline_us = baseline_start.elapsed().as_micros() as f64 / args.ticks as f64;
+    let baseline_us = baseline_start.elapsed().as_micros() as f64 / args.run.ticks as f64;
     let _ = baseline_sum;
 
     latencies.sort_unstable();
@@ -291,7 +261,7 @@ fn main() {
     let max = latencies.last().copied().unwrap_or(0);
     let throughput = ticks_run as f64 / wall.as_secs_f64();
     // 突发档的目标拍率就是排出来的实际到达率（平均 1100 拍/秒），不然余量会虚高。
-    let scheduled_tps = target_tps * ticks_run as f64 / args.ticks as f64;
+    let scheduled_tps = target_tps * ticks_run as f64 / args.run.ticks as f64;
     let margin = throughput / scheduled_tps - 1.0;
     let cross_ticks = latencies.iter().filter(|&&v| v > period_us).count();
     let burst_cross = burst_latencies.iter().filter(|&&v| v > period_us).count();
@@ -317,9 +287,9 @@ fn main() {
         args.engine,
         signals,
         per_call,
-        args.ticks,
+        args.run.ticks,
         period_us,
-        args.warmup_ms,
+        args.run.warmup_ms,
         cache_state,
         compile_us,
         cold_start_elapsed.as_secs_f64() * 1000.0,
@@ -330,7 +300,7 @@ fn main() {
         p50,
         p99,
         max,
-        cross_ticks as f64 / args.ticks as f64,
+        cross_ticks as f64 / args.run.ticks as f64,
         cross_ticks,
         host.peak_pending(),
         cpu_used / wall.as_secs_f64() * 100.0,
@@ -345,7 +315,7 @@ fn main() {
         ticks_run,
         burst_enabled,
         burst_ticks,
-        ticks_run - args.ticks as u64,
+        ticks_run - args.run.ticks as u64,
         quantile(&burst_latencies, 0.5),
         quantile(&burst_latencies, 0.99),
         burst_latencies.last().copied().unwrap_or(0),
@@ -421,15 +391,6 @@ fn run_tick(
     )
 }
 
-fn quantile(sorted: &[u64], p: f64) -> u64 {
-    if sorted.is_empty() {
-        return 0;
-    }
-    let index = (p * sorted.len() as f64).ceil() as usize;
-    let index = index.clamp(1, sorted.len()) - 1;
-    sorted[index]
-}
-
 #[cfg(target_os = "linux")]
 fn cpu_seconds() -> f64 {
     let text = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
@@ -494,3 +455,24 @@ fn peak_rss_kb() -> u64 {
 
 #[allow(dead_code)]
 fn unused(_: TxIntent) {}
+
+#[test]
+fn bench_flags_do_not_consume_the_next_option() {
+    let args = parse_args(
+        [
+            "--frame",
+            "--ticks",
+            "7",
+            "--batch-writes",
+            "2",
+            "--ticks",
+            "9",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    assert!(args.frame);
+    assert_eq!(args.batch_writes, 2);
+    assert_eq!(args.run.ticks, 9);
+    assert_eq!(parse_args(std::iter::empty()).run.ticks, 10_000);
+}
