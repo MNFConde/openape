@@ -1,6 +1,10 @@
 //! P9.02 真实回环 UDP：预览暂停与录制暂停相互独立，接收、解码、脚本与录制计数连续。
 #![allow(clippy::expect_used)]
 
+#[path = "../../daemon/tests/support/test_server.rs"]
+mod test_server;
+use test_server::TestServer;
+
 use openape_daemon::boot::{self, Args};
 use openape_desktop_source::{
     recording::{list_segments, live::Recorder, open_playback, read_events, reopen_tracks},
@@ -54,7 +58,7 @@ static NEXT_CASE: AtomicU64 = AtomicU64::new(0);
 struct Harness {
     port: u16,
     dir: Option<PathBuf>,
-    server: Option<JoinHandle<()>>,
+    server: Option<TestServer>,
     simulator: Option<JoinHandle<Result<(), Fault>>>,
     daemon_metrics: Arc<Metrics>,
     sim_metrics: Arc<Metrics>,
@@ -97,11 +101,7 @@ impl Harness {
             }
         };
         let port = prepared.address.port();
-        let server = tokio::spawn(async move {
-            axum::serve(prepared.listener, prepared.app)
-                .await
-                .expect("真实 daemon 服务异常退出");
-        });
+        let server = TestServer::start(prepared.listener, prepared.app);
         Self {
             port,
             dir: Some(dir),
@@ -115,29 +115,22 @@ impl Harness {
 
     async fn stop(mut self) {
         if let Some(server) = self.server.take() {
-            server.abort();
-            let _ = server.await;
+            server.stop().await;
         }
         if let Some(simulator) = self.simulator.take() {
             simulator.abort();
             let _ = simulator.await;
         }
         if let Some(dir) = self.dir.take() {
-            let _ = fs::remove_dir_all(dir);
+            fs::remove_dir_all(dir).expect("清理状态目录");
         }
     }
 }
 
 impl Drop for Harness {
     fn drop(&mut self) {
-        if let Some(server) = self.server.take() {
-            server.abort();
-        }
         if let Some(simulator) = self.simulator.take() {
             simulator.abort();
-        }
-        if let Some(dir) = self.dir.take() {
-            let _ = fs::remove_dir_all(dir);
         }
     }
 }

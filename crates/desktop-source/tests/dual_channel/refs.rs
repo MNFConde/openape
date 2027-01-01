@@ -762,7 +762,7 @@ const DBC_FIXTURE: &str = concat!(
 struct ReplayHarness {
     port: u16,
     dir: Option<PathBuf>,
-    server: JoinHandle<()>,
+    server: TestServer,
 }
 
 impl ReplayHarness {
@@ -780,11 +780,7 @@ impl ReplayHarness {
             .await
             .expect("启动真实 CAN 回放 daemon");
         let port = prepared.address.port();
-        let server = tokio::spawn(async move {
-            axum::serve(prepared.listener, prepared.app)
-                .await
-                .expect("CAN 回放 daemon 应正常服务");
-        });
+        let server = TestServer::start(prepared.listener, prepared.app);
         Self {
             port,
             dir: Some(dir),
@@ -793,17 +789,10 @@ impl ReplayHarness {
     }
 
     async fn stop(mut self) {
-        self.server.abort();
-        let _ = (&mut self.server).await;
+        self.server.stop().await;
         if let Some(dir) = self.dir.take() {
-            let _ = std::fs::remove_dir_all(dir);
+            std::fs::remove_dir_all(dir).expect("清理状态目录");
         }
-    }
-}
-
-impl Drop for ReplayHarness {
-    fn drop(&mut self) {
-        self.server.abort();
     }
 }
 

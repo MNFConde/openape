@@ -1,6 +1,10 @@
 //! P5.04 真依赖跨端工程交换：离线语义、标定读写与演示采集回放闭环。
 #![allow(clippy::expect_used)]
 
+#[path = "../../daemon/tests/support/test_server.rs"]
+mod test_server;
+use test_server::TestServer;
+
 use openape_daemon::boot::{self, Args};
 use openape_desktop_source::{
     editor::{Action, Editor},
@@ -124,15 +128,14 @@ impl Drop for TempDir {
 
 struct RunningDaemon {
     port: u16,
-    server: Option<JoinHandle<()>>,
+    server: Option<TestServer>,
     simulator: Option<JoinHandle<Result<(), Fault>>>,
 }
 
 impl RunningDaemon {
     async fn stop(mut self) {
         if let Some(server) = self.server.take() {
-            server.abort();
-            let _ = server.await;
+            server.stop().await;
         }
         if let Some(simulator) = self.simulator.take() {
             simulator.abort();
@@ -143,9 +146,6 @@ impl RunningDaemon {
 
 impl Drop for RunningDaemon {
     fn drop(&mut self) {
-        if let Some(server) = self.server.take() {
-            server.abort();
-        }
         if let Some(simulator) = self.simulator.take() {
             simulator.abort();
         }
@@ -551,11 +551,7 @@ async fn launch_daemon(
         }
     };
     let port = prepared.address.port();
-    let server = tokio::spawn(async move {
-        axum::serve(prepared.listener, prepared.app)
-            .await
-            .expect("导入工程 daemon 服务异常退出");
-    });
+    let server = TestServer::start(prepared.listener, prepared.app);
     (
         RunningDaemon {
             port,

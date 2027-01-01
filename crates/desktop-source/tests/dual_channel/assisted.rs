@@ -999,6 +999,8 @@ async fn stream_snapshots_require_approval_and_release_subscriptions() {
         assert!(!json.contains("payload") && !json.contains("instance_id"));
     }
     assert!(audits(demo.port).await.is_empty());
+    replay.stop().await;
+    demo.stop().await;
 }
 
 #[tokio::test]
@@ -1079,6 +1081,7 @@ async fn probe_approval_is_scoped_and_export_reparses() {
         }
     }
     assert!(audits(demo.port).await.is_empty());
+    demo.stop().await;
 }
 
 #[tokio::test]

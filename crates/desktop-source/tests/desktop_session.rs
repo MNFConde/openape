@@ -1,15 +1,16 @@
 //! CLI 原进程与桌面使用同一生产路由，靠回执同步，不猜测启动时间。
 #![allow(clippy::expect_used)]
+#[path = "../../daemon/tests/support/test_server.rs"]
+mod test_server;
+use test_server::TestServer;
+
 use openape_daemon::{server, service::AppState};
 use openape_desktop_source::settings::{access, return_to_manual};
 use openape_proto as p;
 use openape_workbench::Access;
 use serde_json::{Value, json};
 use std::{net::SocketAddr, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    task::JoinHandle,
-};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tonic::Code;
 
 #[path = "support/cli.rs"]
@@ -19,7 +20,8 @@ use cli_binary::cli;
 struct Daemon {
     addr: SocketAddr,
     dir: PathBuf,
-    task: JoinHandle<()>,
+    state: Arc<AppState>,
+    server: TestServer,
 }
 
 impl Daemon {
@@ -29,18 +31,25 @@ impl Daemon {
             std::env::temp_dir().join(format!("openape-desktop-session-{}", state.instance()));
         std::fs::create_dir(&dir).expect("独占目录");
         state.bind_state_dir(&dir).expect("绑定目录");
-        let router = server::build_router(Arc::new(state), &dir.join("missing"));
+        let state = Arc::new(state);
+        let router = server::build_router(Arc::clone(&state), &dir.join("missing"));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("绑定");
         let addr = listener.local_addr().expect("地址");
-        let task = tokio::spawn(async move { axum::serve(listener, router).await.expect("路由") });
-        Self { addr, dir, task }
+        let server = TestServer::start(listener, router);
+        Self {
+            addr,
+            dir,
+            state,
+            server,
+        }
     }
 
     async fn stop(self) {
-        self.task.abort();
-        let _ = self.task.await;
+        self.server.stop().await;
+        let state = Arc::try_unwrap(self.state).unwrap_or_else(|_| panic!("仍有路由持有状态"));
+        drop(state);
         assert_eq!(access(self.addr.port()).await, Access::Unknown);
         std::fs::remove_dir_all(self.dir).expect("清理");
     }

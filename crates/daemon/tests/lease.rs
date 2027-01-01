@@ -1,5 +1,9 @@
 //! 两个独立 gRPC 连接争用同一 UDP 会话。拒绝时直接读回核对 ECU 内存。
 #![allow(clippy::expect_used)]
+#[path = "support/test_server.rs"]
+mod test_server;
+use test_server::TestServer;
+
 use clap::Parser;
 use openape_daemon::{boot, server};
 use openape_diag::Metrics;
@@ -75,7 +79,7 @@ async fn competing_clients_cannot_use_a_name_or_a_retired_token_to_write() {
         .await
         .expect("绑定");
     let url = format!("http://{}", listener.local_addr().expect("地址"));
-    let task = tokio::spawn(async move { axum::serve(listener, app).await.expect("服务") });
+    let task = TestServer::start(listener, app);
     let mut a = WriteLeaseClient::connect(url.clone()).await.expect("人");
     let mut b = WriteLeaseClient::connect(url.clone()).await.expect("AI");
     let mut writer = WriteClient::connect(url.clone()).await.expect("写");
@@ -185,9 +189,10 @@ async fn competing_clients_cannot_use_a_name_or_a_retired_token_to_write() {
             .actor
             .is_empty()
     );
-    task.abort();
+    drop((a, b, writer, reader, control));
+    task.stop().await;
     slave.abort();
-    let _ = task.await;
+    let _ = slave.await;
     std::fs::remove_dir_all(dir).expect("清理");
 }
 
@@ -226,7 +231,7 @@ async fn interaction_lease_blocks_anonymous_operations_and_human_takeover_resets
         .expect("绑定");
     let active_addr = listener.local_addr().expect("地址");
     let url = format!("http://{active_addr}");
-    let task = tokio::spawn(async move { axum::serve(listener, app).await.expect("服务") });
+    let task = TestServer::start(listener, app);
     let mut cli_interaction = InteractionClient::connect(url.clone())
         .await
         .expect("CLI 交互");
@@ -480,9 +485,16 @@ async fn interaction_lease_blocks_anonymous_operations_and_human_takeover_resets
             .actor
             .is_empty()
     );
-    task.abort();
+    drop((
+        cli_interaction,
+        human_interaction,
+        lease,
+        writer,
+        reader,
+        control,
+    ));
+    task.stop().await;
     slave.abort();
-    let _ = task.await;
     let _ = slave.await;
     assert_listener_closed(active_addr).await;
     drop(
@@ -526,11 +538,7 @@ async fn interaction_lease_blocks_anonymous_operations_and_human_takeover_resets
         .expect("隔离绑定");
     let isolated_addr = isolated_listener.local_addr().expect("隔离地址");
     let isolated_url = format!("http://{isolated_addr}");
-    let isolated_task = tokio::spawn(async move {
-        axum::serve(isolated_listener, isolated_app)
-            .await
-            .expect("隔离服务")
-    });
+    let isolated_task = TestServer::start(isolated_listener, isolated_app);
     let mut isolated_session = SessionClient::connect(isolated_url.clone())
         .await
         .expect("隔离会话");
@@ -579,8 +587,14 @@ async fn interaction_lease_blocks_anonymous_operations_and_human_takeover_resets
         probe.try_recv(&mut [0; 32]).expect_err("仍零下发").kind(),
         std::io::ErrorKind::WouldBlock
     );
-    isolated_task.abort();
-    let _ = isolated_task.await;
+    drop((
+        isolated_session,
+        isolated_control,
+        isolated_write,
+        isolated_lease,
+        isolated_interaction,
+    ));
+    isolated_task.stop().await;
     assert_listener_closed(isolated_addr).await;
     let probe_addr = probe.local_addr().expect("隔离探针地址");
     drop(probe);
@@ -640,8 +654,7 @@ async fn restart_rejects_old_interaction_and_write_tokens_without_device_writes(
             .await
             .expect("绑定");
         let url = format!("http://{}", listener.local_addr().expect("地址"));
-        let first_server =
-            tokio::spawn(async move { axum::serve(listener, app).await.expect("首次服务") });
+        let first_server = TestServer::start(listener, app);
         let mut interaction = InteractionClient::connect(url.clone()).await.expect("交互");
         let mut lease = WriteLeaseClient::connect(url.clone()).await.expect("写权");
         let mut writer = WriteClient::connect(url).await.expect("写");
@@ -671,8 +684,7 @@ async fn restart_rejects_old_interaction_and_write_tokens_without_device_writes(
         drop(writer);
         drop(lease);
         drop(interaction);
-        first_server.abort();
-        let _ = first_server.await;
+        first_server.stop().await;
         (interaction_grant.token, write_grant.token, holder)
     };
 
@@ -691,8 +703,7 @@ async fn restart_rejects_old_interaction_and_write_tokens_without_device_writes(
         .await
         .expect("重启绑定");
     let url = format!("http://{}", listener.local_addr().expect("重启地址"));
-    let restarted_server =
-        tokio::spawn(async move { axum::serve(listener, app).await.expect("重启服务") });
+    let restarted_server = TestServer::start(listener, app);
     let mut interaction = InteractionClient::connect(url.clone())
         .await
         .expect("重启交互");
@@ -757,9 +768,9 @@ async fn restart_rejects_old_interaction_and_write_tokens_without_device_writes(
     assert_eq!(audit.entries.len(), 1, "重启后拒绝不得追加成功写审计");
     assert_eq!(audit.entries[0].actor, holder);
 
-    restarted_server.abort();
+    drop((interaction, writer, reader, control));
+    restarted_server.stop().await;
     slave.abort();
-    let _ = restarted_server.await;
     let _ = slave.await;
     std::fs::remove_dir_all(dir).expect("清理");
 }

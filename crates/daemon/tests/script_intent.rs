@@ -20,6 +20,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 mod support;
+#[path = "support/test_server.rs"]
+mod test_server;
 use support::TestDir;
 
 const ELF: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/elf/test.elf");
@@ -445,6 +447,7 @@ async fn production_attach_uses_state_dir_script_cache() {
 /// 3. 未配置写权令牌时脚本意图被拒，设备命令为零、无审计。
 mod production {
     use super::*;
+    use crate::test_server::TestServer;
     use openape_cal_core::Role;
     use openape_daemon::server;
     use openape_proto as p;
@@ -590,7 +593,7 @@ end
         dir: TestDir,
         args: boot::Args,
         sim: tokio::task::JoinHandle<Result<(), openape_diag::Fault>>,
-        server: tokio::task::JoinHandle<()>,
+        server: Option<TestServer>,
         sim_metrics: Arc<Metrics>,
         baseline_commands: u64,
     }
@@ -641,19 +644,23 @@ end
                 .await
                 .expect("gRPC 绑定端口");
             let url = format!("http://{}", listener.local_addr().expect("gRPC 地址"));
-            let server = tokio::spawn(async move {
-                axum::serve(listener, app).await.expect("gRPC 服务");
-            });
+            let server = TestServer::start(listener, app);
             Self {
                 state,
                 url,
                 dir,
                 args,
                 sim,
-                server,
+                server: Some(server),
                 sim_metrics,
                 baseline_commands,
             }
+        }
+
+        async fn stop(mut self) {
+            self.server.take().expect("测试服务").stop().await;
+            self.sim.abort();
+            let _ = (&mut self.sim).await;
         }
 
         /// 建链完成后的设备命令数（模拟从站侧按收到的命令计）。
@@ -744,7 +751,6 @@ end
 
     impl Drop for Harness {
         fn drop(&mut self) {
-            self.server.abort();
             self.sim.abort();
         }
     }
@@ -886,6 +892,8 @@ end
         assert_eq!(number(&final_report, "/intents/executed"), 1);
         assert_eq!(number(&final_report, "/intents/rejected"), 0);
         assert_eq!(final_report["consistent"].as_bool(), Some(true));
+        drop(handle);
+        harness.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -981,6 +989,8 @@ end
             "最终报告应指向实际脚本：{}",
             final_report["script"]
         );
+        drop(handle);
+        harness.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1044,6 +1054,8 @@ end
             "最终报告应指向实际脚本：{}",
             final_report["script"]
         );
+        drop(handle);
+        harness.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1151,6 +1163,8 @@ end
         assert_eq!(harness.commands(), commands, "无事务候选不得触碰 ECU");
         assert!(harness.audit().await.is_empty());
         let _ = shutdown_and_read_report(handle.as_ref(), &report_path).await;
+        drop(handle);
+        harness.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1200,6 +1214,8 @@ end
             assert_eq!(handle.inline_identity().await.expect("原身份"), id);
             assert!(harness.audit().await.is_empty());
             let _ = shutdown_and_read_report(handle.as_ref(), &report_path).await;
+            drop(handle);
+            harness.stop().await;
         }
     }
 
@@ -1397,6 +1413,8 @@ end
         assert!(harness.audit().await.is_empty(), "无写候选不得产生设备审计");
 
         let _ = shutdown_and_read_report(handle.as_ref(), &report_path).await;
+        drop(handle);
+        harness.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1554,6 +1572,8 @@ end
         assert!(harness.commands() >= baseline + 3, "应执行读-写-回读");
 
         let _ = shutdown_and_read_report(handle.as_ref(), &report_path).await;
+        drop(handle);
+        harness.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1600,6 +1620,8 @@ end
             other => panic!("带写权脚本必须拒绝 checked 回退：{other:?}"),
         }
         let _ = shutdown_and_read_report(handle.as_ref(), &report_path).await;
+        drop(handle);
+        harness.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1716,6 +1738,8 @@ end
             "最终报告应指回旧版脚本：{final_report}"
         );
         assert_eq!(final_report["consistent"].as_bool(), Some(true));
+        drop(handle);
+        harness.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1782,6 +1806,8 @@ end
         assert_eq!(number(&after, "/intents/executed"), 0);
         assert_eq!(harness.commands(), commands, "失败的候选不得产生设备命令");
         let _ = shutdown_and_read_report(handle.as_ref(), &report_path).await;
+        drop(handle);
+        harness.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1860,6 +1886,8 @@ end
         .await;
         assert_eq!(after["rollback"]["available"].as_bool(), Some(true));
         let _ = shutdown_and_read_report(handle.as_ref(), &report_path).await;
+        drop(handle);
+        harness.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

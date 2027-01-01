@@ -4,6 +4,10 @@
 //! 确认、失败释放、拒绝接管和人工接管后的旧令牌隔离。
 #![allow(clippy::expect_used)]
 
+#[path = "../../daemon/tests/support/test_server.rs"]
+mod test_server;
+use test_server::TestServer;
+
 use openape_daemon::boot::{self, Args};
 use openape_desktop_source::assist_lease;
 use openape_diag::Metrics;
@@ -16,7 +20,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
+use tokio::{sync::oneshot, time::timeout};
 use tonic::{Code, Request, Status};
 
 static DIR_SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -24,7 +28,7 @@ static DIR_SERIAL: AtomicU64 = AtomicU64::new(0);
 struct DemoHarness {
     port: u16,
     dir: PathBuf,
-    server: Option<JoinHandle<()>>,
+    server: TestServer,
 }
 
 impl DemoHarness {
@@ -41,32 +45,13 @@ impl DemoHarness {
             .await
             .expect("启动真实演示 daemon");
         let port = prepared.address.port();
-        let server = tokio::spawn(async move {
-            axum::serve(prepared.listener, prepared.app)
-                .await
-                .expect("演示 daemon 应正常服务");
-        });
-        Self {
-            port,
-            dir,
-            server: Some(server),
-        }
+        let server = TestServer::start(prepared.listener, prepared.app);
+        Self { port, dir, server }
     }
 
-    async fn stop(mut self) {
-        if let Some(server) = self.server.take() {
-            server.abort();
-            let _ = server.await;
-        }
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-impl Drop for DemoHarness {
-    fn drop(&mut self) {
-        if let Some(server) = self.server.take() {
-            server.abort();
-        }
+    async fn stop(self) {
+        self.server.stop().await;
+        std::fs::remove_dir_all(&self.dir).expect("清理状态目录");
     }
 }
 

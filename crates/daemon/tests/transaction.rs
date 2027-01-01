@@ -1,6 +1,10 @@
 //! 标定事务回归：真实 UDP ECU、真实 gRPC、写权租约、切页和失败回滚。
 #![allow(clippy::expect_used)]
 
+#[path = "support/test_server.rs"]
+mod test_server;
+use test_server::TestServer;
+
 use clap::Parser;
 use openape_daemon::{boot, server};
 use openape_diag::Metrics;
@@ -26,16 +30,15 @@ type Trace = Arc<Mutex<Vec<Command>>>;
 struct Harness {
     url: String,
     dir: PathBuf,
-    server: JoinHandle<()>,
+    server: TestServer,
     slave: JoinHandle<()>,
     trace: Trace,
 }
 
 impl Harness {
     async fn stop(self) {
-        self.server.abort();
+        self.server.stop().await;
         self.slave.abort();
-        let _ = self.server.await;
         let _ = self.slave.await;
         std::fs::remove_dir_all(self.dir).expect("清理临时目录");
     }
@@ -85,9 +88,7 @@ async fn start_with_samples(ecu: SimEcu, case: &str, samples: Vec<boot::SampleSp
     let app = server::build_router(state, &dir.join("empty"));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("gRPC 绑端口");
     let url = format!("http://{}", listener.local_addr().expect("gRPC 监听地址"));
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("gRPC 服务");
-    });
+    let server = TestServer::start(listener, app);
 
     Harness {
         url,
@@ -2205,9 +2206,7 @@ async fn start_paused(
     let app = server::build_router(state, &dir.join("empty"));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("gRPC 绑端口");
     let url = format!("http://{}", listener.local_addr().expect("gRPC 监听地址"));
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("gRPC 服务");
-    });
+    let server = TestServer::start(listener, app);
 
     (
         Harness {

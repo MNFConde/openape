@@ -104,9 +104,7 @@ async fn start_daemon_at(
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("gRPC 绑端口");
     let url = format!("http://{}", listener.local_addr().expect("gRPC 监听地址"));
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("gRPC 服务");
-    });
+    let server = TestServer::start(listener, app);
     Harness {
         url,
         dir,
@@ -245,8 +243,7 @@ async fn restart_daemon(harness: Harness, endpoint: String) -> Harness {
         slave,
         ..
     } = harness;
-    server.abort();
-    let _ = server.await;
+    server.stop().await;
     start_daemon_at(endpoint, dir, trace, slave, None).await
 }
 

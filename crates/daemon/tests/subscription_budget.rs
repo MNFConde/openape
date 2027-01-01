@@ -1,5 +1,10 @@
 //! 独立测试进程，避免同一进程中的其他用例占用全局订阅名额。
 #![allow(clippy::expect_used)]
+
+#[path = "support/test_server.rs"]
+mod test_server;
+use test_server::TestServer;
+
 use clap::Parser;
 use openape_daemon::{boot, server::build_router};
 use openape_diag::Metrics;
@@ -25,9 +30,7 @@ async fn cancellation_returns_exactly_one_grpc_subscription_slot() {
         .await
         .expect("监听");
     let url = format!("http://{}", listener.local_addr().expect("地址"));
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("服务");
-    });
+    let server = TestServer::start(listener, app);
     let mut client = AdapterClient::connect(url).await.expect("连接");
     let request = || VersionedSubscribeRequest {
         versions: vec![1],
@@ -77,7 +80,6 @@ async fn cancellation_returns_exactly_one_grpc_subscription_slot() {
     .await
     .expect("取消应及时释放预算");
     drop(client);
-    server.abort();
-    let _ = server.await;
+    server.stop().await;
     std::fs::remove_dir_all(dir).expect("清理");
 }

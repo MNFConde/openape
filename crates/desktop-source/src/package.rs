@@ -75,10 +75,10 @@ impl Operation {
             Self::Write => write!(f, "写入 {path} 失败"),
             Self::Sync => write!(f, "同步 {path} 失败"),
             Self::Metadata(label) | Self::Read(label) => write!(f, "读取{label} {path} 失败"),
-            Self::Inspect(kind) => write!(f, "无法检查目标{} {path}", kind.label()),
+            Self::Inspect(kind) => write!(f, "无法检查目标{} {path}", kind.text().label),
             #[cfg(windows)]
-            Self::RemoveEmpty(kind) => write!(f, "替换空{}目录失败", kind.label()),
-            Self::Publish(kind) => write!(f, "发布{}目录失败", kind.label()),
+            Self::RemoveEmpty(kind) => write!(f, "替换空{}目录失败", kind.text().label),
+            Self::Publish(kind) => write!(f, "发布{}目录失败", kind.text().label),
         }
     }
 }
@@ -102,27 +102,32 @@ impl fmt::Display for PackageError {
                 write!(f, "{label}过大：{size} 字节，上限 {limit}")
             }
             Self::InvalidTarget(kind, path) => {
-                write!(f, "目标{} {} 必须是真实目录", kind.label(), path.display())
+                write!(
+                    f,
+                    "目标{} {} 必须是真实目录",
+                    kind.text().label,
+                    path.display()
+                )
             }
             Self::NonEmpty(kind, path) => {
-                write!(f, "{}：{} 非空", kind.empty_rule(), path.display())
+                write!(f, "{}：{} 非空", kind.text().empty_rule, path.display())
             }
             Self::Recheck(kind, source) => {
-                write!(f, "发布前目标{}发生变化：{source}", kind.label())
+                write!(f, "发布前目标{}发生变化：{source}", kind.text().label)
             }
             Self::Created(kind, path) => write!(
                 f,
                 "目标{} {} 在{}期间被创建，拒绝覆盖",
-                kind.label(),
+                kind.text().label,
                 path.display(),
-                kind.action()
+                kind.text().action
             ),
             Self::Removed(kind, path) => write!(
                 f,
                 "目标{} {} 在{}期间被移除，拒绝发布",
-                kind.label(),
+                kind.text().label,
                 path.display(),
-                kind.action()
+                kind.text().action
             ),
             Self::Io {
                 operation,
@@ -337,25 +342,25 @@ pub(super) struct DirectoryTarget<'a> {
     initial: State,
 }
 
+struct DestinationText {
+    label: &'static str,
+    action: &'static str,
+    empty_rule: &'static str,
+}
+
 impl Destination {
-    fn label(self) -> &'static str {
+    const fn text(self) -> DestinationText {
         match self {
-            Self::Project => "工程",
-            Self::Archive => "归档",
-        }
-    }
-
-    fn action(self) -> &'static str {
-        match self {
-            Self::Project => "导入",
-            Self::Archive => "导出",
-        }
-    }
-
-    fn empty_rule(self) -> &'static str {
-        match self {
-            Self::Project => "仅允许导入空工程",
-            Self::Archive => "仅允许导出到不存在或空的目录",
+            Self::Project => DestinationText {
+                label: "工程",
+                action: "导入",
+                empty_rule: "仅允许导入空工程",
+            },
+            Self::Archive => DestinationText {
+                label: "归档",
+                action: "导出",
+                empty_rule: "仅允许导出到不存在或空的目录",
+            },
         }
     }
 

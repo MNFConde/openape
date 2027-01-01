@@ -1,5 +1,10 @@
 //! 周期采集与标定突发共享同一 UDP 从站和 daemon。
 #![allow(clippy::expect_used)]
+
+#[path = "support/test_server.rs"]
+mod test_server;
+use test_server::TestServer;
+
 #[path = "workload/can.rs"]
 mod can;
 #[path = "workload/record.rs"]
@@ -240,7 +245,7 @@ async fn concurrent_workload() {
     let app = server::build_router(state.clone(), &dir.join("empty"));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("监听");
     let url = format!("http://{}", listener.local_addr().expect("地址"));
-    let daemon = tokio::spawn(async move { axum::serve(listener, app).await.expect("服务") });
+    let daemon = TestServer::start(listener, app);
     let mut client = RecordingClient::connect(url.clone()).await.expect("连接");
     let mut samples = client
         .stream_samples(p::StreamRequest {})
@@ -360,10 +365,9 @@ async fn concurrent_workload() {
         bursts
     );
     report.emit(serde_json::json!({"verified":true,"rows":rows,"bursts":bursts,"recoveries":bursts,"audit":audit.len(),"mf4_segments":segment+1}));
+    drop((samples, client));
+    daemon.stop().await;
     drop(state);
-    daemon.abort();
-    ecu.abort();
-    let _ = daemon.await;
     let _ = ecu.await;
     std::fs::remove_dir_all(dir).expect("清理");
 }

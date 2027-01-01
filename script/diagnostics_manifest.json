@@ -54,10 +54,15 @@
         {
           "path": "crates/desktop-source/tests/desktop_session.rs",
           "format": "text",
-          "sha256": "aa8bd478e2a78ec8da06e664278bf54ca3df5ed26fb84965245bcea81d0ee1bf"
+          "sha256": "fcf30d96587c56b04c96524a23fead9ecdf60eebce780d9336183d386b4335e0"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "6c3e599a7e66c86a5e4c957f8e3ac59d0ff04dfacb35785c2f4ee60139ca8f41",
+      "fixture_sha256": "2e6b549ed45493f1213f99f548ffdecb39528fe910d0242f4e0b455c493dae73",
       "injection": "OPENAPE_TEST_CLI 指向候选包 CLI；桌面经共享端口本地访问锁接管 CLI 会话",
       "expectation": {
         "verdict": "passed",
@@ -460,10 +465,15 @@
         {
           "path": "crates/daemon/tests/lease.rs",
           "format": "text",
-          "sha256": "93c0758d8cdc38e227d302734ade3f2d2e248fa70ed3d69ba83358b1930ca57b"
+          "sha256": "45de813c44ce457050acda21d548105280d365276524db8d8ca4bb207470dbbe"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "f4e362e5d745a418dbf49ef548078140f8af054cc1845462d1f3472e8dd61a7a",
+      "fixture_sha256": "7e32a380817feb4c655e509e0b4629ec2af921c3741b6486a19392705754da77",
       "injection": "回环 UDP SimEcu + 真实 gRPC 服务；CLI 申请交互/写权后人工接管并植入 takeover.pending 重启",
       "expectation": {
         "verdict": "passed",
@@ -493,10 +503,15 @@
         {
           "path": "crates/daemon/tests/lease.rs",
           "format": "text",
-          "sha256": "93c0758d8cdc38e227d302734ade3f2d2e248fa70ed3d69ba83358b1930ca57b"
+          "sha256": "45de813c44ce457050acda21d548105280d365276524db8d8ca4bb207470dbbe"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "f4e362e5d745a418dbf49ef548078140f8af054cc1845462d1f3472e8dd61a7a",
+      "fixture_sha256": "7e32a380817feb4c655e509e0b4629ec2af921c3741b6486a19392705754da77",
       "injection": "保留状态目录与回环 UDP 模拟 ECU，重建 daemon 后同名主体重新申请交互权",
       "expectation": {
         "verdict": "passed",
@@ -588,15 +603,20 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "c830e0f847c333d1db5b2ff279683024ae65e64713d639ce48c48f2c4a9588ad"
+          "sha256": "62d628d31491422ea61ac063e42317bdc97c31628dc3cafe121a2f1f530145c1"
         },
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
           "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "dfa6d22ee01c4658b69c24661540141e5aa330cc59a0e48c568f01be5dc7df49",
+      "fixture_sha256": "9bb800e475eb677af6eb18c1e10b7c0ddc1400622e354af9c0ad72032b60b1ec",
       "injection": "SimScenario 在第 1、3 次 DOWNLOAD 注入 PartialWrite(accepted=1, AccessDenied)",
       "expectation": {
         "verdict": "passed",
@@ -626,15 +646,20 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "c830e0f847c333d1db5b2ff279683024ae65e64713d639ce48c48f2c4a9588ad"
+          "sha256": "62d628d31491422ea61ac063e42317bdc97c31628dc3cafe121a2f1f530145c1"
         },
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
           "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "dfa6d22ee01c4658b69c24661540141e5aa330cc59a0e48c568f01be5dc7df49",
+      "fixture_sha256": "9bb800e475eb677af6eb18c1e10b7c0ddc1400622e354af9c0ad72032b60b1ec",
       "injection": "在模拟 ECU 首次 Download 暂停批写后发起人工接管，再释放下发屏障",
       "expectation": {
         "verdict": "passed",
@@ -710,15 +735,20 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "c830e0f847c333d1db5b2ff279683024ae65e64713d639ce48c48f2c4a9588ad"
+          "sha256": "62d628d31491422ea61ac063e42317bdc97c31628dc3cafe121a2f1f530145c1"
         },
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
           "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "dfa6d22ee01c4658b69c24661540141e5aa330cc59a0e48c568f01be5dc7df49",
+      "fixture_sha256": "9bb800e475eb677af6eb18c1e10b7c0ddc1400622e354af9c0ad72032b60b1ec",
       "injection": "回环 UDP SimEcu + gRPC；同 request_id=7 重复提交相同批写后提交同号异参批写",
       "expectation": {
         "verdict": "passed",
@@ -781,15 +811,20 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "c830e0f847c333d1db5b2ff279683024ae65e64713d639ce48c48f2c4a9588ad"
+          "sha256": "62d628d31491422ea61ac063e42317bdc97c31628dc3cafe121a2f1f530145c1"
         },
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
           "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "dfa6d22ee01c4658b69c24661540141e5aa330cc59a0e48c568f01be5dc7df49",
+      "fixture_sha256": "9bb800e475eb677af6eb18c1e10b7c0ddc1400622e354af9c0ad72032b60b1ec",
       "injection": "回环 UDP SimEcu 初始 0x1000=1234；受控写 abcd 后写回 1234，再断开重连",
       "expectation": {
         "verdict": "passed",
@@ -956,15 +991,20 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "c830e0f847c333d1db5b2ff279683024ae65e64713d639ce48c48f2c4a9588ad"
+          "sha256": "62d628d31491422ea61ac063e42317bdc97c31628dc3cafe121a2f1f530145c1"
         },
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
           "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "dfa6d22ee01c4658b69c24661540141e5aa330cc59a0e48c568f01be5dc7df49",
+      "fixture_sha256": "9bb800e475eb677af6eb18c1e10b7c0ddc1400622e354af9c0ad72032b60b1ec",
       "injection": "受保护 SimEcu 双页内存 + 两个租约客户端；无令牌/竞争/人工接管/越界批次/受保护页/切页批量写",
       "expectation": {
         "verdict": "passed",
@@ -994,15 +1034,20 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "c830e0f847c333d1db5b2ff279683024ae65e64713d639ce48c48f2c4a9588ad"
+          "sha256": "62d628d31491422ea61ac063e42317bdc97c31628dc3cafe121a2f1f530145c1"
         },
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
           "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "dfa6d22ee01c4658b69c24661540141e5aa330cc59a0e48c568f01be5dc7df49",
+      "fixture_sha256": "9bb800e475eb677af6eb18c1e10b7c0ddc1400622e354af9c0ad72032b60b1ec",
       "injection": "SimScenario 对第 2 次 DOWNLOAD 注入 PartialWrite(accepted=1, AccessDenied)",
       "expectation": {
         "verdict": "passed",
@@ -1204,7 +1249,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "9511156ca2105f7aa18f8fb724fbadba043698d833dfaacb9d56fcee7f299a5f"
+          "sha256": "9a37f80d05d9a9c3ade18c1ccb273d47b37c892983e1f2a772a360d5eb1c4afc"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -1215,9 +1260,14 @@
           "path": "fixtures/elf/test.elf",
           "format": "binary",
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "b84cfe35b27f6e73344b877dfdf8b6921e072a05062577c8e25a8b0fe730f5fd",
+      "fixture_sha256": "daccce5f0599d85518e5e2c9dbf1221cd7dca7e6e2a91d615307925354609bc4",
       "injection": "回环 UDP SimEcu + fixtures/elf/test.elf；分别注入无令牌、错代次、越界地址、错误长度意图",
       "expectation": {
         "verdict": "passed",
@@ -1247,7 +1297,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "9511156ca2105f7aa18f8fb724fbadba043698d833dfaacb9d56fcee7f299a5f"
+          "sha256": "9a37f80d05d9a9c3ade18c1ccb273d47b37c892983e1f2a772a360d5eb1c4afc"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -1258,9 +1308,14 @@
           "path": "fixtures/elf/test.elf",
           "format": "binary",
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "b84cfe35b27f6e73344b877dfdf8b6921e072a05062577c8e25a8b0fe730f5fd",
+      "fixture_sha256": "daccce5f0599d85518e5e2c9dbf1221cd7dca7e6e2a91d615307925354609bc4",
       "injection": "回环 UDP SimEcu + fixtures/elf/test.elf；持有效写权与代次提交 2 字节意图",
       "expectation": {
         "verdict": "passed",
@@ -1290,7 +1345,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "9511156ca2105f7aa18f8fb724fbadba043698d833dfaacb9d56fcee7f299a5f"
+          "sha256": "9a37f80d05d9a9c3ade18c1ccb273d47b37c892983e1f2a772a360d5eb1c4afc"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -1301,9 +1356,14 @@
           "path": "fixtures/elf/test.elf",
           "format": "binary",
           "sha256": "d769d95129396f937e2b8d6e7548e810461c7f68325044b934122911cc956e32"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "b84cfe35b27f6e73344b877dfdf8b6921e072a05062577c8e25a8b0fe730f5fd",
+      "fixture_sha256": "daccce5f0599d85518e5e2c9dbf1221cd7dca7e6e2a91d615307925354609bc4",
       "injection": "回环 UDP SimEcu + fixtures/elf/test.elf；提交前中止从站使写入应答不明",
       "expectation": {
         "verdict": "passed",
@@ -2315,7 +2375,12 @@
         {
           "path": "crates/desktop-source/tests/desktop_session.rs",
           "format": "text",
-          "sha256": "aa8bd478e2a78ec8da06e664278bf54ca3df5ed26fb84965245bcea81d0ee1bf"
+          "sha256": "fcf30d96587c56b04c96524a23fead9ecdf60eebce780d9336183d386b4335e0"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
       "injection": "持有交互权的 CLI 强退",
@@ -2329,7 +2394,7 @@
       "cleanup": [
         "停止测试进程与本地服务，清理隔离状态目录"
       ],
-      "fixture_sha256": "6c3e599a7e66c86a5e4c957f8e3ac59d0ff04dfacb35785c2f4ee60139ca8f41"
+      "fixture_sha256": "2e6b549ed45493f1213f99f548ffdecb39528fe910d0242f4e0b455c493dae73"
     },
     {
       "scope": "M9-software",
@@ -2346,7 +2411,12 @@
         {
           "path": "crates/daemon/tests/subscription_budget.rs",
           "format": "text",
-          "sha256": "ae6e9381145cb980f51874a86e3ed5b629e3dee2406064c26814ffd127570b4f"
+          "sha256": "54aa7f84e48c4df35a225817d02d8cb518ade9f6e86477e1433f89211dd02a0c"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
       "injection": "建立 16 条真实 gRPC 订阅，两轮取消与补位",
@@ -2360,7 +2430,7 @@
       "cleanup": [
         "停止测试进程与本地服务，清理隔离状态目录"
       ],
-      "fixture_sha256": "2e26e61bd7cdc5efa849c06f454f8c6d69091c874831da35c6d86c3abce87955"
+      "fixture_sha256": "eb8e3ec709e7f96904ab833ba2904307e454e907a0f62dea40816b9ce7012e40"
     },
     {
       "scope": "M9-software",
@@ -2377,12 +2447,17 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "c830e0f847c333d1db5b2ff279683024ae65e64713d639ce48c48f2c4a9588ad"
+          "sha256": "62d628d31491422ea61ac063e42317bdc97c31628dc3cafe121a2f1f530145c1"
         },
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
           "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
       "injection": "8192 字节 Map 第 17 次下载仅接受首字节",
@@ -2396,7 +2471,7 @@
       "cleanup": [
         "停止测试进程与本地服务，清理隔离状态目录"
       ],
-      "fixture_sha256": "dfa6d22ee01c4658b69c24661540141e5aa330cc59a0e48c568f01be5dc7df49"
+      "fixture_sha256": "9bb800e475eb677af6eb18c1e10b7c0ddc1400622e354af9c0ad72032b60b1ec"
     },
     {
       "scope": "M9-software",
@@ -2413,12 +2488,17 @@
         {
           "path": "crates/daemon/tests/calibration_matrix.rs",
           "format": "text",
-          "sha256": "6a1c00483b13105344e7f34aa6be4367c0376d64d971a16fc61f4eaa6486c54a"
+          "sha256": "3e0cbf79dca92760e2d0633340b9a93f012897d622cbc8d4856f7b9286cf4fb1"
         },
         {
           "path": "crates/sim-ecu/src/calibration.rs",
           "format": "text",
           "sha256": "0ca369e1f1d19dd8b0fd681da60eb8867412fc281ba48254065d9d27a4cde16e"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
       "injection": "模拟 ECU 加载 24 项标定量并批量写入",
@@ -2432,7 +2512,7 @@
       "cleanup": [
         "停止测试进程与本地服务，清理隔离状态目录"
       ],
-      "fixture_sha256": "c89c49a5f0a02236d7b041c312b32e0cf99970e9bc91e755ec4e16030090f25b"
+      "fixture_sha256": "ddb1902017b67d9ca5e9a42114ef6580721cfeb38b8d598887d2d17eccdcc5e5"
     },
     {
       "scope": "M9-software",
@@ -2449,12 +2529,17 @@
         {
           "path": "crates/daemon/tests/calibration_matrix.rs",
           "format": "text",
-          "sha256": "6a1c00483b13105344e7f34aa6be4367c0376d64d971a16fc61f4eaa6486c54a"
+          "sha256": "3e0cbf79dca92760e2d0633340b9a93f012897d622cbc8d4856f7b9286cf4fb1"
         },
         {
           "path": "crates/sim-ecu/src/calibration.rs",
           "format": "text",
           "sha256": "0ca369e1f1d19dd8b0fd681da60eb8867412fc281ba48254065d9d27a4cde16e"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
       "injection": "错误维度、越界、非法 ASCII 和精度不安全的 64 位整数",
@@ -2468,7 +2553,7 @@
       "cleanup": [
         "停止测试进程与本地服务，清理隔离状态目录"
       ],
-      "fixture_sha256": "c89c49a5f0a02236d7b041c312b32e0cf99970e9bc91e755ec4e16030090f25b"
+      "fixture_sha256": "ddb1902017b67d9ca5e9a42114ef6580721cfeb38b8d598887d2d17eccdcc5e5"
     },
     {
       "scope": "M9-software",
@@ -3069,7 +3154,7 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "c830e0f847c333d1db5b2ff279683024ae65e64713d639ce48c48f2c4a9588ad"
+          "sha256": "62d628d31491422ea61ac063e42317bdc97c31628dc3cafe121a2f1f530145c1"
         },
         {
           "path": "crates/sim-ecu/src/calibration.rs",
@@ -3080,9 +3165,14 @@
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
           "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "3de4ba7ff0ac33bc55b9ab61cf240f060c948fea9c67bdfb6f53b4a23a5d7f91",
+      "fixture_sha256": "f8a9310093a1881e7f4d5ac21a955b7fc62b5e2ec24a50cb1ad293202d12e346",
       "injection": "回环 UDP SimEcu + gRPC；24 项混合批写在第 2 个分块 DOWNLOAD 注入 1 次 DropResponse",
       "expectation": {
         "verdict": "passed",
@@ -3112,7 +3202,7 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "c830e0f847c333d1db5b2ff279683024ae65e64713d639ce48c48f2c4a9588ad"
+          "sha256": "62d628d31491422ea61ac063e42317bdc97c31628dc3cafe121a2f1f530145c1"
         },
         {
           "path": "crates/sim-ecu/src/calibration.rs",
@@ -3123,9 +3213,14 @@
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
           "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "3de4ba7ff0ac33bc55b9ab61cf240f060c948fea9c67bdfb6f53b4a23a5d7f91",
+      "fixture_sha256": "f8a9310093a1881e7f4d5ac21a955b7fc62b5e2ec24a50cb1ad293202d12e346",
       "injection": "回环 UDP SimEcu + gRPC；24 项混合批写在第 2 个分块 DOWNLOAD 注入 3 次连续 DropResponse（1 次写入响应加 2 次回滚响应丢失）",
       "expectation": {
         "verdict": "passed",
@@ -3155,15 +3250,20 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "9511156ca2105f7aa18f8fb724fbadba043698d833dfaacb9d56fcee7f299a5f"
+          "sha256": "9a37f80d05d9a9c3ade18c1ccb273d47b37c892983e1f2a772a360d5eb1c4afc"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
           "format": "text",
           "sha256": "092d164b5d4d976002b682bf6592f2d7556994f9f4041e1a5c6eab4cc38ddb36"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "f7282e880be184ee3a583014aefcaa8ba2eebeac4bfa8ca558d9114c0514b8e1",
+      "fixture_sha256": "acdcb327ac6e22d7fcff63c9b1fea16af7b3e35066aac672fc0c4364cf4e3cd5",
       "injection": "两个 TestDir 分别创建独立临时目录，在 writer/audit.jsonl 写入标记后清理 reader 目录",
       "expectation": {
         "verdict": "passed",
@@ -3191,7 +3291,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "9511156ca2105f7aa18f8fb724fbadba043698d833dfaacb9d56fcee7f299a5f"
+          "sha256": "9a37f80d05d9a9c3ade18c1ccb273d47b37c892983e1f2a772a360d5eb1c4afc"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -3202,9 +3302,14 @@
           "path": "fixtures/script-tasks/link-adapter.lua",
           "format": "text",
           "sha256": "acd6a7ca593f53b199bdad36ad9de7781050f5bc6f73581bc14aef8b5a1ffabe"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "34fbabab27dfa005936dcb251667b69584e9cd44bbb661251e3df459414cb505",
+      "fixture_sha256": "a8ddff24ac379c393338483482e8182ba7729caea0cfe7a41f07253f7049a704",
       "injection": "AppState::idle + 真实 openape-script-worker 装载 fixtures/script-tasks/link-adapter.lua，随后释放 AppState 强引用",
       "expectation": {
         "verdict": "passed",
@@ -3234,7 +3339,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "9511156ca2105f7aa18f8fb724fbadba043698d833dfaacb9d56fcee7f299a5f"
+          "sha256": "9a37f80d05d9a9c3ade18c1ccb273d47b37c892983e1f2a772a360d5eb1c4afc"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -3245,9 +3350,14 @@
           "path": "fixtures/script-tasks/link-adapter.lua",
           "format": "text",
           "sha256": "acd6a7ca593f53b199bdad36ad9de7781050f5bc6f73581bc14aef8b5a1ffabe"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "34fbabab27dfa005936dcb251667b69584e9cd44bbb661251e3df459414cb505",
+      "fixture_sha256": "a8ddff24ac379c393338483482e8182ba7729caea0cfe7a41f07253f7049a704",
       "injection": "同一 AppState::idle 上连续两次 script::attach 装载 link-adapter.lua",
       "expectation": {
         "verdict": "passed",
@@ -3276,7 +3386,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "9511156ca2105f7aa18f8fb724fbadba043698d833dfaacb9d56fcee7f299a5f"
+          "sha256": "9a37f80d05d9a9c3ade18c1ccb273d47b37c892983e1f2a772a360d5eb1c4afc"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -3287,9 +3397,14 @@
           "path": "fixtures/script-tasks/link-adapter.lua",
           "format": "text",
           "sha256": "acd6a7ca593f53b199bdad36ad9de7781050f5bc6f73581bc14aef8b5a1ffabe"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "34fbabab27dfa005936dcb251667b69584e9cd44bbb661251e3df459414cb505",
+      "fixture_sha256": "a8ddff24ac379c393338483482e8182ba7729caea0cfe7a41f07253f7049a704",
       "injection": "AppState::idle 装载 link-adapter.lua 后各重复两次调用 handle.shutdown 与 script::shutdown",
       "expectation": {
         "verdict": "passed",
@@ -3317,7 +3432,7 @@
         {
           "path": "crates/daemon/tests/script_intent.rs",
           "format": "text",
-          "sha256": "9511156ca2105f7aa18f8fb724fbadba043698d833dfaacb9d56fcee7f299a5f"
+          "sha256": "9a37f80d05d9a9c3ade18c1ccb273d47b37c892983e1f2a772a360d5eb1c4afc"
         },
         {
           "path": "crates/daemon/tests/support/mod.rs",
@@ -3328,9 +3443,14 @@
           "path": "fixtures/script-tasks/link-adapter.lua",
           "format": "text",
           "sha256": "acd6a7ca593f53b199bdad36ad9de7781050f5bc6f73581bc14aef8b5a1ffabe"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "34fbabab27dfa005936dcb251667b69584e9cd44bbb661251e3df459414cb505",
+      "fixture_sha256": "a8ddff24ac379c393338483482e8182ba7729caea0cfe7a41f07253f7049a704",
       "injection": "AppState::idle 装载 link-adapter.lua 并调用 handle.shutdown，读取最终 JSON 报告",
       "expectation": {
         "verdict": "passed",
@@ -4154,15 +4274,20 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "c830e0f847c333d1db5b2ff279683024ae65e64713d639ce48c48f2c4a9588ad"
+          "sha256": "62d628d31491422ea61ac063e42317bdc97c31628dc3cafe121a2f1f530145c1"
         },
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
           "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "dfa6d22ee01c4658b69c24661540141e5aa330cc59a0e48c568f01be5dc7df49",
+      "fixture_sha256": "9bb800e475eb677af6eb18c1e10b7c0ddc1400622e354af9c0ad72032b60b1ec",
       "injection": "批写第二项失败，核对逆序恢复与审计",
       "expectation": {
         "verdict": "passed",
@@ -4190,15 +4315,20 @@
         {
           "path": "crates/daemon/tests/transaction.rs",
           "format": "text",
-          "sha256": "c830e0f847c333d1db5b2ff279683024ae65e64713d639ce48c48f2c4a9588ad"
+          "sha256": "62d628d31491422ea61ac063e42317bdc97c31628dc3cafe121a2f1f530145c1"
         },
         {
           "path": "crates/daemon/tests/transaction/interaction.rs",
           "format": "text",
           "sha256": "40f70aa2f5085ffedef5ca8449430d31ae44eea521a625c69874effa0bf10f44"
+        },
+        {
+          "path": "crates/daemon/tests/support/test_server.rs",
+          "format": "text",
+          "sha256": "a9f37e81aa868a2ebb898bf8ccd5ecc1cd57990305a918c500ece454f8cc3913"
         }
       ],
-      "fixture_sha256": "dfa6d22ee01c4658b69c24661540141e5aa330cc59a0e48c568f01be5dc7df49",
+      "fixture_sha256": "9bb800e475eb677af6eb18c1e10b7c0ddc1400622e354af9c0ad72032b60b1ec",
       "injection": "注入批次结果账本落盘失败后再次人工接管",
       "expectation": {
         "verdict": "passed",

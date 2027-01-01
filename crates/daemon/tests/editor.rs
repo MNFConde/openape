@@ -1,6 +1,10 @@
 //! P7 标定视图集成回归：五维上限、ASCII 校验与读取元数据。
 #![allow(clippy::expect_used)]
 
+#[path = "support/test_server.rs"]
+mod test_server;
+use test_server::TestServer;
+
 mod support;
 
 use clap::Parser;
@@ -123,7 +127,7 @@ fn metadata<'a>(response: &'a Response<p::CalibrationValues>, key: &str) -> Opti
 
 struct Harness {
     dir: TestDir,
-    server: JoinHandle<()>,
+    server: TestServer,
     slave: JoinHandle<()>,
     view: CalibrationViewClient<Channel>,
     calibration: CalibrationClient<Channel>,
@@ -182,11 +186,7 @@ impl Harness {
         ]);
         let prepared = boot::prepare(&args, metrics).await.expect("启动 daemon");
         let url = format!("http://{}", prepared.address);
-        let server = tokio::spawn(async move {
-            axum::serve(prepared.listener, prepared.app)
-                .await
-                .expect("gRPC 服务");
-        });
+        let server = TestServer::start(prepared.listener, prepared.app);
 
         let channel = Endpoint::from_shared(url)
             .expect("gRPC 地址")
@@ -240,9 +240,9 @@ impl Harness {
     }
 
     async fn stop(self) {
-        self.server.abort();
+        drop((self.view, self.calibration));
+        self.server.stop().await;
         self.slave.abort();
-        let _ = self.server.await;
         let _ = self.slave.await;
         self.dir.cleanup().expect("清理测试工程与写入凭据");
     }

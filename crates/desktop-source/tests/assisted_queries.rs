@@ -2,6 +2,10 @@
 //! 以生产 Safety 对真实请求与回执记账，并核对实际 RPC、写入审计和 CLI 会话日志。
 #![allow(clippy::expect_used)]
 
+#[path = "../../daemon/tests/support/test_server.rs"]
+mod test_server;
+use test_server::TestServer;
+
 use axum::{
     extract::{Request, State},
     middleware::{self, Next},
@@ -189,7 +193,7 @@ BO_ 256 EngineData: 8 ECU
     args
 }
 
-async fn serve(args: Args, monitor: &Monitor) -> (u16, tokio::task::JoinHandle<()>) {
+async fn serve(args: Args, monitor: &Monitor) -> (u16, TestServer) {
     let daemon = boot::prepare(&args, Arc::new(Metrics::new()))
         .await
         .expect("模拟 daemon");
@@ -197,9 +201,7 @@ async fn serve(args: Args, monitor: &Monitor) -> (u16, tokio::task::JoinHandle<(
     let router = daemon
         .app
         .layer(middleware::from_fn_with_state(monitor.clone(), observe));
-    let task =
-        tokio::spawn(async move { axum::serve(daemon.listener, router).await.expect("服务") });
-    (port, task)
+    (port, TestServer::start(daemon.listener, router))
 }
 
 // 沿用工作台的本地同步、提议、审批和结束步骤。只读取 Safety 产生的审计，
@@ -584,9 +586,7 @@ async fn desktop_queries_match_approved_stdio_results_errors_permissions_and_aud
             .expect("退出")
             .success()
     );
-    playback.abort();
-    let _ = playback.await;
-    server.abort();
-    let _ = server.await;
+    playback.stop().await;
+    server.stop().await;
     std::fs::remove_dir_all(dir).expect("清理");
 }

@@ -1,6 +1,10 @@
 //! 两路独立 daemon Demo 上，桌面订阅与标定编辑器对同名信号、标定量互不串线。
 #![allow(clippy::expect_used)]
 
+#[path = "../../daemon/tests/support/test_server.rs"]
+mod test_server;
+use test_server::TestServer;
+
 use openape_daemon::boot::{self, Args};
 use openape_desktop_source::{
     editor::{Action, Editor},
@@ -35,7 +39,7 @@ use tonic::{
 struct DemoHarness {
     port: u16,
     dir: Option<PathBuf>,
-    server: JoinHandle<()>,
+    server: TestServer,
     metrics: Arc<Metrics>,
 }
 
@@ -57,11 +61,7 @@ impl DemoHarness {
             .await
             .expect("启动独立演示 daemon");
         let port = prepared.address.port();
-        let server = tokio::spawn(async move {
-            axum::serve(prepared.listener, prepared.app)
-                .await
-                .expect("演示 daemon 应正常服务");
-        });
+        let server = TestServer::start(prepared.listener, prepared.app);
         Self {
             port,
             dir: Some(dir),
@@ -71,17 +71,10 @@ impl DemoHarness {
     }
 
     async fn stop(mut self) {
-        self.server.abort();
-        let _ = (&mut self.server).await;
+        self.server.stop().await;
         if let Some(dir) = self.dir.take() {
-            let _ = std::fs::remove_dir_all(dir);
+            std::fs::remove_dir_all(dir).expect("清理状态目录");
         }
-    }
-}
-
-impl Drop for DemoHarness {
-    fn drop(&mut self) {
-        self.server.abort();
     }
 }
 
