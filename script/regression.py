@@ -197,6 +197,7 @@ SCENARIOS: tuple[Scenario, ...] = (
                 "--test",
                 "probe_source",
                 "--test", "assisted",
+                "--test", "assisted_schema",
                 "--test", "mcp_resources_prompts",
                 "--test", "structured_diagnostics",
                 "-p", "openape-desktop-source", "--test", "desktop_session",
@@ -210,6 +211,7 @@ SCENARIOS: tuple[Scenario, ...] = (
                 "--",
                 "--nocapture",
             ),
+            _cargo_test("-p", "openape-desktop-source", "--test", "dual_channel", "business_history::"),
         ),
     ),
     # daemon 的 vcan 集成测试会请求 ui/dist，干净检出时必须先完成生产构建。

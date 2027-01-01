@@ -225,7 +225,7 @@ where
     let mut state = ClientState::new(after_seq);
     loop {
         if stop.is_stopped() {
-            return Ok(state.summary());
+            return Ok(state.delivered);
         }
         let read = tokio::time::timeout(
             config.idle_timeout,
@@ -233,7 +233,7 @@ where
         );
         let frame = tokio::select! {
             biased;
-            _ = stop.wait() => return Ok(state.summary()),
+            _ = stop.wait() => return Ok(state.delivered),
             result = read => match result {
                 Err(_) => return Err(FeedError::IdleTimeout),
                 Ok(Err(error)) => return Err(error),
@@ -242,17 +242,18 @@ where
         };
         if let FeedFrame::Finished { watermark, .. } = &frame {
             validate_frame(&frame).map_err(|_| FeedError::Protocol)?;
-            if *watermark != state.watermark || state.frames == 0 {
+            if !state.can_finish(*watermark) {
                 return Err(FeedError::Protocol);
             }
-            return Ok(state.summary());
+            return Ok(state.delivered);
         }
         let emitted = state.accept(frame)?;
         for frame in emitted {
             if stop.is_stopped() {
-                return Ok(state.summary());
+                return Ok(state.delivered);
             }
             on_frame(&frame)?;
+            state.delivered.record(&frame);
         }
     }
 }
@@ -290,12 +291,34 @@ fn is_loopback(ip: IpAddr) -> bool {
 struct ClientState {
     initialized: bool,
     watermark: u64,
-    frames: u64,
-    events: u64,
-    duplicates: u64,
-    gaps: u64,
-    heartbeats: u64,
-    truncated: bool,
+    delivered: ClientSummary,
+}
+
+impl ClientSummary {
+    // 只有成功交付的帧才能推进续传水位。心跳和缺口可能携带更高的服务端水位。
+    fn record(&mut self, frame: &FeedFrame) {
+        match frame {
+            FeedFrame::Snapshot {
+                watermark, events, ..
+            } => {
+                self.watermark = *watermark;
+                self.events = self
+                    .events
+                    .saturating_add(u64::try_from(events.len()).unwrap_or(u64::MAX));
+            }
+            FeedFrame::Event { event, .. } => {
+                self.watermark = event.seq;
+                self.events = self.events.saturating_add(1);
+            }
+            FeedFrame::Gap { to_seq, .. } => {
+                self.watermark = *to_seq;
+                self.gaps = self.gaps.saturating_add(1);
+            }
+            FeedFrame::Heartbeat { .. } => self.heartbeats = self.heartbeats.saturating_add(1),
+            FeedFrame::Finished { .. } => return,
+        }
+        self.frames = self.frames.saturating_add(1);
+    }
 }
 
 impl ClientState {
@@ -304,25 +327,12 @@ impl ClientState {
         Self {
             initialized: watermark > 0,
             watermark,
-            frames: 0,
-            events: 0,
-            duplicates: 0,
-            gaps: 0,
-            heartbeats: 0,
-            truncated: false,
+            delivered: ClientSummary::stopped(after_seq),
         }
     }
 
-    fn summary(&self) -> ClientSummary {
-        ClientSummary {
-            watermark: self.watermark,
-            frames: self.frames,
-            events: self.events,
-            duplicates: self.duplicates,
-            gaps: self.gaps,
-            heartbeats: self.heartbeats,
-            truncated: self.truncated,
-        }
+    fn can_finish(&self, watermark: u64) -> bool {
+        watermark == self.watermark && (self.delivered.frames > 0 || self.delivered.duplicates > 0)
     }
 
     fn accept(&mut self, frame: FeedFrame) -> Result<Vec<FeedFrame>, FeedError> {
@@ -357,11 +367,7 @@ impl ClientState {
         if !self.initialized {
             self.initialized = true;
             self.watermark = watermark;
-            self.truncated |= truncated;
-            self.events = self
-                .events
-                .saturating_add(u64::try_from(events.len()).unwrap_or(u64::MAX));
-            self.frames = self.frames.saturating_add(1);
+            self.delivered.truncated |= truncated;
             return Ok(vec![FeedFrame::Snapshot {
                 schema_version: SCHEMA_VERSION,
                 watermark,
@@ -372,8 +378,9 @@ impl ClientState {
         if watermark < self.watermark {
             return Err(FeedError::SequenceReset);
         }
+        self.delivered.truncated |= truncated;
         if watermark == self.watermark {
-            self.duplicates = self.duplicates.saturating_add(1);
+            self.delivered.duplicates = self.delivered.duplicates.saturating_add(1);
             return Ok(Vec::new());
         }
 
@@ -381,7 +388,7 @@ impl ClientState {
         let mut first_new = true;
         for event in events {
             if event.seq <= self.watermark {
-                self.duplicates = self.duplicates.saturating_add(1);
+                self.delivered.duplicates = self.delivered.duplicates.saturating_add(1);
                 continue;
             }
             let expected = self.watermark.checked_add(1).ok_or(FeedError::Protocol)?;
@@ -391,8 +398,6 @@ impl ClientState {
                 } else {
                     GapReason::Missed
                 };
-                self.gaps = self.gaps.saturating_add(1);
-                self.frames = self.frames.saturating_add(1);
                 emitted.push(FeedFrame::Gap {
                     schema_version: SCHEMA_VERSION,
                     from_seq: expected,
@@ -403,8 +408,6 @@ impl ClientState {
             }
             first_new = false;
             self.watermark = event.seq;
-            self.events = self.events.saturating_add(1);
-            self.frames = self.frames.saturating_add(1);
             emitted.push(FeedFrame::Event {
                 schema_version: SCHEMA_VERSION,
                 watermark: event.seq,
@@ -414,7 +417,6 @@ impl ClientState {
         if self.watermark != watermark {
             return Err(FeedError::Protocol);
         }
-        self.truncated |= truncated;
         Ok(emitted)
     }
 
@@ -428,14 +430,12 @@ impl ClientState {
         }
         self.initialized = true;
         if event.seq <= self.watermark {
-            self.duplicates = self.duplicates.saturating_add(1);
+            self.delivered.duplicates = self.delivered.duplicates.saturating_add(1);
             return Ok(Vec::new());
         }
         let expected = self.watermark.checked_add(1).ok_or(FeedError::Protocol)?;
         let mut emitted = Vec::new();
         if event.seq > expected {
-            self.gaps = self.gaps.saturating_add(1);
-            self.frames = self.frames.saturating_add(1);
             emitted.push(FeedFrame::Gap {
                 schema_version: SCHEMA_VERSION,
                 from_seq: expected,
@@ -445,8 +445,6 @@ impl ClientState {
             });
         }
         self.watermark = event.seq;
-        self.events = self.events.saturating_add(1);
-        self.frames = self.frames.saturating_add(1);
         emitted.push(FeedFrame::Event {
             schema_version: SCHEMA_VERSION,
             watermark: event.seq,
@@ -462,14 +460,12 @@ impl ClientState {
         reason: GapReason,
     ) -> Result<Vec<FeedFrame>, FeedError> {
         if to_seq <= self.watermark {
-            self.duplicates = self.duplicates.saturating_add(1);
+            self.delivered.duplicates = self.delivered.duplicates.saturating_add(1);
             return Ok(Vec::new());
         }
         let expected = self.watermark.checked_add(1).ok_or(FeedError::Protocol)?;
         self.initialized = true;
         self.watermark = to_seq;
-        self.gaps = self.gaps.saturating_add(1);
-        self.frames = self.frames.saturating_add(1);
         Ok(vec![FeedFrame::Gap {
             schema_version: SCHEMA_VERSION,
             from_seq: expected,
@@ -483,8 +479,6 @@ impl ClientState {
         if watermark < self.watermark {
             return Err(FeedError::SequenceReset);
         }
-        self.heartbeats = self.heartbeats.saturating_add(1);
-        self.frames = self.frames.saturating_add(1);
         Ok(vec![FeedFrame::Heartbeat {
             schema_version: SCHEMA_VERSION,
             watermark,
@@ -546,273 +540,4 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::Ipv4Addr;
-    use tokio::net::TcpListener;
-    use tokio::sync::{mpsc, oneshot};
-
-    fn event(seq: u64) -> FeedEvent {
-        FeedEvent {
-            seq,
-            at_ms: seq.saturating_mul(10),
-            source: openape_proto::assist_feed::EventSource::Human,
-            action: openape_proto::assist_feed::EventAction::Observed,
-            task: None,
-            operation: None,
-            progress: None,
-        }
-    }
-
-    fn test_config() -> FeedConfig {
-        FeedConfig {
-            write_timeout: Duration::from_millis(100),
-            idle_timeout: Duration::from_secs(2),
-            max_frame_bytes: 64 * 1024,
-        }
-    }
-
-    async fn approved_loopback_pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("监听");
-        let address = listener.local_addr().expect("地址");
-        let client = TcpStream::connect(address).await.expect("连接");
-        let (server, _) = listener.accept().await.expect("接受");
-        drop(listener);
-        (server, client)
-    }
-
-    #[test]
-    fn client_resume_dedupes_truncated_gap_events_and_rejects_reset() {
-        let mut state = ClientState::new(Some(5));
-        let emitted = state
-            .accept(FeedFrame::Snapshot {
-                schema_version: SCHEMA_VERSION,
-                watermark: 50,
-                truncated: true,
-                events: (19..=50).map(event).collect(),
-            })
-            .expect("续传快照");
-        assert_eq!(emitted.len(), 33);
-        assert_eq!(
-            emitted.first(),
-            Some(&FeedFrame::Gap {
-                schema_version: SCHEMA_VERSION,
-                from_seq: 6,
-                to_seq: 18,
-                watermark: 18,
-                reason: GapReason::Truncated,
-            })
-        );
-        assert!(matches!(
-            emitted.get(1),
-            Some(FeedFrame::Event {
-                watermark: 19,
-                event,
-                ..
-            }) if event.seq == 19
-        ));
-        assert!(
-            state
-                .accept(FeedFrame::Event {
-                    schema_version: SCHEMA_VERSION,
-                    watermark: 50,
-                    event: event(50),
-                })
-                .expect("重复事件")
-                .is_empty()
-        );
-        assert_eq!(
-            state.accept(FeedFrame::Snapshot {
-                schema_version: SCHEMA_VERSION,
-                watermark: 40,
-                truncated: false,
-                events: (9..=40).map(event).collect(),
-            }),
-            Err(FeedError::SequenceReset)
-        );
-        let summary = state.summary();
-        assert_eq!(summary.watermark, 50);
-        assert_eq!(summary.duplicates, 1);
-        assert!(summary.truncated);
-    }
-
-    #[tokio::test]
-    async fn approved_client_streams_resume_gap_heartbeat_and_stops() {
-        let (server_stream, client_stream) = approved_loopback_pair().await;
-        let server_config = test_config();
-        let (done_tx, done_rx) = oneshot::channel();
-        let server = tokio::spawn(async move {
-            let (read_half, mut write_half) = server_stream.into_split();
-            let mut reader = BufReader::new(read_half);
-            let request: SubscribeRequest =
-                read_json_line(&mut reader, server_config.max_frame_bytes)
-                    .await
-                    .expect("订阅请求");
-            assert_eq!(request, SubscribeRequest::new(Some(1)));
-            let frames = vec![
-                FeedFrame::Snapshot {
-                    schema_version: SCHEMA_VERSION,
-                    watermark: 2,
-                    truncated: false,
-                    events: vec![event(1), event(2)],
-                },
-                FeedFrame::Gap {
-                    schema_version: SCHEMA_VERSION,
-                    from_seq: 3,
-                    to_seq: 3,
-                    watermark: 3,
-                    reason: GapReason::Missed,
-                },
-                FeedFrame::Event {
-                    schema_version: SCHEMA_VERSION,
-                    watermark: 4,
-                    event: event(4),
-                },
-                FeedFrame::Heartbeat {
-                    schema_version: SCHEMA_VERSION,
-                    watermark: 4,
-                },
-            ];
-            for frame in &frames {
-                write_async_line(
-                    &mut write_half,
-                    frame,
-                    server_config.max_frame_bytes,
-                    server_config.write_timeout,
-                )
-                .await
-                .expect("写出测试帧");
-            }
-            let _ = done_rx.await;
-        });
-
-        let config = test_config();
-        let (stop_tx, stop) = stop_channel();
-        let stop_from_callback = stop_tx.clone();
-        let (frame_tx, mut frame_rx) = mpsc::unbounded_channel();
-        let client = tokio::spawn(follow_approved(
-            client_stream,
-            Some(1),
-            stop,
-            config,
-            move |frame| {
-                frame_tx
-                    .send(frame.clone())
-                    .map_err(|_| FeedError::Output)?;
-                if matches!(frame, FeedFrame::Heartbeat { .. }) {
-                    stop_from_callback.stop();
-                }
-                Ok(())
-            },
-        ));
-        let summary = tokio::time::timeout(Duration::from_secs(2), client)
-            .await
-            .expect("客户端停止")
-            .expect("客户端任务")
-            .expect("订阅成功");
-        let _ = done_tx.send(());
-        server.await.expect("服务端任务");
-
-        let mut frames = Vec::new();
-        while let Ok(frame) = frame_rx.try_recv() {
-            frames.push(frame);
-        }
-        assert_eq!(
-            frames,
-            vec![
-                FeedFrame::Event {
-                    schema_version: SCHEMA_VERSION,
-                    watermark: 2,
-                    event: event(2),
-                },
-                FeedFrame::Gap {
-                    schema_version: SCHEMA_VERSION,
-                    from_seq: 3,
-                    to_seq: 3,
-                    watermark: 3,
-                    reason: GapReason::Missed,
-                },
-                FeedFrame::Event {
-                    schema_version: SCHEMA_VERSION,
-                    watermark: 4,
-                    event: event(4),
-                },
-                FeedFrame::Heartbeat {
-                    schema_version: SCHEMA_VERSION,
-                    watermark: 4,
-                },
-            ]
-        );
-        assert_eq!(summary.watermark, 4);
-        assert_eq!(summary.frames, 4);
-        assert_eq!(summary.events, 2);
-        assert_eq!(summary.duplicates, 1);
-        assert_eq!(summary.gaps, 1);
-        assert_eq!(summary.heartbeats, 1);
-    }
-
-    #[tokio::test]
-    async fn idle_timeout_returns_fixed_error() {
-        let (server_stream, client_stream) = approved_loopback_pair().await;
-        let (done_tx, done_rx) = oneshot::channel();
-        let server = tokio::spawn(async move {
-            let (read_half, write_half) = server_stream.into_split();
-            let mut reader = BufReader::new(read_half);
-            let _request: SubscribeRequest = read_json_line(&mut reader, 4096).await.expect("请求");
-            let _ = done_rx.await;
-            drop(write_half);
-        });
-
-        let config = FeedConfig {
-            idle_timeout: Duration::from_millis(30),
-            ..test_config()
-        };
-        let (_stop_tx, stop) = stop_channel();
-        let error = tokio::time::timeout(
-            Duration::from_secs(2),
-            follow_approved(client_stream, None, stop, config, |_| Ok(())),
-        )
-        .await
-        .expect("外层超时")
-        .expect_err("应空闲超时");
-        assert_eq!(error, FeedError::IdleTimeout);
-        let _ = done_tx.send(());
-        server.await.expect("服务端任务");
-    }
-
-    #[tokio::test]
-    async fn client_stop_before_request_returns_summary() {
-        let (_server_stream, client_stream) = approved_loopback_pair().await;
-        let (stop_tx, stop) = stop_channel();
-        stop_tx.stop();
-        let summary = follow_approved(client_stream, Some(7), stop, test_config(), |_| Ok(()))
-            .await
-            .expect("停止应正常返回");
-        assert_eq!(summary.watermark, 7);
-        assert_eq!(summary.frames, 0);
-    }
-
-    #[test]
-    fn cli_line_writer_is_bounded_and_emits_only_sanitized_frame() {
-        let frame = FeedFrame::Snapshot {
-            schema_version: SCHEMA_VERSION,
-            watermark: 1,
-            truncated: false,
-            events: vec![event(1)],
-        };
-        let mut output = Vec::new();
-        write_frame_line(&mut output, &frame, MIN_FRAME_BYTES).expect("写出 JSON Line");
-        assert_eq!(output.last(), Some(&b'\n'));
-        let parsed: FeedFrame =
-            serde_json::from_slice(&output[..output.len() - 1]).expect("可解析");
-        assert_eq!(parsed, frame);
-        assert_eq!(
-            write_frame_line(&mut output, &frame, 1),
-            Err(FeedError::InvalidConfig)
-        );
-        assert!(is_loopback(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-        assert!(!is_loopback(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
-    }
-}
+mod tests;

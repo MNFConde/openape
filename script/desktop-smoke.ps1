@@ -1675,6 +1675,64 @@ function Test-EditorLayout($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$P
     }
 }
 
+# P10.18: use the daemon task timeline, independent of the collaboration feed.
+function Test-FailedTaskStep($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$CliPath, [int]$Port, [string]$Prefix) {
+    $before = Invoke-OpenApeJson $CliPath $Port 'task-history'
+    $watermark = if ($before.events.Count) { [int64]$before.events[0].seq } else { 0 }
+
+    # The demo ECU has 64 KiB. Follow the out-of-range read with a successful
+    # read so a stale or unfiltered panel cannot satisfy the lookup.
+    $rejected = Invoke-OpenApeCommand $CliPath $Port 'read --channel demo --address 0x10000 --len 1'
+    if ($rejected.ExitCode -eq 0) { throw 'Demo ECU accepted an out-of-range read' }
+    $fault = Convert-OpenApeJson $rejected.Stderr 'out-of-range read'
+    if (-not $fault.code) { throw 'Missing read diagnostic' }
+    [void](Invoke-OpenApeJson $CliPath $Port 'read --channel demo --address 0x2060 --len 4')
+
+    $page = Invoke-OpenApeJson $CliPath $Port 'task-history'
+    $reads = @($page.events | Where-Object {
+        $_.seq -gt $watermark -and $_.method -ceq 'Session/ReadMemory' -and
+        $_.source -ceq 'cli' -and $_.phase -cin @('done', 'failed')
+    })
+    if ($page.history_loss -or $reads.Count -ne 2 -or $reads[0].phase -cne 'done' -or
+        $reads[1].phase -cne 'failed' -or $reads[0].task -eq $reads[1].task) {
+        throw "Expected a failed read followed by a successful read after task sequence $watermark"
+    }
+    $failed = $reads[1]
+    if ($failed.incomplete -or $failed.task -cnotmatch '^[a-fA-F0-9]{32}$' -or
+        $failed.step -lt 2 -or $failed.diagnostic -cne [string]$fault.code) {
+        throw "Incomplete or mismatched read failure at sequence $($failed.seq)"
+    }
+
+    # Match one accessible task-step label, including its second line. Separate
+    # searches for the step and diagnostic could match different tasks.
+    $title = "$($failed.task) · #$($failed.seq) · 步骤 $($failed.step) · failed · 累计 $($failed.elapsed_us) µs · $($failed.method) · $($failed.source)"
+    $detail = "$($failed.unix_ms) ms (Unix) · $($failed.summary)"
+    $failureRow = '^' + [regex]::Escape($title) + '(?: · 本步 [0-9]+ µs)?\r?\n' +
+        [regex]::Escape($detail) + '[^\r\n]* · 诊断 ' + [regex]::Escape($failed.diagnostic) + '$'
+    $successRow = '^' + [regex]::Escape("$($reads[0].task) · #$($reads[0].seq) · 步骤 $($reads[0].step) · done ·")
+
+    Click-UiaLabel $UiRecord $DaemonRecord $Window '任务历史'
+    try {
+        [void](Wait-UiaTextMatch $UiRecord $DaemonRecord $Window $successRow 'latest successful read')
+        Enter-EditorInput $UiRecord $DaemonRecord $Window '按任务号筛选' $failed.task
+        Click-UiaLabel $UiRecord $DaemonRecord $Window '查询最新'
+        $hit = Wait-UiaTextMatch $UiRecord $DaemonRecord $Window $failureRow $title
+        # A transiently empty UIA tree is not evidence that filtering worked.
+        $visible = @(Get-UiaTextEntries $Window | ForEach-Object { $_.Text })
+        if (-not ($visible -cmatch $failureRow) -or ($visible -cmatch $successRow)) {
+            throw "Task filter did not isolate $title"
+        }
+        [void](FrameColors $Window "$Prefix.task-failed.png")
+        [IO.File]::WriteAllText("$Prefix.task-failed.txt", $hit.Text)
+        Click-UiaLabel $UiRecord $DaemonRecord $Window '全部任务'
+        [void](Wait-UiaTextMatch $UiRecord $DaemonRecord $Window $successRow 'successful read after clearing filter')
+    } finally {
+        Click-UiaLabel $UiRecord $DaemonRecord $Window '收起任务'
+    }
+    Wait-UiaTextAbsent $UiRecord $DaemonRecord $Window $successRow 'task timeline after closing'
+    Log -Level PASS -Message "Task history located $title · 诊断 $($failed.diagnostic)"
+}
+
 function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$StateDir, [string]$Prefix) {
     Assert-EditorWindow $UiRecord $DaemonRecord $Window
     Start-Sleep -Seconds 2
@@ -1685,6 +1743,7 @@ function Verify-Editor($UiRecord, $DaemonRecord, [IntPtr]$Window, [string]$State
     Add-Type -AssemblyName UIAutomationTypes
     Assert-EditorWindow $UiRecord $DaemonRecord $Window
     Test-EditorLayout $UiRecord $DaemonRecord $Window $Prefix
+    Test-FailedTaskStep $UiRecord $DaemonRecord $Window $cliPath $restarted.Port $Prefix
     $beforeConfig = Invoke-OpenApeJson $cliPath $restarted.Port 'metrics'
     Click-UiaLabel $UiRecord $DaemonRecord $Window '连接与配置'
     [void](FrameColors $Window "$Prefix.config-before.png")

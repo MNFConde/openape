@@ -1333,6 +1333,8 @@ async fn named_event_switch_changes_only_target_cadence_and_keeps_recording() {
 
 #[path = "dual_channel/assisted.rs"]
 mod assisted;
+#[path = "dual_channel/business_history.rs"]
+mod business_history;
 #[path = "dual_channel/calibration_readonly.rs"]
 mod calibration_readonly;
 #[path = "dual_channel/raw.rs"]

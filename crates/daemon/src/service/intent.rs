@@ -27,6 +27,7 @@ impl OpenApeService {
         crate::history::script(
             self.state.history.as_ref(),
             generation,
+            intent.id,
             intent.data.len(),
             self.apply_intent(token, generation, expected_epoch, intent),
         )

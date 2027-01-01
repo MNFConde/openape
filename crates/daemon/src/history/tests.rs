@@ -91,3 +91,36 @@ async fn business_refusal_over_successful_transport_is_failed() {
     drop(history);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn rejected_script_intent_records_its_numeric_request_without_private_detail() {
+    use crate::script::IntentOutcome;
+    let dir = std::env::temp_dir().join(format!("openape-intent-{}", getrandom::u64().unwrap()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let history = History::open(&dir).unwrap();
+    let _ = script(Some(&history), 7, 91, 4, async {
+        IntentOutcome::Rejected {
+            code: "no_project",
+            detail: "private details".into(),
+        }
+    })
+    .await;
+    let page = history.page(Default::default()).await.unwrap();
+    assert_eq!(page.events.len(), 2);
+    assert_eq!(page.events[0].phase, "denied");
+    assert_eq!(page.events[0].diagnostic, "no_project");
+    assert_eq!(page.events[1].summary, "generation=7 bytes=4");
+    for event in &page.events {
+        assert_eq!(event.request, "91");
+        assert_eq!(event.source, "script");
+        assert_eq!(event.task, page.events[0].task);
+        assert!(!event.incomplete);
+    }
+    assert!(
+        !serde_json::to_string(&page)
+            .unwrap()
+            .contains("private details")
+    );
+    drop(history);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -121,6 +121,17 @@ tokio::task_local! { static CURRENT: Trace; }
 pub(crate) fn current() -> Option<Trace> {
     CURRENT.try_with(Clone::clone).ok()
 }
+/// 在创建子任务时捕获当前跟踪上下文，终态仍由持有 RPC 的任务记录。
+pub(crate) fn inherit<T>(work: impl Future<Output = T>) -> impl Future<Output = T> {
+    let trace = current();
+    async move {
+        match trace {
+            Some(trace) => CURRENT.scope(trace, work).await,
+            None => work.await,
+        }
+    }
+}
+
 pub(crate) fn step(phase: &'static str, summary: impl Into<String>) {
     if let Some(trace) = current() {
         trace.step(phase, summary);
@@ -225,6 +236,7 @@ fn finish_rpc(trace: &Trace, response: &axum::response::Response) {
 pub(crate) async fn script(
     history: Option<&History>,
     generation: u64,
+    intent_id: u32,
     bytes: usize,
     work: impl Future<Output = crate::script::IntentOutcome>,
 ) -> crate::script::IntentOutcome {
@@ -235,6 +247,7 @@ pub(crate) async fn script(
             proto::TaskEvent {
                 method: "Script/Intent".into(),
                 source: "script".into(),
+                request: intent_id.to_string(),
                 ..Default::default()
             },
         )

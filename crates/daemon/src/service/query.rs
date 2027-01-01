@@ -83,9 +83,11 @@ impl proto::session_server::Session for OpenApeService {
 
         let mut guard = link.exclusive().await?;
         self.state.interaction.check()?;
+        crate::history::step("execute", format!("read bytes={}", len.get()));
         let read = guard.read(address, len).await;
         drop(guard);
         let data = read.map_err(to_status)?;
+        crate::history::step("output", format!("bytes={}", data.len()));
         let channel = link.channel().unwrap_or_default().to_owned();
         Ok(Response::new(proto::ReadResponse {
             channel,

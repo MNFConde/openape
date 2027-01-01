@@ -37,9 +37,11 @@ impl proto::write_server::Write for OpenApeService {
                     )));
                 }
 
+                crate::history::step("parsed", format!("bytes={}", data.len()));
                 let mut guard = link.exclusive().await?;
                 let (_lease, actor) = self.authorize(token?).await?;
-                crate::history::step("execute", format!("write lease bytes={}", data.len()));
+                crate::history::step("lease", "write");
+                crate::history::step("execute", "write_one");
                 let written = guard
                     .write_one(&target, &data, &context.with_actor(actor))
                     .await
@@ -102,15 +104,33 @@ impl proto::write_server::Write for OpenApeService {
             .transpose()?;
         let page = u8::try_from(request.into_inner().page)
             .map_err(|_| Status::invalid_argument("页号超出 0..=255"))?;
+        crate::history::step(
+            "parsed",
+            if expected.is_some() {
+                "guarded"
+            } else {
+                "unconditional"
+            },
+        );
         let mut guard = link.exclusive().await?;
         let (_lease, _actor) = self.authorize(token?).await?;
-        if let Some(expected) = expected
-            && guard.cal_page().await.map_err(to_status)? != expected
-        {
-            return Err(Status::aborted("标定页基线已变化，未切换"));
+        crate::history::step("lease", "write");
+        if let Some(expected) = expected {
+            let matched = guard.cal_page().await.map_err(to_status)? == expected;
+            crate::history::step("baseline", if matched { "matched" } else { "conflict" });
+            if !matched {
+                return Err(Status::aborted("标定页基线已变化，未切换"));
+            }
         }
+        crate::history::step("execute", "set_cal_page");
         guard.set_cal_page(page).await.map_err(to_status)?;
+        crate::history::step("applied", "set_cal_page returned");
         let actual = guard.cal_page().await.map_err(to_status)?;
+        let matched = actual == page;
+        crate::history::step("readback", if matched { "matched" } else { "mismatch" });
+        if !matched {
+            crate::history::outcome(false, "page mismatch".into(), None);
+        }
         drop(guard);
         Ok(Response::new(proto::CalPageResponse {
             channel: link.channel().unwrap_or_default().to_owned(),
@@ -128,7 +148,7 @@ impl proto::write_server::Write for OpenApeService {
             .get::<Arc<crate::interaction::Permit>>()
             .cloned();
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        tokio::spawn(crate::history::inherit(async move {
             let result = async {
                 let token = crate::lease::token(&request);
                 let link = service.state.link().await;
@@ -156,6 +176,7 @@ impl proto::write_server::Write for OpenApeService {
 
                 let mut guard = link.exclusive().await?;
                 let (_lease, _actor) = service.authorize(token?).await?;
+                crate::history::step("lease", "write");
                 let original = guard.cal_page().await.map_err(to_status)?;
                 // 直到第一次切页前，客户端消失都应撤销请求。下发后由获准的任务独立收尾。
                 if sender.is_closed() {
@@ -167,18 +188,21 @@ impl proto::write_server::Write for OpenApeService {
                     service.state.interaction.check()?;
                 }
                 let mut pending = PageRestoreGuard(Some(&service.state.interaction));
+                crate::history::step("execute", "diff_pages");
                 let differences = guard.diff_pages(tree, reference, working, mode).await;
                 let restored = guard.set_cal_page(original).await.is_ok()
                     && matches!(guard.cal_page().await, Ok(page) if page == original);
                 if let Some(permit) = &permit {
                     permit.finish_batch(differences.is_ok() && restored, !restored);
                 }
+                crate::history::step("restore", format!("verified={restored}"));
                 if !restored {
                     return Err(Status::data_loss("原标定页恢复未确认，已隔离，请人工核查"));
                 }
                 pending.0 = None;
                 drop(guard);
                 let differences = differences.map_err(to_status)?;
+                crate::history::step("output", format!("differences={}", differences.len()));
 
                 Ok(Response::new(proto::PageDiffResponse {
                     reference_page: u32::from(reference),
@@ -198,7 +222,7 @@ impl proto::write_server::Write for OpenApeService {
             }
             .await;
             let _ = sender.send(result);
-        });
+        }));
         receiver
             .await
             .map_err(|_| Status::unknown("页比较中断，须核对当前标定页"))?
@@ -237,7 +261,10 @@ impl proto::write_server::Write for OpenApeService {
         let link = self.state.link().await;
         let mut guard = link.exclusive().await?;
         let (_lease, _actor) = self.authorize(token?).await?;
+        crate::history::step("lease", "write");
+        crate::history::step("execute", "unlock");
         guard.unlock().await.map_err(to_status)?;
+        crate::history::step("output", "unlocked");
         drop(guard);
         Ok(Response::new(proto::UnlockResponse {
             channel: link.channel().unwrap_or_default().to_owned(),

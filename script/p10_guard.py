@@ -10,6 +10,14 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED = {
+    "desktop_tool_inputs_match_registered_contracts",
+    "assist_feed::tests::stop_mid_snapshot_resumes_after_only_the_delivered_gap",
+    "assist_feed::tests::unchanged_truncated_snapshot_can_finish_without_heartbeat",
+    "pages::page_history_distinguishes_denial_conflict_success_and_lost_readback",
+    "pages::diff_pages_success_restores_original_page_without_writes",
+    "history::tests::rejected_script_intent_records_its_numeric_request_without_private_detail",
+    "business_history::desktop_cli_and_approved_mcp_commit_same_demo_change_and_share_history",
+    "business_history::occupied_demo_lease_rejects_all_three_sources_with_same_diagnostic_and_history",
     "tests::untrusted_parent_canary_is_not_shared",
     "tests::history_loss_visible_across_writers_and_reopen",
     "history::tests::business_refusal_over_successful_transport_is_failed",

@@ -340,6 +340,35 @@ async fn diff_pages_success_restores_original_page_without_writes() {
         downloads(&harness.trace).is_empty(),
         "只读页比较不得产生任何标定写入"
     );
+    let mut history = p::task_history_client::TaskHistoryClient::connect(harness.url.clone())
+        .await
+        .unwrap();
+    let page = history
+        .list(p::TaskQuery::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let phases = page
+        .events
+        .iter()
+        .rev()
+        .filter(|e| e.method == "Write/DiffPages")
+        .map(|e| e.phase.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        phases,
+        [
+            "received",
+            "authorized",
+            "dispatch",
+            "lease",
+            "execute",
+            "restore",
+            "output",
+            "done"
+        ]
+    );
+    drop((clients, history));
     harness.stop().await;
 }
 
@@ -492,4 +521,91 @@ async fn diff_pages_restore_failure_stays_closed_after_daemon_restart() {
         "持久闭锁下不得产生任何标定写入"
     );
     harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn page_history_distinguishes_denial_conflict_success_and_lost_readback() {
+    let ecu =
+        SimEcu::new(SimEcuConfig::default_ids()).with_scenario(SimScenario::new().with_fault(
+            // 旧页预检一次，首次切页两次核验，第二次切页完成底层核验后令 RPC 复核断链。
+            FaultPoint::once(CommandCode::GetCalPage, 4, ScenarioFault::Disconnect),
+        ));
+    let harness = start(ecu, "page-history").await;
+    let mut clients = connect_clients(&harness.url).await;
+    let mut history = p::task_history_client::TaskHistoryClient::connect(harness.url.clone())
+        .await
+        .unwrap();
+    let request = p::SetCalPageRequest { page: 1 };
+    let denied = clients.writer.set_cal_page(request).await.unwrap_err();
+    assert_eq!(denied.code(), Code::PermissionDenied);
+    let lease = clients
+        .lease_a
+        .acquire(actor("human"))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut stale = signed(request, &lease.token);
+    stale
+        .metadata_mut()
+        .insert("x-openape-expected-page", "1".parse().unwrap());
+    assert_eq!(
+        clients.writer.set_cal_page(stale).await.unwrap_err().code(),
+        Code::Aborted
+    );
+    assert_eq!(
+        clients
+            .writer
+            .set_cal_page(signed(request, &lease.token))
+            .await
+            .unwrap()
+            .into_inner()
+            .page,
+        1
+    );
+    clients
+        .writer
+        .set_cal_page(signed(p::SetCalPageRequest { page: 0 }, &lease.token))
+        .await
+        .expect_err("切页成功后回读断链");
+    let page = history
+        .list(p::TaskQuery::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let older = history
+        .list(p::TaskQuery {
+            before: page.events.last().unwrap().seq,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    drop((clients, history));
+    harness.stop().await;
+    assert!(!page.history_loss);
+    let mut paths = Vec::<Vec<&str>>::new();
+    for event in page
+        .events
+        .iter()
+        .chain(&older.events)
+        .rev()
+        .filter(|e| e.method == "Write/SetCalPage")
+    {
+        if event.step == 1 {
+            paths.push(Vec::new());
+        }
+        assert!(!event.incomplete);
+        paths.last_mut().unwrap().push(&event.phase);
+    }
+    let prefix = ["received", "authorized", "dispatch", "parsed"];
+    let expected: [&[&str]; 4] = [
+        &["denied"],
+        &["lease", "baseline", "failed"],
+        &["lease", "execute", "applied", "readback", "done"],
+        &["lease", "execute", "applied", "failed"],
+    ];
+    assert_eq!(paths.len(), expected.len());
+    for (steps, suffix) in paths.iter().zip(expected) {
+        assert_eq!(steps.strip_prefix(&prefix), Some(suffix));
+    }
 }
