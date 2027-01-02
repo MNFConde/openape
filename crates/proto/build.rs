@@ -7,13 +7,19 @@
 //! 字段名不另作处理：proto 里就写 snake_case，prost 生成的 Rust 字段便是
 //! snake_case，serde 默认按字段名序列化，正好与 CLI 既有输出一致。
 
+#[path = "build/registry.rs"]
+mod registry;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    registry::generate(&std::path::PathBuf::from(std::env::var("OUT_DIR")?))?;
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
         .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
         .compile_protos(&["proto/openape/v1/openape.proto"], &["proto"])?;
 
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build/registry.rs");
     println!("cargo:rerun-if-changed=proto/openape/v1/openape.proto");
     Ok(())
 }

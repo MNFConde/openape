@@ -178,7 +178,19 @@ impl DiagnosticHeaders {
     }
 }
 
-fn diagnostic_headers<'a>(header: impl Fn(&'static str) -> Option<&'a str>) -> DiagnosticHeaders {
+/// 控制事件专用投影，不读取诊断载荷、详情、目标名或重试说明。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutionSummary {
+    /// 只接受已知域段的有效编号。
+    pub code: Option<FaultCode>,
+    /// 缺失时仍需检查传输和业务结果。
+    pub execution: Option<ExecutionState>,
+    /// 摘要头存在却无法解析，不能据此宣称成功。
+    pub invalid: bool,
+}
+
+/// 从公开头中提取可用于日志和历史的执行信息。
+pub fn execution_summary<'a>(header: impl Fn(&'static str) -> Option<&'a str>) -> ExecutionSummary {
     let mut invalid = false;
     let code = parse_optional(
         header(DIAGNOSTIC_CODE_HEADER),
@@ -190,14 +202,27 @@ fn diagnostic_headers<'a>(header: impl Fn(&'static str) -> Option<&'a str>) -> D
         },
         &mut invalid,
     );
-    let severity = parse_optional(
-        header(DIAGNOSTIC_SEVERITY_HEADER),
-        parse_severity,
-        &mut invalid,
-    );
     let execution = parse_optional(
         header(DIAGNOSTIC_EXECUTION_HEADER),
         parse_execution,
+        &mut invalid,
+    );
+    ExecutionSummary {
+        code,
+        execution,
+        invalid,
+    }
+}
+
+fn diagnostic_headers<'a>(header: impl Fn(&'static str) -> Option<&'a str>) -> DiagnosticHeaders {
+    let ExecutionSummary {
+        code,
+        execution,
+        mut invalid,
+    } = execution_summary(&header);
+    let severity = parse_optional(
+        header(DIAGNOSTIC_SEVERITY_HEADER),
+        parse_severity,
         &mut invalid,
     );
     let recovery = parse_optional(
@@ -355,6 +380,35 @@ mod tests {
     fn decode_encoded(encoded: &EncodedDiagnostic, message: &str) -> Option<Diagnostic> {
         let summary = summary_for(encoded);
         decode_diagnostic(message, encoded.payload(), |key| summary.get(key).copied())
+    }
+
+    #[test]
+    fn execution_projection_reads_only_stable_fields() {
+        for diagnostic in diagnostics() {
+            let encoded = encode_diagnostic(&diagnostic);
+            let headers = summary_for(&encoded);
+            let observed = execution_summary(|name| {
+                assert!(matches!(
+                    name,
+                    DIAGNOSTIC_CODE_HEADER | DIAGNOSTIC_EXECUTION_HEADER
+                ));
+                headers.get(name).copied()
+            });
+            assert_eq!(observed.code, Some(diagnostic.code()));
+            assert_eq!(observed.execution, Some(diagnostic.execution()));
+            assert!(!observed.invalid);
+        }
+        let invalid = execution_summary(|name| {
+            Some(if name == DIAGNOSTIC_CODE_HEADER {
+                "5000"
+            } else {
+                "private"
+            })
+        });
+        assert!(invalid.invalid);
+        assert_eq!(invalid.code, None);
+        assert_eq!(invalid.execution, None);
+        assert!(!execution_summary(|_| None).invalid);
     }
 
     #[test]

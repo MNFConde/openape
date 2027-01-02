@@ -31,7 +31,7 @@ impl Store {
         Ok(Self(db))
     }
 
-    pub(super) fn append(&mut self, event: &proto::TaskEvent) -> Result<()> {
+    pub(super) fn append(&mut self, event: &proto::TaskEvent) -> Result<u64> {
         // 传输来源只作检索提示。外部传入的标识只有在本库确有对应审批时才保留。
         let mut sanitized;
         let event = if !event.parent.is_empty() && !self.0.prepare_cached(
@@ -57,7 +57,7 @@ impl Store {
         if seq % 512 == 0 && seq > 50_000 {
             self.prune(seq - 50_000)?;
         }
-        Ok(())
+        u64::try_from(seq).map_err(|_| rusqlite::Error::InvalidQuery)
     }
 
     pub(super) fn prune(&self, through: i64) -> Result<()> {

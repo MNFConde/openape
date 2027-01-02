@@ -5,7 +5,7 @@ use gpui::component::{
     button::Button,
     input::{Input, InputState},
 };
-use openape_desktop_source::history::TaskEvent;
+use openape_desktop_source::history::{Stage, TaskEvent, TimelineStep, timeline};
 use pages::Pages;
 
 struct Row {
@@ -14,10 +14,13 @@ struct Row {
     title: String,
     detail: String,
     alert: bool,
+    terminal: bool,
 }
 
-impl From<TaskEvent> for Row {
-    fn from(e: TaskEvent) -> Self {
+impl From<TimelineStep> for Row {
+    fn from(step: TimelineStep) -> Self {
+        let alert = step.needs_review();
+        let e = step.event;
         let mut detail = format!("{} ms (Unix) · {}", e.unix_ms, e.summary);
         for (label, value) in [
             ("父任务", e.parent),
@@ -29,9 +32,7 @@ impl From<TaskEvent> for Row {
                 detail.push_str(&format!(" · {label} {value}"));
             }
         }
-        let alert =
-            matches!(e.phase.as_str(), "failed" | "denied" | "unknown") || !e.diagnostic.is_empty();
-        let title = format!(
+        let mut title = format!(
             "#{} · 步骤 {} · {} · 累计 {} µs · {} · {}{}",
             e.seq,
             e.step,
@@ -45,7 +46,14 @@ impl From<TaskEvent> for Row {
                 ""
             }
         );
+        if let Some(us) = step.duration_us {
+            title.push_str(&format!(" · 本步 {us} µs"));
+        }
+        if step.discontinuity {
+            title.push_str(" · 步骤或计时不连续");
+        }
         Row {
+            terminal: matches!(step.stage, Stage::Terminal(_)),
             seq: e.seq,
             task: e.task,
             title,
@@ -55,26 +63,8 @@ impl From<TaskEvent> for Row {
     }
 }
 
-// 服务端给出任务累计用时。倒序页可能交错多个任务，不能用相邻两行直接相减。
 fn rows(events: Vec<TaskEvent>) -> Vec<Row> {
-    let mut previous = std::collections::HashMap::new();
-    let mut rows = Vec::with_capacity(events.len());
-    for event in events.into_iter().rev() {
-        let prior = previous.insert(event.task.clone(), (event.step, event.elapsed_us));
-        let start = match prior {
-            _ if event.step == 1 => Some(0),
-            Some((step, elapsed)) if step.checked_add(1) == Some(event.step) => Some(elapsed),
-            _ => None,
-        };
-        let duration = start.and_then(|time| event.elapsed_us.checked_sub(time));
-        let mut row = Row::from(event);
-        if let Some(us) = duration {
-            row.title.push_str(&format!(" · 本步 {us} µs"));
-        }
-        rows.push(row);
-    }
-    rows.reverse();
-    rows
+    timeline(events).into_iter().map(Row::from).collect()
 }
 
 pub(super) struct Timeline {
@@ -135,7 +125,11 @@ impl Workspace {
                         } else if panel.rows.is_empty() {
                             "暂无记录".into()
                         } else {
-                            format!("{} 条 · 按序号倒序", panel.rows.len())
+                            let terminal = panel.rows.iter().filter(|row| row.terminal).count();
+                            format!(
+                                "{} 条 · 本页 {terminal} 项终态 · 按序号倒序",
+                                panel.rows.len()
+                            )
                         };
                     }
                 }
@@ -266,10 +260,10 @@ impl Timeline {
 
 #[cfg(test)]
 mod tests {
-    use super::{Row, TaskEvent, rows};
+    use super::{TaskEvent, rows};
     #[test]
     fn failed_step_keeps_diagnostic_and_correlations() {
-        let row = Row::from(TaskEvent {
+        let row = rows(vec![TaskEvent {
             task: "batch-4".into(),
             step: 3,
             phase: "failed".into(),
@@ -284,7 +278,9 @@ mod tests {
             parent: "parent-5".into(),
             unix_ms: 12345,
             ..Default::default()
-        });
+        }])
+        .pop()
+        .unwrap();
         assert!(row.alert);
         assert_eq!(row.task, "batch-4");
         for field in ["步骤 3", "failed", "1709 µs", "Write", "MCP", "记录不完整"] {

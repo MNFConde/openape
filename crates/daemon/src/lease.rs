@@ -90,18 +90,92 @@ pub(crate) fn holder(view: &LeaseView) -> p::LeaseHolder {
     }
 }
 
-impl OpenApeService {
-    pub(crate) async fn authorize(
+/// 只有持有服务端租约簿锁并通过令牌校验的事务才可生成写入上下文。
+#[derive(Debug)]
+pub(crate) struct AuthorizedWrite<'a> {
+    book: tokio::sync::MutexGuard<'a, WriteLeaseBook>,
+    token: LeaseToken,
+    view: LeaseView,
+}
+
+// 只在首次可能改变设备时挂起。任务被取消也必须先闭锁，再释放持有的写权锁。
+pub(crate) struct PendingWrite<'a> {
+    gate: &'a crate::interaction::InteractionState,
+    origin: &'static str,
+    dispatched: bool,
+}
+
+impl<'a> PendingWrite<'a> {
+    pub(crate) fn page(gate: &'a crate::interaction::InteractionState) -> Self {
+        Self {
+            gate,
+            origin: "set_cal_page",
+            dispatched: true,
+        }
+    }
+
+    pub(crate) fn verified(mut self) {
+        self.dispatched = false;
+    }
+}
+
+impl Drop for PendingWrite<'_> {
+    fn drop(&mut self) {
+        if self.dispatched {
+            self.gate.quarantine_single(self.origin);
+        }
+    }
+}
+
+impl AuthorizedWrite<'_> {
+    pub(crate) async fn write_one(
         &self,
-        token: LeaseToken,
-    ) -> Result<(tokio::sync::MutexGuard<'_, WriteLeaseBook>, String), Status> {
+        gate: &crate::interaction::InteractionState,
+        session: &mut openape_session::Session,
+        target: &openape_cal_core::Variable,
+        bytes: &[u8],
+        context: &openape_session::WriteContext,
+        origin: &'static str,
+    ) -> Result<openape_session::write::Written, openape_diag::Fault> {
+        let mut pending = PendingWrite {
+            gate,
+            origin,
+            dispatched: false,
+        };
+        let receipt = session
+            .write_one_observed(target, bytes, &self.context(context), || {
+                pending.dispatched = true;
+            })
+            .await?;
+        pending.verified();
+        Ok(receipt)
+    }
+
+    pub(crate) fn context(
+        &self,
+        base: &openape_session::WriteContext,
+    ) -> openape_session::WriteContext {
+        base.with_lease(&self.view)
+    }
+
+    pub(crate) fn actor(&self) -> String {
+        self.view.audit_label()
+    }
+
+    pub(crate) fn recheck(&mut self) -> Result<(), Status> {
+        self.book
+            .authorize(&self.token, Instant::now())
+            .map_err(error)?;
+        Ok(())
+    }
+}
+
+impl OpenApeService {
+    pub(crate) async fn authorize(&self, token: LeaseToken) -> Result<AuthorizedWrite<'_>, Status> {
         let mut book = self.state.leases.lock().await;
-        self.state.interaction.check()?;
-        let owner = book
-            .authorize(&token, Instant::now())
-            .map_err(error)?
-            .audit_label();
-        Ok((book, owner))
+        self.state.interaction.check_write()?;
+        let view = book.authorize(&token, Instant::now()).map_err(error)?;
+        Ok(AuthorizedWrite { book, token, view })
     }
     async fn grant(
         &self,
@@ -133,12 +207,13 @@ impl OpenApeService {
             ));
         }
         let mut book = self.state.leases.lock().await;
-        let now = Instant::now();
+        self.state.interaction.check_write()?;
         let session = self
             .state
             .interaction
             .write_session(interaction.as_deref(), &actor)
             .await?;
+        let now = Instant::now();
         let mut grant = if take_over {
             book.take_over(actor, now)
         } else {

@@ -9,6 +9,7 @@ use openape_diag::{
     Diagnostic, Domain, ExecutionState, Fault, FaultCode, RecoveryState, RetryCondition, Severity,
     Target,
 };
+use openape_proto::registry::LocalTool;
 use openape_script::host::{HostConfig, IntentGate, StepOutcome};
 use openape_script::{
     ABI_VERSION, BatchIn, Capability, Code, DtoIn, Limits, LoadOptions, RawFrameIn, ScriptError,
@@ -162,64 +163,7 @@ pub fn mcp_server() -> i32 {
 }
 
 fn tool_list() -> Vec<serde_json::Value> {
-    let mut list = vec![
-        serde_json::json!({
-            "name": "script_capabilities",
-            "description": "查询脚本运行能力：后端、版本、ABI、资源上限与被禁用的逃逸接口",
-            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
-        }),
-        serde_json::json!({
-            "name": "script_check",
-            "description": "快速校验一份转移脚本源码：编译 + 初始化 + 跑一拍合成输入，返回分阶段诊断（稳定码、源位置、期望/实测、下一步）",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "source": {"type": "string", "description": "完整的 Lua 脚本源码"},
-                    "path": {"type": "string", "description": "或给出脚本文件路径"}
-                }
-            },
-        }),
-        serde_json::json!({
-            "name": "script_samples",
-            "description": "字段映射样例：端序/缩放、复用选择、私有 DTO、有限状态超时，附一份可运行的完整向量脚本",
-            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
-        }),
-        serde_json::json!({
-            "name": "script_verify",
-            "description": "把一份脚本放到共用适配向量上跑：端序/缩放、复用、私有 DTO、多 ODT、超时、畸形包。返回偏差的用例名与期望/实测",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "source": {"type": "string", "description": "完整的 Lua 脚本源码"},
-                    "path": {"type": "string", "description": "或给出脚本文件路径"}
-                }
-            },
-        }),
-        serde_json::json!({
-            "name": "script_probe",
-            "description": "只读探测 Lua 脚本：复用能力、限额、引擎和离线沙箱校验；只接收有界源码，不接受路径、不部署、不访问设备",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "source": {"type": "string", "minLength": 1, "maxLength": 262144}
-                },
-                "required": ["source"],
-                "additionalProperties": false
-            },
-        }),
-        serde_json::json!({
-            "name": "diagnostics_doctor",
-            "description": "执行默认无硬件本机自检：只枚举本机适配器并给出固定跳过项，不打开通道、不读取描述文件、不连接 daemon 或 ECU",
-            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
-        }),
-        serde_json::json!({
-            "name": "adapter_vector_cases",
-            "description": "列出共用适配向量用例与手算期望，便于对照自己要写的脚本",
-            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
-        }),
-    ];
-    list.extend(crate::assisted::tools());
-    list
+    openape_proto::registry::tools()
 }
 
 fn mcp_code(text: &str) -> &'static str {
@@ -263,11 +207,8 @@ impl ToolFailure {
         match failure {
             Failure::Text(text) => Self::from_text(text),
             Failure::Diagnostic(diagnostic) => {
-                let mcp_code = match (diagnostic.execution(), diagnostic.recovery()) {
-                    (ExecutionState::Rejected, RecoveryState::NotRequired) => "MCP_REJECTED",
-                    (ExecutionState::Partial, RecoveryState::Failed) => "MCP_RECOVERY_FAILED",
-                    _ => "MCP_UNKNOWN",
-                };
+                let mcp_code =
+                    openape_diag::approval::Completion::from_diagnostic(&diagnostic).failure_code();
                 Self {
                     text: format!("{mcp_code}: {diagnostic}"),
                     mcp_code,
@@ -369,7 +310,10 @@ impl ToolFailure {
         structured.insert(
             "auto_retry_allowed".to_owned(),
             serde_json::Value::Bool(
-                self.mcp_code != "MCP_UNKNOWN" && self.diagnostic.auto_retry_allowed(),
+                !openape_diag::approval::Completion::from_diagnostic(&self.diagnostic)
+                    .needs_verification()
+                    && self.mcp_code != "MCP_UNKNOWN"
+                    && self.diagnostic.auto_retry_allowed(),
             ),
         );
         serde_json::json!({
@@ -389,78 +333,10 @@ fn call_tool(request: &serde_json::Value) -> Result<String, ToolFailure> {
         .pointer("/params/arguments")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
-    match name {
-        "marker_preview"
-        | "workbench_group"
-        | "experiment_publish"
-        | "project_publish"
-        | "project_binding_preview"
-        | "project_descriptor_probe"
-        | "replay_report"
-        | "replay_analysis"
-        | "session_channels_list"
-        | "session_report"
-        | "memory_read"
-        | "calibration_audit_list"
-        | "calibration_page_get"
-        | "adapter_capabilities"
-        | "configuration_read"
-        | "adapter_config_effective"
-        | "adapter_config_transactions"
-        | "adapter_config_check"
-        | "recording_live_continuous"
-        | "recording_save_window"
-        | "recording_multi_track"
-        | "recording_playback_open"
-        | "session_channel_probe"
-        | "adapter_config_probe"
-        | "adapter_config_export"
-        | "session_connect"
-        | "session_disconnect"
-        | "project_load"
-        | "configuration_replace"
-        | "capture_set"
-        | "daq_events_switch"
-        | "project_a2l_export"
-        | "project_dbc_import"
-        | "project_cdf_import"
-        | "adapter_config_apply"
-        | "adapter_config_rollback"
-        | "workbench_calibration_panels"
-        | "workbench_portable_package"
-        | "session_interactive_lease"
-        | "session_write_lease"
-        | "session_dual_channel"
-        | "session_ecu_unlock"
-        | "calibration_page_set"
-        | "script_host_runtime"
-        | "calibration_raw_write"
-        | "calibration_dataset_restore"
-        | "script_intent_write"
-        | "session_health"
-        | "recording_sample_stream"
-        | "adapter_versioned_subscription"
-        | "telemetry_stream_values"
-        | "observation_stream_mixed"
-        | "diagnostics_metrics"
-        | "diagnostics_faults"
-        | "project_catalog"
-        | "daq_events_query"
-        | "task_history"
-        | "operation_history"
-        | "session_status"
-        | "calibration_batch_write"
-        | "calibration_write"
-        | "calibration_selection"
-        | "calibration_read_values"
-        | "calibration_prepare"
-        | "calibration_stage_preview"
-        | "calibration_page_diff"
-        | "calibration_dataset_diff"
-        | "workbench_pages"
-        | "workbench_selection"
-        | "workbench_timeline_cursors"
-        | "workbench_layout_export" => crate::assisted::call(
+    let unknown = || ToolFailure::from_text(format!("MCP_ARGUMENT: 未知工具 {name}"));
+    let entry = openape_proto::registry::by_tool(name).ok_or_else(unknown)?;
+    if entry.route.needs_approval() {
+        return crate::assisted::call(
             name,
             arguments,
             request
@@ -468,31 +344,32 @@ fn call_tool(request: &serde_json::Value) -> Result<String, ToolFailure> {
                 .filter(|v| v.is_number() || v.as_str().is_some_and(|s| s.len() <= 256))
                 .cloned(),
         )
-        .map_err(ToolFailure::from_assisted),
-        "script_capabilities"
-        | "script_samples"
-        | "adapter_vector_cases"
-        | "diagnostics_doctor" => {
-            if !arguments
-                .as_object()
-                .is_some_and(|object| object.is_empty())
-            {
-                return Err(ToolFailure::from_text(format!(
-                    "MCP_ARGUMENT: {name} 不接受参数"
-                )));
-            }
-            Ok(match name {
-                "script_capabilities" => capabilities(),
-                "script_samples" => samples(),
-                "adapter_vector_cases" => format!("{{\"cases\":[{}]}}", vector_case_entries()),
-                _ => doctor_snapshot(),
-            })
+        .map_err(ToolFailure::from_assisted);
+    }
+    let no_arguments = |run: fn() -> String| {
+        if arguments
+            .as_object()
+            .is_some_and(|object| object.is_empty())
+        {
+            Ok(run())
+        } else {
+            Err(ToolFailure::from_text(format!(
+                "MCP_ARGUMENT: {name} 不接受参数"
+            )))
         }
-        "script_probe" => {
+    };
+    match entry.local_tool.ok_or_else(unknown)? {
+        LocalTool::ScriptCapabilities => no_arguments(capabilities),
+        LocalTool::ScriptSamples => no_arguments(samples),
+        LocalTool::AdapterVectorCases => {
+            no_arguments(|| format!("{{\"cases\":[{}]}}", vector_case_entries()))
+        }
+        LocalTool::DiagnosticsDoctor => no_arguments(doctor_snapshot),
+        LocalTool::ScriptProbe => {
             let source = probe_source_argument(&arguments)?;
             Ok(probe(&source))
         }
-        "script_verify" => {
+        LocalTool::ScriptVerify => {
             let source = script_source(&arguments)?;
             match vectors::verify_script(&source) {
                 Ok(report) if report.is_ok() => Ok(report.to_json()),
@@ -504,16 +381,10 @@ fn call_tool(request: &serde_json::Value) -> Result<String, ToolFailure> {
                 Err(error) => Err(ToolFailure::from_script(&error)),
             }
         }
-        "script_check" => {
+        LocalTool::ScriptCheck => {
             let source = script_source(&arguments)?;
-            match check(&source) {
-                Ok(message) => Ok(message),
-                Err(error) => Err(ToolFailure::from_script(&error)),
-            }
+            check(&source).map_err(|error| ToolFailure::from_script(&error))
         }
-        other => Err(ToolFailure::from_text(format!(
-            "MCP_ARGUMENT: 未知工具 {other}"
-        ))),
     }
 }
 

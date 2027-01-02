@@ -175,3 +175,47 @@ fn local_probe_arguments_reject_paths_without_echo() {
         assert!(!detail.contains("://"));
     }
 }
+
+#[test]
+fn local_tools_reject_authority_arguments_and_unknown_names_before_execution() {
+    let mut names = Vec::new();
+    for entry in openape_proto::registry::ALL {
+        if entry.local_tool.is_none() {
+            assert_ne!(entry.route, openape_proto::registry::Route::Session);
+            continue;
+        }
+        assert_eq!(entry.route, openape_proto::registry::Route::Session);
+        assert_eq!(entry.effect, openape_proto::registry::Effect::Read);
+        assert!(
+            !entry.permissions.confirm
+                && !entry.permissions.interaction
+                && !entry.permissions.write
+        );
+        let name = entry.tool.expect("本机入口必须有工具名");
+        names.push(name);
+        let request = serde_json::json!({"params":{"name":name,
+            "arguments":{"source":vectors::VECTOR_SCRIPT,"write_lease":"must-not-leak"}}});
+        let error = call_tool(&request).expect_err("拒绝附加权限");
+        assert_eq!(error.mcp_code, "MCP_ARGUMENT", "{name}");
+        assert!(!error.text.contains("must-not-leak"));
+    }
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "adapter_vector_cases",
+            "diagnostics_doctor",
+            "script_capabilities",
+            "script_check",
+            "script_probe",
+            "script_samples",
+            "script_verify"
+        ]
+    );
+    for name in ["script_probe ", "script_execute", "Script_Check", ""] {
+        let request = serde_json::json!({"params":{"name":name}});
+        let error = call_tool(&request).expect_err("未登记工具必须拒绝");
+        assert_eq!(error.mcp_code, "MCP_ARGUMENT");
+        assert!(error.text.contains("未知工具"));
+    }
+}

@@ -25,7 +25,16 @@ use tokio::{
 
 /// 显式人工批准后复用原回环连接发送脱敏协作事件。
 pub mod assist_feed;
+mod completion;
+mod dispatch;
 pub use crate::calibration_tools::CalibrationApproval;
+pub use completion::{DeliveryError, Receipt};
+pub use dispatch::{
+    BindingApprovalSnapshot, CalibrationContext, Decision, DispatchFailure, FrozenInputs, Grant,
+    Refusal,
+};
+use openape_diag::approval::Completion;
+use openape_proto::registry::{Effect, by_id};
 
 /// 将审批摘要转换成带来源、权限与差异的协作意图。
 pub fn assist_intent(
@@ -36,14 +45,12 @@ pub fn assist_intent(
     mut parameters: Vec<Parameter>,
     change: Option<(&str, f64, f64)>,
 ) -> takeover::Intent {
-    let write = matches!(
-        capability,
-        "calibration.scalar_write"
-            | "calibration.batch_write"
-            | "calibration.raw_write"
-            | "calibration.dataset_restore"
-            | "script.intent_write"
-    );
+    let declared = by_id(capability);
+    // 兼容旧调用传递的导出提示，已登记的请求不接受外部覆盖执行类别。
+    let effect = declared.map_or(if report { Effect::Local } else { Effect::Read }, |cap| {
+        cap.effect
+    });
+    let write = effect == Effect::Write;
     let targets = if let Some((symbol, expected, value)) = change {
         parameters.push(Parameter::new("symbol", symbol));
         parameters.push(Parameter::new("expected", expected.to_string()));
@@ -59,80 +66,17 @@ pub fn assist_intent(
     } else {
         Vec::new()
     };
-    let steps = if write {
-        vec![Step::new("人工确认后执行标定写入", StepKind::Write)]
-    } else if capability == "calibration.page_diff" {
-        vec![Step::new(
-            "切换标定页取样，恢复并回读原页",
-            StepKind::PageSwitch,
-        )]
-    } else if capability == "calibration.selection" {
-        vec![Step::new("审批后载入各页标定选量", StepKind::Local)]
-    } else if capability == "workbench.marker_preview" {
-        vec![Step::new("人工确认后定位当前图表标记", StepKind::Local)]
-    } else if matches!(
-        capability,
-        "recording.live_continuous"
-            | "recording.save_window"
-            | "recording.multi_track"
-            | "recording.playback_open"
-    ) {
-        vec![Step::new("按审批快照操作本机录制", StepKind::Local)]
-    } else if matches!(
-        capability,
-        "session.connect"
-            | "session.disconnect"
-            | "project.load"
-            | "capture.set"
-            | "calibration.page_set"
-            | "session.ecu_unlock"
-            | "session.write_lease"
-            | "session.interactive_lease"
-            | "script.host_runtime"
-            | "adapter.config_apply"
-            | "adapter.config_rollback"
-            | "configuration.replace"
-            | "daq.events.switch"
-    ) {
-        vec![Step::new(
-            "按审批内容变更主通道，未确认时禁止重试",
-            StepKind::Control,
-        )]
-    } else if matches!(
-        capability,
-        "workbench.calibration_panels" | "workbench.portable_package"
-    ) {
-        vec![Step::new(
-            "人工确认后操作本机网格或导入工程",
-            StepKind::Local,
-        )]
-    } else if capability == "workbench.group" {
-        vec![Step::new("人工确认后调整当前工况视图", StepKind::Local)]
-    } else if capability == "project.binding_preview" {
-        vec![Step::new("人工确认后共享只读绑定预览", StepKind::Local)]
-    } else if capability == "project.a2l_export" {
-        vec![Step::new("共享 ELF 符号及地址并导出 A2L", StepKind::Local)]
-    } else if capability == "project.descriptor_probe" {
-        vec![Step::new(
-            "人工确认后探测已选描述文件内存快照",
-            StepKind::Local,
-        )]
-    } else if capability == "workbench.layout_export" {
-        vec![Step::new("人工确认后共享布局导出脱敏预览", StepKind::Local)]
-    } else if capability == "session.operation_history" {
-        vec![Step::new("人工确认后共享协作摘要", StepKind::Local)]
-    } else if capability == "replay.analysis" {
-        vec![Step::new("人工确认后读取离线分析摘要", StepKind::Local)]
-    } else if matches!(
-        capability,
-        "calibration.stage_preview" | "calibration.dataset_diff"
-    ) {
-        vec![Step::new("人工确认后只读试算标定结果", StepKind::Local)]
-    } else if report {
-        vec![Step::new("人工确认后导出文件", StepKind::Local)]
-    } else {
-        vec![Step::new("人工确认后执行本机查询", StepKind::Read)]
+    let (kind, label) = match effect {
+        Effect::Write => (StepKind::Write, "人工确认后执行标定写入"),
+        Effect::PageSwitch => (StepKind::PageSwitch, "切换标定页取样，恢复并回读原页"),
+        Effect::Control => (StepKind::Control, "按审批内容变更主通道，未确认时禁止重试"),
+        Effect::Local => (StepKind::Local, "人工确认后导出文件"),
+        Effect::Read => (StepKind::Read, "人工确认后执行本机查询"),
     };
+    let steps = vec![Step::new(
+        declared.and_then(|cap| cap.step).unwrap_or(label),
+        kind,
+    )];
     takeover::Intent {
         task: TaskId::new(id),
         operation: OperationId::new(id),
@@ -160,6 +104,40 @@ pub fn assist_intent(
         ),
         steps,
     }
+}
+
+fn query_kind(action: &AssistedAction) -> Option<crate::assist_read::ReadKind> {
+    use crate::assist_read::ReadKind;
+    match action {
+        AssistedAction::DaqEventsQuery {} => Some(ReadKind::DaqEventsQuery),
+        AssistedAction::ProjectCatalog {} => Some(ReadKind::ProjectCatalog),
+        AssistedAction::DiagnosticsFaults {} => Some(ReadKind::DiagnosticsFaults),
+        AssistedAction::DiagnosticsMetrics {} => Some(ReadKind::DiagnosticsMetrics),
+        AssistedAction::SessionChannelsList {} => Some(ReadKind::SessionChannelsList),
+        AssistedAction::SessionReport {} => Some(ReadKind::SessionReport),
+        AssistedAction::CalibrationAuditList {} => Some(ReadKind::CalibrationAuditList),
+        AssistedAction::CalibrationPageGet {} => Some(ReadKind::CalibrationPageGet),
+        AssistedAction::AdapterCapabilities {} => Some(ReadKind::AdapterCapabilities),
+        AssistedAction::ConfigurationRead {} => Some(ReadKind::ConfigurationRead),
+        AssistedAction::AdapterConfigEffective {} => Some(ReadKind::AdapterConfigEffective),
+        AssistedAction::AdapterConfigTransactions {} => Some(ReadKind::AdapterConfigTransactions),
+        AssistedAction::AdapterConfigExport {} => Some(ReadKind::AdapterConfigExport),
+        AssistedAction::SessionHealth {} => Some(ReadKind::SessionHealth),
+        AssistedAction::RecordingSampleStream {} => Some(ReadKind::RecordingSampleStream),
+        AssistedAction::AdapterVersionedSubscription {} => {
+            Some(ReadKind::AdapterVersionedSubscription)
+        }
+        AssistedAction::TelemetryStreamValues {} => Some(ReadKind::TelemetryStreamValues),
+        AssistedAction::ObservationStreamMixed {} => Some(ReadKind::ObservationStreamMixed),
+        _ => None,
+    }
+}
+
+/// 顺序和按钮标题在能力清单中登记。参数化内存查询不能进入无参按钮。
+pub fn query_buttons() -> impl Iterator<Item = (crate::assist_read::ReadKind, &'static str)> {
+    openape_proto::registry::QUERIES
+        .iter()
+        .filter_map(|(action, label)| query_kind(action).map(|kind| (kind, *label)))
 }
 
 impl Intent {
@@ -269,6 +247,8 @@ fn watch_peer_control(
 /// 尚未执行的请求。由界面持有，关闭即拒绝。
 pub struct Intent {
     action: AssistedAction,
+    completion: Option<oneshot::Sender<Completion>>,
+    proposal: Arc<std::sync::OnceLock<OperationId>>,
     commits: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     timed_commits: Option<tokio::sync::mpsc::UnboundedSender<(Option<u64>, String)>>,
     non_success_events: Option<tokio::sync::mpsc::UnboundedSender<TimelineEvent>>,
@@ -280,36 +260,11 @@ pub struct Intent {
 
 impl Intent {
     fn read_kind(&self) -> Option<crate::assist_read::ReadKind> {
-        use crate::assist_read::ReadKind;
-        match &self.action {
-            AssistedAction::DaqEventsQuery {} => Some(ReadKind::DaqEventsQuery),
-            AssistedAction::ProjectCatalog {} => Some(ReadKind::ProjectCatalog),
-            AssistedAction::DiagnosticsFaults {} => Some(ReadKind::DiagnosticsFaults),
-            AssistedAction::DiagnosticsMetrics {} => Some(ReadKind::DiagnosticsMetrics),
-            AssistedAction::SessionChannelsList {} => Some(ReadKind::SessionChannelsList),
-            AssistedAction::SessionReport {} => Some(ReadKind::SessionReport),
-            AssistedAction::CalibrationAuditList {} => Some(ReadKind::CalibrationAuditList),
-            AssistedAction::CalibrationPageGet {} => Some(ReadKind::CalibrationPageGet),
-            AssistedAction::AdapterCapabilities {} => Some(ReadKind::AdapterCapabilities),
-            AssistedAction::ConfigurationRead {} => Some(ReadKind::ConfigurationRead),
-            AssistedAction::AdapterConfigEffective {} => Some(ReadKind::AdapterConfigEffective),
-            AssistedAction::AdapterConfigTransactions {} => {
-                Some(ReadKind::AdapterConfigTransactions)
-            }
-            AssistedAction::AdapterConfigExport {} => Some(ReadKind::AdapterConfigExport),
-            AssistedAction::SessionHealth {} => Some(ReadKind::SessionHealth),
-            AssistedAction::RecordingSampleStream {} => Some(ReadKind::RecordingSampleStream),
-            AssistedAction::AdapterVersionedSubscription {} => {
-                Some(ReadKind::AdapterVersionedSubscription)
-            }
-            AssistedAction::TelemetryStreamValues {} => Some(ReadKind::TelemetryStreamValues),
-            AssistedAction::ObservationStreamMixed {} => Some(ReadKind::ObservationStreamMixed),
-            AssistedAction::MemoryRead { address, len } => {
-                openape_proto::parse_memory_read_address(address)
-                    .map(|address| ReadKind::MemoryRead { address, len: *len })
-            }
-            _ => None,
+        if let AssistedAction::MemoryRead { address, len } = &self.action {
+            return openape_proto::parse_memory_read_address(address)
+                .map(|address| crate::assist_read::ReadKind::MemoryRead { address, len: *len });
         }
+        query_kind(&self.action)
     }
 
     /// 只在回环地址监听，接到第一个请求即撤销监听。
@@ -357,15 +312,6 @@ impl Intent {
         }
         let action: AssistedAction = serde_json::from_str(&line).map_err(|e| e.to_string())?;
         openape_proto::validate_view_action(&action)?;
-        if let AssistedAction::CalibrationWrite { symbol, .. } = &action
-            && (symbol.is_empty()
-                || symbol.len() > 64
-                || !symbol
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || "_.".contains(c)))
-        {
-            return Err("标量名须为 1～64 字节的字母、数字、下划线或点".into());
-        }
         if let AssistedAction::ProjectBindingPreview { channels, objects } = &action {
             crate::project::DeviceRemap::parse(channels, objects)
                 .map_err(|error| format!("MCP_ARGUMENT: 绑定映射无效：{error}"))?;
@@ -374,6 +320,8 @@ impl Intent {
             action,
             commits: None,
             timed_commits: None,
+            completion: None,
+            proposal: Arc::default(),
             non_success_events: None,
             socket: socket.into_std().map_err(|e| e.to_string())?,
             script: None,
@@ -799,113 +747,7 @@ impl Intent {
 
     /// 清单中的稳定标识，取自已验证的请求类型。
     pub fn capability(&self) -> &'static str {
-        match self.action {
-            AssistedAction::MarkerPreview { .. } => "workbench.marker_preview",
-            AssistedAction::CalibrationSelection { .. } => "calibration.selection",
-            AssistedAction::CalibrationReadValues { .. } => "calibration.read_values",
-            AssistedAction::CalibrationPrepare {} => "calibration.prepare",
-            AssistedAction::CalibrationStagePreview { .. } => "calibration.stage_preview",
-            AssistedAction::CalibrationPageDiff { .. } => "calibration.page_diff",
-            AssistedAction::CalibrationDatasetDiff { .. } => "calibration.dataset_diff",
-            AssistedAction::WorkbenchGroup { .. } => "workbench.group",
-            AssistedAction::RecordingLiveContinuous { .. } => "recording.live_continuous",
-            AssistedAction::RecordingSaveWindow { .. } => "recording.save_window",
-            AssistedAction::RecordingMultiTrack { .. } => "recording.multi_track",
-            AssistedAction::RecordingPlaybackOpen { .. } => "recording.playback_open",
-            AssistedAction::SessionChannelProbe { .. } => "session.channel.probe",
-            AssistedAction::AdapterConfigProbe { .. } => "adapter.config_probe",
-            AssistedAction::AdapterConfigExport { .. } => "adapter.config_export",
-            AssistedAction::SessionConnect { .. } => "session.connect",
-            AssistedAction::SessionDisconnect { .. } => "session.disconnect",
-            AssistedAction::ProjectLoad { .. } => "project.load",
-            AssistedAction::ConfigurationReplace { .. } => "configuration.replace",
-            AssistedAction::CaptureSet { .. } => "capture.set",
-            AssistedAction::DaqEventsSwitch { .. } => "daq.events.switch",
-            AssistedAction::ProjectA2lExport { .. } => "project.a2l_export",
-            AssistedAction::ProjectDbcImport { .. } => "project.dbc_import",
-            AssistedAction::ProjectCdfImport { .. } => "project.cdf_import",
-            AssistedAction::AdapterConfigApply { .. } => "adapter.config_apply",
-            AssistedAction::AdapterConfigRollback { .. } => "adapter.config_rollback",
-            AssistedAction::WorkbenchCalibrationPanels { .. } => "workbench.calibration_panels",
-            AssistedAction::WorkbenchPortablePackage { .. } => "workbench.portable_package",
-            AssistedAction::SessionInteractiveLease { .. } => "session.interactive_lease",
-            AssistedAction::SessionWriteLease { .. } => "session.write_lease",
-            AssistedAction::SessionDualChannel { .. } => "session.dual_channel",
-            AssistedAction::SessionEcuUnlock { .. } => "session.ecu_unlock",
-            AssistedAction::CalibrationPageSet { .. } => "calibration.page_set",
-            AssistedAction::ScriptHostRuntime { .. } => "script.host_runtime",
-            AssistedAction::CalibrationRawWrite { .. } => "calibration.raw_write",
-            AssistedAction::CalibrationDatasetRestore { .. } => "calibration.dataset_restore",
-            AssistedAction::ScriptIntentWrite { .. } => "script.intent_write",
-            AssistedAction::ExperimentPublish {} => "experiment.publish",
-            AssistedAction::ProjectPublish {} => "project.publish",
-            AssistedAction::ProjectBindingPreview { .. } => "project.binding_preview",
-            AssistedAction::ProjectDescriptorProbe {} => "project.descriptor_probe",
-            AssistedAction::WorkbenchLayoutExport {} => "workbench.layout_export",
-            AssistedAction::ReplayReport {} => "replay.report",
-            AssistedAction::ReplayAnalysis {} => "replay.analysis",
-            AssistedAction::TaskHistory { .. } => "session.task_history",
-            AssistedAction::OperationHistory { .. } => "session.operation_history",
-            AssistedAction::WorkbenchPages { .. } => "workbench.pages",
-            AssistedAction::WorkbenchSelection { .. } => "workbench.selection",
-            AssistedAction::WorkbenchTimelineCursors { .. } => "workbench.timeline_cursors",
-            AssistedAction::SessionChannelsList {} => {
-                crate::assist_read::ReadKind::SessionChannelsList.capability()
-            }
-            AssistedAction::SessionReport {} => {
-                crate::assist_read::ReadKind::SessionReport.capability()
-            }
-            AssistedAction::MemoryRead { .. } => "memory.read",
-            AssistedAction::CalibrationAuditList {} => {
-                crate::assist_read::ReadKind::CalibrationAuditList.capability()
-            }
-            AssistedAction::CalibrationPageGet {} => {
-                crate::assist_read::ReadKind::CalibrationPageGet.capability()
-            }
-            AssistedAction::AdapterCapabilities {} => {
-                crate::assist_read::ReadKind::AdapterCapabilities.capability()
-            }
-            AssistedAction::ConfigurationRead {} => {
-                crate::assist_read::ReadKind::ConfigurationRead.capability()
-            }
-            AssistedAction::AdapterConfigEffective {} => {
-                crate::assist_read::ReadKind::AdapterConfigEffective.capability()
-            }
-            AssistedAction::AdapterConfigTransactions {} => {
-                crate::assist_read::ReadKind::AdapterConfigTransactions.capability()
-            }
-            AssistedAction::AdapterConfigCheck { .. } => "adapter.config_check",
-            AssistedAction::SessionHealth {} => {
-                crate::assist_read::ReadKind::SessionHealth.capability()
-            }
-            AssistedAction::RecordingSampleStream {} => {
-                crate::assist_read::ReadKind::RecordingSampleStream.capability()
-            }
-            AssistedAction::AdapterVersionedSubscription {} => {
-                crate::assist_read::ReadKind::AdapterVersionedSubscription.capability()
-            }
-            AssistedAction::TelemetryStreamValues {} => {
-                crate::assist_read::ReadKind::TelemetryStreamValues.capability()
-            }
-            AssistedAction::ObservationStreamMixed {} => {
-                crate::assist_read::ReadKind::ObservationStreamMixed.capability()
-            }
-            AssistedAction::DiagnosticsMetrics {} => {
-                crate::assist_read::ReadKind::DiagnosticsMetrics.capability()
-            }
-            AssistedAction::DiagnosticsFaults {} => {
-                crate::assist_read::ReadKind::DiagnosticsFaults.capability()
-            }
-            AssistedAction::ProjectCatalog {} => {
-                crate::assist_read::ReadKind::ProjectCatalog.capability()
-            }
-            AssistedAction::DaqEventsQuery {} => {
-                crate::assist_read::ReadKind::DaqEventsQuery.capability()
-            }
-            AssistedAction::SessionStatus {} => "session.status",
-            AssistedAction::CalibrationBatchWrite { .. } => "calibration.batch_write",
-            AssistedAction::CalibrationWrite { .. } => "calibration.scalar_write",
-        }
+        self.action.definition().id
     }
 
     /// 解析请求携带的显式绑定映射；路径不在协议参数中。
@@ -1087,6 +929,7 @@ impl Intent {
             let channel = self
                 .selection_channel()
                 .ok_or("MCP_ARGUMENT: 请求类型错误")?;
+            openape_proto::validate_selection_channel(channel)?;
             if &crate::project::Layout::capture(data) != snapshot {
                 return Err("MCP_STOP: 工况或选量已改变，需重新审批".into());
             }
@@ -1882,6 +1725,11 @@ impl Intent {
         mut result: Result<String, String>,
         diagnostic: Option<Diagnostic>,
     ) -> Result<String, String> {
+        let mut outcome = completion::classify(
+            result.as_ref().err().map(String::as_str),
+            diagnostic.as_ref(),
+            self.action.definition().effect,
+        );
         // 文件系统错误可能带有绝对路径，详细信息只留给本机操作者。
         let wire = match &result {
             Err(error)
@@ -1904,6 +1752,7 @@ impl Intent {
                     .iter()
                     .any(|code| error.starts_with(code)) =>
             {
+                outcome = Completion::Unknown;
                 Err("MCP_UNKNOWN: 文件操作未确认，请在桌面检查结果，禁止自动重试")
             }
             other => other.as_ref().map_err(String::as_str),
@@ -1917,30 +1766,12 @@ impl Intent {
                 .map(|change| change.symbol.as_str())
                 .collect::<Vec<_>>();
             let public = source.for_assisted_batch(&approved_symbols);
-            if (matches!(
-                source.execution(),
-                ExecutionState::Partial | ExecutionState::Unknown
-            ) || !matches!(
-                source.recovery(),
-                RecoveryState::NotRequired | RecoveryState::Completed
-            )) && let Err(message) = &mut result
-            {
-                *message = format!("MCP_UNKNOWN: {message}");
-            }
+            completion::protect_legacy_result(outcome, result.as_mut().err());
             serde_json::to_vec(&Result::<(), _>::Err(public))
         } else if let (Err(_), Some(diagnostic), Some((symbol, _, _))) =
             (&wire, diagnostic, self.scalar_change())
         {
-            let unsafe_to_retry = matches!(
-                diagnostic.execution(),
-                ExecutionState::Unknown | ExecutionState::Partial
-            ) || !matches!(
-                diagnostic.recovery(),
-                RecoveryState::NotRequired | RecoveryState::Completed
-            );
-            if unsafe_to_retry && let Err(message) = &mut result {
-                *message = format!("MCP_UNKNOWN: {message}");
-            }
+            completion::protect_legacy_result(outcome, result.as_mut().err());
             // 桌面保留核查码，协作端只获取本次批准的标量和可公开的诊断字段。
             let public = diagnostic.for_assisted_scalar(symbol);
             serde_json::to_vec(&Result::<(), _>::Err(public))
@@ -1956,6 +1787,9 @@ impl Intent {
             Ok(Ok(()))
         ) {
             return Err(format!("MCP_DISCONNECTED: 回执未送达，请核对 {result:?}"));
+        }
+        if let Some(sender) = self.completion {
+            let _ = sender.send(outcome);
         }
         result
     }

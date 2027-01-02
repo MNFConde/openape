@@ -97,7 +97,7 @@ impl OpenApeService {
                 // （`role() == None`），沿用既有 `WriteMemory` 的按地址口径。
                 && variable.role() != Some(openape_cal_core::Role::Measurement)
         });
-        let Some(target) = target.cloned() else {
+        let Some(target) = target else {
             return reject(
                 "address_out_of_range",
                 format!(
@@ -105,6 +105,11 @@ impl OpenApeService {
                     intent.address
                 ),
             );
+        };
+        let semantic = active.as_ref().and_then(|p| p.a2l_tree.as_ref());
+        let target = match target::effective_target(target, semantic) {
+            Ok(target) if target.role() != Some(openape_cal_core::Role::Measurement) => target,
+            _ => return reject("address_out_of_range", "脚本目标只读或描述文件冲突".into()),
         };
         let Some(context) = self.state.write_context().cloned() else {
             return reject(
@@ -117,14 +122,21 @@ impl OpenApeService {
             Ok(guard) => guard,
             Err(status) => return reject("busy", status.message().to_owned()),
         };
-        let (_lease, actor) = match self.authorize(token.clone()).await {
+        let lease = match self.authorize(token.clone()).await {
             Ok(authorized) => authorized,
             Err(status) => return reject("permission_denied", status.message().to_owned()),
         };
         crate::history::step("authorized", "interaction + lease");
         crate::history::step("execute", "write_one");
-        match guard
-            .write_one(&target, &intent.data, &context.with_actor(actor))
+        match lease
+            .write_one(
+                &self.state.interaction,
+                &mut guard,
+                target,
+                &intent.data,
+                &context,
+                "script_intent",
+            )
             .await
         {
             Ok(written) => IntentOutcome::Executed {
@@ -149,7 +161,10 @@ fn classify_intent_fault(fault: openape_diag::Fault) -> crate::script::IntentOut
     let before_device = code.domain() == Domain::Session
         && matches!(
             code.get().saturating_sub(Domain::Session.code_base()),
-            session_seq::SNAPSHOT | session_seq::WRITE_LEN | session_seq::RANGE
+            session_seq::SNAPSHOT
+                | session_seq::WRITE_LEN
+                | session_seq::RANGE
+                | session_seq::LEASE_EXPIRED
         );
     let detail = fault.to_string();
     if before_device {
@@ -159,5 +174,43 @@ fn classify_intent_fault(fault: openape_diag::Fault) -> crate::script::IntentOut
         }
     } else {
         crate::script::IntentOutcome::Unconfirmed { detail }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::script::IntentOutcome;
+    use openape_session::seq;
+
+    #[test]
+    fn outcome_depends_on_dispatch_stage_even_with_identical_text() {
+        let classify = |code| {
+            classify_intent_fault(Fault::new(
+                FaultCode::from_const(Domain::Session, code),
+                Severity::Error,
+                "同一条提示",
+            ))
+        };
+        assert!(matches!(
+            classify(seq::LEASE_EXPIRED),
+            IntentOutcome::Rejected { .. }
+        ));
+        assert!(matches!(
+            classify(seq::WRITE_LEN),
+            IntentOutcome::Rejected { .. }
+        ));
+        assert!(matches!(
+            classify_intent_fault(Fault::new(
+                FaultCode::from_const(Domain::Xcp, openape_xcp::connection::seq::VERIFY),
+                Severity::Error,
+                "同一条提示"
+            )),
+            IntentOutcome::Unconfirmed { .. }
+        ));
+        assert!(matches!(
+            classify(seq::AUDIT),
+            IntentOutcome::Unconfirmed { .. }
+        ));
     }
 }

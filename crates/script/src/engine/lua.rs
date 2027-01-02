@@ -7,7 +7,7 @@
 //!
 //! - 只装 `STRING` / `MATH` / `TABLE` 三个标准库，`io`、`os`、`package`、
 //!   `debug`、`coroutine` 一律不装；
-//! - `load` / `loadfile` / `dofile` / `string.dump` 在实例建好后显式置空——
+//! - 每次建 VM 都只保留显式允许的全局名称，并禁止 `string.dump`——
 //!   脚本不能自造字节码再要求 VM 执行（那等于把外来字节码放进进程）；
 //! - 单次 `load` / `step` 有指令预算（按 N 条指令一次的计数钩子强制），
 //!   到顶即中断；堆内存有硬上限（Lua 分配器拒绝即报错）；
@@ -21,7 +21,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::cache::sha256_hex;
-use mlua::{Function, HookTriggers, Lua, LuaOptions, StdLib, Table, Value, VmState};
+use mlua::{HookTriggers, Lua, Table, Value, VmState};
+
+mod sandbox;
+use sandbox::{Entry, check_entry, new_vm};
 
 use crate::abi::{
     ABI_VERSION, ArtifactMeta, BatchIn, BatchOut, Code, InitConfig, Limits, LoadOptions, Phase,
@@ -62,16 +65,10 @@ pub struct LuaEngine {
 impl LuaEngine {
     /// 新建引擎实例。每次调用都是一个全新沙箱。
     ///
-    /// 建沙箱只能失败在分配器耗尽上——那种情况下整进程已经无法继续，因此这里
-    /// 显式 expect 并把理由写清楚，而不是悄悄退化成"没有沙箱"。
+    /// 初始 VM 建立或权限收敛失败时不可退化为无限制执行。
     #[allow(clippy::expect_used)]
     pub fn new() -> Self {
-        let lua = Lua::new_with(
-            StdLib::STRING | StdLib::MATH | StdLib::TABLE,
-            LuaOptions::default(),
-        )
-        .expect("建立 Lua 沙箱失败");
-        deny_escape_hatches(&lua);
+        let lua = new_vm().expect("建立 Lua 沙箱失败");
         Self {
             lua,
             instantiated: None,
@@ -158,12 +155,7 @@ impl LuaEngine {
             return Ok(());
         }
         // 换制品＝换沙箱：旧全局与旧函数一律不留。
-        let lua = Lua::new_with(
-            StdLib::STRING | StdLib::MATH | StdLib::TABLE,
-            LuaOptions::default(),
-        )
-        .map_err(|e| self.translate(Phase::Load, e))?;
-        deny_escape_hatches(&lua);
+        let lua = new_vm().map_err(|e| self.translate(Phase::Load, e))?;
         // 换沙箱必须同时换上限：新 Lua 不套 `set_memory_limit` 就是"没有上限"，
         // 脚本一个 `string.rep` 循环能把整台机器吃空（WSL 上表现为服务直接挂掉，
         // 而不是脚本报错）。这条与 `load()` 里的设置是同一件事的两个入口。
@@ -227,12 +219,7 @@ impl Engine for LuaEngine {
                 format!("{} 字节", source.len()),
             ));
         }
-        let lua = Lua::new_with(
-            StdLib::STRING | StdLib::MATH | StdLib::TABLE,
-            LuaOptions::default(),
-        )
-        .map_err(|e| self.translate(Phase::Load, e))?;
-        deny_escape_hatches(&lua);
+        let lua = new_vm().map_err(|e| self.translate(Phase::Load, e))?;
         lua.set_memory_limit(options.limits.memory_bytes)
             .map_err(|e| self.translate(Phase::Compile, e))?;
         self.lua = lua;
@@ -282,11 +269,7 @@ impl Engine for LuaEngine {
         self.limits = config.limits;
         self.ensure(artifact)?;
         self.arm_budget(config.limits.load_instructions);
-        let init: Function = self
-            .lua
-            .globals()
-            .get("init")
-            .map_err(|_| missing_entry("init"))?;
+        let init = Entry::Init.resolve(&self.lua)?;
         let table = self
             .lua
             .create_table()
@@ -331,11 +314,7 @@ impl Engine for LuaEngine {
     ) -> Result<BatchOut, ScriptError> {
         self.ensure(artifact)?;
         self.arm_budget(self.limits.step_instructions);
-        let step: Function = self
-            .lua
-            .globals()
-            .get("step")
-            .map_err(|_| missing_entry("step"))?;
+        let step = Entry::Step.resolve(&self.lua)?;
         let state_table = self
             .state_to_table(&state.entries)
             .map_err(|error| self.at_entry(error, Phase::Step))?;
@@ -690,47 +669,6 @@ impl LuaEngine {
         }
         Ok(intents)
     }
-}
-
-/// 把逃逸接口显式置空。`io`/`os`/`package`/`debug` 本来就没装，这里补掉 base
-/// 库里的动态加载入口与 `string.dump`。
-fn deny_escape_hatches(lua: &Lua) {
-    let globals = lua.globals();
-    for name in ["load", "loadstring", "loadfile", "dofile", "collectgarbage"] {
-        let _ = globals.set(name, Value::Nil);
-    }
-    if let Ok(string) = globals.get::<Table>("string") {
-        let _ = string.set("dump", Value::Nil);
-    }
-}
-
-/// 入口检查：`init` 与 `step` 必须都是函数。
-fn check_entry(lua: &Lua) -> Result<(), ScriptError> {
-    for name in ["init", "step"] {
-        let value: Value = lua.globals().get(name).map_err(|_| missing_entry(name))?;
-        if !matches!(value, Value::Function(_)) {
-            return Err(missing_entry(name));
-        }
-    }
-    Ok(())
-}
-
-fn missing_entry(name: &str) -> ScriptError {
-    ScriptError::new(
-        Phase::Compile,
-        Code::MissingEntry,
-        format!("缺少入口函数 {name}"),
-    )
-    .expect(
-        format!("全局函数 {name}(...)"),
-        match name {
-            "init" => "init(config)",
-            _ => "step(state, batch)",
-        },
-    )
-    .advice(format!(
-        "脚本必须在顶层定义 `function {name}(...)`，且 step 返回 (outputs, intents)"
-    ))
 }
 
 /// 从 mlua 错误文案里抠出行号。Lua 只给行，列固定 1。
