@@ -1,0 +1,33 @@
+[package]
+name = "openape-session"
+description = "编排引擎：协议、采集与会话状态"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+getrandom.workspace = true
+openape-format-dbc.workspace = true
+openape-format-mf4.workspace = true
+openape-bus.workspace = true
+openape-cal-core.workspace = true
+openape-diag.workspace = true
+openape-xcp.workspace = true
+openape-xcp-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+mf4-rs.workspace = true
+# 暂停握手用 tokio::time::pause() 加速，只在测试里需要 test-util。
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

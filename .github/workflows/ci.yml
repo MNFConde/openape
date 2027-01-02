@@ -1,0 +1,593 @@
+name: CI
+
+# 门禁口径的单一源是 .agents/rules/commit.md 的门禁流水线节：门禁 job 对应那节
+# 的命令，改门禁先改那节再改这里，顺序保持一致。`perf-smoke` 是 M5-19 L3 的
+# PR 基准冒烟，不属于提交门禁，脚本入口与口径见 script/scripts.md。
+# 不在本文件的：XCPlite 等外部构建件的互通测试（需要手工构建，
+# 见 script/scripts.md 台账）、真机抽验（档三，M5-08）。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_packages:
+        description: 在托管机验证两端 release 包，不执行候选准入
+        type: boolean
+        default: false
+      candidate:
+        description: 构建正式候选包并验证双端长测、桌面与准入证据
+        type: boolean
+        default: false
+      desktop:
+        description: 在隔离的 Windows 交互会话中验证本次构建
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Windows 重定向输出可能默认为 cp1252，健康检查和回归报告含中文。
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  p10-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: 增量门禁及负例
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python3 -B script/test_p10_guard.py
+          python3 -B script/test_perf_etw.py
+          base="$BEFORE"
+          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then base=HEAD^; fi
+          python3 -B script/p10_guard.py --base "$base" | tee p10-guard.json
+        shell: bash
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: p10-guard-${{ github.sha }}
+          path: p10-guard.json
+          if-no-files-found: error
+
+  gui-spike:
+    name: Windows 原型功能回归 ${{ matrix.gui }}
+    strategy:
+      fail-fast: false
+      matrix:
+        gui: [egui, cpui, gpui, nsh]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: rustup show
+      - run: python script/gui_spike.py ${{ matrix.gui }} test
+      - if: matrix.gui == 'egui'
+        name: 性能探针自测
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File script/gui_bench/Test-GuiBench.ps1
+
+  docs:
+    name: 文档三检查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: 链接 / frontmatter / 方案标记
+        run: |
+          python script/check-links.py
+          python script/check-frontmatter.py
+          python script/check-markers.py
+
+  lint:
+    needs: p10-guard
+    name: 格式化与 clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      # rust-toolchain.toml 是版本唯一源：这里不写死版本，交给 rustup 读文件
+      - name: 按 rust-toolchain.toml 装工具链
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-protoc
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: 验证桌面依赖边界
+        run: |
+          python3 -B script/check-ui-boundary.py
+          python3 -B script/test_ui_boundary.py
+      - name: 能力门禁正例与破坏性负例
+        run: |
+          set -euo pipefail
+          cargo build --locked -p openape-cli
+          python3 -B script/check-capabilities.py --openape target/debug/openape --require-complete-events
+          python3 -B script/test_check_capabilities.py
+      - uses: astral-sh/setup-uv@v6
+      - name: 双向验证 MF4 标准事件
+        run: |
+          cargo test --locked -p openape-format-mf4 --features asammdf-interop --test events asammdf_reads
+          OPENAPE_ASAMMDF_INTEROP=1 cargo test --locked -p openape-desktop-source --test live_recording marks_during_pause
+      - name: 验证会话层不依赖具体总线后端
+        run: |
+          tree=$(cargo tree -p openape-session --locked --prefix none)
+          if grep -E "^openape-bus-" <<< "$tree"; then exit 1; fi
+
+  test:
+    name: 测试（vcan 在环）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: 按 rust-toolchain.toml 装工具链
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-protoc
+      # 大量测试用 VcanGuard 建 vcan 链路，缺模块或缺 CAP_NET_ADMIN 时会静默
+      # 跳过——那正是"全绿掩盖没测"。所以这里缺模块直接失败，且下面还有
+      # 哨兵断言二次确认关键测试确实跑过。
+      - name: 载入 vcan 模块
+        run: |
+          if ! sudo modprobe vcan 2>/dev/null; then
+            echo "vcan 模块缺失，尝试装模块包"
+            sudo apt-get update || true
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)" || true
+            sudo depmod -a || true
+            sudo modprobe vcan
+          fi
+          ip link show type vcan >/dev/null && echo "vcan 就绪"
+      - name: 全量测试（以 root 跑，vcan 夹具要 CAP_NET_ADMIN）
+        run: |
+          set -o pipefail
+          sudo env \
+            "PATH=$PATH" \
+            "HOME=$HOME" \
+            "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            "CARGO_TERM_COLOR=always" \
+            cargo test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/test.log"
+      # root 跑测试会把这些目录写成 root 所有：不交还归属，缓存打包会因
+      # 权限被拒而整包失败（实测 tar exit 2）
+      - name: 交还 target 与 cargo 目录归属（缓存要能存）
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" target "$HOME/.cargo" "$HOME/.rustup" || true
+      - name: 确认 vcan 面没被静默跳过
+        run: |
+          status=0
+          for t in \
+            vcan_carries_frames_back_to_a_second_socket \
+            daq_frames_carry_the_signal_values \
+            read_returns_the_ecus_memory \
+            twenty_samples_reach_a_grpc_client
+          do
+            if grep -Eq "test $t \.\.\. ok" "$RUNNER_TEMP/test.log"; then
+              echo "ok: $t"
+            else
+              echo "::error::$t 没跑（vcan 夹具没起来？）——跳过会掩盖没测"
+              status=1
+            fi
+          done
+          exit $status
+
+  golden:
+    name: golden 基线
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: 按 rust-toolchain.toml 装工具链
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-protoc
+      - name: 校验夹具集合和 SHA-256
+        run: |
+          mkdir -p tmp
+          python3 script/check_golden.py --commit "$GITHUB_SHA" --report tmp/golden.json
+          python3 -m unittest discover -s script -p test_check_golden.py
+      # 档二 golden：比对不通过即红灯；门禁不设 OPENAPE_WRITE_GOLDEN
+      - name: 跑 golden 断言
+        run: |
+          set -e
+          cargo test --locked -p openape-format-a2l --test axis_binding_golden
+          cargo test --locked -p openape-format-cdf --test golden
+          cargo test --locked -p openape-format-elf --test golden_elf
+          cargo test --locked -p openape-format-mf4 --test golden
+          cargo test --locked -p openape-bus-replay --test golden
+      - name: 确认没有顺手改写 golden
+        run: git diff --exit-code
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: golden-${{ github.sha }}
+          path: tmp/golden.json
+          if-no-files-found: error
+
+  frontend:
+    name: 前端检查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+        working-directory: ui
+      - run: npm run build
+        working-directory: ui
+
+  audit:
+    name: 依赖审计
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      # audit-check 在有 informational 警告（unmaintained/unsound）时要写一条
+      # check run 汇总；没有这个权限它就报 "Resource not accessible by
+      # integration" 并把整 job 判红——审计结论本身是通过的。
+      checks: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  semver:
+    name: 契约 semver
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: 按 rust-toolchain.toml 装工具链
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-protoc
+      # 基线取 base 分支而非 crates.io：这些 crate 都没发布，check-release
+      # 会报 "not found in registry" 直接红（首跑实测）。rust-toolchain 设
+      # manual：用 rust-toolchain.toml 钉的那个，别被 action 换成最新 stable。
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          baseline-rev: origin/${{ github.base_ref }}
+          rust-toolchain: manual
+
+  perf-smoke:
+    name: 性能基准冒烟
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 按 rust-toolchain.toml 装工具链
+        run: rustup show
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-protoc
+      - name: 脚本单测
+        run: python3 -m unittest discover -s script -p 'test_*.py'
+      - name: 编译基准并验证四组结果
+        run: python3 script/perf-gate.py smoke
+
+  regression:
+    name: 回归 / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+        working-directory: ui
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/setup-protoc
+      - if: runner.os == 'Linux'
+        name: 取固定版本的 socketcand 测试服务
+        uses: actions/checkout@v5
+        with:
+          repository: linux-can/socketcand
+          ref: 6dd5d33d4645ab221e8cd265c08607366e21ddf1
+          path: tmp/socketcand
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        name: 编译回环测试所需的 socketcand
+        run: |
+          if ! command -v meson || ! command -v ninja; then
+            sudo apt-get update
+            sudo apt-get install -y meson ninja-build
+          fi
+          meson setup --buildtype=release tmp/socketcand/build tmp/socketcand
+          meson compile -C tmp/socketcand/build socketcand
+          test -x tmp/socketcand/build/src/socketcand
+      - if: runner.os == 'Linux'
+        run: |
+          if ! sudo modprobe vcan; then
+            sudo apt-get update
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe vcan
+          fi
+          sudo env "PATH=$PATH" "HOME=$HOME" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" python3 script/regression.py run
+      - name: 恢复 Linux 回归构建缓存归属
+        if: always() && runner.os == 'Linux'
+        run: |
+          for path in target "$HOME/.cargo"; do
+            if [ -d "$path" ]; then sudo chown -R "$(id -u):$(id -g)" "$path"; fi
+          done
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'protoc.zip'
+          Invoke-WebRequest https://github.com/protocolbuffers/protobuf/releases/download/v36.2/protoc-36.2-win64.zip -OutFile $archive
+          Expand-Archive $archive "$env:RUNNER_TEMP/protoc"
+          "$env:RUNNER_TEMP/protoc/bin" >> $env:GITHUB_PATH
+      - if: runner.os == 'Windows'
+        run: npm run build
+        working-directory: ui
+      - if: runner.os == 'Windows'
+        run: cargo check --workspace --exclude openape-bus-socketcan --all-targets --locked
+      - if: runner.os == 'Windows'
+        run: cargo clippy --workspace --exclude openape-bus-socketcan --all-targets --locked -- -D warnings
+      - if: runner.os == 'Windows'
+        run: cargo build --locked -p openape-daemon -p openape-ui-gpui -p openape-cli -p openape-script
+      - if: runner.os == 'Windows'
+        name: 启动 Windows daemon 并检查健康端点
+        run: python script/daemon-smoke.py
+      - if: runner.os == 'Windows'
+        run: python script/regression.py run
+      - if: runner.os == 'Linux'
+        run: cargo build --locked -p openape-daemon -p openape-cli -p openape-script
+      - name: 录制重开、资源短测和百次重连
+        shell: bash
+        run: |
+          python script/qualify.py prepare --root tmp/short --commit "$GITHUB_SHA"
+          python script/qualify.py soak --seconds 30 --root tmp/short --commit "$GITHUB_SHA"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: short-${{ runner.os }}
+          path: tmp/short/*.json
+      - name: 从回归构建生成可移植测试包并在临时目录启动
+        shell: bash
+        run: |
+          python script/package_release.py --bin-dir target/debug --out tmp/openape
+          tar -C tmp -czf "tmp/openape-${{ runner.os }}-$GITHUB_SHA.tar.gz" openape
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-debug-${{ runner.os }}-${{ github.sha }}
+          path: tmp/openape-*.tar.gz
+          if-no-files-found: error
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-${{ runner.os }}
+          path: tmp/regression/
+          if-no-files-found: error
+
+      - if: (inputs.candidate || inputs.release_packages) && github.ref == 'refs/heads/main'
+        name: 构建并验收本机 release 包
+        shell: bash
+        run: |
+          platform=linux
+          extra=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            platform=windows
+            extra=(-p openape-ui-gpui)
+          fi
+          cargo build --release --locked -p openape-daemon -p openape-cli -p openape-script "${extra[@]}"
+          python script/qualify.py prepare --release --root tmp/rc --commit "$GITHUB_SHA"
+          python script/package_release.py --bin-dir target/release --out "tmp/rc/$platform" --installation-report "tmp/rc/installation-$platform.json"
+          python script/qualify.py diagnostics --root tmp/rc --commit "$GITHUB_SHA"
+          tar -C tmp/rc -czf "tmp/rc-$platform.tar.gz" "diagnostics-$platform" "$platform" "tests-$platform" "installation-$platform.json"
+      - if: (inputs.candidate || inputs.release_packages) && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-${{ runner.os }}
+          path: tmp/rc-*.tar.gz
+          if-no-files-found: error
+
+  regression-summary:
+    needs: regression
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: regression-*
+          path: tmp/reports
+      - run: python3 script/regression.py aggregate --platform linux --platform windows --report-dir tmp/reports --expected-commit "$GITHUB_SHA" --output tmp/summary.json
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: summary
+          path: tmp/summary.json
+
+  desktop-smoke:
+    name: Windows 桌面与打包侧车
+    needs: [regression, regression-summary]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.desktop
+    runs-on: [self-hosted, windows, x64, openape-desktop]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: portable-debug-Windows-${{ github.sha }}
+          path: tmp/download
+      - name: 核验同一提交的便携包
+        shell: powershell
+        run: |
+          tar -C tmp -xzf "tmp/download/openape-Windows-$env:GITHUB_SHA.tar.gz"
+          if ($LASTEXITCODE -ne 0) { throw "Extraction failed" }
+          if ((Get-Content tmp/openape/COMMIT -Raw).Trim() -ne $env:GITHUB_SHA) { throw "Commit mismatch" }
+          python script/package_release.py --verify tmp/openape
+          if ($LASTEXITCODE -ne 0) { throw "Package verification failed" }
+      - name: 验证首帧、端口避让、重启、模拟写入和关闭
+        shell: powershell
+        run: ./script/desktop-smoke.ps1 -BinDir tmp/openape -OutputDirectory tmp/desktop-smoke -VerifyEditor -VerifyWorkspace
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-evidence-${{ github.sha }}
+          path: tmp/desktop-smoke/
+          if-no-files-found: error
+
+  endurance:
+    needs: regression
+    if: inputs.candidate && github.ref == 'refs/heads/main' && vars.OPENAPE_LONG_RUNNERS == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [Linux, Windows]
+    runs-on: [self-hosted, "${{ matrix.os }}", x64, openape-long]
+    timeout-minutes: 540
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-${{ matrix.os }}
+          path: tmp/rc
+      - shell: bash
+        run: |
+          tar -C tmp/rc -xzf tmp/rc/rc-*.tar.gz
+          python script/qualify.py soak --root tmp/rc --commit "$GITHUB_SHA"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: endurance-${{ matrix.os }}
+          path: |
+            tmp/rc/recording-*.json
+            tmp/rc/reconnect-*.json
+            tmp/rc/long-test-*.json
+          if-no-files-found: error
+
+  candidate-desktop:
+    needs: regression
+    if: inputs.candidate && github.ref == 'refs/heads/main' && vars.OPENAPE_LONG_RUNNERS == 'true'
+    runs-on: [self-hosted, windows, x64, openape-desktop]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-Windows
+          path: tmp/rc
+      - shell: powershell
+        run: |
+          tar -C tmp/rc -xzf tmp/rc/rc-windows.tar.gz
+          if ($LASTEXITCODE -ne 0) { throw 'Extraction failed' }
+          python script/package_release.py --verify tmp/rc/windows
+          if ($LASTEXITCODE -ne 0) { throw 'Package verification failed' }
+          python script/qualify.py desktop --root tmp/rc --commit $env:GITHUB_SHA
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-ui
+          path: |
+            tmp/rc/desktop.json
+            tmp/rc/desktop/*.png
+            tmp/rc/desktop/*.log
+
+  candidate-gate:
+    if: always() && inputs.candidate && github.ref == 'refs/heads/main'
+    needs: [docs, lint, test, golden, frontend, audit, gui-spike, regression, regression-summary, endurance, candidate-desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: regression-*
+          path: tmp/rc
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "{candidate-*,endurance-*,golden-*}"
+          path: tmp/rc
+          merge-multiple: true
+      - name: 汇总同提交证据，拒绝缺失或失败
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          for archive in tmp/rc/rc-*.tar.gz; do
+            if [ -f "$archive" ]; then tar -C tmp/rc -xzf "$archive"; fi
+          done
+          python script/qualify.py gate --root tmp/rc --commit "$GITHUB_SHA"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-summary
+          path: |
+            tmp/rc/manifest.json
+            tmp/rc/summary.json
+
+  web-smoke:
+    name: 独立 Web 浏览器回归
+    needs: regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/e2e/package-lock.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: portable-debug-Linux-${{ github.sha }}
+          path: tmp/download
+      - run: |
+          tar -C tmp -xzf "tmp/download/openape-Linux-$GITHUB_SHA.tar.gz"
+          test "$(cat tmp/openape/COMMIT)" = "$GITHUB_SHA"
+          npm ci --prefix ui/e2e --ignore-scripts
+          CHROME_BIN="$(command -v google-chrome)" npm --prefix ui/e2e test
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-failure
+          path: tmp/web-check-*/failure.png

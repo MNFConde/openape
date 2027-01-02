@@ -1,0 +1,8 @@
+[workspace]
+resolver = "3"
+members = ["harness", "rhai", "luau", "lua54", "luajit", "wasm"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"

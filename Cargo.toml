@@ -1,0 +1,154 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "vendor/a2ltool-dwarf"]
+
+[workspace.package]
+# 0.5.0：M5-30 给 XcpConnection 加了必填的 validate_daq/set_quirks，
+# 并改变 Session 的公开返回形态（公开面 breaking），
+# 0.x 阶段走 minor。cargo-semver-checks 认这个窗口。
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+authors = ["OpenAPE contributors"]
+
+[workspace.dependencies]
+# 内部 crate，按分档顺序排列（L0 → L5）；依赖只准向下
+openape-diag = { path = "crates/diag" }
+openape-cal-core = { path = "crates/cal-core" }
+openape-format-a2l = { path = "crates/format-a2l" }
+openape-format-dbc = { path = "crates/format-dbc" }
+openape-format-cdf = { path = "crates/format-cdf" }
+openape-format-elf = { path = "crates/format-elf" }
+openape-format-mf4 = { path = "crates/format-mf4" }
+openape-xcp-proto = { path = "crates/xcp-proto" }
+openape-proto = { path = "crates/proto" }
+openape-history = { path = "crates/history" }
+openape-bus = { path = "crates/bus" }
+openape-bus-socketcan = { path = "crates/bus-socketcan" }
+openape-bus-socketcand = { path = "crates/bus-socketcand" }
+openape-bus-replay = { path = "crates/bus-replay" }
+openape-bus-zlg = { path = "crates/bus-zlg" }
+openape-xcp = { path = "crates/xcp" }
+openape-assembly = { path = "crates/assembly" }
+openape-session = { path = "crates/session" }
+openape-script = { path = "crates/script" }
+openape-sim-ecu = { path = "crates/sim-ecu" }
+openape-daemon = { path = "crates/daemon" }
+
+openape-workbench = { path = "crates/workbench" }
+openape-desktop-source = { path = "crates/desktop-source" }
+openape-desktop-shell = { path = "crates/desktop-shell" }
+
+# 外部依赖：版本只在此处钉
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+a2lfile = "3.5"
+can-dbc = "10"
+cpp_demangle = "0.6"
+gimli = { version = "0.34", default-features = false, features = ["read"] }
+indexmap = "2.8.0"
+memmap2 = "0.9"
+object = { version = "0.41", default-features = false, features = ["read"] }
+pdb2 = "0.11"
+ablf = "0.2"
+async-trait = "0.1"
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+getrandom = "0.4"
+proptest = "1"
+prost = "0.14"
+roxmltree = "0.21"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+# 配置事务的摘要（M9-02.06/10）：快照与有效配置都要按规范化文本校验完整性，
+# 非抗篡改的散列（FNV 之类）不能承担这一条。传递依树里已有它（tauri/wry 引入），
+# 不新增下载面。
+sha2 = "0.11"
+serde_json = "1"
+tokio-stream = "0.1"
+http-body-util = "0.1"
+mf4-rs = "5.2"
+# 脚本执行后端（M9-03 实测选型，见 docs/decisions.md D-38）。vendored 随包编译，
+# 现场不需要 Lua 工具链。
+# send：daemon 要把脚本宿主放进异步任务（跨线程），M9-03.12 的真实链路要用它。
+mlua = { version = "=0.12.3", features = ["lua54", "vendored", "send"] }
+socketcan = { version = "4", default-features = false, features = ["netlink", "tokio"] }
+thiserror = "2"
+# 桌面外壳（L5，仅 Windows，D-21）。别的平台不解析这两个版本，但要一个地方钉住。
+tauri = "2"
+tauri-build = "2"
+toml = "1"
+socket2 = "0.6"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal", "process"] }
+tonic = "0.14"
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
+tonic-web = "0.14"
+tower = "0.5"
+tower-http = { version = "0.7", features = ["fs", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+# 与 CI 的 -D warnings 同口径：本地不跑门禁也挡得住。prost/tonic 生成代码在
+# crates/proto/src/lib.rs 的内层 allow 里例外（内层 allow 能覆盖外层 deny）。
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+# 与 unwrap_used 对称：测试侧的豁免在 clippy.toml（allow-*-in-tests），
+# 所以这里开 warn 后生产代码里的每一处都必须是显式的 expect 而非沉默。
+expect_used = "warn"
+todo = "warn"
+
+[workspace.metadata.gui.egui]
+package = "eguisp-prototype"
+binary = "eguisp-prototype"
+dependencies = '''
+egui = "=0.38.1"
+egui_dock = "=0.23.0"
+eframe = { version = "=0.38.1", default-features = false, features = [
+    "default_fonts",
+    "glow",
+] }
+'''
+
+[workspace.metadata.gui.cpui]
+package = "cpui-m7-03-demo"
+binary = "cpui-spike"
+dependencies = '''
+cpui = "=0.4.1"
+'''
+
+[workspace.metadata.gui.gpui]
+package = "openape-gsp-spike"
+binary = "openape-gsp-spike"
+dependencies = '''
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+log = "=0.4.35"
+'''
+
+[workspace.metadata.gui.nsh]
+package = "openape-nsh-gpui-spike"
+binary = "openape-nsh-gpui-spike"
+dependencies = '''
+nsh-core = { version = "=0.10.1", default-features = false }
+nsh-base = { version = "=0.10.1", default-features = false }
+nsh-platform-gpui = { version = "=0.10.1", default-features = false }
+log = "=0.4.35"
+'''
+
+[workspace.metadata.gui_mixed]
+dependencies = '''
+openape-format-dbc = { path = "../../../crates/format-dbc" }
+openape-cal-core = { path = "../../../crates/cal-core" }
+openape-xcp = { path = "../../../crates/xcp" }
+openape-xcp-proto = { path = "../../../crates/xcp-proto" }
+openape-sim-ecu = { path = "../../../crates/sim-ecu" }
+'''
+
+# Windows 桌面只链接 Windows 后端，见 D-42。
+[patch.crates-io]
+gpui-kit = { path = "vendor/gpui-kit" }
