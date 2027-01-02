@@ -1,0 +1,850 @@
+syntax = "proto3";
+
+package openape.v1;
+
+// 空入参。
+message Empty {}
+
+// 总线后端能力。上层据此决定可用的帧类型与时间戳精度。
+message BusCapabilities {
+  bool classic_can = 1;
+  bool can_fd = 2;
+  bool hardware_timestamp = 3;
+}
+
+// 一条通道的探测结果。
+message ChannelProbe {
+  string channel = 1;
+  string backend = 2;
+  BusCapabilities capabilities = 3;
+}
+
+message ProbeChannelRequest {
+  string channel = 1;
+}
+
+message ListChannelsResponse {
+  repeated string channels = 1;
+}
+
+// 协议版本。
+message ProtocolVersion {
+  uint32 major = 1;
+  uint32 minor = 2;
+}
+
+// 建链后从站报告的会话参数。
+message ConnectInfo {
+  uint32 resource = 1;
+  uint32 comm_mode_basic = 2;
+  uint32 max_cto = 3;
+  uint32 max_dto = 4;
+  // 缺失表示从站没上报，不臆造默认值。
+  ProtocolVersion protocol_version = 5;
+  ProtocolVersion transport_version = 6;
+}
+
+message ConnectRequest {
+  uint32 mode = 1;
+}
+
+message SessionStatus {
+  bool running = 1;
+  uint32 protection = 2;
+}
+
+// 读一段内存。地址用字符串：JS 的 number 只精确到 2^53。
+message ReadRequest {
+  string address = 1;
+  uint32 len = 2;
+}
+
+message ReadResponse {
+  string channel = 1;
+  string address = 2;
+  uint32 len = 3;
+  string data_hex = 4;
+}
+
+// 一个要采集的内存块。
+message DaqSignal {
+  string address = 1;
+  uint32 len = 2;
+}
+
+// 一条 DAQ list 的配置。
+message DaqList {
+  uint32 event = 1;
+  uint32 prescaler = 2;
+  repeated DaqSignal signals = 3;
+}
+
+message DaqConfig {
+  repeated DaqList lists = 1;
+}
+
+// 一个 ODT 承载哪几段字节，按信号顺序给出长度。
+message DaqOdt {
+  uint32 pid = 1;
+  repeated uint32 signal_lens = 2;
+}
+
+message DaqLayout {
+  repeated DaqOdt odts = 1;
+}
+
+// 一条 DAQ 样本：一帧 DTO 的载荷。
+message DaqSample {
+  uint32 pid = 1;
+  uint64 timestamp_us = 2;
+  bytes payload = 3;
+}
+
+message StreamRequest {}
+
+// 离线重开（M5-05）：从 daemon 主机侧的一份录制文件按点推流。路径与
+// 通道都由调用方指定——路径是 daemon 所在主机的路径，浏览器拿不到
+// daemon 的文件系统，这正是把读端放在 daemon 的原因。
+message RecordingRequest {
+  // 录制文件路径（MF4）。相对路径按 daemon 进程的工作目录解析。
+  string path = 1;
+  // 要取的数据通道名（不带时间主通道）。
+  string channel = 2;
+}
+
+// 录制文件里的一条点：解好值的物理值 + 相对采集起点的微秒时间戳。
+message RecordingPoint {
+  uint64 timestamp_us = 1;
+  double value = 2;
+}
+
+// 指标快照。
+message MetricsSnapshot {
+  double daq_fps = 1;
+  uint64 daq_frames_total = 2;
+  uint64 dropped_frames_total = 3;
+  uint32 latency_p50_us = 4;
+  uint32 latency_p99_us = 5;
+  uint64 latency_samples = 6;
+  uint64 queue_depth = 7;
+  uint64 rss_bytes = 8;
+}
+
+// 存活探针。名字不与 rpc 方法同名：protoc 在 service 内解析返回类型时
+// 会先看到方法名，同名会报 "is not a message type"。
+message HealthStatus {
+  bool ok = 1;
+  string version = 2;
+}
+
+// daemon 当前接管了什么。
+message SessionReport {
+  string channel = 1;
+  bool linked = 2;
+  ConnectInfo info = 3;
+  bool capturing = 4;
+}
+
+// CLI 的结构化输出：通道列表 + 可选的一条探测结果。
+message BusReport {
+  repeated string channels = 1;
+  ChannelProbe probed = 2;
+}
+
+// CLI 的结构化输出：建链。
+message ConnectReport {
+  string channel = 1;
+  ConnectInfo info = 2;
+}
+
+// 一个变量在界面上的样子。语义缺失时 `raw` 为真，界面标 [raw]，
+// 不填默认值假装知道单位与换算（D-13）。
+message VariableEntry {
+  string symbol = 1;
+  uint32 address = 2;
+  string elem = 3;
+  repeated uint32 dims = 4;
+  // 角色。空串表示尚未指定，由用户在界面上选。
+  string role = 5;
+  bool raw = 6;
+  // 量程。带 A2L 时有值，界面用它提示"可写范围"。
+  RangeCheck range = 7;
+}
+
+// 一段量程与它的实际物理值。
+message RangeCheck {
+  double min = 1;
+  double max = 2;
+  // 本次写入的物理值。仅写入结果里出现，列表里为 0。
+  double physical = 3;
+}
+
+// 写一个标定量。一次只接一个符号一个值——整表写入的入口不提供（D-13）。
+message WriteRequest {
+  // 地址用字符串：JS 的 number 只精确到 2^53。
+  string address = 1;
+  uint32 len = 2;
+  string data_hex = 3;
+  // 符号名。有变量清单时按它取长度、量程与元素类型。
+  string symbol = 4;
+  // 谁发起的，进审计。
+  string actor = 5;
+  // 物理值。给了它就由 daemon 按变量的元素类型与换算编码，data_hex 必须留空：
+  // 两个来源同时给等于没有来源。
+  optional double value = 6;
+}
+
+message WriteResponse {
+  string channel = 1;
+  string symbol = 2;
+  string address = 3;
+  string before_hex = 4;
+  string after_hex = 5;
+  // 写前快照文件路径。回滚用它，不必再回读。
+  string snapshot_path = 6;
+  // 是否做过量程校验。仅 ELF 档为 false，界面标 [raw]。
+  bool range_checked = 7;
+  RangeCheck range = 8;
+  // 审计时刻（ISO-8601 UTC）。
+  string audited_at = 9;
+  uint32 len = 10;
+}
+
+// 当前标定页。
+message CalPageResponse {
+  string channel = 1;
+  uint32 page = 2;
+}
+
+message SetCalPageRequest {
+  uint32 page = 1;
+}
+
+// 两页对比。取样范围是变量清单里的标定量，观测量不上页。
+message PageDiffRequest {
+  uint32 reference_page = 1;
+  uint32 working_page = 2;
+}
+
+// 一条页间差异。哪一侧缺失由 `in_*` 说明，空字符串与"值为空"因此不混淆。
+message Difference {
+  string symbol = 1;
+  string address = 2;
+  string reference_hex = 3;
+  string working_hex = 4;
+  bool in_reference = 5;
+  bool in_working = 6;
+}
+
+message PageDiffResponse {
+  uint32 reference_page = 1;
+  uint32 working_page = 2;
+  repeated Difference differences = 3;
+}
+
+// 一条审计记录。字段与 session 的审计日志一一对应，查询不走另一条路。
+message AuditEntry {
+  string at = 1;
+  string actor = 2;
+  string symbol = 3;
+  string address = 4;
+  string before_hex = 5;
+  string after_hex = 6;
+  // 输入档：elf_only 或 with_a2l。两档数值不可混比。
+  string mode = 7;
+}
+
+message AuditList {
+  repeated AuditEntry entries = 1;
+}
+
+// 解锁被保护的资源（GET_SEED + UNLOCK）。成功才返回。
+message UnlockResponse {
+  string channel = 1;
+}
+
+message VariableList {
+  repeated VariableEntry variables = 1;
+  // 加载期提示：被跳过的变量、降级的字段。
+  repeated string notes = 2;
+  // 没加载任何信息源时为空，界面据此说明"未加载描述文件"。
+  bool loaded = 3;
+}
+
+// 一条故障。字段与 `openape_diag::Fault` 一一对应，不再另造错误类型。
+message FaultEvent {
+  string code = 1;
+  string severity = 2;
+  string message = 3;
+  string hint = 4;
+  uint64 occurred_at_us = 5;
+}
+
+message FaultList {
+  repeated FaultEvent faults = 1;
+}
+
+// 会话、通道探测与代读。只读权限可放行这一组。
+service Session {
+  rpc ListChannels(Empty) returns (ListChannelsResponse);
+  rpc ProbeChannel(ProbeChannelRequest) returns (ChannelProbe);
+  // 读一段内存。daemon 接管硬件时由它代读，CLI 因此不必抢设备锁。
+  rpc ReadMemory(ReadRequest) returns (ReadResponse);
+  // daemon 的会话状态。CLI 用它回答"现在是谁拿着设备"。
+  rpc GetSession(Empty) returns (SessionReport);
+  rpc Health(Empty) returns (HealthStatus);
+}
+
+// 标定写入、页操作与写入审计。可写权限按这个 service 前缀授予。
+service Write {
+  // 写一个标定量。带写前读回、量程校验、快照与审计；daemon 持硬件时代写。
+  rpc WriteMemory(WriteRequest) returns (WriteResponse);
+  // 当前标定页。
+  rpc GetCalPage(Empty) returns (CalPageResponse);
+  // 切标定页，切完读回确认。
+  rpc SetCalPage(SetCalPageRequest) returns (CalPageResponse);
+  // 两页差异，只列有差异的地址。
+  rpc DiffPages(PageDiffRequest) returns (PageDiffResponse);
+  // 审计日志。写入与回滚都留痕，界面与 CLI 都查这同一份。
+  rpc ListAudit(Empty) returns (AuditList);
+  // 解锁被保护的资源。解锁是写入的前提，单独成一条命令便于排障。
+  rpc Unlock(Empty) returns (UnlockResponse);
+}
+
+// 实时样本流与录制文件重开。可录制权限按这个 service 前缀授予。
+service Recording {
+  // 采集样本流。慢消费者丢最旧，丢掉的量在指标里可查。
+  rpc StreamSamples(StreamRequest) returns (stream DaqSample);
+  // 离线重开：按点推一份录制文件里指定通道的样本（M5-05）。
+  rpc OpenRecording(RecordingRequest) returns (stream RecordingPoint);
+}
+
+// 工程描述文件投影与故障列表。只读权限可放行这一组。
+service Project {
+  // 当前加载的变量清单。界面用它画标定量表格。
+  rpc ListVariables(Empty) returns (VariableList);
+  // 最近的故障。只读 `openape_diag::Fault`，daemon 不自造错误类型。
+  rpc ListFaults(Empty) returns (FaultList);
+}
+
+// 运行指标。只读权限可放行这一组。
+service Metrics {
+  rpc GetMetrics(Empty) returns (MetricsSnapshot);
+}
+
+// 仅重新读取 daemon 启动时指定的工程文件。客户端不能传入服务器路径。
+message ProjectItem {
+  string id = 1;
+  string name = 2;
+  string alias = 3;
+  string address = 4;
+  string data_type = 5;
+  string conversion = 6;
+  string unit = 7;
+  string meaning = 8;
+  repeated string axis_names = 9;
+  repeated uint32 shape = 10;
+  uint32 default_period_us = 11;
+  repeated ValueLabel values = 12;
+}
+
+message ValueLabel {
+  sint64 raw = 1;
+  string label = 2;
+}
+
+message ProjectItems {
+  repeated ProjectItem items = 1;
+  repeated string notes = 2;
+}
+
+service ProjectLoader {
+  rpc LoadProject(Empty) returns (VariableList);
+}
+
+service Catalog {
+  rpc ListMeasurements(Empty) returns (ProjectItems);
+  rpc ListCharacteristics(Empty) returns (ProjectItems);
+}
+
+// 配置文件只由本机启动参数指定，RPC 接受配置内容。
+service Configuration {
+  rpc GetConfig(Empty) returns (EffectiveConfig);
+  rpc SetConfig(ConfigDocument) returns (EffectiveConfig);
+}
+
+message ConfigDocument { string toml = 1; }
+
+message EffectiveConfig {
+  uint32 schema_version = 1;
+  string backend = 2;
+  string channel = 3;
+  string replay = 4;
+  string xcp_udp = 5;
+  bool xcp_udp_headered = 6;
+  string dto_header = 7;
+  string socketcand = 8;
+  string socketcand_channel = 9;
+  uint32 tx_id = 10;
+  uint32 rx_id = 11;
+  uint32 daq_event = 12;
+  uint32 address_extension = 13;
+  bool daq_timestamp = 14;
+}
+
+// 使用当前配置建立连接，按事件及预分频整体替换采集列表。
+service Control {
+  rpc ConnectEcu(Empty) returns (SessionReport);
+  rpc Disconnect(Empty) returns (SessionReport);
+  rpc SetCapture(CaptureRequest) returns (SessionReport);
+}
+
+message CaptureRequest {
+  repeated CaptureList lists = 1;
+}
+
+message CaptureList {
+  uint32 event = 1;
+  uint32 prescaler = 2;
+  repeated string measurement_ids = 3;
+}
+
+// 写权凭据仅在申请与接管成功时返回。命令以 x-openape-lease 元数据携带。
+service WriteLease {
+  rpc Acquire(ActorRequest) returns (LeaseGrant);
+  rpc TakeOver(ActorRequest) returns (LeaseGrant);
+  rpc Release(Empty) returns (Empty);
+  rpc GetHolder(Empty) returns (LeaseHolder);
+}
+message ActorRequest { string kind = 1; string name = 2; }
+message LeaseHolder { string actor = 1; uint64 remaining_ms = 2; }
+message LeaseGrant { string token = 1; LeaseHolder holder = 2; }
+
+// 单个订阅合并原始 XCP DTO 与已解码的 DBC 信号，共用采集起点。
+service Observation {
+  rpc StreamMixed(MixedRequest) returns (stream ObservationSample);
+}
+message MixedRequest {
+  repeated string can_ids = 1; // 空列表订阅全部 CAN 信号
+}
+message ObservationSample {
+  oneof sample {
+    DaqSample daq = 1;
+    CanValue can = 2;
+  }
+}
+message CanValue {
+  string id = 1;
+  uint64 timestamp_us = 2;
+  sint64 raw = 3;
+  double physical = 4;
+}
+
+// 统一适配模型（M9-01）：能力查询与带版本样本订阅。
+//
+// 旧的 Observation（daq=1、can=2）与 Recording 流原样保留——新模型不改旧
+// RPC 的形状。原始 CAN 帧、XCP DTO 与已解析信号在这里走同一个包络，调用方
+// 按能力标签与载荷类型分支，不按后端名或厂商名分支。
+service Adapter {
+  // 服务端声明的能力、来源与支持的流模型版本。
+  rpc QueryCapabilities(Empty) returns (AdapterCapabilities);
+  // 带版本的样本订阅。版本取两端交集的最高项；请求的能力必须是服务端声明
+  // 的子集，否则明确拒绝。
+  rpc SubscribeVersioned(VersionedSubscribeRequest) returns (stream AdapterEvent);
+}
+
+message AdapterCapabilities {
+  // daemon 实例标识。进程启动新建，重启即换。
+  string instance_id = 1;
+  // 服务端支持的流模型版本。
+  repeated uint32 versions = 2;
+  // 当前有效配置代次。
+  uint32 config_revision = 3;
+  repeated AdapterSource sources = 4;
+  // 本进程里正在用的来源标识。
+  string active_source = 5;
+  // 当前建链代次。
+  uint64 connection_epoch = 6;
+}
+
+message AdapterSource {
+  string source_id = 1;
+  // 给界面看的名字。判别一律按 source_id。
+  string label = 2;
+  // 声明的能力标签。没声明的能力拒绝调用。
+  repeated string capabilities = 3;
+  // 是否已在本进程里登记为活动来源。
+  bool active = 4;
+  // 枚举结果：unsupported、empty、channels 或 failed。四者不合并。
+  string enumeration = 5;
+  repeated string channels = 6;
+  // 不支持或失败时的原因。
+  string diagnostic = 7;
+}
+
+message VersionedSubscribeRequest {
+  // 客户端支持的版本。空列表不是"随便"。
+  repeated uint32 versions = 1;
+  // 请求的能力标签。必须是服务端声明的子集，且不能为空。
+  repeated string capabilities = 2;
+  // 空表示全部活动来源。
+  string source_id = 3;
+  // 期望的建链代次。给了就必须与当前代次一致，陈旧请求拒绝。
+  optional uint64 expected_epoch = 4;
+}
+
+message AdapterEvent {
+  // 订阅过滤后的序号，从 1 起。慢端缺口指向首个淘汰项。
+  uint64 delivery_seq = 12;
+  uint32 version = 1;
+  string instance_id = 2;
+  string source_id = 3;
+  uint64 connection_epoch = 4;
+  uint64 seq = 5;
+  // 相对流原点的单调微秒。
+  uint64 timestamp_us = 6;
+  uint64 config_revision = 7;
+  // 时间原点：capture_start 或 replay_origin。
+  string time_origin = 8;
+  // 时间异常：空表示正常，regression 表示时间倒退。
+  string time_anomaly = 9;
+  // 倒退时的已见最大值（微秒）。
+  uint64 time_anomaly_previous_us = 10;
+  DeviceTimestamp device_time = 11;
+  oneof payload {
+    RawCanFrame raw_can = 16;
+    XcpDtoSample xcp_dto = 17;
+    SignalSample signal = 18;
+    GapSample gap = 19;
+  }
+}
+
+// 设备原始时间。与流的相对时间分开携带并附来源与单位。
+message DeviceTimestamp {
+  string source = 1;
+  // 单位：未解释的从站计数器记 raw，不假设是微秒。
+  string unit = 2;
+  uint64 value = 3;
+}
+
+// 一帧原始 CAN 帧：标识符类型与实际字节都在。
+message RawCanFrame {
+  uint32 id = 1;
+  bool extended = 2;
+  bytes data = 3;
+  // 帧格式：classic、fd 或 unknown。缺证据记 unknown，不从通道能力猜。
+  string format = 4;
+}
+
+// 一条已归一的 XCP DTO。布局引用不在线上传：布局属会话状态。
+message XcpDtoSample {
+  uint32 pid = 1;
+  bytes payload = 2;
+}
+
+// 一个已解析信号值。raw 可缺，物理值与单位必带。
+message SignalSample {
+  string measurement_id = 1;
+  optional sint64 raw = 2;
+  double physical = 3;
+  string unit = 4;
+}
+
+// 一段缺口：缺了多少写在这里，不靠"没收到"暗示。
+message GapSample {
+  string reason = 1;
+  uint64 skipped = 2;
+}
+
+// 服务端独占事务。committed=false 时必须查看失败项和未恢复项。
+service Calibration {
+  rpc WriteBatch(BatchWriteRequest) returns (BatchWriteResult);
+}
+message BatchWriteRequest { repeated WriteRequest writes = 1; }
+message BatchWriteResult {
+  bool committed = 1;
+  string failure = 2;
+  repeated string unrestored = 3;
+  repeated WriteResponse written = 4;
+}
+
+// 与 Observation 并存，保留原始帧，解码结果只对应本帧实际布局。
+service Telemetry {
+  rpc StreamValues(MixedRequest) returns (stream TelemetryBatch);
+}
+message TelemetryBatch {
+  ObservationSample frame = 1;
+  repeated DaqValue values = 2;
+}
+message DaqValue {
+  string id = 1;
+  double raw = 2;
+  double physical = 3;
+}
+
+// 桌面标定编辑。服务端负责地址、布局、单位和字节序。
+// Prepare 不写 ECU，返回值只能在同一写权租约下交给 Calibration.WriteBatch。
+service CalibrationView {
+  rpc ReadValues(CalibrationSymbol) returns (CalibrationValues);
+  rpc Prepare(CalibrationValues) returns (WriteRequest);
+}
+message CalibrationSymbol { string symbol = 1; }
+message CalibrationValues {
+  string symbol = 1;
+  repeated uint32 shape = 2;
+  repeated double values = 3;
+}
+
+// 配置驱动接入（M9-02）：运行时校验、原子应用、回滚与有效配置回读。
+//
+// 旧的 Configuration/GetConfig 与 SetConfig 形状不变。SetConfig 保留"变更要求
+// 先断开"的限制，且不允许用 v1 文档清空 v2 专有字段。本服务是配置提交守卫的
+// 唯一线上入口，M9-04 的交互租约在同一入口扩展，不另建绕行路径。
+service AdapterConfig {
+  // 运行时校验（dry-run）：不开设备、不写文件、不换代次。
+  rpc Check(ConfigDocument) returns (ConfigCheck);
+  // 原子应用：守卫复核 → 快照落盘并同步 → 意图记账 → 设备侧 → 一次发布。
+  rpc Apply(ConfigCommitRequest) returns (ConfigCommitResult);
+  // 回滚到最近一次成功切换前的有效快照。快照只在当次运行有效。
+  rpc Rollback(ConfigCommitRequest) returns (ConfigCommitResult);
+  // 只读探测：显式占设备锁，失败、取消、超时都释放，不抢占活动连接。
+  rpc Probe(ConfigDocument) returns (ConfigProbe);
+  // 有效配置回读：规范化有效值、来源、摘要与代次一次给出。
+  rpc Effective(Empty) returns (EffectiveAdapterConfig);
+  // 导出当前有效配置。工具输出一律写 schema_version = 2。
+  rpc Export(Empty) returns (ConfigDocument);
+  // 配置事务账本与未闭合意图。
+  rpc Transactions(Empty) returns (ConfigTransactionList);
+}
+
+// 一个字段映射项的有效值。与 [[adapter.fields]] 一一对应。
+message AdapterField {
+  string id = 1;
+  uint32 can_id = 2;
+  bool extended = 3;
+  uint32 frame_len = 4;
+  uint32 start_bit = 5;
+  uint32 width = 6;
+  // little 或 big。位编号沿用 format-dbc。
+  string endian = 7;
+  bool signed = 8;
+  double scale = 9;
+  double offset = 10;
+  // 复用选择器。不给表示无条件字段。
+  optional string mux_id = 11;
+  optional sint64 mux_value = 12;
+}
+
+// 有效配置回读。规范化配置、来源、摘要与代次在同一份快照里。
+message EffectiveAdapterConfig {
+  // 配置文件 schema 版本。
+  uint32 schema_version = 1;
+  // 规范化有效值的 TOML 形态（写出去就是 v2 文档）。
+  string toml = 2;
+  // 有效配置代次。启动为 0，成功变更加一，不因重连重置。
+  uint64 config_revision = 3;
+  // 规范化有效配置的摘要。
+  string digest = 4;
+  // 来源标识。
+  string source_id = 5;
+  // 单次命令超时。缺省表示沿用会话默认。
+  optional uint32 timeout_ms = 6;
+  uint32 reconnect_attempts = 7;
+  uint32 reconnect_delay_ms = 8;
+  repeated AdapterField fields = 9;
+  string backend = 10;
+  string channel = 11;
+}
+
+// 运行时校验结果。
+message ConfigCheck {
+  bool valid = 1;
+  string message = 2;
+  // 相对当前有效配置的变更类别：unchanged、mapping 或 reconnect。
+  string change_class = 3;
+  // 候选配置的摘要。
+  string digest = 4;
+  // 有效值逐项来源：default、file 或 cli。
+  repeated string origins = 5;
+  repeated string notes = 6;
+}
+
+// 一次配置提交的输入。
+message ConfigCommitRequest {
+  // 候选配置文档。回滚时不看它。
+  string toml = 1;
+  // 操作标识。快照与账本按它关联。
+  string operation_id = 2;
+  // 主体（人、AI 或 CLI 的署名）。
+  string actor = 3;
+  // 请求方认为的 daemon 实例标识。
+  string instance_id = 4;
+  // 请求方基于的有效配置代次。
+  uint64 expected_revision = 5;
+  // 请求方认为的建链代次。给了就必须一致。
+  optional uint64 expected_epoch = 6;
+}
+
+// 一次配置提交的结果。软件侧与设备侧分开报告。
+message ConfigCommitResult {
+  // 软件侧是否已发布新配置。
+  bool committed = 1;
+  // 拒绝或失败的稳定码。空表示没有。
+  string code = 2;
+  string message = 3;
+  // 机器可读的下一步。
+  string next_action = 4;
+  string change_class = 5;
+  // 设备侧状态：not_dispatched、confirmed、restored 或 unknown。
+  string device_state = 6;
+  string operation_id = 7;
+  uint64 revision = 8;
+  string digest = 9;
+  EffectiveAdapterConfig config = 10;
+}
+
+// 只读探测结果。
+message ConfigProbe {
+  bool ok = 1;
+  string message = 2;
+  string channel = 3;
+  string backend = 4;
+  uint64 elapsed_ms = 5;
+  // 设备锁状态：released 或 busy。
+  string device_lock = 6;
+}
+
+// 一条配置事务。
+message ConfigTransaction {
+  string operation_id = 1;
+  string actor = 2;
+  // 落在哪一侧：software 或 device。
+  string kind = 3;
+  // 最后一次已知结果：applied、restored、failed、unknown、aborted 或
+  // expired_on_restart。空表示还没有结果记录。
+  string outcome = 4;
+  string device_state = 5;
+  string snapshot = 6;
+  string snapshot_digest = 7;
+  // 是否还没结案。
+  bool open = 8;
+  // 是否已经核查过。
+  bool reviewed = 9;
+  bool disconnect_required = 10;
+}
+
+message ConfigTransactionList {
+  repeated ConfigTransaction transactions = 1;
+  uint64 config_revision = 2;
+  string digest = 3;
+  // 来源是否被冻结。冻结时只允许核查、停机与授权恢复。
+  bool frozen = 4;
+  string frozen_reason = 5;
+}
+
+// daemon 交互独占。独立于 ECU 写权，凭据只经 x-openape-interaction 传递。
+service Interaction {
+  rpc Acquire(ActorRequest) returns (LeaseGrant);
+  rpc Heartbeat(Empty) returns (LeaseHolder);
+  rpc Release(Empty) returns (Empty);
+  rpc GetHolder(Empty) returns (LeaseHolder);
+  rpc TakeOver(ActorRequest) returns (LeaseGrant);
+}
+
+// 事件切换不改变选量与 PID 布局，单独保留旧版 SetCapture 的整表语义。
+service DaqEvents {
+  rpc Query(Empty) returns (EventDirectory);
+  rpc Switch(EventSwitch) returns (SessionReport);
+}
+message EventOption {
+  uint32 index = 1;
+  string name = 2;
+  uint32 properties = 3;
+  uint32 max_lists = 4;
+}
+message EventDirectory {
+  repeated EventOption events = 1;
+  repeated uint32 list_events = 2;
+  bytes layout_token = 3;
+}
+message EventSwitch {
+  uint32 list_index = 1;
+  uint32 event = 2;
+  string name = 3;
+  bytes layout_token = 4;
+}
+
+// 运行中的无写权脚本。网关须单独授权变更方法。
+service ScriptRuntime {
+  rpc Inspect(Empty) returns (ScriptVersion);
+  rpc Change(ScriptChange) returns (ScriptReceipt);
+}
+message ScriptVersion {
+  string instance = 1;
+  uint64 generation = 2;
+  uint64 revision = 3;
+  optional uint64 epoch = 4;
+  string source_digest = 5;
+  string artifact_digest = 6;
+  string mapping_digest = 7;
+}
+message ScriptChange {
+  ScriptVersion expected = 1;
+  string operation = 2;
+  string source = 3;
+}
+message ScriptReceipt {
+  ScriptVersion current = 1;
+  uint64 batches = 2;
+  uint64 rejected_intents = 3;
+  uint64 trial_outputs = 4;
+  uint64 trial_intents = 5;
+  // 唯一试运行意图的地址和目标字节摘要，非单项时为空。
+  string trial_intent_digest = 6;
+}
+
+// 审批绑定与原值全部必填。单独方法确保旧服务无法忽略写前条件。
+service CheckedCalibration {
+  rpc WriteBatch(CheckedBatch) returns (BatchWriteResult);
+}
+message CheckedBatch {
+  string instance = 1;
+  uint64 revision = 2;
+  uint64 epoch = 3;
+  string mode = 4;
+  repeated bytes originals = 5;
+  repeated WriteRequest writes = 6;
+  // 仅单项脚本意图使用。隔离试运行必须产生唯一匹配的意图。
+  ScriptChange trial = 7;
+}
+
+// 跨重启控制面时间线。只读，最多返回 32 条，按 seq 降序。
+// before=0 从最新开始，否则为上一页最小序号（不包含）。空 task 不过滤。
+service TaskHistory {
+  rpc List(TaskQuery) returns (TaskPage);
+}
+message TaskQuery {
+  uint64 before = 1;
+  string task = 2;
+}
+message TaskPage {
+  repeated TaskEvent events = 1;
+  // 同状态目录曾拒收或丢失事件。仍返回已提交的记录供核查。
+  bool history_loss = 2;
+}
+message TaskEvent {
+  uint64 seq = 1;
+  string task = 2;
+  string parent = 3;
+  uint64 step = 4;
+  string request = 5;
+  string transaction = 6;
+  string method = 7;
+  string source = 8;
+  string phase = 9;
+  string summary = 10;
+  string diagnostic = 11;
+  uint64 elapsed_us = 12;
+  uint64 unix_ms = 13;
+  bool incomplete = 14;
+}
