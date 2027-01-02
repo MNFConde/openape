@@ -1,0 +1,25 @@
+name: P10 mutation runner preflight
+on:
+  push:
+    branches: ['p10-mutation-preflight-*']
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Check capacity and isolated loopback
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "$RUNNER_TEMP"
+          nproc
+          python3 --version
+          sudo unshare --pid --fork --mount-proc --net bash -ec 'ip link set lo up; ip -br link; test $$ -eq 1'
+          sudo unshare --pid --fork --mount-proc --net bash -ec 'ip link set lo up; sudo -u runner python3 -c "import socket; s=socket.socket(); s.bind((\"127.0.0.1\",0)); print(s.getsockname())"'
+      - name: Verify toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustc +1.100.1 -Vv
+          cargo +1.100.1 -V
