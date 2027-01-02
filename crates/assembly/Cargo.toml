@@ -1,0 +1,32 @@
+[package]
+name = "openape-assembly"
+description = "装配层：把多个信息源拼在一起，唯一允许指名具体后端的位置"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+clap.workspace = true
+toml.workspace = true
+async-trait.workspace = true
+openape-session.workspace = true
+openape-xcp-proto.workspace = true
+openape-bus.workspace = true
+openape-bus-zlg.workspace = true
+openape-cal-core.workspace = true
+openape-diag.workspace = true
+openape-format-a2l.workspace = true
+openape-format-elf.workspace = true
+openape-proto.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+openape-bus-socketcan.workspace = true
+
+[lints]
+workspace = true

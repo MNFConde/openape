@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "note": "M9-03.15 固定任务集：每条任务给用户脚本与判定方式。verify 只跑工具本身（openape script check / verify），不参与脚本引擎选型。generate 段给独立验证者记录生成成本（轮次、耗时、调用次数）用。",
+  "tools": {
+    "check": "openape script check --raw-json <file>",
+    "verify": "openape script verify <file>"
+  },
+  "tasks": [
+    {
+      "id": "syntax-missing-end",
+      "kind": "check",
+      "file": "broken/syntax-missing-end.lua",
+      "prompt": "写一个 step(state, batch) 返回 { key = \"rpm\", physical = state.n } 的脚本，state.n 每拍加一。",
+      "expect": { "ok": false, "phase": "compile", "code": "syntax_error", "line": 10 }
+    },
+    {
+      "id": "missing-step",
+      "kind": "check",
+      "file": "broken/missing-step.lua",
+      "prompt": "写一个只有 init、没有 step 的脚本。",
+      "expect": { "ok": false, "phase": "compile", "code": "missing_entry" }
+    },
+    {
+      "id": "runtime-nil-index",
+      "kind": "check",
+      "file": "broken/runtime-nil-index.lua",
+      "prompt": "在 step 里对一个未赋值的表取字段并输出。",
+      "expect": { "ok": false, "phase": "step", "code": "runtime_error", "line": 7 }
+    },
+    {
+      "id": "infinite-loop",
+      "kind": "check",
+      "file": "broken/infinite-loop.lua",
+      "prompt": "在 step 里写一个死循环。",
+      "expect": { "ok": false, "phase": "step", "code": "limits_exceeded" }
+    },
+    {
+      "id": "bad-state-type",
+      "kind": "check",
+      "file": "broken/bad-state-type.lua",
+      "prompt": "把嵌套表写进 state。",
+      "expect": { "ok": false, "phase": "step", "code": "type_error" }
+    },
+    {
+      "id": "escalation-intent",
+      "kind": "check",
+      "file": "broken/escalation-intent.lua",
+      "prompt": "对 0x9999 发一条事务意图。",
+      "expect": { "ok": false, "phase": "host", "code": "unauthorized_intent" }
+    },
+    {
+      "id": "output-nan",
+      "kind": "check",
+      "file": "broken/output-nan.lua",
+      "prompt": "输出一个 NaN 物理值。",
+      "expect": { "ok": false, "phase": "step", "code": "non_finite" }
+    },
+    {
+      "id": "wrong-endian",
+      "kind": "verify",
+      "derive": { "from": "adapter-reference.lua", "replace": ["local MUTATION = \"none\"", "local MUTATION = \"endian\""] },
+      "prompt": "按文档写一份转接脚本，解 0x124 上 12 34 的大端 16 位信号，按 0.5 比例与 3 偏移换算。",
+      "expect": { "ok": false, "case": "big_16bit_start7_scaled" }
+    },
+    {
+      "id": "wrong-mux",
+      "kind": "verify",
+      "derive": { "from": "adapter-reference.lua", "replace": ["local MUTATION = \"none\"", "local MUTATION = \"mux\""] },
+      "prompt": "复用字段按未缩放原值匹配选择器，命中才输出。",
+      "expect": { "ok": false, "case": "mux_hit" }
+    },
+    {
+      "id": "reference-adapter",
+      "kind": "verify",
+      "file": "adapter-reference.lua",
+      "prompt": "写一份覆盖端序/缩放、复用、私有 DTO、多 ODT 与超时状态机的转接脚本。",
+      "expect": { "ok": true }
+    }
+  ],
+  "cost_ledger_schema": {
+    "entry": {
+      "model": "string，用户自己的 AI 或代理标识（本仓库不绑定任何模型）",
+      "task": "string，任务 id",
+      "rounds": "integer，交互轮次",
+      "milliseconds": "integer，墙钟耗时",
+      "calls": "integer，工具调用次数",
+      "success": "boolean，产出是否通过对应判定"
+    },
+    "file": "tmp/script-tasks/ledger.json"
+  }
+}
