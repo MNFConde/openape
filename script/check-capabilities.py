@@ -2,6 +2,7 @@
 """Validate capability and protocol registries, live MCP tools, entries and tests."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -12,13 +13,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CAPABILITIES = Path("script/capabilities.json")
+# 3f3b0bb 的独立验收预期。新增能力须显式评审并补一行，禁止从待测清单自动刷新。
+BASELINE = Path(__file__).with_name("capability-baseline.json")
 SCRIPT_REGISTRY = Path("crates/cli/src/script.rs")
-ASSISTED_REGISTRY = Path("crates/cli/src/assisted.rs")
 ACTION_REGISTRY = Path("crates/proto/src/lib.rs")
-ACTION_CAPABILITY_REGISTRY = Path("crates/desktop-source/src/assist.rs")
 READ_KIND_REGISTRY = Path("crates/desktop-source/src/assist_read.rs")
 SHARED_UI_REGISTRY = Path("crates/ui-gpui/src/desktop/assist.rs")
 HISTORY_REGISTRY = Path("crates/desktop-source/src/assist.rs")
+DISPATCH_REGISTRY = HISTORY_REGISTRY.with_suffix("") / "dispatch.rs"
+COMPLETION_REGISTRY = HISTORY_REGISTRY.with_suffix("") / "completion.rs"
 
 ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$")
 TOOL_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -69,11 +72,6 @@ IGNORE_ATTRIBUTE = re.compile(
     r"^#\[\s*(?:ignore\b[^\]]*|cfg_attr\s*\(.*\bignore\b.*\))\s*\]$",
     re.DOTALL,
 )
-READ_CAPABILITY_HELPER = re.compile(
-    r"^(?:crate\s*::\s*)?(?:assist_read\s*::\s*)?ReadKind\s*::\s*"
-    r"([A-Z][A-Za-z0-9_]*)\s*\.\s*capability\s*\(\s*\)$"
-)
-
 
 def _non_empty(value):
     return isinstance(value, str) and bool(value.strip())
@@ -203,6 +201,7 @@ def _read_source(path):
     return _cached_source(str(path), stat.st_mtime_ns, stat.st_size)
 
 
+@lru_cache(maxsize=128)
 def _rust_function_body(text, function):
     masked = _mask_rust(text, mask_strings=True)
     pattern = re.compile(rf"\bfn\s+{re.escape(function)}\s*\(")
@@ -218,55 +217,12 @@ def _rust_function_body(text, function):
     return text[open_brace + 1:close_brace]
 
 
-def _json_macro_objects(body, label):
-    masked = _mask_rust(body, mask_strings=True)
-    objects = []
-    for match in re.finditer(r"\bjson\s*!\s*\(", masked):
-        open_paren = masked.find("(", match.start())
-        close_paren = _balanced_end(masked, open_paren, "(", ")")
-        payload = _mask_rust(
-            body[open_paren + 1:close_paren],
-            mask_strings=False,
-        ).strip()
-        normalized = []
-        in_string = False
-        escaped = False
-        for index, char in enumerate(payload):
-            if in_string:
-                normalized.append(char)
-                if escaped:
-                    escaped = False
-                elif char == "\\":
-                    escaped = True
-                elif char == '"':
-                    in_string = False
-                continue
-            if char == '"':
-                in_string = True
-                normalized.append(char)
-                continue
-            if char == ",":
-                cursor = index + 1
-                while cursor < len(payload) and payload[cursor].isspace():
-                    cursor += 1
-                if cursor < len(payload) and payload[cursor] in "}]":
-                    continue
-            normalized.append(char)
-        try:
-            value = json.loads("".join(normalized))
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"{label} 含无法解析的 json! 对象: {exc}") from exc
-        if not isinstance(value, dict):
-            raise ValueError(f"{label} 的 json! 必须是对象")
-        objects.append(value)
-    return objects
-
-
 def _snake_case(name):
     first = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
     return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", first).lower()
 
 
+@lru_cache(maxsize=4)
 def _action_variants(text):
     masked = _mask_rust(text, mask_strings=True)
     match = re.search(r"\bpub\s+enum\s+AssistedAction\b", masked)
@@ -321,103 +277,6 @@ def _action_variants(text):
     return variants
 
 
-def _pattern_literal_names(pattern):
-    commentless = _mask_rust(pattern, mask_strings=False)
-    names = []
-    expect_literal = True
-    index = 0
-    while index < len(commentless):
-        while index < len(commentless) and commentless[index].isspace():
-            index += 1
-        if index == len(commentless):
-            break
-        if not expect_literal:
-            if commentless[index] != "|":
-                return []
-            expect_literal = True
-            index += 1
-            continue
-        if commentless[index] != '"':
-            return []
-        cursor = index + 1
-        escaped = False
-        while cursor < len(commentless):
-            char = commentless[cursor]
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                break
-            cursor += 1
-        if cursor == len(commentless):
-            return []
-        try:
-            name = json.loads(commentless[index:cursor + 1])
-        except json.JSONDecodeError:
-            return []
-        if not isinstance(name, str) or not TOOL_PATTERN.fullmatch(name):
-            return []
-        names.append(name)
-        expect_literal = False
-        index = cursor + 1
-    if not names or expect_literal:
-        return []
-    return names
-
-
-def _match_name_dispatch_names(body):
-    masked = _mask_rust(body, mask_strings=True)
-    match = re.search(r"\bmatch\s+name\s*\{", masked)
-    if match is None:
-        raise ValueError("call_tool 找不到 match name")
-    open_brace = match.end() - 1
-    close_brace = _balanced_end(masked, open_brace, "{", "}")
-    dispatched = set()
-    pattern_start = open_brace + 1
-    pattern_phase = True
-    delimiters = []
-    index = pattern_start
-    while index < close_brace:
-        char = masked[index]
-        if (
-            pattern_phase
-            and not delimiters
-            and masked.startswith("=>", index)
-        ):
-            dispatched.update(_pattern_literal_names(body[pattern_start:index]))
-            # Rust 允许块表达式分支省略逗号。跳过整个块，避免把下一条
-            # 模式吞入当前表达式，也不采集块内嵌套 match 的字面量。
-            index += 2
-            while index < close_brace and masked[index].isspace():
-                index += 1
-            if index < close_brace and masked[index] == "{":
-                index = _balanced_end(masked, index, "{", "}") + 1
-                while index < close_brace and masked[index].isspace() and body[index].isspace():
-                    index += 1
-                if index < close_brace and masked[index] == ",":
-                    index += 1
-                pattern_start = index
-            else:
-                pattern_phase = False
-            continue
-        if char in "({[":
-            delimiters.append(char)
-        elif char in ")}]":
-            expected = {"}": "{", ")": "(", "]": "["}[char]
-            if delimiters and delimiters[-1] == expected:
-                delimiters.pop()
-        if (
-            not pattern_phase
-            and not delimiters
-            and char == ","
-        ):
-            pattern_phase = True
-            pattern_start = index + 1
-        index += 1
-    return dispatched
-
-
 def _mask_rust_tokens(text):
     masked = list(_mask_rust(text, mask_strings=True))
     literal_source = _mask_rust(text, mask_strings=False)
@@ -433,7 +292,7 @@ def _skip_rust_space(masked, index, limit):
     return index
 
 
-def _match_arms(body, scrutinee, *, literal_patterns=False):
+def _match_arms(body, scrutinee):
     masked = _mask_rust_tokens(body)
     match = re.search(rf"\bmatch\s+{re.escape(scrutinee)}\s*\{{", masked)
     if match is None:
@@ -463,7 +322,7 @@ def _match_arms(body, scrutinee, *, literal_patterns=False):
             index += 1
         if arrow < 0:
             raise ValueError(f"match {scrutinee} 分支缺少 =>")
-        pattern = (body if literal_patterns else masked)[arm_start:arrow].strip()
+        pattern = masked[arm_start:arrow].strip()
         index = _skip_rust_space(masked, arrow + 2, close_brace)
         expr_start = index
         if index < close_brace and masked[index] == "{":
@@ -528,37 +387,6 @@ def _read_kind_capability_map(text):
     return result
 
 
-def _action_capability_map(text, read_capabilities):
-    body = _rust_function_body(text, "capability")
-    result = {}
-    for pattern, expression, masked_expression in _match_arms(body, "self.action"):
-        if re.search(r"\bif\b", pattern):
-            raise ValueError("AssistedAction::capability 不允许带守卫分支")
-        variants = re.findall(
-            r"\bAssistedAction\s*::\s*([A-Z][A-Za-z0-9_]*)", pattern
-        )
-        if not variants:
-            raise ValueError("AssistedAction::capability 含无法识别的匹配分支")
-        value = _rust_string_value(expression)
-        if value is None:
-            compact = masked_expression
-            if compact.startswith("{") and compact.endswith("}"):
-                compact = compact[1:-1].strip()
-            helper = READ_CAPABILITY_HELPER.fullmatch(compact)
-            if helper is None or helper.group(1) not in read_capabilities:
-                raise ValueError("AssistedAction::capability 含无法解析的能力映射")
-            value = read_capabilities[helper.group(1)]
-        if not ID_PATTERN.fullmatch(value):
-            raise ValueError("AssistedAction::capability 必须映射稳定能力 ID")
-        for variant in variants:
-            if variant in result:
-                raise ValueError(f"AssistedAction::capability 重复映射 {variant}")
-            result[variant] = value
-    if not result:
-        raise ValueError("AssistedAction::capability 没有匹配分支")
-    return result
-
-
 def _require_history_helpers(capture):
     code = re.sub(r"\s+", "", _mask_rust(capture, mask_strings=True))
     for part in ("letaction=crate::history::action_name(entry.action);",
@@ -588,12 +416,16 @@ def _shared_event_chain(root):
     if history_path is None or not history_path.is_file():
         raise ValueError(f"找不到共享审计映射 {HISTORY_REGISTRY.as_posix()}")
 
-    ui_masked = _mask_rust(ui_path.read_text(encoding="utf-8"), mask_strings=True)
-    ui_masked = ui_masked.split("#[cfg(test)]", 1)[0]
-    ui_calls = {
-        method: bool(re.search(rf"\bsafety\s*\.\s*{method}\s*\(", ui_masked))
-        for method in SHARED_EVENT_ACTIONS
-    }
+    ui = _read_source(ui_path)[0].split("#[cfg(test)]", 1)[0]
+    dispatch, completion = _approval_sources(root)
+    _check_approval_bridge(ui, dispatch, completion)
+    # 按职责检查，不能让人工本地查询的同名调用替代协作审批或回执。
+    ui_calls = {}
+    approval = _read_source(root / DISPATCH_REGISTRY)[1].split("#[cfg(test)]", 1)[0]
+    masked = _read_source(ui_path)[1].split("#[cfg(test)]", 1)[0]
+    for method in SHARED_EVENT_ACTIONS:
+        source = approval if method in ("confirm", "reject") else masked
+        ui_calls[method] = bool(re.search(rf"\bsafety\s*\.\s*{method}\s*\(", source))
     capture = _rust_function_body(_read_source(history_path)[0].split("#[cfg(test)]", 1)[0], "capture")
     _require_history_helpers(capture)
     names = _resolve(root, "crates/desktop-source/src/history.rs")
@@ -641,16 +473,46 @@ LOCAL_EVENT_TOOLS = {
 }
 
 
-@lru_cache(maxsize=8)
-def _event_routes(ui, history, read, script, log):
-    """按生产分发链推导证据上限，不能从清单自证。"""
-    def require(source, function, *parts):
-        body = _mask_rust(_rust_function_body(source, function), mask_strings=True)
-        code = re.sub(r"\s+", "", body)
-        for part in parts:
-            if part not in code:
-                raise ValueError(f"{function} 缺少事件路径 {part}")
+def _approval_sources(root):
+    return tuple(_read_source(root / path)[0].split("#[cfg(test)]", 1)[0]
+                 for path in (DISPATCH_REGISTRY, COMPLETION_REGISTRY))
 
+
+def _require_calls(source, function, *parts):
+    body = _mask_rust(_rust_function_body(source, function), mask_strings=True)
+    code = re.sub(r"\s+", "", body)
+    for part in parts:
+        if part not in code:
+            raise ValueError(f"{function} 缺少事件路径 {part}")
+
+
+@lru_cache(maxsize=8)
+def _check_approval_bridge(ui, dispatch, completion):
+    # 静态检查只锚定入口和回执交接，授权有效期、跨请求重用与闭锁由具名行为测试核对。
+    _require_calls(ui, "invite", "letcapability=intent.capability()",
+                   "intent.propose(&mutpanel.safety,id,label.clone(),parameters,now_ms())")
+    _require_calls(ui, "decide", "intent.decide(&mutpanel.safety,decision)",
+                   "let(intent,receipt)=intent.track()", "intent.dispatch(grant,inputs,rx)",
+                   "receipt.finish(&mutpanel.safety,operation,accept,following,outcome,")
+    _require_calls(dispatch, "propose", "safety.propose(self.operation_intent(id,label,parameters),")
+    _require_calls(dispatch, "decide", "self.begin(safety,decision)", "safety.reject(")
+    _require_calls(dispatch, "begin", "safety.confirm(", "safety.begin_step(")
+    _require_calls(dispatch, "dispatch", "grant.filter(|grant|grant.matches(&self))",
+                   "self.approve(port,stop).await")
+    _require_calls(completion, "track", "self.completion=Some(sender)")
+    _require_calls(completion, "finish",
+                   "Ok(detail)=>(self.received.try_recv().unwrap_or(Completion::Unknown),",
+                   "Err(DeliveryError::Returned(detail))=>{letstate=self.received.try_recv()",
+                   "safety.finish_step(operation,outcome,",
+                   "safety.disconnect(")
+
+
+@lru_cache(maxsize=8)
+def _event_routes(ui, history, read, script, log, dispatch, completion, approved):
+    """按生产分发链推导证据上限，不能从清单自证。"""
+    require = _require_calls
+    _check_approval_bridge(ui, dispatch, completion)
+    require(history, "reply_with_diagnostic", "completion::classify(", "sender.send(outcome)")
     require(log, "handle_request", "letresult=dispatch(request);", "append_session_log(method,request,outcome)")
     require(log, "read_resource", "session_log_text()")
     require(history, "capture", "letaudit=safety.audit();", "entry.seq", "entry.operation.map(")
@@ -658,11 +520,7 @@ def _event_routes(ui, history, read, script, log):
     require(log, "append_session_log", "entries.push_back(SessionLogEntry{", "registered_tool(request)")
     require(log, "registered_tool", "tool_list()", ".find(|s|s.as_str()==name)")
     require(history, "assist_intent", "capability:capability.to_owned()", "actor:Actor::ai(")
-    require(ui, "invite", "letcapability=intent.capability()", "panel.safety.propose(",
-            "intent.operation_intent(id,label.clone(),parameters)")
     require(history, "operation_intent", "assist_intent(id,capability,", "self.scalar_change()", "self.raw_change()", "self.batch_changes()")
-    require(ui, "decide", "panel.safety.confirm(", "panel.safety.reject(",
-            "panel.safety.begin_step(", "panel.safety.finish_step(", "intent.approve(")
     require(ui, "assist_bar", "panel.safety.takeover(")
     require(ui, "diagnostics_bar", ".on_click(", "view.query_local(kind,title,cx)")
     require(ui, "query_local", "assist_intent(id,kind.capability(),", "intent.actor=human()",
@@ -670,39 +528,35 @@ def _event_routes(ui, history, read, script, log):
             "panel.safety.finish_step(")
     require(history, "approve", "self.read_kind()", "assist_read::read(port,kind)")
 
-    assisted = set()
-    for pattern, _, expr in _match_arms(_rust_function_body(script, "call_tool"), "name",
-                                        literal_patterns=True):
-        if re.match(r"crate\s*::\s*assisted\s*::\s*call\s*\(\s*name\s*,\s*arguments\s*,", expr):
-            assisted.update(_pattern_literal_names(pattern))
+    require(ui, "diagnostics_bar", "for(kind,title)inopenape_desktop_source::assist::query_buttons()")
+    require(history, "capability", "self.action.definition().id")
+    require(script, "tool_list", "openape_proto::registry::tools()")
+    _check_dispatch(_rust_function_body(script, "call_tool"))
     kinds = _read_kind_capability_map(read)
-    action_ids = _action_capability_map(history, kinds)
     routes = {name: (cap_id, "session_log") for name, cap_id in LOCAL_EVENT_TOOLS.items()}
-    for variant, cap_id in action_ids.items():
-        tool = _snake_case(variant)
-        if tool not in assisted:
-            raise ValueError(f"{tool} 未分发至桌面协作审批")
-        routes[tool] = (cap_id, "desktop_approval")
-    bar = _mask_rust(_rust_function_body(ui, "diagnostics_bar"), mask_strings=True)
-    buttons = re.search(r"for\s*\(\s*kind\s*,\s*title\s*\)\s*in\s*\[(.*?)\]", bar, re.S)
-    visible = re.findall(r"\(\s*ReadKind\s*::\s*(\w+)\s*,", buttons[1] if buttons else "")
+    routes.update((tool, (cap_id, "desktop_approval")) for tool, cap_id in approved)
+    require(history, "read_kind", "query_kind(&self.action)")
+    require(history, "query_buttons", "openape_proto::registry::QUERIES", "query_kind(action)",
+            "(kind,*label)")
     queries = {}
-    for pattern, _, expr in _match_arms(_rust_function_body(history, "read_kind"), "&self.action"):
+    for pattern, _, expr in _match_arms(_rust_function_body(history, "query_kind"), "action"):
         action = re.fullmatch(r"AssistedAction\s*::\s*(\w+)\s*\{\s*\}", pattern)
         if action:
             kind = re.fullmatch(r"Some\(ReadKind::(\w+)\)", re.sub(r"\s+", "", expr).strip("{}"))
             if kind is None or action[1] in queries:
                 raise ValueError(f"{action[1]} 只读分发无效")
             queries[action[1]] = kind[1]
-    # MemoryRead 有地址/长度参数，不走无参诊断栏。
+    # 有参内存读取不在诊断栏，但仍需与业务能力一致。
+    if set(queries) != set(kinds) - {"MemoryRead"}:
+        raise ValueError("无参查询动作与只读类型集合不一致")
     for kind, cap_id in kinds.items():
-        if kind == "MemoryRead":
-            continue
-        if visible.count(kind) != 1:
-            raise ValueError(f"{cap_id} 人工查询按钮缺失或重复")
-        if queries.get(kind) != kind or action_ids.get(kind) != cap_id:
-            raise ValueError(f"{cap_id} 人工与 MCP 查询分发不一致")
-        routes[_snake_case(kind)] = (cap_id, "desktop_query")
+        tool = _snake_case(kind)
+        if routes.get(tool) != (cap_id, "desktop_approval"):
+            raise ValueError(f"{cap_id} 查询能力与独立基线不一致")
+        if kind != "MemoryRead":
+            if queries[kind] != kind:
+                raise ValueError(f"{cap_id} 人工与 MCP 查询分发不一致")
+            routes[tool] = (cap_id, "desktop_query")
     return routes
 
 
@@ -722,7 +576,7 @@ EVENT_TESTS = {
 
 def _approval_cases(root, routes):
     source = root / "crates/desktop-source/tests/support/approval.jsonl"
-    rows = [json.loads(line) for line in source.read_text(encoding="utf-8").splitlines()]
+    rows = [json.loads(line, object_pairs_hook=_unique_fields) for line in source.read_text(encoding="utf-8").splitlines()]
     expected = {(name, cap) for name, (cap, route) in routes.items() if route != "session_log"}
     actual = set()
     for row in rows:
@@ -734,26 +588,60 @@ def _approval_cases(root, routes):
         raise ValueError("审批夹具与实际桌面分发集合不符")
 
 
+REGISTRY_MATRIX = ("crates/desktop-source/tests/registered_actions.rs",
+                   "registered_actions_and_visible_queries_match_approved_fixtures")
+RAW_MATRIX = tuple(("crates/cli/tests/assisted_raw_hex.rs", name) for name in (
+    "inline_dataset_examples_and_byte_limits_reach_offline_approval",
+    "invalid_raw_hex_on_either_side_never_connects_to_approval",
+))
+
+
+FAULT_MATRIX = (
+    ("crates/desktop-source/tests/editor.rs", "editor_and_approved_mcp_batch_share_four_loopback_failures"),
+    ("crates/cli/tests/lease_via_daemon.rs", "batch_cli_and_mcp_processes_keep_four_faults_without_retry"),
+)
+
+# 库测试须使用完整模块路径，不能用同名测试或 grep 到的静态声明充当回执。
+LIB_BEHAVIOR = (
+    (DISPATCH_REGISTRY, "assist::dispatch::tests::approval_is_single_use_and_cannot_cross_identical_requests_or_restart"),
+    (DISPATCH_REGISTRY, "assist::dispatch::tests::pause_denial_takeover_and_restart_never_grant_or_resume"),
+    (COMPLETION_REGISTRY, "assist::completion::tests::structured_outcomes_override_words_and_preserve_unrestored_state"),
+    (Path("crates/diag/src/approval.rs"), "approval::tests::presentation_cannot_change_confirmation_or_recovery"),
+    (Path("crates/cli/src/script/tests.rs"), "script::tests::assisted_failures_keep_typed_diagnostics_and_legacy_text"),
+    (Path("crates/cli/src/script/tests.rs"), "script::tests::local_tools_reject_authority_arguments_and_unknown_names_before_execution"),
+)
+INTEGRATION_BEHAVIOR = (APPROVAL_MATRIX, QUERY_MATRIX, LOCAL_MATRIX, LOCAL_FAILURES,
+                        REGISTRY_MATRIX, *RAW_MATRIX, *FAULT_MATRIX)
+
+
 def _run_event_tests(root, binary):
     """仅接受本轮成功执行的具名测试，零匹配、忽略和提前退出均失败。"""
-    for path, name in (APPROVAL_MATRIX, QUERY_MATRIX, LOCAL_MATRIX, LOCAL_FAILURES):
+    for path, name in (*INTEGRATION_BEHAVIOR, *LIB_BEHAVIOR):
         crate = "openape-" + Path(path).parts[1]
-        command = ["cargo", "test", "--locked", "-p", crate, "--test", Path(path).stem,
+        target = ["--lib"] if "::" in name else ["--test", Path(path).stem]
+        command = ["cargo", "test", "--locked", "-p", crate, *target,
                    name, "--", "--exact", "--format", "pretty"]
         result = subprocess.run(command, cwd=root, env={**os.environ, "OPENAPE_TEST_CLI": str(binary.resolve())},
                                 text=True, encoding="utf-8", stdout=subprocess.PIPE, timeout=600)
-        if result.returncode or f"test {name} ... ok" not in result.stdout.splitlines():
+        lines = result.stdout.splitlines()
+        if (result.returncode or lines.count(f"test {name} ... ok") != 1
+                or not any(line.startswith("test result: ok. 1 passed; 0 failed; 0 ignored;") for line in lines)):
             raise ValueError(f"操作事件对账未通过 {name}: {result.stdout[-2000:]}")
         print(f"PASS: {name}")
 
 
-def _check_event_routes(root, capabilities, errors):
+def _approved_tools(baseline):
+    return tuple(sorted((row["mcp"], key) for key, row in baseline.items()
+                        if row["mcp"] != "exempt:pure_visual" and row["mcp"] not in LOCAL_EVENT_TOOLS))
+
+
+def _check_event_routes(root, capabilities, errors, approved):
     try:
         routes = _event_routes(*(
             _read_source(root / path)[0].split("#[cfg(test)]", 1)[0]
             for path in (SHARED_UI_REGISTRY, HISTORY_REGISTRY, READ_KIND_REGISTRY,
                          SCRIPT_REGISTRY, MCP_LOG_REGISTRY)
-        ))
+        ), *_approval_sources(root), approved)
         _approval_cases(root, routes)
     except (OSError, UnicodeError, ValueError) as exc:
         errors.append(f"操作事件路径无法核验: {exc}")
@@ -824,67 +712,47 @@ def _check_event_routes(root, capabilities, errors):
                 errors.append(f"{cap_id} 缺少操作事件测试映射 {name}")
 
 
+@lru_cache(maxsize=8)
+def _check_dispatch(body):
+    code = re.sub(r"\s+", "", _mask_rust(body, mask_strings=True))
+    guard = re.search(
+        r"letentry=openape_proto::registry::by_tool\(name\)\.ok_or_else\(unknown\)\?;"
+        r"ifentry\.route\.needs_approval\(\)\{", code,
+    )
+    if guard is None:
+        raise ValueError("缺少登记路由审批守卫")
+    start = guard.end() - 1
+    end = _balanced_end(code, start, "{", "}")
+    if not code[start + 1:end].startswith("returncrate::assisted::call(name,arguments,"):
+        raise ValueError("审批路由未转交协作端")
+    local = set()
+    for pattern, _, _ in _match_arms(body, "entry.local_tool.ok_or_else(unknown)?"):
+        variant = re.fullmatch(r"LocalTool\s*::\s*(\w+)", pattern)
+        if variant is None or _snake_case(variant[1]) in local:
+            raise ValueError("本地工具分发须逐个匹配已登记枚举")
+        local.add(_snake_case(variant[1]))
+    if local != set(LOCAL_EVENT_TOOLS):
+        raise ValueError("本地工具分发集合与独立基线不符")
+    return frozenset(local)
+
+
 def load_registry(root):
     root = Path(root)
-    script_path = _resolve(root, SCRIPT_REGISTRY.as_posix())
-    assisted_path = _resolve(root, ASSISTED_REGISTRY.as_posix())
-    action_path = _resolve(root, ACTION_REGISTRY.as_posix())
-    capability_path = _resolve(root, ACTION_CAPABILITY_REGISTRY.as_posix())
-    read_kind_path = _resolve(root, READ_KIND_REGISTRY.as_posix())
-    if script_path is None or not script_path.is_file():
-        raise ValueError(f"找不到 MCP 注册表 {SCRIPT_REGISTRY.as_posix()}")
-    if assisted_path is None or not assisted_path.is_file():
-        raise ValueError(f"找不到协作注册表 {ASSISTED_REGISTRY.as_posix()}")
-    if action_path is None or not action_path.is_file():
-        raise ValueError(f"找不到业务动作注册表 {ACTION_REGISTRY.as_posix()}")
-    if capability_path is None or not capability_path.is_file():
-        raise ValueError(f"找不到动作能力映射 {ACTION_CAPABILITY_REGISTRY.as_posix()}")
-    if read_kind_path is None or not read_kind_path.is_file():
-        raise ValueError(f"找不到只读能力映射 {READ_KIND_REGISTRY.as_posix()}")
-
-    script_text = script_path.read_text(encoding="utf-8")
-    assisted_text = assisted_path.read_text(encoding="utf-8")
-    action_text = action_path.read_text(encoding="utf-8")
-    capability_text = capability_path.read_text(encoding="utf-8")
-    read_kind_text = read_kind_path.read_text(encoding="utf-8")
-    script_tools = _rust_function_body(script_text, "tool_list")
-    assisted_tools = _rust_function_body(assisted_text, "tools")
-    call_tool = _rust_function_body(script_text, "call_tool")
-
-    script_objects = _json_macro_objects(script_tools, "script.rs tool_list")
-    assisted_objects = _json_macro_objects(assisted_tools, "assisted.rs tools")
-    if not re.search(
-        r"list\s*\.\s*extend\s*\(\s*crate\s*::\s*assisted\s*::\s*tools\s*\(\s*\)\s*\)",
-        _mask_rust(script_tools, mask_strings=True),
-    ):
-        raise ValueError("script.rs tool_list 未接入 crate::assisted::tools()")
-
-    assisted_names = [entry.get("name") for entry in assisted_objects]
-    if not all(
-        isinstance(name, str) and TOOL_PATTERN.fullmatch(name)
-        for name in assisted_names
-    ):
-        raise ValueError("assisted.rs tools 含无效工具名")
-    action_variants = _action_variants(action_text)
-    action_names = [_snake_case(name) for name in action_variants]
-    read_capabilities = _read_kind_capability_map(read_kind_text)
-    variant_capabilities = _action_capability_map(
-        capability_text,
-        read_capabilities,
-    )
-    if set(variant_capabilities) != set(action_variants):
-        raise ValueError("AssistedAction::capability 映射与协议动作枚举不一致")
-    action_capabilities = {
-        _snake_case(variant): capability
-        for variant, capability in variant_capabilities.items()
-    }
-    dispatched = _match_name_dispatch_names(call_tool)
+    data = json.loads((root / CAPABILITIES).read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+    entries = [c for c in data["capabilities"] if c["mcp"]["status"] == "implemented"]
+    actions = {c["mcp"]["tool"]: c["id"] for c in entries
+               if c["operation_events"]["route"] in ("desktop_query", "desktop_approval")}
+    script = _read_source(root / SCRIPT_REGISTRY)[0]
+    local = _check_dispatch(_rust_function_body(script, "call_tool"))
+    variants = _action_variants(_read_source(root / ACTION_REGISTRY)[0])
     return {
-        "tools": [*script_objects, *assisted_objects],
-        "assisted_tools": assisted_names,
-        "action_tools": action_names,
-        "action_capabilities": action_capabilities,
-        "dispatched": dispatched,
+        "tools": [{"name": c["mcp"]["tool"], "description": c["mcp"]["description"],
+                   "inputSchema": c["mcp"]["contract"]["input_schema"]}
+                  for c in sorted(entries, key=lambda c: c["mcp"]["order"])],
+        "assisted_tools": list(actions),
+        "action_tools": [_snake_case(name) for name in variants],
+        "action_capabilities": actions,
+        "dispatched": set(actions) | local,
     }
 
 
@@ -895,6 +763,11 @@ def _symbol_present(text, symbol):
 def _symbol_present_masked(masked, symbol):
     if not isinstance(symbol, str) or not SYMBOL_PATTERN.fullmatch(symbol):
         return False
+    return _has_symbol(masked, symbol)
+
+
+@lru_cache(maxsize=512)
+def _has_symbol(masked, symbol):
     if "::" in symbol:
         owner, method = symbol.split("::", 1)
         for match in re.finditer(r"\bimpl\b[^{;]*\{|\btrait\s+\w+\b[^{]*\{", masked):
@@ -952,6 +825,11 @@ def _has_preceding_test_attribute(masked_prefix, start):
 def _test_state_masked(masked, name):
     if not isinstance(name, str) or not TEST_PATTERN.fullmatch(name):
         return None
+    return _test_state(masked, name)
+
+
+@lru_cache(maxsize=1024)
+def _test_state(masked, name):
     ignored = False
     for match in re.finditer(rf"\bfn\s+{re.escape(name)}\b", masked):
         line_start = masked.rfind("\n", 0, match.start()) + 1
@@ -1019,7 +897,7 @@ def _validate_test(root, test, label, errors):
         errors.append(f"{label}: 测试文件不存在或越出仓库 {test.get('path')!r}")
         return
     name = test.get("name")
-    if not TEST_PATTERN.fullmatch(name or ""):
+    if not isinstance(name, str) or not TEST_PATTERN.fullmatch(name):
         errors.append(f"{label}: 测试名格式无效 {name!r}")
         return
     try:
@@ -1048,6 +926,70 @@ def _validate_contract(contract, label, errors):
         or not all(_non_empty(item) for item in errors_list)
     ):
         errors.append(f"{label}: contract.errors 须为非空字符串列表")
+
+
+def _unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"JSON 字段重复: {key}")
+        result[key] = value
+    return result
+
+
+def _entry_keys(entries, cli):
+    if not isinstance(entries, list):
+        return None
+    keys = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return None
+        key = f"{entry.get('kind')}:{entry.get('entry')}#{entry.get('symbol')}"
+        if cli:
+            key += f" {entry.get('command')}"
+        keys.append(key)
+    return sorted(keys)
+
+
+def _check_baseline(capabilities, baseline, errors):
+    if not isinstance(baseline, dict) or len(baseline) < MIN_CAPABILITIES:
+        errors.append("能力基线无效或不完整")
+        return
+    remaining = set(baseline)
+    for cap in capabilities:
+        if not isinstance(cap, dict) or not isinstance(cap.get("id"), str):
+            continue  # 格式错误由 _validate_capability 报告
+        name = cap["id"]
+        if name not in baseline:
+            errors.append(f"能力基线未确认新增项: {name}")
+            continue
+        if name not in remaining:
+            errors.append(f"能力基线重复匹配: {name}")
+            continue
+        remaining.remove(name)
+        expected = baseline[name]
+        if not isinstance(expected, dict) or set(expected) != {*REQUIRED_PERMISSIONS, "human", "cli", "mcp"}:
+            errors.append(f"能力基线字段不完整或未知: {name}")
+            continue
+        permissions = cap.get("permissions")
+        for key in REQUIRED_PERMISSIONS:
+            actual = permissions.get(key) if isinstance(permissions, dict) else None
+            if not isinstance(expected[key], bool) or actual is not expected[key]:
+                errors.append(f"能力基线 {name} permissions.{key} 应为 {expected[key]!r}，实际 {actual!r}")
+        for kind in ("human", "cli"):
+            entries = _entry_keys(cap.get(kind), kind == "cli")
+            if entries is None or entries != expected[kind]:
+                errors.append(f"能力基线 {name} {kind} 入口不一致，预期 {expected[kind]!r}，实际 {entries!r}")
+        mcp = cap.get("mcp")
+        if not isinstance(mcp, dict):
+            mcp = {}
+        tool = mcp.get("tool") if mcp.get("status") == "implemented" else None
+        if mcp.get("status") == "exempt" and mcp.get("exemption") == "pure_visual":
+            tool = "exempt:pure_visual"
+        if not _non_empty(expected["mcp"]) or tool != expected["mcp"]:
+            errors.append(f"能力基线 {name} mcp 入口不一致，预期 {expected['mcp']!r}，实际 {tool!r}")
+    for name in sorted(remaining):
+        errors.append(f"能力基线缺少已验项: {name}")
 
 
 def _validate_permissions(permissions, label, errors):
@@ -1079,10 +1021,134 @@ def _validate_events(events, label, errors):
             errors.append(f"{label}: operation_events.gap 在 present 状态必须为空")
 
 
+# 迁移验收快照。保留原哈希，仅剥离已评审的两项 MCP_FAILED 和独立核准的新工具。
+# 新版本需独立评审差异，不能用本次 tools/list 自动刷新预期。
+CONTRACT_BASELINE = "c3bf1792576035180f8af67aef132ff8972c40a9559bc75d22742513b82d712a"
+POLICY_BASELINE = "8594c0bbfd66aebf84c4d927b319729388198f857a980ff78029b938fde8f7af"
+# P10.21b 的唯一增补：这两个工具的 MCP_REJECTED 后必须紧跟一个 MCP_FAILED。
+# 校验增补后还原旧投影比对原哈希，原有错误码、顺序和所有其他字段均不得漂移。
+FAILED_TOOLS = frozenset({"calibration_write", "calibration_batch_write"})
+# 迁移后的新工具单独评审。逐项填写工具名及完整 mcp 对象的规范 JSON SHA-256。
+# 同时仍须在独立权限基线登记，不能从清单或 tools/list 自动接受任何新增项。
+EXTENSION_BASELINES = {}
+QUERY_BUTTONS = (
+    ("adapter_config_export", "导出配置（含连接信息）"),
+    ("session_health", "健康状态"),
+    ("diagnostics_metrics", "运行指标"),
+    ("diagnostics_faults", "最近故障"),
+    ("project_catalog", "工程目录"),
+    ("daq_events_query", "DAQ 事件"),
+    ("adapter_config_transactions", "配置事务"),
+    ("adapter_config_effective", "适配有效值"),
+    ("configuration_read", "配置摘要"),
+    ("adapter_capabilities", "适配能力"),
+    ("calibration_page_get", "当前标定页"),
+    ("calibration_audit_list", "写入审计摘要"),
+    ("session_report", "会话参数"),
+    ("session_channels_list", "通道列表"),
+    ("recording_sample_stream", "录制样本取样"),
+    ("adapter_versioned_subscription", "版本订阅取样"),
+    ("telemetry_stream_values", "桌面观测取样"),
+    ("observation_stream_mixed", "混合观测取样"),
+)
+RAW_SIDES = {
+    "calibration_dataset_diff": ("left", "right"),
+    "calibration_raw_write": ("expected", "target"),
+    "calibration_dataset_restore": ("expected", "target"),
+    "script_intent_write": ("expected", "target"),
+}
+
+
+def _validate_raw_schema(tool, schema, label, errors):
+    for side in RAW_SIDES.get(tool, ()):
+        try:
+            item = schema["properties"][side]["properties"]["entries"]["items"]
+            raw = item["properties"]["raw_hex"]
+            required = item["required"]
+        except (KeyError, TypeError):
+            raw, required = None, None
+        expected = {"type": "string", "minLength": 2, "maxLength": 64,
+                    "pattern": "^(?:[0-9a-fA-F]{2}){1,32}$"}
+        if (_canonical(raw) != _canonical(expected) or not isinstance(required, list)
+                or "raw_hex" not in required):
+            errors.append(f"{label}.{side}.raw_hex 必须为必填的 1～32 个完整字节")
+
+
+def _has_reviewed_failure(codes):
+    return (isinstance(codes, list) and codes.count("MCP_FAILED") == 1
+            and "MCP_REJECTED" in codes
+            and codes.index("MCP_FAILED") == codes.index("MCP_REJECTED") + 1)
+
+
+def _registration_snapshot(entries, errors):
+    original = dict(entries)
+    for name, digest in EXTENSION_BASELINES.items():
+        extra = original.pop(name, None)
+        if extra is None or hashlib.sha256(_canonical(extra).encode()).hexdigest() != digest:
+            errors.append(f"{name} 新增注册与独立评审基线不一致")
+    for name in sorted(FAILED_TOOLS):
+        entry = original.get(name, {})
+        contract = entry.get("contract")
+        codes = contract.get("errors") if isinstance(contract, dict) else None
+        if not _has_reviewed_failure(codes):
+            errors.append(f"{name} MCP 契约与迁移基线不一致，缺少或错置 MCP_FAILED")
+            continue
+        old = [code for code in codes if code != "MCP_FAILED"]
+        original[name] = {**entry, "contract": {**contract, "errors": old}}
+    return original
+
+
+def _validate_registration(capabilities, tools, errors):
+    entries = {}
+    for cap in capabilities:
+        mcp = cap.get("mcp") if isinstance(cap, dict) else None
+        if not isinstance(mcp, dict):
+            continue
+        if mcp.get("status") != "implemented":
+            if any(k in mcp for k in ("effect", "button", "order", "private_arguments", "step")):
+                errors.append(f"{cap.get('id')} 未实现工具不得声明执行策略")
+            continue
+        name = mcp.get("tool")
+        if not isinstance(name, str):
+            continue
+        entries[name] = mcp
+        if type(mcp.get("order")) is not int or not _non_empty(mcp.get("description")):
+            errors.append(f"{name} 的工具顺序或说明无效")
+        if name in LOCAL_EVENT_TOOLS and mcp.get("effect") != "read":
+            errors.append(f"{name} 本地工具必须只读")
+
+    snapshot = _registration_snapshot(entries, errors)
+    expected = {name: {"order": i, "label": label} for i, (name, label) in enumerate(QUERY_BUTTONS)}
+    actual = {name: m["button"] for name, m in snapshot.items() if "button" in m}
+    if _canonical(actual) != _canonical(expected):
+        errors.append("查询按钮与基线的工具、顺序或标题不一致")
+    for fields, reference, label in (
+        (("contract", "description", "order"), CONTRACT_BASELINE, "MCP 契约"),
+        (("effect", "step", "private_arguments"), POLICY_BASELINE, "执行和脱敏策略"),
+    ):
+        values = {name: {k: m[k] for k in fields if k in m} for name, m in snapshot.items()}
+        if hashlib.sha256(_canonical(values).encode()).hexdigest() != reference:
+            errors.append(f"{label}与迁移基线不一致")
+    if not isinstance(tools, list):
+        return
+    for index, tool in enumerate(tools):
+        if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+            continue
+        name = tool["name"]
+        if set(tool) - {"name", "description", "inputSchema"}:
+            errors.append(f"tools/list 工具 {name} 发布了未登记字段")
+        _validate_raw_schema(name, tool.get("inputSchema"), f"tools/list {name}", errors)
+        if name in entries:
+            mcp = entries[name]
+            if mcp.get("order") != index or tool.get("description") != mcp.get("description"):
+                errors.append(f"tools/list 工具 {name} 顺序或说明与声明不一致")
+
+
 def _validate_special_schema(tool, schema, label, errors):
     if not isinstance(schema, dict):
         errors.append(f"{label}: inputSchema 必须是对象")
         return
+    _validate_raw_schema(tool, schema, label, errors)
     if schema.get("type") != "object":
         errors.append(f"{label}: inputSchema.type 必须是 object")
     if not isinstance(schema.get("properties"), dict):
@@ -1169,6 +1235,12 @@ def _validate_capability(root, cap, seen_ids, declared_tools, errors):
             _validate_entry(root, entry, f"{label} cli[{index}]", errors)
 
     _validate_contract(cap.get("contract"), label, errors)
+    if cap_id == "calibration.scalar_write":
+        contract = cap.get("contract")
+        codes = contract.get("errors") if isinstance(contract, dict) else None
+        for values in (codes, cap.get("diagnostics")):
+            if not _has_reviewed_failure(values):
+                errors.append(f"{label}: 标量契约与诊断必须同步登记 MCP_FAILED")
     permissions = cap.get("permissions")
     _validate_permissions(permissions, label, errors)
     _validate_events(cap.get("operation_events"), label, errors)
@@ -1374,7 +1446,7 @@ def check(root, data, tools, registry=None):
     if not isinstance(data, dict):
         return ["能力清单顶层必须是 JSON 对象"]
     version = data.get("schema_version")
-    if isinstance(version, bool) or version != 1:
+    if type(version) is not int or version != 1:
         errors.append("schema_version 必须为整数 1")
     capabilities = data.get("capabilities")
     if not isinstance(capabilities, list) or not capabilities:
@@ -1416,14 +1488,28 @@ def check(root, data, tools, registry=None):
             f"{MIN_PARTIAL_EVENT_CHAINS}: 当前 {partial_event_count}"
         )
 
+    try:
+        baseline = json.loads(BASELINE.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+    except (OSError, ValueError) as exc:
+        errors.append(f"读取能力基线失败: {exc}")
+    else:
+        _check_baseline(capabilities, baseline, errors)
+        if isinstance(baseline, dict) and all(
+            isinstance(row, dict) and _non_empty(row.get("mcp")) for row in baseline.values()
+        ):
+            _check_event_routes(root, capabilities, errors, _approved_tools(baseline))
+
     seen_ids = set()
     declared_tools = {}
     for cap in capabilities:
         _validate_capability(root, cap, seen_ids, declared_tools, errors)
 
     _validate_shared_event_chain(root, errors)
-    _check_event_routes(root, capabilities, errors)
+    for path, name in (REGISTRY_MATRIX, *RAW_MATRIX, *FAULT_MATRIX, *LIB_BEHAVIOR):
+        _validate_test(root, {"path": Path(path).as_posix(), "name": name.split("::")[-1]},
+                       "注册行为回归", errors)
 
+    _validate_registration(capabilities, tools, errors)
     actual_tools = _parse_tools(tools, errors)
     for tool, meta in declared_tools.items():
         if tool not in actual_tools:
@@ -1444,7 +1530,7 @@ def check(root, data, tools, registry=None):
         try:
             registry = load_registry(root)
             registry_loaded = True
-        except (OSError, UnicodeError, ValueError) as exc:
+        except (OSError, ValueError, KeyError, TypeError) as exc:
             errors.append(f"业务注册表无法读取: {exc}")
             registry = {}
     if registry_loaded:
@@ -1527,7 +1613,7 @@ def _extract_tools(payload):
 
 
 def load_tools_json(path):
-    return _extract_tools(json.loads(Path(path).read_text(encoding="utf-8")))
+    return _extract_tools(json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique_fields))
 
 
 def _verify_local_event_log(responses):
@@ -1597,7 +1683,7 @@ def load_tools_from_openape(binary):
         if not line:
             continue
         try:
-            item = json.loads(line)
+            item = json.loads(line, object_pairs_hook=_unique_fields)
         except json.JSONDecodeError as exc:
             raise ValueError(f"{binary} mcp 输出非 JSON: {exc}") from exc
         responses.append(item)
@@ -1624,7 +1710,7 @@ def _default_binary(root):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=(
-            "校验业务协议、源码注册表、MCP tools/list、能力清单、"
+            "校验业务协议、静态注册表、MCP tools/list、能力清单、"
             "人工入口与测试映射"
         )
     )
@@ -1645,8 +1731,8 @@ def main(argv=None):
     if not capabilities_path.is_absolute():
         capabilities_path = root / capabilities_path
     try:
-        data = json.loads(capabilities_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        data = json.loads(capabilities_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+    except (OSError, ValueError) as exc:
         print(f"ERROR: 读取能力清单失败: {exc}", file=sys.stderr)
         return 2
 

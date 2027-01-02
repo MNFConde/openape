@@ -7,8 +7,11 @@
 
 #![forbid(unsafe_code)]
 
+mod approval_input;
+pub use approval_input::{UnsupportedChannel, validate_selection_channel};
 /// 人工批准后的只读协作事件共享线协议。
 pub mod assist_feed;
+pub mod registry;
 
 /// 单条本机协作意图的 JSON 行字节预算，包含换行符。
 pub const ASSIST_LINE_LIMIT: usize = 128 * 1024;
@@ -519,13 +522,14 @@ pub fn parse_memory_read_address(address: &str) -> Option<u32> {
     u32::from_str_radix(digits, 16).ok()
 }
 
-/// 校验工况、标定只读组等协作请求的固定参数组合。其他请求由各自入口校验。
+/// 校验人工协作和工具调用共用的参数组合。设备权限由服务端另行核验。
 pub fn validate_view_action(action: &AssistedAction) -> Result<(), String> {
     use crate::{
         WorkbenchPageOperation as PageOp, WorkbenchSelectionOperation as SelectionOp,
         WorkbenchTimelineOperation as TimelineOp,
     };
 
+    approval_input::validate(action)?;
     match action {
         AssistedAction::AdapterConfigApply { operation_id, .. }
         | AssistedAction::AdapterConfigRollback { operation_id, .. }
@@ -640,7 +644,6 @@ pub fn validate_view_action(action: &AssistedAction) -> Result<(), String> {
         {
             return Err("MCP_ARGUMENT: 录制动作无效".into());
         }
-        AssistedAction::MemoryRead { address, len } => validate_memory_read(address, *len)?,
         AssistedAction::TaskHistory { task, .. } if !task.is_empty() && !valid_task_id(task) => {
             return Err("MCP_ARGUMENT: 任务号应为 32 位十六进制".into());
         }
@@ -921,85 +924,7 @@ mod binding;
 use binding::validate_binding_preview_action;
 
 #[cfg(test)]
-mod calibration_action_tests {
-    use super::*;
-
-    fn entry(symbol: &str, address: &str, raw_hex: &str) -> CalibrationDatasetEntry {
-        CalibrationDatasetEntry {
-            symbol: symbol.into(),
-            address: address.into(),
-            raw_hex: raw_hex.into(),
-        }
-    }
-
-    #[test]
-    fn calibration_readonly_actions_enforce_fixed_shapes_without_echo() {
-        let valid = AssistedAction::CalibrationReadValues {
-            symbols: vec!["cal_kp".into()],
-        };
-        assert!(validate_view_action(&valid).is_ok());
-
-        let path_like = AssistedAction::CalibrationReadValues {
-            symbols: vec!["/private/secret".into()],
-        };
-        let error = validate_view_action(&path_like).expect_err("路径不得作为符号");
-        assert!(!error.contains("/private/secret"));
-
-        let too_wide = AssistedAction::CalibrationStagePreview {
-            edits: vec![CalibrationEdit {
-                symbol: "cal_map".into(),
-                values: vec![0.0; 65],
-            }],
-        };
-        assert!(validate_view_action(&too_wide).is_err());
-
-        let duplicate = AssistedAction::CalibrationReadValues {
-            symbols: vec!["cal_kp".into(), "cal_kp".into()],
-        };
-        assert!(validate_view_action(&duplicate).is_err());
-    }
-
-    #[test]
-    fn calibration_dataset_inputs_are_inline_bounded_and_mode_matched() {
-        let dataset = |mode, entries| CalibrationDatasetInput { mode, entries };
-        let valid = AssistedAction::CalibrationDatasetDiff {
-            left: dataset(
-                CalibrationDatasetMode::WithA2l,
-                vec![entry("cal_kp", "0x00001000", "0000c03f")],
-            ),
-            right: dataset(
-                CalibrationDatasetMode::WithA2l,
-                vec![entry("cal_kp", "0x00001000", "00002040")],
-            ),
-        };
-        assert!(validate_view_action(&valid).is_ok());
-
-        let mismatch = AssistedAction::CalibrationDatasetDiff {
-            left: dataset(
-                CalibrationDatasetMode::ElfOnly,
-                vec![entry("cal_kp", "0x00001000", "0000c03f")],
-            ),
-            right: dataset(
-                CalibrationDatasetMode::WithA2l,
-                vec![entry("cal_kp", "0x00001000", "00002040")],
-            ),
-        };
-        assert!(validate_view_action(&mismatch).is_err());
-
-        let bad_address = AssistedAction::CalibrationDatasetDiff {
-            left: dataset(
-                CalibrationDatasetMode::WithA2l,
-                vec![entry("cal_kp", "/tmp/data", "00")],
-            ),
-            right: dataset(
-                CalibrationDatasetMode::WithA2l,
-                vec![entry("cal_kp", "0x00001000", "01")],
-            ),
-        };
-        let error = validate_view_action(&bad_address).expect_err("地址不得为路径");
-        assert!(!error.contains("/tmp/data"));
-    }
-}
+mod calibration_action_tests;
 
 #[cfg(test)]
 mod config_check_action_tests {
@@ -1082,75 +1007,6 @@ mod layout_export_action_tests {
 }
 
 #[cfg(test)]
-mod memory_read_action_tests {
-    use super::*;
-
-    #[test]
-    fn memory_read_action_limits_address_and_len_without_echo() {
-        assert_eq!(parse_memory_read_address("0x0"), Some(0));
-        assert_eq!(parse_memory_read_address("0XFFFFFFFF"), Some(u32::MAX));
-        assert_eq!(parse_memory_read_address("1000"), None);
-        assert_eq!(parse_memory_read_address("0x100000000"), None);
-
-        for (address, len) in [
-            ("0x0", 1),
-            ("0XFFFFFFFF", 1),
-            ("0xFFFFFF00", MEMORY_READ_MAX_BYTES),
-            ("0xFFFFFF01", 255),
-        ] {
-            let valid = AssistedAction::MemoryRead {
-                address: address.into(),
-                len,
-            };
-            assert!(validate_view_action(&valid).is_ok());
-        }
-
-        let zero = validate_view_action(&AssistedAction::MemoryRead {
-            address: "0x00001000".into(),
-            len: 0,
-        })
-        .expect_err("零长度必须拒绝");
-        assert_eq!(zero, "MCP_ARGUMENT: memory_read.len 须在 1～256 字节内");
-
-        let oversized = AssistedAction::MemoryRead {
-            address: "0x00001000".into(),
-            len: MEMORY_READ_MAX_BYTES + 1,
-        };
-        assert_eq!(
-            validate_view_action(&oversized),
-            Err("MCP_ARGUMENT: memory_read.len 须在 1～256 字节内".into())
-        );
-
-        for (address, len) in [("0xFFFFFFFF", 2), ("0xFFFFFF01", 256)] {
-            let overflow = AssistedAction::MemoryRead {
-                address: address.into(),
-                len,
-            };
-            assert_eq!(
-                validate_view_action(&overflow),
-                Err("MCP_ARGUMENT: memory_read 地址范围超出 32 位地址空间".into())
-            );
-        }
-
-        let private = "/private/memory-secret";
-        let bad_address = AssistedAction::MemoryRead {
-            address: private.into(),
-            len: 4,
-        };
-        let error = validate_view_action(&bad_address).expect_err("路径不得作为地址");
-        assert!(!error.contains(private));
-        for address in ["1000", "0x100000000"] {
-            let action = AssistedAction::MemoryRead {
-                address: address.into(),
-                len: 4,
-            };
-            let error = validate_view_action(&action).expect_err("非法地址");
-            assert!(!error.contains(address));
-        }
-    }
-}
-
-#[cfg(test)]
 mod batch_action_tests {
     use super::*;
 
@@ -1206,6 +1062,7 @@ pub fn valid_task_id(id: &str) -> bool {
 }
 
 enum ArgumentError {
+    Scalar,
     Address,
     Length,
     Overflow,
@@ -1214,6 +1071,9 @@ enum ArgumentError {
 impl From<ArgumentError> for String {
     fn from(error: ArgumentError) -> Self {
         match error {
+            ArgumentError::Scalar => {
+                "MCP_ARGUMENT: 标量名须为 1～64 字节的字母、数字、下划线或点，数值须有限"
+            }
             ArgumentError::Address => {
                 "MCP_ARGUMENT: memory_read.address 须为 0x 加 1～8 位十六进制"
             }

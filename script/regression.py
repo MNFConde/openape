@@ -160,12 +160,14 @@ SCENARIOS: tuple[Scenario, ...] = (
         commands=(
             _cargo_test("-p", "openape-workbench", "--lib", "takeover::tests::faults"),
             _cargo_test("-p", "openape-history", "--lib"),
+            _cargo_test("-p", "openape-proto", "-p", "openape-diag", "--lib"),
             # lifecycle 先构建同包 worker，供干净检出的 daemon 脚本集成测试启动。
             _cargo_test(
                 "-p",
                 "openape-script",
                 "--test",
                 "lifecycle",
+                "--test", "sandbox",
                 "--",
                 "--nocapture",
             ),
@@ -198,6 +200,7 @@ SCENARIOS: tuple[Scenario, ...] = (
                 "probe_source",
                 "--test", "assisted",
                 "--test", "assisted_schema",
+                "--test", "assisted_raw_hex",
                 "--test", "mcp_resources_prompts",
                 "--test", "structured_diagnostics",
                 "-p", "openape-desktop-source", "--test", "desktop_session",
@@ -208,6 +211,8 @@ SCENARIOS: tuple[Scenario, ...] = (
                 "--test", "assisted_config",
                 "--test", "assisted_dual",
                 "--test", "report",
+                "--test", "p10_compatibility",
+                "--test", "registered_actions",
                 "--",
                 "--nocapture",
             ),

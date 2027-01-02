@@ -2,6 +2,7 @@
 #[cfg(test)]
 mod tests;
 pub(crate) use openape_history::History;
+use openape_history::Terminal;
 use openape_proto::{self as proto, valid_task_id as valid_id};
 use std::{
     sync::{
@@ -33,7 +34,6 @@ struct TraceState {
     start: Instant,
     current: std::sync::Mutex<proto::TaskEvent>,
     failed: AtomicBool,
-    finished: AtomicBool,
 }
 
 impl Trace {
@@ -49,7 +49,6 @@ impl Trace {
             start: Instant::now(),
             current: std::sync::Mutex::new(event),
             failed: AtomicBool::new(false),
-            finished: AtomicBool::new(false),
         }));
         Some(trace)
     }
@@ -70,6 +69,10 @@ impl Trace {
             .current
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 终态和普通步骤共用同一把锁。脱离 RPC 的子任务迟到时不得在终态后追加。
+        if Terminal::from_phase(&e.phase).is_some() {
+            return;
+        }
         e.phase = phase.into();
         e.summary = summary;
         e.step += 1;
@@ -97,7 +100,7 @@ impl Trace {
         recovered: usize,
         unresolved: usize,
     ) {
-        self.0.failed.store(!committed, Ordering::Relaxed);
+        self.0.failed.fetch_or(!committed, Ordering::Relaxed);
         self.emit(
             "output",
             format!("committed={committed} written={written} recovered={recovered} unresolved={unresolved}"),
@@ -208,29 +211,43 @@ pub(crate) async fn rpc(
 
 // 先由已准入的独立任务收尾。排队拒绝或任务异常时由请求侧兜底。
 fn finish_rpc(trace: &Trace, response: &axum::response::Response) {
-    if trace.0.finished.swap(true, Ordering::AcqRel) {
-        return;
-    }
     let headers = response.headers();
     let status = headers
         .get("grpc-status")
-        .and_then(|v| v.to_str().ok()?.parse::<u32>().ok())
-        .unwrap_or(0);
-    let code = headers
-        .get(openape_diag::DIAGNOSTIC_CODE_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
-    let phase = match status {
-        7 | 16 => "denied",
-        0 if response.status().is_success()
-            && !trace.0.failed.load(Ordering::Relaxed)
-            && code.is_none() =>
-        {
-            "done"
-        }
-        _ => "failed",
-    };
-    trace.emit(phase, format!("grpc={status}"), None, code);
+        .map_or(Some(0), |v| v.to_str().ok()?.parse::<u32>().ok());
+    let summary = openape_diag::execution_summary(|key| {
+        headers
+            .get(key)
+            .map(|value| value.to_str().unwrap_or_default())
+    });
+    let result = rpc_result(
+        status,
+        response.status().is_success(),
+        trace.0.failed.load(Ordering::Relaxed),
+        summary,
+    );
+    let code = summary.code.map(|code| code.to_string());
+    let label = status.map_or_else(|| "grpc=invalid".into(), |status| format!("grpc={status}"));
+    trace.emit(result.phase(), label, None, code.as_deref());
+}
+
+// 诊断只影响旁路展示。未确认、部分执行、业务失败均不能被 HTTP 200 覆盖。
+fn rpc_result(
+    status: Option<u32>,
+    http_ok: bool,
+    failed: bool,
+    summary: openape_diag::ExecutionSummary,
+) -> Terminal {
+    use openape_diag::ExecutionState;
+    match summary.execution {
+        _ if summary.invalid || status.is_none() => Terminal::Unknown,
+        Some(ExecutionState::Unknown) => Terminal::Unknown,
+        Some(ExecutionState::Partial) => Terminal::Failed,
+        _ if matches!(status, Some(7 | 16)) => Terminal::Denied,
+        Some(ExecutionState::Failed | ExecutionState::Rejected) => Terminal::Failed,
+        _ if status == Some(0) && http_ok && !failed && summary.code.is_none() => Terminal::Done,
+        _ => Terminal::Failed,
+    }
 }
 
 pub(crate) async fn script(
@@ -256,15 +273,15 @@ pub(crate) async fn script(
     };
     trace.step("parsed", format!("generation={generation} bytes={bytes}"));
     let outcome = CURRENT.scope(trace.clone(), work).await;
-    let (phase, code) = match &outcome {
+    let (result, code) = match &outcome {
         IntentOutcome::Executed { bytes, .. } => {
             trace.step("readback", format!("bytes={bytes} audited"));
-            ("done", None)
+            (Terminal::Done, None)
         }
-        IntentOutcome::Rejected { code, .. } => ("denied", Some(*code)),
-        IntentOutcome::Unconfirmed { .. } => ("unknown", None),
+        IntentOutcome::Rejected { code, .. } => (Terminal::Denied, Some(*code)),
+        IntentOutcome::Unconfirmed { .. } => (Terminal::Unknown, None),
     };
-    trace.emit(phase, outcome.label().to_string(), None, code);
+    trace.emit(result.phase(), outcome.label().to_string(), None, code);
     outcome
 }
 

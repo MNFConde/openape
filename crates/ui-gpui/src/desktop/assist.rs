@@ -1,10 +1,12 @@
 //! 默认关闭。每次开放只接收一个请求，确认按钮绑定这一条请求的序号。
 use super::settings::{BindingApprovalSnapshot, DescriptorApprovalSnapshot};
 use super::*;
-use openape_desktop_source::assist::assist_intent;
-use openape_desktop_source::assist::{CalibrationApproval, HistorySnapshot, Intent};
+use openape_desktop_source::assist::{
+    CalibrationContext, Decision, FrozenInputs, HistorySnapshot, Intent,
+};
+use openape_desktop_source::assist::{DeliveryError, assist_intent};
 use openape_desktop_source::assist_read::{self, ReadKind};
-use openape_desktop_source::editor::{CalibrationSnapshot, EditorLease};
+use openape_desktop_source::editor::EditorLease;
 use openape_workbench::takeover::{
     self, Actor, Link, OperationClass, OperationId, Parameter, Phase, Reconcile, Safety,
     StepOutcome,
@@ -68,7 +70,7 @@ fn binding_preview_is_approved(
     current: Option<&BindingApprovalSnapshot>,
     requested: Option<&openape_desktop_source::project::DeviceRemap>,
 ) -> bool {
-    current == Some(approved) && requested == Some(&approved.remap)
+    approved.matches(current, requested)
 }
 
 fn descriptor_probe_is_approved(
@@ -80,18 +82,6 @@ fn descriptor_probe_is_approved(
             && approved.base_dir == current.base_dir
             && std::sync::Arc::ptr_eq(&approved.input, &current.input)
     })
-}
-
-fn unknown_result(error: &str) -> bool {
-    error.starts_with("MCP_UNKNOWN")
-        || error.starts_with("MCP_DISCONNECTED")
-        || error.contains("结果未知")
-        || error.contains("释放写权失败")
-}
-
-struct CalibrationContext {
-    snapshot: Option<CalibrationSnapshot>,
-    selected: Vec<String>,
 }
 
 pub(super) type RecordingReply = oneshot::Sender<Result<String, String>>;
@@ -318,26 +308,7 @@ impl Workspace {
             && panel.pending.is_none()
             && panel.stop.is_none()
         {
-            for (kind, title) in [
-                (ReadKind::AdapterConfigExport, "导出配置（含连接信息）"),
-                (ReadKind::SessionHealth, "健康状态"),
-                (ReadKind::DiagnosticsMetrics, "运行指标"),
-                (ReadKind::DiagnosticsFaults, "最近故障"),
-                (ReadKind::ProjectCatalog, "工程目录"),
-                (ReadKind::DaqEventsQuery, "DAQ 事件"),
-                (ReadKind::AdapterConfigTransactions, "配置事务"),
-                (ReadKind::AdapterConfigEffective, "适配有效值"),
-                (ReadKind::ConfigurationRead, "配置摘要"),
-                (ReadKind::AdapterCapabilities, "适配能力"),
-                (ReadKind::CalibrationPageGet, "当前标定页"),
-                (ReadKind::CalibrationAuditList, "写入审计摘要"),
-                (ReadKind::SessionReport, "会话参数"),
-                (ReadKind::SessionChannelsList, "通道列表"),
-                (ReadKind::RecordingSampleStream, "录制样本取样"),
-                (ReadKind::AdapterVersionedSubscription, "版本订阅取样"),
-                (ReadKind::TelemetryStreamValues, "桌面观测取样"),
-                (ReadKind::ObservationStreamMixed, "混合观测取样"),
-            ] {
+            for (kind, title) in openape_desktop_source::assist::query_buttons() {
                 row = row.child(
                     Button::new(kind.capability())
                         .xsmall()
@@ -841,10 +812,7 @@ impl Workspace {
                                     let _ = intent.reject().await;
                                 }
                             });
-                        } else if let Err(error) = panel.safety.propose(
-                            intent.operation_intent(id,label.clone(),parameters),
-                            now_ms(),
-                        ) {
+                        } else if let Err(error) = intent.propose(&mut panel.safety,id,label.clone(),parameters,now_ms()) {
                             panel.label = format!("未接受 · {error}");
                             tokio::spawn(async move {
                                 let _ = intent.reject().await;
@@ -932,7 +900,6 @@ impl Workspace {
         let binding_preview = panel.binding_preview.take();
         let descriptor_probe = panel.descriptor_probe.take();
         let layout_export = panel.layout_export.take();
-        let _ = panel.safety.resume(&human(), now_ms());
         let now = now_ms();
         let operation = OperationId::new(id);
         let mut restart = panel.restart.take();
@@ -1150,7 +1117,6 @@ impl Workspace {
         let mut calibration_snapshot = None;
         let mut calibration_selected = Vec::new();
         let mut calibration_editor = None;
-        let mut calibration_approval: Option<CalibrationApproval> = None;
         if accept && intent.is_calibration_tool() {
             if let Some(context) = calibration.as_ref() {
                 let form = self.form.read(cx);
@@ -1214,45 +1180,33 @@ impl Workspace {
                 failure = Some("MCP_STOP: 标定编辑器忙，需等待当前操作".into());
             }
         }
-        if accept && let Err(error) = panel.safety.confirm(&human(), operation, now) {
-            failure = Some(format!("无法确认 · {error}"));
-            accept = false;
-        }
-        if accept && intent.is_calibration_tool() {
-            let port = self.model.read(cx).port;
-            match restart.take() {
-                Some(watch) => match intent.approve_calibration(
-                    &panel.safety,
-                    operation,
-                    port,
-                    calibration_snapshot.take(),
-                    calibration_selected,
-                    watch,
-                ) {
-                    Ok(approval) => calibration_approval = Some(approval),
-                    Err(error) => {
-                        accept = false;
-                        failure = Some(error);
-                    }
-                },
-                None => {
-                    accept = false;
-                    failure = Some("MCP_STOP: 连接代次已变化，需重新审批".into());
-                }
+        let decision = Decision {
+            operation,
+            at_ms: now,
+            accept,
+            port: self.model.read(cx).port,
+            calibration: CalibrationContext {
+                snapshot: calibration_snapshot,
+                selected: calibration_selected,
+            },
+            restart: restart.clone(),
+        };
+        let mut grant = match intent.decide(&mut panel.safety, decision) {
+            Ok(approval) => approval,
+            Err(error) => {
+                failure = Some(error.to_string());
+                accept = false;
+                None
             }
-        }
-        if accept && let Err(error) = panel.safety.begin_step(operation, now) {
-            failure = Some(format!("无法开始 · {error}"));
-            accept = false;
-        }
+        };
+        let calibration_approval = grant
+            .as_mut()
+            .and_then(|approval| approval.take_calibration());
         if !accept && let Some(editor) = calibration_editor.take() {
             self.form.update(cx, |form, cx| {
                 form.editor = Some(editor);
                 cx.notify();
             });
-        }
-        if !accept && panel.safety.reject(&human(), operation, now).is_err() {
-            let _ = panel.safety.cancel(&human(), operation, now);
         }
         let (stop, rx) = oneshot::channel();
         panel.stop = Some(Some(stop));
@@ -1294,6 +1248,7 @@ impl Workspace {
         };
         let control = panel.control.take();
         let following = accept && intent.history_duration().is_some();
+        let (intent, receipt) = intent.track();
         let job = if accept && intent.capability() == "session.task_history" {
             tokio::spawn(async move {
                 intent
@@ -1565,67 +1520,34 @@ impl Workspace {
                 result
             })
         } else {
+            let inputs = FrozenInputs {
+                secondary,
+                package,
+                transaction,
+                experiment,
+                publish,
+                binding: binding_preview_execution,
+                descriptor: descriptor_probe_execution,
+                layout: layout_export_execution,
+                report: report_execution,
+                analysis: analysis_execution,
+            };
             tokio::spawn(async move {
-                if accept {
-                    if intent.is_calibration_tool() {
-                        return intent.reject().await;
-                    }
-                    if intent.capability() == "session.dual_channel"
-                        && let Some(secondary) = secondary
-                    {
-                        return intent.query_dual(port, secondary, rx).await;
-                    }
-                    if let Some(package) = package {
-                        return intent.import_package(package, rx).await;
-                    }
-                    if let Some(draft) = transaction {
-                        return intent.commit_config(port, draft, rx).await;
-                    }
-                    if let Some((prepared, path)) = experiment {
-                        return intent.publish_experiment(prepared, path, rx).await;
-                    }
-                    if let Some((prepared, path)) = publish {
-                        return intent.publish(prepared, path, rx).await;
-                    }
-                    if let Some(approved) = binding_preview_execution {
-                        let BindingApprovalSnapshot {
-                            package,
-                            remap,
-                            local,
-                            preview,
-                        } = approved;
-                        return intent
-                            .share_binding_preview(package, local, remap, preview, rx)
-                            .await;
-                    }
-                    if let Some(input) = descriptor_probe_execution {
-                        return intent.share_descriptor_probe(input, rx).await;
-                    }
-                    if let Some(preview) = layout_export_execution {
-                        return intent.share_layout_export(preview, rx).await;
-                    }
-                    if let Some((paths, root)) = report_execution {
-                        intent.export_report(paths, root, rx).await
-                    } else if let Some(paths) = analysis_execution {
-                        intent.share_analysis(paths, rx).await
-                    } else {
-                        openape_desktop_source::history::approved(id, intent.approve(port, rx))
-                            .await
-                    }
-                } else {
-                    intent.reject().await
-                }
+                intent
+                    .dispatch(grant, inputs, rx)
+                    .await
+                    .map_err(|error| error.0)
             })
         };
         cx.spawn(async move |this, cx| {
-            let outcome = job.await;
+            let outcome = match job.await {
+                Ok(value) => value.map_err(DeliveryError::Returned),
+                Err(_) => Err(DeliveryError::Interrupted),
+            };
             let mut returned_editor = match calibration_editor_rx {
                 Some(rx) => rx.await.ok(),
                 None => None,
             };
-            let peer_disconnected =
-                matches!(&outcome, Ok(Err(error)) if error.starts_with("MCP_DISCONNECTED"))
-                || (following && !matches!(&outcome, Ok(Ok(_))));
             let _ = this.update(cx, |view, cx| {
                 if let Some(lease) = returned_editor.take() {
                     view.form.update(cx, |form, cx| {
@@ -1635,47 +1557,14 @@ impl Workspace {
                 }
                 let panel = &mut view.assist;
                 panel.stop = None;
-                if accept {
-                    let now = now_ms();
-                    let (result, label) = match outcome {
-                        Ok(Ok(s)) => (StepOutcome::Succeeded, s),
-                        Ok(Err(error)) if error.starts_with("MCP_STOP") => (
-                            StepOutcome::Stopped {
-                                detail: error.clone(),
-                            },
-                            format!("已停止 · {error}"),
-                        ),
-                        Ok(Err(error)) if unknown_result(&error) => (
-                            StepOutcome::Unknown {
-                                detail: error.clone(),
-                            },
-                            format!("结果未知，已闭锁 · {error}"),
-                        ),
-                        Ok(Err(error)) => (
-                            StepOutcome::Failed {
-                                detail: error.clone(),
-                            },
-                            format!("未完成 · {error}"),
-                        ),
-                        Err(_) => (
-                            StepOutcome::Unknown {
-                                detail: "任务异常终止，结果未知".into(),
-                            },
-                            "结果未知，已闭锁，请核对设备与审计".into(),
-                        ),
-                    };
-                    let _ = panel.safety.finish_step(operation, result, now);
-                    panel.label = label;
-                } else {
-                    panel.label = match outcome {
-                        Ok(Ok(s)) => s,
-                        Ok(Err(e)) => format!("未完成 · {e}"),
-                        Err(_) => "结果未知，请核对设备与审计".into(),
-                    };
-                }
-                if peer_disconnected {
-                    panel.safety.disconnect(now_ms());
-                }
+                panel.label = receipt.finish(
+                    &mut panel.safety,
+                    operation,
+                    accept,
+                    following,
+                    outcome,
+                    now_ms(),
+                );
                 cx.notify();
             });
             // 窗口关闭或更新失败时，未归还的 EditorLease 在此析构并尝试释放写权。

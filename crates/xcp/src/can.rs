@@ -1,5 +1,7 @@
 //! XCP-on-CAN master。帧编解码与从 `bus` 收发之间的胶水。
 
+mod faults;
+use faults::{bus_fault, decode_fault, slave_error};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,9 +12,7 @@ use openape_cal_core::{
     quirk::{PageEcho, QuirkConfig, Quirks},
 };
 use openape_diag::{Fault, Severity};
-use openape_xcp_proto::{
-    Command, DecodeError, ErrorCode, MAX_CTO, OdtIds, Response, SHORT_IO_HEADER, SeedKey,
-};
+use openape_xcp_proto::{Command, MAX_CTO, OdtIds, Response, SHORT_IO_HEADER, SeedKey};
 
 use crate::connection::{self, ConnectInfo, DaqEvent, SessionStatus, XcpConnection, seq};
 use crate::daq::{self, DaqLayout, DaqListSpec};
@@ -309,36 +309,6 @@ fn decode_answer(frame: &CanFrame, _code: u8) -> Result<Option<Vec<u8>>, Fault> 
     }
 }
 
-fn decode_fault(err: DecodeError) -> Fault {
-    let message = err.to_string();
-    connection::fault(seq::CODEC, Severity::Error, message)
-        .with_hint("检查两侧 maxCto 是否一致：响应是 PID 加数据，不回显命令码")
-}
-
-fn slave_error(code: u8) -> Fault {
-    let text = match ErrorCode::from_u8(code) {
-        Some(known) => format!("从站返回错误 {code:#04x}（{known:?}）"),
-        None => format!("从站返回未登记的错误码 {code:#04x}"),
-    };
-    let fault = connection::fault(seq::SLAVE_ERROR, Severity::Error, text);
-    match ErrorCode::from_u8(code) {
-        Some(ErrorCode::AccessLocked) => {
-            fault.with_hint("该资源被种子密钥保护：先用 unlock 解锁，或确认密钥算法与该 ECU 匹配")
-        }
-        Some(ErrorCode::PageNotValid) => {
-            fault.with_hint("页号不被接受：合法页号见 GET_CAL_PAGE 的读回与 A2L 的页表")
-        }
-        Some(ErrorCode::AccessDenied) => fault.with_hint("该地址不可访问：确认地址落在标定段内"),
-        Some(ErrorCode::Sequence) => fault.with_hint("命令顺序不对：先取种子再交密钥"),
-        _ => fault.with_hint("查看命令参数是否越界、目标段是否可写"),
-    }
-}
-
-fn bus_fault(err: &BusError) -> Fault {
-    let message = err.to_string();
-    connection::fault(seq::BUS, Severity::Error, message).with_hint("先跑 `probe bus` 确认通道可用")
-}
-
 #[async_trait]
 impl XcpConnection for CanXcpMaster {
     /// 委托 [`CanXcpMaster::with_quirks`] 的值语义版本：`dyn` 里拿不到所有权。
@@ -490,7 +460,10 @@ impl XcpConnection for CanXcpMaster {
         })
         .await?;
         // 从站可能"接受命令但不切"，所以读回是唯一的判据。
-        let actual = self.cal_page().await?;
+        let actual = self
+            .cal_page()
+            .await
+            .map_err(|fault| fault.with_context("page_applied", "true"))?;
         if actual != page {
             return Err(connection::fault(
                 seq::PAGE,

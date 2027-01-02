@@ -1025,7 +1025,7 @@ fn archive_sha256(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::archive::join_relative;
+    use crate::package::join_relative;
     use openape_format_mf4::{ChannelSpec, Writer};
     use std::sync::atomic::{AtomicU64, Ordering};
 

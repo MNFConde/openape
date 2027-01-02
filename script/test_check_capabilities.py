@@ -9,8 +9,10 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+TEMP_ROOT = ROOT / "tmp"
 CAPABILITIES = ROOT / "script" / "capabilities.json"
 
 SPEC = importlib.util.spec_from_file_location(
@@ -29,9 +31,10 @@ def tools_for(data):
     return [
         {
             "name": cap["mcp"]["tool"],
+            "description": cap["mcp"]["description"],
             "inputSchema": copy.deepcopy(cap["mcp"]["contract"]["input_schema"]),
         }
-        for cap in data["capabilities"]
+        for cap in sorted(data["capabilities"], key=lambda c: c["mcp"].get("order", -1))
         if cap.get("mcp", {}).get("status") == "implemented"
     ]
 
@@ -76,6 +79,95 @@ class CapabilityGateTests(unittest.TestCase):
             elif mcp["status"] == "exempt":
                 self.assertEqual(mcp.get("exemption"), "pure_visual", cap["id"])
                 self.assertTrue(mcp.get("reason", "").strip(), cap["id"])
+
+    def test_every_permission_flip_is_rejected_in_both_directions(self):
+        # 一次只翻转一个声明，避免其它违规掩盖漏检。再经完整门禁核对接线。
+        baseline = json.loads(checker.BASELINE.read_text(encoding="utf-8"))
+        caps = self.data["capabilities"]
+        for key in ("interaction_lease", "write_lease", "human_confirmation"):
+            directions = set()
+            for cap in caps:
+                with self.subTest(cap=cap["id"], key=key):
+                    old = cap["permissions"][key]
+                    directions.add(old)
+                    cap["permissions"][key] = not old
+                    errors = []
+                    checker._check_baseline(caps, baseline, errors)
+                    cap["permissions"][key] = old
+                    self.assertEqual(len(errors), 1, errors)
+                    self.assertIn(f"{cap['id']} permissions.{key} ", errors[0])
+            self.assertEqual(directions, {True, False})
+        for cap in caps:
+            for key in checker.REQUIRED_PERMISSIONS:
+                cap["permissions"][key] = not cap["permissions"][key]
+        errors = checker.check(ROOT, self.data, self.tools)
+        for cap in caps:
+            for key in checker.REQUIRED_PERMISSIONS:
+                self.assertTrue(any(f"能力基线 {cap['id']} permissions.{key} " in e for e in errors))
+
+    def test_baseline_rejects_missing_extra_renamed_and_duplicate_ids(self):
+        caps = self.data["capabilities"]
+        original = by_id(self.data, "session.task_history")
+        caps.remove(original)
+        name = original["id"]
+        self.assertViolation(f"能力基线缺少已验项: {name}")
+        added = copy.deepcopy(original)
+        added["id"] = "session.future"
+        caps.append(added)
+        self.assertViolation(f"能力基线缺少已验项: {name}")
+        self.assertViolation("能力基线未确认新增项: session.future")
+        caps.append(original)
+        self.assertViolation("能力基线未确认新增项: session.future")
+        baseline = json.loads(checker.BASELINE.read_text(encoding="utf-8"))
+        baseline["session.future"] = baseline[name]
+        errors = []
+        checker._check_baseline(caps, baseline, errors)
+        self.assertEqual(errors, [])  # 显式确认只解除基线限制，D-42 仍拒绝复用工具。
+        with patch.object(checker, "BASELINE") as path:
+            path.read_text.return_value = json.dumps(baseline)
+            self.assertViolation("MCP 工具 task_history 已登记到能力")
+        caps[-2] = original
+        self.assertViolation(f"能力基线重复匹配: {name}")
+
+    def test_baseline_requires_every_entry_even_when_another_is_available(self):
+        baseline = json.loads(checker.BASELINE.read_text(encoding="utf-8"))
+        caps = self.data["capabilities"]
+        for cap in caps:
+            for kind in ("human", "cli"):
+                entries = cap[kind]
+                for index in range(len(entries)):
+                    with self.subTest(cap=cap["id"], kind=kind, index=index):
+                        removed = entries.pop(index)
+                        errors = []
+                        checker._check_baseline(caps, baseline, errors)
+                        entries.insert(index, removed)
+                        self.assertEqual(len(errors), 1, errors)
+                        self.assertIn(f"{cap['id']} {kind} 入口不一致", errors[0])
+                entries.reverse()
+            with self.subTest(cap=cap["id"], kind="mcp"):
+                removed = cap.pop("mcp")
+                errors = []
+                checker._check_baseline(caps, baseline, errors)
+                cap["mcp"] = removed
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(f"{cap['id']} mcp 入口不一致", errors[0])
+        caps.reverse()
+        self.assertEqual(checker.check(ROOT, self.data, self.tools), [])
+        cap = by_id(self.data, "calibration.raw_write")
+        cap["cli"][0] = cap["cli"][1]
+        cap["human"].pop()
+        cap["mcp"]["tool"] = "other_tool"
+        for kind in ("human", "cli", "mcp"):
+            self.assertViolation(f"能力基线 calibration.raw_write {kind} 入口不一致")
+
+    def test_baseline_fails_closed_on_invalid_or_ambiguous_data(self):
+        for raw in ("{}", "{", '{"a": {}, "a": {}}', '{"a": {"write_lease": true, "write_lease": false}}'):
+            with self.subTest(raw=raw), patch.object(checker, "BASELINE") as path:
+                path.read_text.return_value = raw
+                self.assertViolation("能力基线")
+        with patch.object(checker, "BASELINE") as path:
+            path.read_text.side_effect = FileNotFoundError()
+            self.assertViolation("读取能力基线失败")
 
     def test_coverage_baselines_reject_tool_removal_and_event_regression(self):
         data = copy.deepcopy(self.data)
@@ -124,10 +216,10 @@ class CapabilityGateTests(unittest.TestCase):
         ui_rel = checker.SHARED_UI_REGISTRY
         capture_rel = checker.HISTORY_REGISTRY
         history_rel = Path("crates/desktop-source/src/history.rs")
-        capture = (ROOT / capture_rel).read_text(encoding="utf-8")
-        ui_source = (ROOT / ui_rel).read_text(encoding="utf-8")
-        history_source = (ROOT / history_rel).read_text(encoding="utf-8")
-        (ROOT / "tmp").mkdir(exist_ok=True)
+        paths = {"capture": capture_rel, "ui": ui_rel, "history": history_rel,
+                 "dispatch": checker.DISPATCH_REGISTRY, "completion": checker.COMPLETION_REGISTRY}
+        sources = {key: (ROOT / path).read_text(encoding="utf-8") for key, path in paths.items()}
+        (TEMP_ROOT).mkdir(exist_ok=True)
         cases = (
             ("capture", "action_name(entry.action)", "other(entry.action)"),
             ("capture", "source_name(entry.actor.source)", "other(entry.actor.source)"),
@@ -136,8 +228,11 @@ class CapabilityGateTests(unittest.TestCase):
             ("history", 'AuditAction::IntentShown => "intent_shown"', 'AuditAction::IntentShown => "other"'),
             ("history", 'AuditAction::StepStarted => "step_started"', 'AuditAction::StepStarted => "other"'),
             ("history", 'AuditAction::TakenOver => "taken_over"', 'AuditAction::TakenOver => "other"'),
-            ("ui", "safety.confirm(", "safety.confirmed("),
-            ("ui", "safety.reject(", "safety.rejected("),
+            ("dispatch", ".confirm(&operator()", ".confirmed(&operator()"),
+            ("dispatch", ".begin_step(operation, at_ms)", ".skip(operation, at_ms)"),
+            ("dispatch", "grant.matches(&self)", "true"),
+            ("completion", "safety.finish_step(", "safety.skip("),
+            ("dispatch", "safety.reject(", "safety.rejected("),
             ("ui", "safety.finish_step(", "safety.finish("),
             ("ui", "safety.disconnect(", "safety.close("),
             ("history", "AuditAction::Confirmed => \"confirmed\"", "AuditAction::Confirmed => \"other\""),
@@ -145,30 +240,22 @@ class CapabilityGateTests(unittest.TestCase):
             ("history", "AuditAction::StepFinished => \"step_finished\"", "AuditAction::StepFinished => \"other\""),
             ("history", "AuditAction::Disconnected => \"disconnected\"", "AuditAction::Disconnected => \"other\""),
         )
-        for source_kind, original, replacement in cases:
-            with self.subTest(source_kind=source_kind, original=original):
-                with tempfile.TemporaryDirectory(
-                    dir=ROOT / "tmp", prefix="check-shared-events-"
-                ) as temp:
-                    fixture = Path(temp)
-                    (fixture / ui_rel).parent.mkdir(parents=True, exist_ok=True)
-                    (fixture / history_rel).parent.mkdir(parents=True, exist_ok=True)
-                    (fixture / ui_rel).write_text(
-                        ui_source.replace(original, replacement)
-                        if source_kind == "ui" else ui_source,
-                        encoding="utf-8",
-                    )
-                    (fixture / capture_rel).write_text(
-                        capture.replace(original, replacement) if source_kind == "capture" else capture,
-                        encoding="utf-8",
-                    )
-                    (fixture / history_rel).write_text(
-                        history_source.replace(original, replacement)
-                        if source_kind == "history" else history_source,
-                        encoding="utf-8",
-                    )
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT, prefix="check-shared-events-") as temp:
+            fixture = Path(temp)
+            for key, path in paths.items():
+                (fixture / path).parent.mkdir(parents=True, exist_ok=True)
+                (fixture / path).write_text(sources[key], encoding="utf-8")
+            errors = []
+            checker._validate_shared_event_chain(fixture, errors)
+            self.assertEqual(errors, [])
+            for key, old, new in cases:
+                with self.subTest(source=key, original=old):
+                    self.assertIn(old, sources[key])
+                    path = fixture / paths[key]
+                    path.write_text(sources[key].replace(old, new), encoding="utf-8")
                     errors = []
                     checker._validate_shared_event_chain(fixture, errors)
+                    path.write_text(sources[key], encoding="utf-8")
                     self.assertTrue(errors, "伪造或移除事件结构必须被拒绝")
 
     def test_protocol_cli_and_runtime_registries_match_capabilities(self):
@@ -277,22 +364,60 @@ class CapabilityGateTests(unittest.TestCase):
             registry=registry,
         )
 
-    def test_dispatch_only_accepts_literal_match_name_arms(self):
-        body = r"""
-            let decoy = "calibration_write";
-            let _ = "script_check";
-            match name {
-                "first" => { match other { "nested" => Ok(decoy), _ => Err(decoy) } }
-                "second" => { Ok(decoy) },
-                "session_status" | "workbench_group" => Ok(decoy),
-                other if other == "marker_preview" => Err("replay_report"),
-                other => Err(format!("project_publish {other}")),
-            }
-        """
-        self.assertEqual(
-            checker._match_name_dispatch_names(body),
-            {"first", "second", "session_status", "workbench_group"},
-        )
+    def test_dispatch_requires_explicit_local_variants(self):
+        source = (ROOT / checker.SCRIPT_REGISTRY).read_text(encoding="utf-8")
+        body = checker._rust_function_body(source, "call_tool")
+        checker._check_dispatch(body)
+        arm = "LocalTool::ScriptCheck =>"
+        self.assertIn(arm, body)
+        for replacement in ("_ =>", "LocalTool::ScriptCheck if true =>",
+                            "LocalTool::Extra =>", arm + " noop(), " + arm,
+                            "/* " + arm + " */ _ =>",
+                            '_ => { let _ = "LocalTool::ScriptCheck =>"; }, _ =>',
+                            "_ => match other { " + arm + " noop() }, _ =>"):
+            with self.subTest(replacement=replacement), self.assertRaises(ValueError):
+                checker._check_dispatch(body.replace(arm, replacement))
+
+    def test_reviewed_failure_codes_are_the_only_contract_delta(self):
+        for cap_id in ("calibration.scalar_write", "calibration.batch_write"):
+            for change in ("remove", "duplicate", "move", "old"):
+                caps = copy.deepcopy(self.data)
+                codes = by_id(caps, cap_id)["mcp"]["contract"]["errors"]
+                if change == "old":
+                    codes[0] = "OTHER"
+                else:
+                    if change != "duplicate":
+                        codes.remove("MCP_FAILED")
+                    if change != "remove":
+                        codes.append("MCP_FAILED")
+                errors = []
+                checker._validate_registration(caps["capabilities"], None, errors)
+                self.assertTrue(any("MCP 契约" in e for e in errors), (cap_id, change))
+        for field in ("diagnostics", "contract"):
+            data = copy.deepcopy(self.data)
+            cap = by_id(data, "calibration.scalar_write")
+            (cap["diagnostics"] if field == "diagnostics" else cap["contract"]["errors"]).remove("MCP_FAILED")
+            self.assertViolation("同步登记 MCP_FAILED", data=data)
+
+    def test_extension_baseline_preserves_old_hashes(self):
+        extra = dict(status="implemented", tool="future", description="future", effect="read", order=78)
+        digest = "6db71a7def0aa3302bd18b6260f5ab71f89fcd7be1a9b42fc7d1e3a468746325"
+        caps = self.data["capabilities"] + [{"mcp": extra}]
+
+        def validate(items):
+            errors = []
+            checker._validate_registration(items, None, errors)
+            return errors
+
+        self.assertTrue(validate(caps))
+        with patch.dict(checker.EXTENSION_BASELINES, {"future": digest}):
+            self.assertEqual(validate(caps), [])
+            self.assertTrue(validate(caps[:-1]))
+            extra["effect"] = "write"
+            self.assertTrue(validate(caps))
+            extra["effect"] = "read"
+            by_id(self.data, "session.health")["mcp"]["contract"]["errors"].append("MCP_FAILED")
+            self.assertTrue(validate(caps))
 
     def test_capability_mapping_requires_explicit_match_arms(self):
         read_source = r"""
@@ -310,31 +435,67 @@ class CapabilityGateTests(unittest.TestCase):
             {"First": "session.report", "Second": "diagnostics.faults"},
         )
 
-        action_source = r"""
-            fn capability(&self) -> &'static str {
-                let decoy = "wrong.id";
-                match self.action {
-                    AssistedAction::Literal { .. } => "workbench.pages",
-                    AssistedAction::Helper {} => {
-                        crate::assist_read::ReadKind::First.capability()
-                    },
-                }
-            }
-        """
-        self.assertEqual(
-            checker._action_capability_map(action_source, read_map),
-            {"Literal": "workbench.pages", "Helper": "session.report"},
-        )
+        for fragment in ("_ => \"session.report\"", "Self::First => helper()",
+                         "Self::First if false => \"session.report\""):
+            malformed = "fn capability(self) { match self { " + fragment + ", } }"
+            with self.assertRaises(ValueError):
+                checker._read_kind_capability_map(malformed)
 
-        malformed = """
-            fn capability(&self) -> &'static str {
-                match self.action {
-                    _ => "workbench.pages",
-                }
-            }
-        """
-        with self.assertRaises(ValueError):
-            checker._action_capability_map(malformed, read_map)
+    def test_registration_policy_and_contract_cannot_drift_with_published_tools(self):
+        for key, value, label in (
+            ("effect", "read", "执行和脱敏策略"),
+            ("private_arguments", False, "执行和脱敏策略"),
+            ("order", 0, "MCP 契约"),
+            ("description", "other", "MCP 契约"),
+        ):
+            with self.subTest(key=key):
+                data = copy.deepcopy(self.data)
+                by_id(data, "calibration.raw_write")["mcp"][key] = value
+                self.assertViolation(label, data=data, tools=tools_for(data))
+        data = copy.deepcopy(self.data)
+        schema = by_id(data, "memory.read")["mcp"]["contract"]["input_schema"]
+        schema["additionalProperties"] = True
+        self.assertViolation("MCP 契约与迁移基线不一致", data=data, tools=tools_for(data))
+
+    def test_both_raw_hex_sides_reject_joint_schema_drift(self):
+        for name, sides in checker.RAW_SIDES.items():
+            for side in sides:
+                with self.subTest(name=name, side=side):
+                    data = copy.deepcopy(self.data)
+                    mcp = next(c["mcp"] for c in data["capabilities"] if c["mcp"]["tool"] == name)
+                    schema = mcp["contract"]["input_schema"]
+                    item = schema["properties"][side]["properties"]["entries"]["items"]
+                    item["properties"]["raw_hex"]["pattern"] = "^[0-9a-fA-F]{2,64}$"
+                    errors = checker.check(ROOT, data, tools_for(data))
+                    for prefix in ("能力 ", "tools/list "):
+                        self.assertTrue(any(e.startswith(prefix) and f"{name}.{side}.raw_hex" in e
+                                            for e in errors), errors)
+
+    def test_query_buttons_cannot_be_swapped_or_borrowed(self):
+        for mutation in ("swap", "label", "order", "missing", "borrowed"):
+            with self.subTest(mutation=mutation):
+                data = copy.deepcopy(self.data)
+                first = by_id(data, "session.health")["mcp"]
+                second = by_id(data, "session.report")["mcp"]
+                if mutation == "swap":
+                    first["button"], second["button"] = second["button"], first["button"]
+                elif mutation == "missing":
+                    first.pop("button")
+                elif mutation == "borrowed":
+                    by_id(data, "memory.read")["mcp"]["button"] = first["button"]
+                else:
+                    first["button"][mutation] = second["button"][mutation]
+                self.assertViolation("查询按钮与基线", data=data)
+
+    def test_tools_list_order_and_description_are_observable(self):
+        tools = copy.deepcopy(self.tools)
+        tools[0], tools[1] = tools[1], tools[0]
+        self.assertViolation("顺序或说明", tools=tools)
+        tools = copy.deepcopy(self.tools)
+        tools[0]["private_arguments"] = True
+        self.assertViolation("发布了未登记字段", tools=tools)
+        self.tools[0].pop("description")
+        self.assertViolation("顺序或说明")
 
     def test_desktop_mcp_requires_confirmation_and_desktop_entry(self):
         data = copy.deepcopy(self.data)
@@ -597,9 +758,9 @@ class CapabilityGateTests(unittest.TestCase):
                 self.assertViolation(needle, data=data)
 
     def test_ignored_test_mapping_is_rejected(self):
-        (ROOT / "tmp").mkdir(exist_ok=True)
+        (TEMP_ROOT).mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(
-            dir=ROOT / "tmp", prefix="check-capabilities-test-"
+            dir=TEMP_ROOT, prefix="check-capabilities-test-"
         ) as temp:
             mapped = Path(temp) / "mapped.rs"
             mapped.write_text(
@@ -608,9 +769,9 @@ class CapabilityGateTests(unittest.TestCase):
             )
             errors = []
             checker._validate_test(
-                ROOT,
+                mapped.parent,
                 {
-                    "path": mapped.relative_to(ROOT.resolve()).as_posix(),
+                    "path": mapped.name,
                     "name": "skipped_mapping",
                 },
                 "能力 demo",
@@ -789,7 +950,10 @@ class CapabilityGateTests(unittest.TestCase):
                 events["status"] = "present"
                 events.pop("verified_by")
         errors = checker.check(ROOT, data, self.tools)
-        self.assertEqual(sum("禁止标记 present" in error for error in errors), 78)
+        baseline = json.loads(checker.BASELINE.read_text(encoding="utf-8"))
+        count = sum(row["mcp"] != "exempt:pure_visual" for row in baseline.values())
+        self.assertGreaterEqual(count, 78)
+        self.assertEqual(sum("禁止标记 present" in error for error in errors), count)
 
     def test_operation_event_paths_cannot_be_swapped_or_borrowed(self):
         for cap_id, route in (("session.health", "desktop_approval"),
@@ -811,13 +975,33 @@ class CapabilityGateTests(unittest.TestCase):
                    for path in (checker.SHARED_UI_REGISTRY, checker.HISTORY_REGISTRY,
                                 checker.READ_KIND_REGISTRY, checker.SCRIPT_REGISTRY,
                                 checker.MCP_LOG_REGISTRY)]
+        baseline = json.loads(checker.BASELINE.read_text(encoding="utf-8"))
+        sources.extend(checker._approval_sources(ROOT))
+        sources.append(checker._approved_tools(baseline))
         routes = checker._event_routes(*sources)
-        self.assertEqual(len(routes), 78)
+        expected = {row["mcp"] for row in baseline.values() if row["mcp"] != "exempt:pure_visual"}
+        self.assertGreaterEqual(len(expected), 78)
+        self.assertEqual(set(routes), expected)
         for index, old, new in (
-            (0, "(ReadKind::SessionHealth,", "(ReadKind::SessionReport,"),
+            (0, "assist::query_buttons()", "assist::other_buttons()"),
+            (1, "query_kind(&self.action)", "query_kind(&other)"),
+            (1, "query_kind(action).map", "query_kind(other).map"),
+            (1, "self.action.definition().id", "other.definition().id"),
+            (3, "entry.route.needs_approval()", "!entry.route.needs_approval()"),
+            (3, "registry::tools()", "registry::other()"),
+            (3, "registry::by_tool(name)", "registry::by_tool(other)"),
+            (3, "return crate::assisted::call(", "return other(); crate::assisted::call("),
             (0, "intent.actor = human();", "// intent.actor = human();"),
             (0, "panel.safety.finish_step(op, outcome,", "panel.safety.skip(op, outcome,"),
-            (0, "panel.safety.finish_step(operation, result,", "panel.safety.skip(operation, result,"),
+            (0, "receipt.finish(", "receipt.skip("),
+            (0, "intent.track()", "intent.skip()"),
+            (0, ".dispatch(grant, inputs, rx)", ".dispatch(None, inputs, rx)"),
+            (5, "self.begin(safety, decision)", "self.skip(safety, decision)"),
+            (1, "sender.send(outcome)", "sender.send(other)"),
+            (1, "completion::classify(", "other::classify("),
+            (6, "let state = self", "let state = other"),
+            (6, "self.received.try_recv()", "other.try_recv()"),
+            (6, "safety.finish_step(operation,", "safety.skip(operation,"),
             (0, "view.query_local(kind, title, cx)", '"view.query_local(kind, title, cx)"'),
             (1, "Some(ReadKind::SessionHealth)", "Some(ReadKind::SessionReport)"),
             (3, "crate::assisted::call(", "crate::other::call("),
@@ -872,8 +1056,8 @@ class CapabilityGateTests(unittest.TestCase):
             checker._verify_local_event_log(rows)
 
     def test_strict_event_gate_requires_real_cli_and_runtime_evidence(self):
-        (ROOT / "tmp").mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=ROOT / "tmp") as temp:
+        (TEMP_ROOT).mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as temp:
             tools = Path(temp) / "tools.json"
             tools.write_text(json.dumps({"tools": self.tools}), encoding="utf-8")
             out = io.StringIO()
@@ -892,14 +1076,48 @@ class CapabilityGateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             checker._approval_cases(ROOT, routes)
 
+    def test_runtime_gate_runs_exact_registry_raw_and_event_cases(self):
+        expected = (checker.APPROVAL_MATRIX, checker.QUERY_MATRIX, checker.LOCAL_MATRIX,
+                    checker.LOCAL_FAILURES, checker.REGISTRY_MATRIX, *checker.RAW_MATRIX,
+                    ("crates/desktop-source/tests/editor.rs", "editor_and_approved_mcp_batch_share_four_loopback_failures"),
+                    ("crates/cli/tests/lease_via_daemon.rs", "batch_cli_and_mcp_processes_keep_four_faults_without_retry"))
+        calls = []
+        binary = (ROOT / "openape").resolve()
+
+        def run(command, **options):
+            self.assertEqual(options["env"]["OPENAPE_TEST_CLI"], str(binary))
+            self.assertEqual(command[-4:], ["--", "--exact", "--format", "pretty"])
+            name = command[-5]
+            calls.append((command[4], tuple(command[5:-5]), name))
+            output = f"test {name} ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;"
+            return checker.subprocess.CompletedProcess(command, 0, output)
+
+        with patch.object(checker.subprocess, "run", run), redirect_stdout(io.StringIO()):
+            checker._run_event_tests(ROOT, binary)
+        library = (
+            ("desktop-source", "assist::dispatch::tests::approval_is_single_use_and_cannot_cross_identical_requests_or_restart"),
+            ("desktop-source", "assist::dispatch::tests::pause_denial_takeover_and_restart_never_grant_or_resume"),
+            ("desktop-source", "assist::completion::tests::structured_outcomes_override_words_and_preserve_unrestored_state"),
+            ("diag", "approval::tests::presentation_cannot_change_confirmation_or_recovery"),
+            ("cli", "script::tests::assisted_failures_keep_typed_diagnostics_and_legacy_text"),
+            ("cli", "script::tests::local_tools_reject_authority_arguments_and_unknown_names_before_execution"),
+        )
+        self.assertEqual(calls, [("openape-" + Path(path).parts[1], ("--test", Path(path).stem), name)
+                                 for path, name in expected] +
+                         [("openape-" + crate, ("--lib",), name) for crate, name in library])
+
     def test_zero_tests_and_ignored_tests_cannot_pass_runtime_gate(self):
-        from unittest.mock import patch
-        for output in ("running 0 tests", "test " + checker.APPROVAL_MATRIX[1] + " ... ignored"):
+        ok = f"test {checker.APPROVAL_MATRIX[1]} ... ok\n"
+        summary = "test result: ok. 1 passed; 0 failed; 0 ignored;"
+        for status, output in ((0, "running 0 tests"), (0, ok.replace("ok", "ignored") + summary),
+                               (0, ok), (0, ok * 2 + summary), (1, ok + summary),
+                               (0, "test unrelated ... ok\n" + summary)):
             with patch.object(checker.subprocess, "run") as run:
-                run.return_value.returncode = 0
+                run.return_value.returncode = status
                 run.return_value.stdout = output
                 with self.assertRaises(ValueError):
                     checker._run_event_tests(ROOT, Path("openape"))
+                run.assert_called_once()
 
     def test_contract_and_mcp_contract_breaks_are_rejected(self):
         cases = (
@@ -1187,9 +1405,9 @@ class CapabilityGateTests(unittest.TestCase):
         self.assertViolation("capabilities 必须是非空列表", data=data)
 
     def test_main_uses_tools_json_and_fails_closed(self):
-        (ROOT / "tmp").mkdir(exist_ok=True)
+        (TEMP_ROOT).mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(
-            dir=ROOT / "tmp", prefix="check-capabilities-"
+            dir=TEMP_ROOT, prefix="check-capabilities-"
         ) as temp:
             path = Path(temp) / "tools.json"
             path.write_text(
@@ -1214,9 +1432,9 @@ class CapabilityGateTests(unittest.TestCase):
             self.assertIn("VIOLATION:", out.getvalue())
 
     def test_main_rejects_contract_and_visibility_violations(self):
-        (ROOT / "tmp").mkdir(exist_ok=True)
+        (TEMP_ROOT).mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(
-            dir=ROOT / "tmp", prefix="check-capabilities-bad-"
+            dir=TEMP_ROOT, prefix="check-capabilities-bad-"
         ) as temp:
             data = copy.deepcopy(self.data)
             by_id(data, "session.channels.list")["contract"]["errors"] = []
@@ -1246,7 +1464,7 @@ class CapabilityGateTests(unittest.TestCase):
             self.assertIn("operation_events 必须是对象", out.getvalue())
 
     def test_main_fails_closed_for_human_event_and_contract_breaks(self):
-        (ROOT / "tmp").mkdir(exist_ok=True)
+        (TEMP_ROOT).mkdir(exist_ok=True)
 
         def break_human_symbol(data):
             by_id(data, "session.channels.list")["human"][0]["symbol"] = (
@@ -1291,7 +1509,7 @@ class CapabilityGateTests(unittest.TestCase):
             ),
         )
         with tempfile.TemporaryDirectory(
-            dir=ROOT / "tmp", prefix="check-capabilities-adversarial-"
+            dir=TEMP_ROOT, prefix="check-capabilities-adversarial-"
         ) as temp:
             capabilities = Path(temp) / "capabilities.json"
             tools = Path(temp) / "tools.json"

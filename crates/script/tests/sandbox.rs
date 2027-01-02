@@ -240,3 +240,92 @@ fn compile_and_run_are_separate_roles() {
     );
     let _ = state;
 }
+
+#[test]
+fn abi_one_keeps_computation_but_never_dispatches_host_commands() {
+    let mut engine = worker(2_000);
+    let script = r#"
+local function check_surface()
+    assert(type(print) == "function" and type(warn) == "function")
+    local converted = 0
+    print("legacy", setmetatable({}, {__tostring=function()
+        converted = converted + 1
+        return "local only"
+    end}))
+    assert(converted == 1)
+    warn("@off")
+    assert(_G.mcp == nil and _G.openape == nil and _G.calibration_raw_write == nil)
+    assert(_G.script_probe == nil and _G.require == nil and string.dump == nil)
+end
+check_surface()
+state_version = 3
+function init(config)
+    check_surface()
+    return { n = config.generation }
+end
+function step(state, batch)
+    check_surface()
+    local rejected = not pcall(function() mcp.call("calibration_raw_write", {}) end)
+    assert(rejected)
+    state.n = state.n + math.floor(batch.time_us / 1000)
+    return {{ key = table.concat({"calc", "n"}, "."), physical = state.n }},
+           {{ id = 7, address = 32, data = string.char(42) }}
+end
+"#;
+    let artifact = engine
+        .load(script, &LoadOptions::default())
+        .expect("编译 ABI 1");
+    let state = engine.init(&artifact, &init_config()).expect("初始化");
+    assert_eq!(state.version, 3);
+    let out = engine
+        .step(&artifact, &state, &BatchIn::empty(1, 0, 1, 2500))
+        .expect("计算");
+    assert_eq!(out.outputs.len(), 1);
+    assert_eq!(out.outputs[0].key, "calc.n");
+    assert_eq!(out.outputs[0].physical, 2.);
+    assert_eq!(
+        out.intents,
+        [openape_script::TxIntent {
+            id: 7,
+            address: 32,
+            data: vec![42]
+        }]
+    );
+}
+
+#[test]
+fn unhandled_host_call_never_commits_candidate_state_or_intents() {
+    use openape_script::{
+        Code, HostConfig, Phase, ScriptHost,
+        host::{IntentGate, StepOutcome},
+    };
+    let mut host = ScriptHost::new(
+        Box::new(worker(2_000)),
+        HostConfig::default(),
+        IntentGate::new(vec![]),
+    );
+    host.load(
+        r#"
+function init() return {n=8} end
+function step(state, batch)
+    state.n = 9
+    return {}, mcp.call("script_probe", {})
+end
+"#,
+        &LoadOptions::default(),
+    )
+    .expect("语法合法");
+    host.init("cfg", 0, 0).expect("初始化");
+    let before = host.state().clone();
+    host.submit(BatchIn::empty(1, 0, 1, 1000)).expect("投递");
+    let outcomes = host.service();
+    let [StepOutcome::Rejected { error, .. }] = outcomes.as_slice() else {
+        panic!("应拒绝调用：{outcomes:?}")
+    };
+    assert_eq!(
+        (error.phase(), error.code()),
+        (Phase::Step, Code::RuntimeError)
+    );
+    assert_eq!(host.state(), &before);
+    assert_eq!(host.pending_intents(), 0);
+}

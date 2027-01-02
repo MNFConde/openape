@@ -9,10 +9,9 @@ use location::locate_config_issue;
 use openape_desktop_source::{
     descriptor::{DescriptorProbeInput, prepare_descriptor_probe_input},
     project::{
-        BindingPreview, BindingReport, DEFAULT_LOGICAL_CHANNEL, DeviceRemap, ExportPreview,
-        ExportPurpose, ImportedProject, Layout, LocalCatalog, LocalChannel, LocalObject,
-        PreparedExport, import_project, import_project_remapped, prepare_export,
-        preview_project_bindings,
+        BindingReport, DEFAULT_LOGICAL_CHANNEL, DeviceRemap, ExportPreview, ExportPurpose,
+        ImportedProject, Layout, LocalCatalog, LocalChannel, LocalObject, PreparedExport,
+        import_project, import_project_remapped, prepare_export, preview_project_bindings,
     },
     settings::{Action, ControlRequest, EventDirectory, Snapshot as ProjectSnapshot, execute},
 };
@@ -59,13 +58,7 @@ struct ExportPreviewState {
     destination: PathBuf,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct BindingApprovalSnapshot {
-    pub(super) package: PathBuf,
-    pub(super) remap: DeviceRemap,
-    pub(super) local: LocalCatalog,
-    pub(super) preview: BindingPreview,
-}
+pub(super) use openape_desktop_source::assist::BindingApprovalSnapshot;
 
 #[derive(Clone)]
 pub(super) struct DescriptorApprovalSnapshot {

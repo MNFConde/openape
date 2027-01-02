@@ -9,8 +9,10 @@
 //! 稳定脱敏与截断。协议错误只返回固定错误码，不透传原始 gRPC 状态消息。
 
 mod extra;
+mod rpc;
 mod snapshots;
 use openape_proto as p;
+pub(crate) use rpc::{connect_loopback, map_status};
 use serde::Serialize;
 use std::time::Duration;
 use tonic::transport::Channel;
@@ -31,9 +33,6 @@ pub const ERR_TOO_LARGE: &str = "MCP_READ_TOO_LARGE";
 /// 其余固定脱敏失败。
 pub const ERR_FAILED: &str = "MCP_READ_FAILED";
 
-const LOOPBACK_HOST: &str = "127.0.0.1";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-const RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const OVERALL_TIMEOUT: Duration = Duration::from_secs(7);
 
 const MAX_RPC_MESSAGE_BYTES: usize = 2 << 20;
@@ -252,32 +251,6 @@ async fn read_inner(port: u16, kind: ReadKind) -> Result<String, String> {
         | ReadKind::RecordingSampleStream => snapshots::read(channel, kind).await,
         other => extra::read(channel, other).await,
     }
-}
-
-async fn connect_loopback(port: u16) -> Result<Channel, String> {
-    let endpoint = crate::history::endpoint(format!("http://{LOOPBACK_HOST}:{port}"))
-        .map_err(|_| ERR_FAILED.to_owned())?;
-    endpoint
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(RPC_TIMEOUT)
-        .connect()
-        .await
-        .map_err(|_| ERR_UNAVAILABLE.to_owned())
-}
-
-fn map_status(status: tonic::Status) -> String {
-    match status.code() {
-        tonic::Code::DeadlineExceeded => ERR_TIMEOUT,
-        tonic::Code::Unavailable => ERR_UNAVAILABLE,
-        tonic::Code::PermissionDenied
-        | tonic::Code::Unauthenticated
-        | tonic::Code::FailedPrecondition
-        | tonic::Code::NotFound => ERR_REJECTED,
-        tonic::Code::InvalidArgument | tonic::Code::OutOfRange => ERR_ARGUMENT,
-        tonic::Code::ResourceExhausted => ERR_TOO_LARGE,
-        _ => ERR_FAILED,
-    }
-    .to_owned()
 }
 
 #[derive(Clone, Copy, Default)]
@@ -510,7 +483,7 @@ fn is_private_location(token: &str) -> bool {
     })
 }
 
-fn has_windows_path(text: &str) -> bool {
+pub(crate) fn has_windows_path(text: &str) -> bool {
     let bytes = text.as_bytes();
     bytes.windows(3).enumerate().any(|(position, window)| {
         window[0].is_ascii_alphabetic()
@@ -1092,6 +1065,19 @@ mod tests {
         assert!(!text.chars().any(char::is_control));
         assert!(!text.contains('\u{202e}'));
         assert!(text.contains("raw * 1.5 / 2"));
+    }
+
+    #[test]
+    fn drive_paths_require_a_letter_boundary_and_absolute_separator() {
+        for path in [r"C:\", "z:/", r"设备D:\private", "file=a:/secret"] {
+            assert!(has_windows_path(path));
+            assert!(is_private_location(path));
+        }
+        for other in ["", "C", "D:", "E:relative", "2:/", "AC:/", r"0Z:\", "中:/"] {
+            assert!(!has_windows_path(other));
+        }
+        // 只读查询另行识别冒号分隔的绝对路径。
+        assert!(is_private_location("source:/private"));
     }
 
     #[test]
