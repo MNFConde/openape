@@ -1,0 +1,12 @@
+[package]
+name = "openape-desktop-shell"
+description = "桌面外壳共用的 daemon 进程监管、启动与路径解析"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true

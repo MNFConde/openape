@@ -1,0 +1,117 @@
+name: 夜间性能回归
+
+# M5-19 L3：PR 基准冒烟在 ci.yml；本文件负责夜间重复采样与固定 runner 复测。
+# 安全边界：固定 runner 只允许 schedule / main 的 workflow_dispatch 进入，
+# 不接 pull_request、不下载 PR 产物，checkout 不保留凭据。
+
+on:
+  schedule:
+    # 02:17 Asia/Shanghai（GitHub cron 使用 UTC）
+    - cron: "17 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # 唯一需要维护的夜间基线：必须保留为包含 L2 三项 bench 的固定完整提交 SHA。
+  OPENAPE_PERF_BASELINE: "55c14b72694d3e2578b9dd69427bc626e71f251b"
+
+jobs:
+  probe:
+    name: 夜间基准探测
+    # M5-19 在确认基线稳定、固定机可用后再开启定时运行。
+    if: github.event_name == 'workflow_dispatch' || vars.OPENAPE_PERF_NIGHTLY == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      needs_fixed: ${{ steps.gate.outputs.needs_fixed }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.OPENAPE_PERF_BASELINE }}
+          path: tmp/perf-baseline
+          persist-credentials: false
+      - name: 按 rust-toolchain.toml 装工具链
+        run: rustup show
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-protoc
+      - name: 脚本单测
+        run: python3 -m unittest discover -s script -p 'test_*.py'
+      - name: 同机重复采样并对比固定基线
+        id: gate
+        run: |
+          set +e
+          python3 script/perf-gate.py nightly --baseline tmp/perf-baseline --report "$RUNNER_TEMP/perf-probe.json"
+          code=$?
+          set -e
+          case "$code" in
+            0)
+              echo "needs_fixed=false" >> "$GITHUB_OUTPUT"
+              ;;
+            20)
+              if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+                echo "::error::检测到噪声，但非 main 分支禁止转固定 runner 复测"
+                exit 1
+              fi
+              echo "needs_fixed=true" >> "$GITHUB_OUTPUT"
+              echo "::warning::检测到噪声或单次越界，转固定 runner 复测"
+              ;;
+            *)
+              exit "$code"
+              ;;
+          esac
+      - name: 上传探测报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-probe-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/perf-probe.json
+          if-no-files-found: error
+          retention-days: 30
+
+  confirm:
+    name: 固定 runner 复测
+    needs: probe
+    if: github.ref == 'refs/heads/main' && needs.probe.outputs.needs_fixed == 'true'
+    # 固定性能 runner 必须带 openape-perf 标签；仅 main 的受信提交可以进入。
+    runs-on: [self-hosted, linux, x64, openape-perf]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.OPENAPE_PERF_BASELINE }}
+          path: tmp/perf-baseline
+          persist-credentials: false
+      - name: 按 rust-toolchain.toml 装工具链
+        run: rustup show
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-protoc
+      - name: 固定 runner 连续确认
+        run: |
+          python3 script/perf-gate.py confirm --baseline tmp/perf-baseline --report "$RUNNER_TEMP/perf-confirm.json"
+      - name: 上传确认报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-confirm-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/perf-confirm.json
+          if-no-files-found: error
+          retention-days: 30
