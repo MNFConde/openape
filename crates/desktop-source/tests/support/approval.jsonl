@@ -1,0 +1,71 @@
+{"capability": "session.operation_history", "name": "operation_history", "arguments": {}}
+{"capability": "session.status", "name": "session_status", "arguments": {}}
+{"capability": "session.channels.list", "name": "session_channels_list", "arguments": {}}
+{"capability": "session.channel.probe", "name": "session_channel_probe", "arguments": {"channel": "demo"}}
+{"capability": "session.health", "name": "session_health", "arguments": {}}
+{"capability": "session.report", "name": "session_report", "arguments": {}}
+{"capability": "session.connect", "name": "session_connect", "arguments": {}}
+{"capability": "session.disconnect", "name": "session_disconnect", "arguments": {}}
+{"capability": "session.interactive_lease", "name": "session_interactive_lease", "arguments": {}}
+{"capability": "session.write_lease", "name": "session_write_lease", "arguments": {}}
+{"capability": "session.ecu_unlock", "name": "session_ecu_unlock", "arguments": {}}
+{"capability": "session.dual_channel", "name": "session_dual_channel", "arguments": {}}
+{"capability": "memory.read", "name": "memory_read", "arguments": {"address": "0x1000", "len": 4}}
+{"capability": "project.load", "name": "project_load", "arguments": {}}
+{"capability": "project.catalog", "name": "project_catalog", "arguments": {}}
+{"capability": "project.descriptor_probe", "name": "project_descriptor_probe", "arguments": {}}
+{"capability": "project.a2l_export", "name": "project_a2l_export", "arguments": {"measurements": ["obs_rpm"], "characteristics": ["cal_kp"]}}
+{"capability": "project.cdf_import", "name": "project_cdf_import", "arguments": {"text": "<CDF/>", "names": ["cal_kp"]}}
+{"capability": "project.dbc_import", "name": "project_dbc_import", "arguments": {"text": "VERSION \"test\""}}
+{"capability": "calibration.read_values", "name": "calibration_read_values", "arguments": {"symbols": ["cal_kp"]}}
+{"capability": "calibration.selection", "name": "calibration_selection", "arguments": {"channel": "A"}}
+{"capability": "calibration.scalar_write", "name": "calibration_write", "arguments": {"symbol": "cal_kp", "expected": 1.5, "value": 2.5}}
+{"capability": "calibration.prepare", "name": "calibration_prepare", "arguments": {}}
+{"capability": "calibration.batch_write", "name": "calibration_batch_write", "arguments": {"changes": [{"symbol": "cal_kp", "shape": [], "expected": [1.5], "values": [2.5]}]}}
+{"capability": "calibration.raw_write", "name": "calibration_raw_write", "arguments": {"expected": {"mode": "with_a2l", "entries": [{"symbol": "cal_kp", "address": "0x2000", "raw_hex": "0000c03f"}]}, "target": {"mode": "with_a2l", "entries": [{"symbol": "cal_kp", "address": "0x2000", "raw_hex": "00002040"}]}}}
+{"capability": "calibration.stage_preview", "name": "calibration_stage_preview", "arguments": {"edits": [{"symbol": "cal_kp", "values": [2.5]}]}}
+{"capability": "calibration.page_get", "name": "calibration_page_get", "arguments": {}}
+{"capability": "calibration.page_set", "name": "calibration_page_set", "arguments": {"expected": 0, "target": 1}}
+{"capability": "calibration.page_diff", "name": "calibration_page_diff", "arguments": {"reference": 0, "working": 1}}
+{"capability": "calibration.audit_list", "name": "calibration_audit_list", "arguments": {}}
+{"capability": "calibration.dataset_diff", "name": "calibration_dataset_diff", "arguments": {"left": {"mode": "with_a2l", "entries": [{"symbol": "cal_kp", "address": "0x2000", "raw_hex": "0000c03f"}]}, "right": {"mode": "with_a2l", "entries": [{"symbol": "cal_kp", "address": "0x2000", "raw_hex": "00002040"}]}}}
+{"capability": "calibration.dataset_restore", "name": "calibration_dataset_restore", "arguments": {"expected": {"mode": "with_a2l", "entries": [{"symbol": "cal_kp", "address": "0x2000", "raw_hex": "0000c03f"}]}, "target": {"mode": "with_a2l", "entries": [{"symbol": "cal_kp", "address": "0x2000", "raw_hex": "00002040"}]}}}
+{"capability": "capture.set", "name": "capture_set", "arguments": {"event": 0, "divider": 1, "ids": ["xcp:obs_rpm"]}}
+{"capability": "daq.events.query", "name": "daq_events_query", "arguments": {}}
+{"capability": "daq.events.switch", "name": "daq_events_switch", "arguments": {"list": 0, "expected": 0, "event": 1}}
+{"capability": "observation.stream_mixed", "name": "observation_stream_mixed", "arguments": {}}
+{"capability": "telemetry.stream_values", "name": "telemetry_stream_values", "arguments": {}}
+{"capability": "adapter.capabilities", "name": "adapter_capabilities", "arguments": {}}
+{"capability": "adapter.versioned_subscription", "name": "adapter_versioned_subscription", "arguments": {}}
+{"capability": "adapter.config_check", "name": "adapter_config_check", "arguments": {"toml": "schema_version = 2"}}
+{"capability": "adapter.config_probe", "name": "adapter_config_probe", "arguments": {"channel": "demo"}}
+{"capability": "adapter.config_apply", "name": "adapter_config_apply", "arguments": {"operation_id": "test", "expected_revision": 1}}
+{"capability": "adapter.config_rollback", "name": "adapter_config_rollback", "arguments": {"operation_id": "rollback", "expected_revision": 2}}
+{"capability": "adapter.config_effective", "name": "adapter_config_effective", "arguments": {}}
+{"capability": "adapter.config_export", "name": "adapter_config_export", "arguments": {}}
+{"capability": "adapter.config_transactions", "name": "adapter_config_transactions", "arguments": {}}
+{"capability": "configuration.read", "name": "configuration_read", "arguments": {}}
+{"capability": "configuration.replace", "name": "configuration_replace", "arguments": {}}
+{"capability": "recording.sample_stream", "name": "recording_sample_stream", "arguments": {}}
+{"capability": "recording.live_continuous", "name": "recording_live_continuous", "arguments": {"operation": "start"}}
+{"capability": "recording.save_window", "name": "recording_save_window", "arguments": {}}
+{"capability": "recording.multi_track", "name": "recording_multi_track", "arguments": {}}
+{"capability": "recording.playback_open", "name": "recording_playback_open", "arguments": {}}
+{"capability": "workbench.pages", "name": "workbench_pages", "arguments": {"operation": "snapshot"}}
+{"capability": "workbench.selection", "name": "workbench_selection", "arguments": {"operation": "snapshot"}}
+{"capability": "workbench.calibration_panels", "name": "workbench_calibration_panels", "arguments": {"operation": "select", "sheet": "cal_kp", "cells": [[0, 0]]}}
+{"capability": "workbench.layout_export", "name": "workbench_layout_export", "arguments": {}}
+{"capability": "workbench.portable_package", "name": "workbench_portable_package", "arguments": {}}
+{"capability": "workbench.timeline_cursors", "name": "workbench_timeline_cursors", "arguments": {"operation": "snapshot"}}
+{"capability": "diagnostics.faults", "name": "diagnostics_faults", "arguments": {}}
+{"capability": "diagnostics.metrics", "name": "diagnostics_metrics", "arguments": {}}
+{"capability": "script.host_runtime", "name": "script_host_runtime", "arguments": {"operation": "inspect", "source": ""}}
+{"capability": "script.intent_write", "name": "script_intent_write", "arguments": {"expected": {"mode": "with_a2l", "entries": [{"symbol": "cal_kp", "address": "0x2000", "raw_hex": "0000c03f"}]}, "target": {"mode": "with_a2l", "entries": [{"symbol": "cal_kp", "address": "0x2000", "raw_hex": "00002040"}]}, "source": "function step(s,b) return {},{} end"}}
+{"capability": "workbench.group", "name": "workbench_group", "arguments": {"page": "工况 1", "operation": "create", "group": "动力", "members": []}}
+{"capability": "workbench.marker_preview", "name": "marker_preview", "arguments": {"number": 1, "time_us": 1234}}
+{"capability": "replay.analysis", "name": "replay_analysis", "arguments": {}}
+{"capability": "replay.report", "name": "replay_report", "arguments": {}}
+{"capability": "experiment.publish", "name": "experiment_publish", "arguments": {}}
+{"capability": "project.publish", "name": "project_publish", "arguments": {}}
+{"capability": "project.binding_preview", "name": "project_binding_preview", "arguments": {"channels": "", "objects": ""}}
+{"capability": "session.task_history", "name": "task_history", "arguments": {}}
