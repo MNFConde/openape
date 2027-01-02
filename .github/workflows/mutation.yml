@@ -1,0 +1,82 @@
+name: Mutation shards
+on:
+  push:
+    branches: ['p10-mutation-job-*']
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.route.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - id: route
+        run: |
+          python3 -B - <<'PY'
+          import json, os, pathlib
+          count = json.loads(pathlib.Path(".mutation/job.json").read_text())["count"]
+          if type(count) is not int or not 1 <= count <= 256:
+              raise ValueError("invalid matrix size")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("shards=" + json.dumps(list(range(count))), file=out)
+          PY
+
+  shard:
+    needs: plan
+    name: mutation shard ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check source and run isolated tests
+        env:
+          SHARD: ${{ matrix.shard }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_dir="$RUNNER_TEMP/source"
+          results="$RUNNER_TEMP/results"
+          mkdir -p "$results"
+          git worktree add --detach "$source_dir" HEAD^
+          package=$(python3 -c 'import json; print(json.load(open(".mutation/job.json"))["package"])')
+          tree=$(python3 -c 'import json; print(json.load(open(".mutation/job.json"))["tree"])')
+          test "$(git -C "$source_dir" rev-parse HEAD^{tree})" = "$tree"
+          [[ "$package" =~ ^[A-Za-z0-9_-]+$ ]]
+          test "$(df --output=avail -k "$RUNNER_TEMP" | tail -1)" -gt 8388608
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libudev-dev
+          cd "$source_dir"
+          export CARGO_HOME="$RUNNER_TEMP/cargo" CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          mkdir -p "$CARGO_HOME" "$CARGO_TARGET_DIR" "$RUNNER_TEMP/home"
+          vars=(PATH="$PATH" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="$CARGO_HOME"
+                HOME="$RUNNER_TEMP/home" CARGO_TARGET_DIR="$CARGO_TARGET_DIR" TMPDIR="$RUNNER_TEMP"
+                CARGO_BUILD_JOBS=3 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0)
+          env -i "${vars[@]}" rustc -Vv | tee "$results/rust-toolchain.txt"
+          env -i "${vars[@]}" cargo fetch --locked --target x86_64-unknown-linux-gnu
+          sudo unshare --pid --fork --kill-child=KILL --mount-proc --net \
+            bash -ec 'ip link set lo up; exec "$@"' -- runuser -u runner -- \
+            env -i "${vars[@]}" CARGO_NET_OFFLINE=true \
+            timeout --kill-after=60s 105m python3 -B "$GITHUB_WORKSPACE/.mutation/worker.py" \
+              --source "$source_dir" --package "$package" --budget-seconds 6000 \
+              --baseline "$GITHUB_WORKSPACE/.mutation/baseline.json" \
+              --keys "$GITHUB_WORKSPACE/.mutation/shards/$SHARD.json" --output "$results"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p10-mutation-${{ github.sha }}-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: error
+          retention-days: 14
