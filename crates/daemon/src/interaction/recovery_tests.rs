@@ -1,6 +1,73 @@
 use super::*;
+
+// 独立于 active 的验收表。新 RPC 须明确选择是否排队，不能继承同名方法的策略。
+const GUARDED: &[&str] = &[
+    "Session/ListChannels",
+    "Session/ProbeChannel",
+    "Session/ReadMemory",
+    "Write/WriteMemory",
+    "Write/GetCalPage",
+    "Write/SetCalPage",
+    "Write/DiffPages",
+    "Write/Unlock",
+    "ScriptRuntime/Change",
+    "Recording/OpenRecording",
+    "ProjectLoader/LoadProject",
+    "Configuration/SetConfig",
+    "Control/ConnectEcu",
+    "Control/Disconnect",
+    "Control/SetCapture",
+    "DaqEvents/Query",
+    "DaqEvents/Switch",
+    "WriteLease/Acquire",
+    "WriteLease/TakeOver",
+    "WriteLease/Release",
+    "Calibration/WriteBatch",
+    "CheckedCalibration/WriteBatch",
+    "CalibrationView/ReadValues",
+    "CalibrationView/Prepare",
+    "AdapterConfig/Apply",
+    "AdapterConfig/Rollback",
+    "AdapterConfig/Probe",
+];
+
+const PASSIVE: &[&str] = &[
+    "Session/Health",
+    "Session/GetSession",
+    "Write/ListAudit",
+    "TaskHistory/List",
+    "Recording/StreamSamples",
+    "Project/ListVariables",
+    "Project/ListFaults",
+    "Metrics/GetMetrics",
+    "Catalog/ListMeasurements",
+    "Catalog/ListCharacteristics",
+    "Configuration/GetConfig",
+    "WriteLease/GetHolder",
+    "Observation/StreamMixed",
+    "Adapter/QueryCapabilities",
+    "ScriptRuntime/Inspect",
+    "Adapter/SubscribeVersioned",
+    "Telemetry/StreamValues",
+    "AdapterConfig/Check",
+    "AdapterConfig/Effective",
+    "AdapterConfig/Export",
+    "AdapterConfig/Transactions",
+    "Interaction/Acquire",
+    "Interaction/Heartbeat",
+    "Interaction/Release",
+    "Interaction/GetHolder",
+    "Interaction/TakeOver",
+];
+
 #[test]
 fn every_rpc_has_an_explicit_policy() {
+    let mut remaining = GUARDED
+        .iter()
+        .chain(PASSIVE)
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(remaining.len(), GUARDED.len() + PASSIVE.len());
     let mut service = "";
     for line in include_str!("../../../proto/proto/openape/v1/openape.proto")
         .lines()
@@ -11,11 +78,68 @@ fn every_rpc_has_an_explicit_policy() {
         }
         if let Some(rest) = line.strip_prefix("rpc ") {
             let name = rest.split('(').next().unwrap_or_default();
-            let path = format!("/openape.v1.{service}/{name}");
-            assert!(active(&path).is_some(), "{path}");
+            let method = format!("{service}/{name}");
+            assert!(
+                remaining.remove(method.as_str()),
+                "新方法或重复方法 {method}"
+            );
+            let path = format!("/openape.v1.{method}");
+            assert_eq!(
+                active(&path),
+                Some(GUARDED.contains(&method.as_str())),
+                "{path}"
+            );
         }
     }
+    assert!(remaining.is_empty(), "缺少已登记 RPC {remaining:?}");
     assert!(active("/openape.v1.New/Health").is_none());
+}
+
+#[tokio::test]
+async fn exclusive_session_checks_every_rpc_before_dispatch()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{Router, body::Body, http::StatusCode, routing::post};
+    use tower::ServiceExt as _;
+
+    let state = Arc::new(AppState::idle(Arc::new(openape_diag::Metrics::new())));
+    let grant = state
+        .interaction
+        .book
+        .lock()
+        .await
+        .acquire(Actor::cli("holder")?, Instant::now())?;
+    let token = grant.token().to_wire();
+    let router = Router::new()
+        .route("/{*path}", post(|| async { StatusCode::NO_CONTENT }))
+        .route_layer(axum::middleware::from_fn_with_state(state, guard));
+    for method in GUARDED.iter().chain(PASSIVE).copied().chain(["New/Health"]) {
+        for authenticated in [false, true] {
+            let mut builder = HttpRequest::post(format!("/openape.v1.{method}"));
+            if authenticated {
+                builder = builder.header(HEADER, &token);
+            }
+            let response = router.clone().oneshot(builder.body(Body::empty())?).await?;
+            let expected = if method == "New/Health" {
+                Some("12")
+            } else if !authenticated && GUARDED.contains(&method) {
+                Some("7")
+            } else {
+                None
+            };
+            let status = response
+                .headers()
+                .get("grpc-status")
+                .map(|v| v.to_str())
+                .transpose()?;
+            assert_eq!(status, expected, "{method} authenticated={authenticated}");
+            assert_eq!(
+                response.status() == StatusCode::NO_CONTENT,
+                expected.is_none(),
+                "{method}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

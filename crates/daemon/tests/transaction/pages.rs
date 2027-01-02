@@ -562,11 +562,18 @@ async fn page_history_distinguishes_denial_conflict_success_and_lost_readback() 
             .page,
         1
     );
-    clients
+    let lost = clients
         .writer
         .set_cal_page(signed(p::SetCalPageRequest { page: 0 }, &lease.token))
         .await
         .expect_err("切页成功后回读断链");
+    assert_eq!(
+        lost.metadata()
+            .get(openape_diag::DIAGNOSTIC_EXECUTION_HEADER)
+            .unwrap(),
+        "unknown",
+        "切页下发后读回断链须保留不确定的诊断"
+    );
     let page = history
         .list(p::TaskQuery::default())
         .await
@@ -580,8 +587,18 @@ async fn page_history_distinguishes_denial_conflict_success_and_lost_readback() 
         .await
         .unwrap()
         .into_inner();
+    let calls = harness.trace.lock().unwrap().len();
+    let blocked = clients
+        .writer
+        .set_cal_page(signed(request, &lease.token))
+        .await
+        .expect_err("已下发但未核实，禁止用原令牌再切页");
+    assert_eq!(blocked.code(), Code::FailedPrecondition);
+    assert_eq!(harness.trace.lock().unwrap().len(), calls);
     drop((clients, history));
-    harness.stop().await;
+    harness
+        .stop_and_inspect(|dir| assert!(dir.join("takeover.pending").is_file()))
+        .await;
     assert!(!page.history_loss);
     let mut paths = Vec::<Vec<&str>>::new();
     for event in page
@@ -602,10 +619,36 @@ async fn page_history_distinguishes_denial_conflict_success_and_lost_readback() 
         &["denied"],
         &["lease", "baseline", "failed"],
         &["lease", "execute", "applied", "readback", "done"],
-        &["lease", "execute", "applied", "failed"],
+        &["lease", "execute", "applied", "unknown"],
     ];
     assert_eq!(paths.len(), expected.len());
     for (steps, suffix) in paths.iter().zip(expected) {
         assert_eq!(steps.strip_prefix(&prefix), Some(suffix));
     }
+}
+
+#[tokio::test]
+async fn explicit_set_page_refusal_leaves_the_verified_page_and_write_permission_intact() {
+    let harness = start(SimEcu::new(SimEcuConfig::default_ids()), "refused-page").await;
+    let mut clients = connect_clients(&harness.url).await;
+    let token = acquire_write_lease(&mut clients).await;
+    let before = current_page(&mut clients.writer).await;
+    clients
+        .writer
+        .set_cal_page(signed(p::SetCalPageRequest { page: 255 }, &token))
+        .await
+        .expect_err("从站不支持此页");
+    assert_eq!(current_page(&mut clients.writer).await, before);
+    let page = 1 - before;
+    let changed = clients
+        .writer
+        .set_cal_page(signed(p::SetCalPageRequest { page }, &token))
+        .await
+        .expect("明确拒绝与已下发断链须分开处理")
+        .into_inner();
+    assert_eq!(changed.page, page);
+    drop(clients);
+    harness
+        .stop_and_inspect(|dir| assert!(!dir.join("takeover.pending").exists()))
+        .await;
 }

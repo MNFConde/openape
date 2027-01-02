@@ -8,6 +8,7 @@
 //! 设备端点或文件路径。路径样式文本会被替换为固定占位符。所有修改都在校验后
 //! 执行，成功修改后只做不会失败的 JSON 渲染。
 
+use crate::assist_read::has_windows_path;
 use openape_proto::{
     AssistedAction, WorkbenchPageOperation as PageOp, WorkbenchSelectionOperation as SelectionOp,
     WorkbenchTimelineOperation as TimelineOp,
@@ -357,16 +358,6 @@ fn trim_value(raw: &str) -> &str {
     })
 }
 
-fn has_windows_path(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.windows(3).enumerate().any(|(position, window)| {
-        window[0].is_ascii_alphabetic()
-            && window[1] == b':'
-            && matches!(window[2], b'\\' | b'/')
-            && (position == 0 || !bytes[position - 1].is_ascii_alphanumeric())
-    })
-}
-
 fn sample_json(sample: Option<CursorSample>) -> Value {
     match sample {
         Some(sample) => json!({
@@ -615,6 +606,14 @@ mod tests {
             apply(&unsupported, &mut data, &mut cursors, &approved, None),
             Err("MCP_ARGUMENT: 请求不是受限工作台视图操作".to_owned())
         );
+    }
+
+    #[test]
+    fn view_redacts_whole_labels_but_preserves_non_drive_colons() {
+        for label in [r"rpm (d:\private)", "rpm file=a:/secret", "file:private"] {
+            assert_eq!(redact_view_text(label), REDACTED);
+        }
+        assert_eq!(redact_view_text("signal:/rpm"), "signal:/rpm");
     }
 
     #[test]

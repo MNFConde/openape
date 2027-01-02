@@ -39,7 +39,11 @@
             "MCP_STOP",
             "MCP_UNKNOWN"
           ]
-        }
+        },
+        "description": "请求人工批准，查看本次工作台会话最近 32 条协作事件，可用 follow_seconds 持续订阅 1～60 秒的序号、时间、任务、来源、动作与进度，不含参数、路径或设备值。",
+        "order": 64,
+        "effect": "local",
+        "step": "人工确认后共享协作摘要"
       },
       "cli": [],
       "cli_note": "只经工作台人工批准的 MCP 本机协作通道读取。",
@@ -141,7 +145,10 @@
             "MCP_STOP",
             "MCP_UNKNOWN"
           ]
-        }
+        },
+        "description": "请求桌面确认并查询主通道写权和标定目录",
+        "order": 65,
+        "effect": "read"
       },
       "cli": [],
       "cli_note": "无独立查询子命令；标定目录可用 openape project 查看，写权状态由 openape session 或桌面显示。",
@@ -246,7 +253,14 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "逐次人工批准后查询主通道通道列表，只返回有界脱敏 JSON，不申请写权。",
+        "order": 15,
+        "button": {
+          "label": "通道列表",
+          "order": 13
+        },
+        "effect": "read"
       },
       "cli": [
         {
@@ -374,7 +388,10 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "人工批准后探测指定本机 CAN 通道，可能短暂打开设备，不解锁。",
+        "order": 33,
+        "effect": "read"
       },
       "cli": [
         {
@@ -497,7 +514,14 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "人工批准后共享主通道健康状态脱敏摘要，返回版本化 JSON，不申请写权。",
+        "order": 58,
+        "button": {
+          "label": "健康状态",
+          "order": 1
+        },
+        "effect": "read"
       },
       "cli": [
         {
@@ -608,7 +632,14 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "逐次人工批准后查询主通道会话参数，只返回有界脱敏 JSON，不申请写权。",
+        "order": 16,
+        "button": {
+          "label": "会话参数",
+          "order": 12
+        },
+        "effect": "read"
       },
       "cli": [
         {
@@ -712,7 +743,10 @@
             "MCP_UNKNOWN",
             "MCP_CONFLICT"
           ]
-        }
+        },
+        "description": "人工批准后按当前主通道配置连接 ECU，不重试。",
+        "order": 36,
+        "effect": "control"
       },
       "cli": [
         {
@@ -813,7 +847,10 @@
             "MCP_UNKNOWN",
             "MCP_CONFLICT"
           ]
-        }
+        },
+        "description": "人工批准后断开主通道，写权随之失效。",
+        "order": 37,
+        "effect": "control"
       },
       "cli": [
         {
@@ -924,7 +961,11 @@
             "MCP_STOP",
             "MCP_UNKNOWN"
           ]
-        }
+        },
+        "description": "人工批准后一次申请、心跳确认并释放交互租约，不接管。",
+        "order": 49,
+        "private_arguments": true,
+        "effect": "control"
       },
       "cli": [
         {
@@ -1042,7 +1083,11 @@
             "MCP_STOP",
             "MCP_UNKNOWN"
           ]
-        }
+        },
+        "description": "人工批准后一次申请、复核并释放主通道写权，不接管。",
+        "order": 50,
+        "private_arguments": true,
+        "effect": "control"
       },
       "cli": [
         {
@@ -1146,7 +1191,11 @@
             "MCP_STOP",
             "MCP_UNKNOWN"
           ]
-        }
+        },
+        "description": "人工批准后使用主通道现有授权服务请求 ECU 解锁一次。",
+        "order": 52,
+        "private_arguments": true,
+        "effect": "control"
       },
       "cli": [],
       "cli_note": "没有独立 unlock 子命令。",
@@ -1239,7 +1288,11 @@
             "MCP_UNKNOWN",
             "MCP_READ_ARGUMENT"
           ]
-        }
+        },
+        "description": "人工批准后分别查询本机 A/B 通道状态，不传入端口。",
+        "order": 51,
+        "private_arguments": true,
+        "effect": "read"
       },
       "cli": [],
       "cli_note": "第二端口只通过桌面环境变量 OPENAPE_SECONDARY_PORT 显式启用，无 CLI 子命令。",
@@ -1352,7 +1405,11 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "逐次人工批准后通过主通道按 32 位地址读取 1～256 字节原始内存（末字节不得越过 0xffffffff），只返回有界结构化 JSON，不申请写权。",
+        "order": 17,
+        "private_arguments": true,
+        "effect": "read"
       },
       "cli": [
         {
@@ -1424,7 +1481,7 @@
           "name": "an_idle_daemon_refuses_to_read_on_behalf_of_anyone"
         },
         {
-          "path": "crates/proto/src/lib.rs",
+          "path": "crates/proto/src/approval_input.rs",
           "name": "memory_read_action_limits_address_and_len_without_echo"
         },
         {
@@ -1488,7 +1545,10 @@
             "MCP_UNKNOWN",
             "MCP_CONFLICT"
           ]
-        }
+        },
+        "description": "人工批准后重载本机启动参数指定的工程，不接受路径。",
+        "order": 38,
+        "effect": "control"
       },
       "cli": [
         {
@@ -1600,7 +1660,14 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "人工批准后共享主通道工程目录脱敏摘要，返回版本化 JSON，不申请写权。",
+        "order": 61,
+        "button": {
+          "label": "工程目录",
+          "order": 4
+        },
+        "effect": "read"
       },
       "cli": [
         {
@@ -1709,7 +1776,12 @@
             "MCP_STOP",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "逐次人工批准后只读探测桌面已选并冻结的 ELF/A2L 内存快照并交叉校验。无参数，不接受路径，只返回计数与固定分类，不返回符号、自由文本、路径、原始值或解析错误。",
+        "order": 12,
+        "private_arguments": true,
+        "effect": "local",
+        "step": "人工确认后探测已选描述文件内存快照"
       },
       "cli": [
         {
@@ -1853,7 +1925,11 @@
             "MCP_READ_FAILED",
             "MCP_READ_TOO_LARGE"
           ]
-        }
+        },
+        "description": "人工批准后从冻结 ELF 导出含符号和地址的 A2L，须列出全部角色。",
+        "order": 42,
+        "effect": "local",
+        "step": "共享 ELF 符号及地址并导出 A2L"
       },
       "cli": [],
       "cli_note": "没有 A2L 导出子命令或桌面入口。",
@@ -1967,7 +2043,11 @@
             "MCP_READ_FAILED",
             "MCP_READ_TOO_LARGE"
           ]
-        }
+        },
+        "description": "人工批准后解析内联 CDF 并按明确名称核对匹配项。",
+        "order": 44,
+        "private_arguments": true,
+        "effect": "read"
       },
       "cli": [],
       "cli_note": "没有 CDF 导入子命令或桌面入口。",
@@ -2077,7 +2157,11 @@
             "MCP_READ_FAILED",
             "MCP_READ_TOO_LARGE"
           ]
-        }
+        },
+        "description": "人工批准后解析内联 DBC 并返回有界消息和信号清单。",
+        "order": 43,
+        "private_arguments": true,
+        "effect": "read"
       },
       "cli": [
         {
@@ -2198,7 +2282,11 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "逐次人工批准后只重读当前标定选量中的指定对象；优先复用桌面已持写权，否则临时取得并释放，返回有界脱敏数值，不写入设备。",
+        "order": 69,
+        "private_arguments": true,
+        "effect": "read"
       },
       "cli": [],
       "cli_note": "无物理值读取子命令；CLI 只提供原始内存读取（memory.read）。",
@@ -2274,7 +2362,7 @@
           "name": "read_failure_preserves_existing_drafts_and_rejects_bad_responses"
         },
         {
-          "path": "crates/proto/src/lib.rs",
+          "path": "crates/proto/src/calibration_action_tests.rs",
           "name": "calibration_readonly_actions_enforce_fixed_shapes_without_echo"
         },
         {
@@ -2334,7 +2422,11 @@
             "MCP_STOP",
             "MCP_UNKNOWN"
           ]
-        }
+        },
+        "description": "请求人工确认，按通道汇总当前工程各页去重标定符号并载入桌面选量；不读写设备。",
+        "order": 68,
+        "effect": "local",
+        "step": "审批后载入各页标定选量"
       },
       "cli": [],
       "cli_note": "标定选量依赖桌面当前分页布局，无 CLI 子命令。",
@@ -2441,11 +2533,15 @@
             "MCP_CONFLICT",
             "MCP_NON_SCALAR",
             "MCP_REJECTED",
+            "MCP_FAILED",
             "MCP_RECOVERY_FAILED",
             "MCP_UNKNOWN",
             "MCP_DISCONNECTED"
           ]
-        }
+        },
+        "description": "请求人工确认主通道单个标量写入并回读。原值须匹配，未知结果禁止重试。",
+        "order": 67,
+        "effect": "write"
       },
       "cli": [
         {
@@ -2475,6 +2571,7 @@
           "MCP_CONFLICT",
           "MCP_NON_SCALAR",
           "MCP_REJECTED",
+          "MCP_FAILED",
           "MCP_RECOVERY_FAILED",
           "MCP_UNKNOWN",
           "MCP_DISCONNECTED"
@@ -2499,6 +2596,7 @@
         "MCP_CONFLICT",
         "MCP_NON_SCALAR",
         "MCP_REJECTED",
+        "MCP_FAILED",
         "MCP_RECOVERY_FAILED",
         "MCP_DENIED",
         "MCP_EXPIRED",
@@ -2584,7 +2682,11 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "逐次人工批准后对桌面当前暂存批次执行预检；优先复用桌面已持写权，否则临时取得并释放，只返回计数与脱敏符号，不写入设备。",
+        "order": 70,
+        "private_arguments": true,
+        "effect": "read"
       },
       "cli": [],
       "cli_note": "无独立预检子命令；桌面提交前自动预检。",
@@ -2759,11 +2861,16 @@
             "MCP_CONFLICT",
             "MCP_NON_SCALAR",
             "MCP_REJECTED",
+            "MCP_FAILED",
             "MCP_RECOVERY_FAILED",
             "MCP_UNKNOWN",
             "MCP_DISCONNECTED"
           ]
-        }
+        },
+        "description": "主通道一次提交 1～256 项共至多 1024 个物理值。逐项核对完整形状和原值，人工批准后写前再次核查，失败逆序恢复，未知结果禁止自动重试。",
+        "order": 66,
+        "private_arguments": true,
+        "effect": "write"
       },
       "cli": [
         {
@@ -2917,7 +3024,7 @@
                           "type": "string",
                           "minLength": 2,
                           "maxLength": 64,
-                          "pattern": "^[0-9a-fA-F]+$"
+                          "pattern": "^(?:[0-9a-fA-F]{2}){1,32}$"
                         }
                       },
                       "required": [
@@ -2968,7 +3075,7 @@
                           "type": "string",
                           "minLength": 2,
                           "maxLength": 64,
-                          "pattern": "^[0-9a-fA-F]+$"
+                          "pattern": "^(?:[0-9a-fA-F]{2}){1,32}$"
                         }
                       },
                       "required": [
@@ -3004,7 +3111,11 @@
             "MCP_UNKNOWN",
             "MCP_CONFLICT"
           ]
-        }
+        },
+        "description": "人工核对单个标定符号、地址和前后字节，独占复核后写入。",
+        "order": 55,
+        "private_arguments": true,
+        "effect": "write"
       },
       "cli": [
         {
@@ -3087,7 +3198,7 @@
           "name": "prepare_and_describe_cover_full_changed_ranges"
         },
         {
-          "path": "crates/session/src/write.rs",
+          "path": "crates/session/src/write/tests.rs",
           "name": "batch_external_change_preserves_conflicting_item_and_restores_prior_write"
         },
         {
@@ -3173,7 +3284,12 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "逐次人工批准后只读试算拟暂存值，不修改真实暂存、不访问设备；返回有界差值摘要。",
+        "order": 71,
+        "private_arguments": true,
+        "effect": "local",
+        "step": "人工确认后只读试算标定结果"
       },
       "cli": [],
       "cli_note": "暂存与预览是桌面标定编辑流程，无 CLI 子命令。",
@@ -3306,7 +3422,14 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "逐次人工批准后通过主通道向 ECU 发送读页命令，只返回有界脱敏 JSON，不申请写权。",
+        "order": 19,
+        "button": {
+          "label": "当前标定页",
+          "order": 10
+        },
+        "effect": "read"
       },
       "cli": [
         {
@@ -3425,7 +3548,11 @@
             "MCP_UNKNOWN",
             "MCP_CONFLICT"
           ]
-        }
+        },
+        "description": "按预期当前页切换主通道标定页并回读。",
+        "order": 53,
+        "private_arguments": true,
+        "effect": "control"
       },
       "cli": [
         {
@@ -3546,7 +3673,11 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "逐次人工批准后优先复用桌面已持写权，否则临时取得并释放；比较两个 ECU 页并恢复进入时的页且核对，结果不含地址或原始字节，不写入标定值。",
+        "order": 72,
+        "private_arguments": true,
+        "effect": "page_switch"
       },
       "cli": [
         {
@@ -3678,7 +3809,14 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "逐次人工批准后查询主通道写入审计摘要，只返回有界脱敏 JSON，不申请写权。",
+        "order": 18,
+        "button": {
+          "label": "写入审计摘要",
+          "order": 11
+        },
+        "effect": "read"
       },
       "cli": [],
       "cli_note": "写回执只含当次审计；无独立 audit 子命令。",
@@ -3796,7 +3934,7 @@
                           "type": "string",
                           "minLength": 2,
                           "maxLength": 64,
-                          "pattern": "^[0-9a-fA-F]+$"
+                          "pattern": "^(?:[0-9a-fA-F]{2}){1,32}$"
                         }
                       },
                       "required": [
@@ -3847,7 +3985,7 @@
                           "type": "string",
                           "minLength": 2,
                           "maxLength": 64,
-                          "pattern": "^[0-9a-fA-F]+$"
+                          "pattern": "^(?:[0-9a-fA-F]{2}){1,32}$"
                         }
                       },
                       "required": [
@@ -3888,7 +4026,12 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "逐次人工批准后比较调用方内联的有界数据集，不读取文件、不接收路径、不访问设备；结果不含地址或原始字节。",
+        "order": 73,
+        "private_arguments": true,
+        "effect": "local",
+        "step": "人工确认后只读试算标定结果"
       },
       "cli": [
         {
@@ -3965,7 +4108,7 @@
           "name": "dataset_diff_hides_addresses_and_raw_bytes"
         },
         {
-          "path": "crates/proto/src/lib.rs",
+          "path": "crates/proto/src/calibration_action_tests.rs",
           "name": "calibration_dataset_inputs_are_inline_bounded_and_mode_matched"
         },
         {
@@ -4041,7 +4184,7 @@
                           "type": "string",
                           "minLength": 2,
                           "maxLength": 64,
-                          "pattern": "^[0-9a-fA-F]+$"
+                          "pattern": "^(?:[0-9a-fA-F]{2}){1,32}$"
                         }
                       },
                       "required": [
@@ -4092,7 +4235,7 @@
                           "type": "string",
                           "minLength": 2,
                           "maxLength": 64,
-                          "pattern": "^[0-9a-fA-F]+$"
+                          "pattern": "^(?:[0-9a-fA-F]{2}){1,32}$"
                         }
                       },
                       "required": [
@@ -4128,7 +4271,11 @@
             "MCP_UNKNOWN",
             "MCP_CONFLICT"
           ]
-        }
+        },
+        "description": "按已批准的符号和原始字节批量恢复同模式快照。",
+        "order": 56,
+        "private_arguments": true,
+        "effect": "write"
       },
       "cli": [
         {
@@ -4257,7 +4404,10 @@
             "MCP_UNKNOWN",
             "MCP_CONFLICT"
           ]
-        }
+        },
+        "description": "人工批准后按事件、预分频和完整信号列表替换主通道采集。",
+        "order": 40,
+        "effect": "control"
       },
       "cli": [],
       "cli_note": "无 set-capture 子命令；由桌面采集面板提交。",
@@ -4363,7 +4513,14 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "人工批准后共享主通道DAQ 事件脱敏摘要，返回版本化 JSON，不申请写权。",
+        "order": 62,
+        "button": {
+          "label": "DAQ 事件",
+          "order": 5
+        },
+        "effect": "read"
       },
       "cli": [],
       "cli_note": "无事件查询子命令。",
@@ -4477,7 +4634,10 @@
             "MCP_UNKNOWN",
             "MCP_CONFLICT"
           ]
-        }
+        },
+        "description": "人工批准后切换已查询列表的事件，绑定原事件和目录代次。",
+        "order": 41,
+        "effect": "control"
       },
       "cli": [],
       "cli_note": "无事件切换子命令。",
@@ -4577,7 +4737,14 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "人工逐次批准后只读查询主通道 · 混合观测，共享DAQ 帧长度和 CAN 物理值，订阅最多 1 秒、8 帧，不返回载荷字节。",
+        "order": 28,
+        "button": {
+          "label": "混合观测取样",
+          "order": 17
+        },
+        "effect": "read"
       },
       "cli": [],
       "cli_note": "无独立观测流子命令；桌面与网页订阅同一 daemon 流。",
@@ -4686,7 +4853,14 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "人工逐次批准后只读查询主通道 · 桌面观测，共享每帧最多 16 个信号物理值和帧摘要，订阅最多 1 秒、8 帧，不返回载荷字节。",
+        "order": 27,
+        "button": {
+          "label": "桌面观测取样",
+          "order": 16
+        },
+        "effect": "read"
       },
       "cli": [],
       "cli_note": "无独立遥测流子命令。",
@@ -4794,7 +4968,14 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "逐次人工批准后查询主通道适配能力，只返回有界脱敏 JSON，不申请写权。",
+        "order": 20,
+        "button": {
+          "label": "适配能力",
+          "order": 9
+        },
+        "effect": "read"
       },
       "cli": [
         {
@@ -4904,7 +5085,14 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "人工逐次批准后只读查询主通道 · 版本订阅，共享版本、代次、序号、信号物理值与缺口，订阅最多 1 秒、8 帧，不返回载荷字节。",
+        "order": 26,
+        "button": {
+          "label": "版本订阅取样",
+          "order": 15
+        },
+        "effect": "read"
       },
       "cli": [
         {
@@ -5024,7 +5212,11 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "逐次人工批准后向主通道 dry-run 校验内联配置 TOML，不开设备、不写入或改变代次，只返回有界脱敏 JSON。",
+        "order": 24,
+        "private_arguments": true,
+        "effect": "read"
       },
       "cli": [
         {
@@ -5156,7 +5348,10 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "人工批准后按通道生成候选配置并探测设备锁，不应用配置。",
+        "order": 34,
+        "effect": "read"
       },
       "cli": [
         {
@@ -5269,7 +5464,11 @@
             "MCP_CONFIG_STALE",
             "MCP_CONFIG_INVALID"
           ]
-        }
+        },
+        "description": "应用人工编辑的适配配置草稿并复读有效配置。",
+        "order": 45,
+        "private_arguments": true,
+        "effect": "control"
       },
       "cli": [
         {
@@ -5388,7 +5587,11 @@
             "MCP_CONFIG_STALE",
             "MCP_CONFIG_REJECTED"
           ]
-        }
+        },
+        "description": "回滚最近一次适配配置并复读有效配置。",
+        "order": 46,
+        "private_arguments": true,
+        "effect": "control"
       },
       "cli": [
         {
@@ -5490,7 +5693,14 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "逐次人工批准后查询主通道适配有效值，只返回有界脱敏 JSON，不申请写权。",
+        "order": 22,
+        "button": {
+          "label": "适配有效值",
+          "order": 7
+        },
+        "effect": "read"
       },
       "cli": [
         {
@@ -5590,7 +5800,14 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "人工批准后共享有效配置 v2 文档，包含连接地址、回放路径和字段映射。",
+        "order": 35,
+        "button": {
+          "label": "导出配置（含连接信息）",
+          "order": 0
+        },
+        "effect": "read"
       },
       "cli": [],
       "cli_note": "无 export 子命令。",
@@ -5692,7 +5909,14 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "逐次人工批准后查询主通道配置事务，只返回有界脱敏 JSON，不申请写权。",
+        "order": 23,
+        "button": {
+          "label": "配置事务",
+          "order": 6
+        },
+        "effect": "read"
       },
       "cli": [
         {
@@ -5808,7 +6032,14 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "逐次人工批准后查询主通道配置摘要，只返回有界脱敏 JSON，不申请写权。",
+        "order": 21,
+        "button": {
+          "label": "配置摘要",
+          "order": 8
+        },
+        "effect": "read"
       },
       "cli": [],
       "cli_note": "无 get-config 子命令；桌面配置面板与 openape session effective 可查看配置。",
@@ -5906,7 +6137,10 @@
             "MCP_UNKNOWN",
             "MCP_CONFLICT"
           ]
-        }
+        },
+        "description": "人工批准后整体应用桌面中人工编辑的配置草稿，不接受远程路径或文档。",
+        "order": 39,
+        "effect": "control"
       },
       "cli": [],
       "cli_note": "无 set-config 子命令；语义化变更走 openape session apply，桌面走配置面板。",
@@ -6005,7 +6239,14 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "人工逐次批准后只读查询主通道 · 录制样本，共享DAQ 时间、PID 与帧长度，订阅最多 1 秒、8 帧，不返回载荷字节。",
+        "order": 25,
+        "button": {
+          "label": "录制样本取样",
+          "order": 14
+        },
+        "effect": "read"
       },
       "cli": [],
       "cli_note": "无样本流子命令。",
@@ -6116,7 +6357,11 @@
             "MCP_UNKNOWN",
             "MCP_RECORDING"
           ]
-        }
+        },
+        "description": "人工批准后按显式动作开始、暂停、恢复或停止本机连续录制。",
+        "order": 29,
+        "effect": "local",
+        "step": "按审批快照操作本机录制"
       },
       "cli": [],
       "cli_note": "连续录制是桌面流程，无 CLI 子命令。",
@@ -6214,7 +6459,11 @@
             "MCP_UNKNOWN",
             "MCP_RECORDING"
           ]
-        }
+        },
+        "description": "人工批准后保存并重开当前单路窗口，不接受路径。",
+        "order": 30,
+        "effect": "local",
+        "step": "按审批快照操作本机录制"
       },
       "cli": [],
       "cli_note": "无保存窗口子命令。",
@@ -6302,7 +6551,11 @@
             "MCP_UNKNOWN",
             "MCP_RECORDING"
           ]
-        }
+        },
+        "description": "人工批准后保存并重开当前多路窗口，不接受路径。",
+        "order": 31,
+        "effect": "local",
+        "step": "按审批快照操作本机录制"
       },
       "cli": [],
       "cli_note": "无多轨保存子命令。",
@@ -6396,7 +6649,11 @@
             "MCP_UNKNOWN",
             "MCP_RECORDING"
           ]
-        }
+        },
+        "description": "人工批准后打开录制列表中已选录制的末段，不接受路径。",
+        "order": 32,
+        "effect": "local",
+        "step": "按审批快照操作本机录制"
       },
       "cli": [],
       "cli_note": "无 CLI 回放命令。",
@@ -6538,7 +6795,10 @@
             "MCP_STOP",
             "MCP_UNKNOWN"
           ]
-        }
+        },
+        "description": "人工批准后读取或调整工况页与跨页选量。operation 与附加字段须严格匹配，仅修改桌面视图，不访问设备、文件或日志。",
+        "order": 74,
+        "effect": "read"
       },
       "cli": [],
       "cli_note": "页面与共享引用是工作台模型，无 CLI 子命令。",
@@ -6655,7 +6915,10 @@
             "MCP_STOP",
             "MCP_UNKNOWN"
           ]
-        }
+        },
+        "description": "人工批准后读取或调整当前页信号选量与共轴状态。operation 与 id 须匹配，不访问设备、文件或日志。",
+        "order": 75,
+        "effect": "read"
       },
       "cli": [],
       "cli_note": "选量是桌面工作台交互，无 CLI 子命令。",
@@ -6778,7 +7041,12 @@
             "MCP_STOP",
             "MCP_UNKNOWN"
           ]
-        }
+        },
+        "description": "在主通道标定网格选择单表零基单元格，或撤销最近一批本地编辑。",
+        "order": 47,
+        "private_arguments": true,
+        "effect": "local",
+        "step": "人工确认后操作本机网格或导入工程"
       },
       "cli": [],
       "cli_note": "标定网格是桌面界面，无 CLI 子命令。",
@@ -6891,7 +7159,12 @@
             "MCP_READ_FAILED",
             "MCP_UNKNOWN"
           ]
-        }
+        },
+        "description": "人工批准后共享当前已由人工选择导出目标并生成预览的布局导出脱敏计数；无参数，不接受路径，不写文件、不访问设备，实际导出仍须人工在桌面确认。",
+        "order": 77,
+        "private_arguments": true,
+        "effect": "local",
+        "step": "人工确认后共享布局导出脱敏预览"
       },
       "cli": [],
       "cli_note": "布局导入导出为桌面工程菜单，无 CLI 子命令。",
@@ -7007,7 +7280,12 @@
             "MCP_STOP",
             "MCP_UNKNOWN"
           ]
-        }
+        },
+        "description": "将人工选定的便携包导入指定空目录，不加载设备。",
+        "order": 48,
+        "private_arguments": true,
+        "effect": "local",
+        "step": "人工确认后操作本机网格或导入工程"
       },
       "cli": [],
       "cli_note": "便携包操作在桌面设置面板，无 CLI 子命令。",
@@ -7138,7 +7416,10 @@
             "MCP_STOP",
             "MCP_UNKNOWN"
           ]
-        }
+        },
+        "description": "人工批准后读取双游标读数或设置、清除桌面游标。readout 必须给出 ids、a_us 与 b_us；不访问设备、文件或日志。",
+        "order": 76,
+        "effect": "read"
       },
       "cli": [],
       "cli_note": "无 CLI 游标分析命令。",
@@ -7535,7 +7816,10 @@
           "errors": [
             "MCP_ARGUMENT"
           ]
-        }
+        },
+        "description": "执行默认无硬件本机自检：只枚举本机适配器并给出固定跳过项，不打开通道、不读取描述文件、不连接 daemon 或 ECU",
+        "order": 5,
+        "effect": "read"
       },
       "cli": [
         {
@@ -7653,7 +7937,14 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "人工批准后共享主通道最近故障脱敏摘要，返回版本化 JSON，不申请写权。",
+        "order": 60,
+        "button": {
+          "label": "最近故障",
+          "order": 3
+        },
+        "effect": "read"
       },
       "cli": [],
       "cli_note": "无 faults 子命令。",
@@ -7751,7 +8042,14 @@
             "MCP_READ_TOO_LARGE",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "人工批准后共享主通道运行指标脱敏摘要，返回版本化 JSON，不申请写权。",
+        "order": 59,
+        "button": {
+          "label": "运行指标",
+          "order": 2
+        },
+        "effect": "read"
       },
       "cli": [
         {
@@ -7851,7 +8149,10 @@
           "errors": [
             "MCP_ARGUMENT"
           ]
-        }
+        },
+        "description": "查询脚本运行能力：后端、版本、ABI、资源上限与被禁用的逃逸接口",
+        "order": 0,
+        "effect": "read"
       },
       "cli": [
         {
@@ -7957,7 +8258,10 @@
             "unauthorized_intent",
             "non_finite"
           ]
-        }
+        },
+        "description": "快速校验一份转移脚本源码：编译 + 初始化 + 跑一拍合成输入，返回分阶段诊断（稳定码、源位置、期望/实测、下一步）",
+        "order": 1,
+        "effect": "read"
       },
       "cli": [
         {
@@ -8079,7 +8383,10 @@
             "non_finite",
             "向量偏差"
           ]
-        }
+        },
+        "description": "把一份脚本放到共用适配向量上跑：端序/缩放、复用、私有 DTO、多 ODT、超时、畸形包。返回偏差的用例名与期望/实测",
+        "order": 3,
+        "effect": "read"
       },
       "cli": [
         {
@@ -8176,7 +8483,10 @@
           "errors": [
             "MCP_ARGUMENT"
           ]
-        }
+        },
+        "description": "字段映射样例：端序/缩放、复用选择、私有 DTO、有限状态超时，附一份可运行的完整向量脚本",
+        "order": 2,
+        "effect": "read"
       },
       "cli": [
         {
@@ -8268,7 +8578,10 @@
           "errors": [
             "MCP_ARGUMENT"
           ]
-        }
+        },
+        "description": "列出共用适配向量用例与手算期望，便于对照自己要写的脚本",
+        "order": 6,
+        "effect": "read"
       },
       "cli": [],
       "cli_note": "无独立子命令；openape script verify 与 samples 使用同一向量集。",
@@ -8361,7 +8674,10 @@
           "errors": [
             "MCP_ARGUMENT"
           ]
-        }
+        },
+        "description": "只读探测 Lua 脚本：复用能力、限额、引擎和离线沙箱校验；只接收有界源码，不接受路径、不部署、不访问设备",
+        "order": 4,
+        "effect": "read"
       },
       "cli": [
         {
@@ -8503,7 +8819,11 @@
             "MCP_UNKNOWN",
             "MCP_CONFLICT"
           ]
-        }
+        },
+        "description": "核查、隔离试运行、部署或回退无写权 Lua 宿主，部署前执行隔离样例。",
+        "order": 54,
+        "private_arguments": true,
+        "effect": "control"
       },
       "cli": [
         {
@@ -8664,7 +8984,7 @@
                           "type": "string",
                           "minLength": 2,
                           "maxLength": 64,
-                          "pattern": "^[0-9a-fA-F]+$"
+                          "pattern": "^(?:[0-9a-fA-F]{2}){1,32}$"
                         }
                       },
                       "required": [
@@ -8715,7 +9035,7 @@
                           "type": "string",
                           "minLength": 2,
                           "maxLength": 64,
-                          "pattern": "^[0-9a-fA-F]+$"
+                          "pattern": "^(?:[0-9a-fA-F]{2}){1,32}$"
                         }
                       },
                       "required": [
@@ -8757,7 +9077,11 @@
             "MCP_UNKNOWN",
             "MCP_CONFLICT"
           ]
-        }
+        },
+        "description": "隔离运行 Lua 一拍，仅当唯一意图与人工批准的标定地址和字节一致时写入。",
+        "order": 57,
+        "private_arguments": true,
+        "effect": "write"
       },
       "cli": [
         {
@@ -8906,7 +9230,11 @@
             "MCP_STOP",
             "MCP_UNKNOWN"
           ]
-        }
+        },
+        "description": "人工批准后操作当前页分组。assign 覆盖该组成员，其他操作 members 须为空。图表显隐 group 须为空。",
+        "order": 8,
+        "effect": "local",
+        "step": "人工确认后调整当前工况视图"
       },
       "cli": [],
       "cli_note": "仅桌面有实时分页上下文。",
@@ -9003,7 +9331,11 @@
             "MCP_STOP",
             "MCP_UNKNOWN"
           ]
-        }
+        },
+        "description": "请求人工确认，在当前图表定位指定编号和微秒时刻的标记。仅调整视图。",
+        "order": 7,
+        "effect": "local",
+        "step": "人工确认后定位当前图表标记"
       },
       "cli": [],
       "cli_note": "仅桌面拥有当前图表与标记上下文。",
@@ -9100,7 +9432,11 @@
             "MCP_UNKNOWN",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "经人工批准只读汇总桌面当前回放的离线分析结果，返回有界脱敏 JSON；不导出文件、不访问设备。",
+        "order": 14,
+        "effect": "local",
+        "step": "人工确认后读取离线分析摘要"
       },
       "cli": [],
       "cli_note": "仅桌面拥有当前回放上下文。",
@@ -9202,7 +9538,11 @@
             "MCP_STOP",
             "MCP_UNKNOWN"
           ]
-        }
+        },
+        "description": "请求人工确认，将桌面当前回放的 MF4、统计图及可配对的样本密度、等高线、曲面和录制对比图保存在本机。",
+        "order": 13,
+        "effect": "local",
+        "step": "人工确认后导出文件"
       },
       "cli": [],
       "cli_note": "仅桌面拥有当前回放上下文。",
@@ -9303,7 +9643,11 @@
             "MCP_STOP",
             "MCP_UNKNOWN"
           ]
-        }
+        },
+        "description": "请求发布桌面已预览的试验归档。仅本机选择材料和目标，逐次审批，复核后返回摘要。",
+        "order": 9,
+        "effect": "local",
+        "step": "人工确认后导出文件"
       },
       "cli": [],
       "cli_note": "桌面持有预览清单和导出路径。",
@@ -9396,7 +9740,11 @@
             "MCP_STOP",
             "MCP_UNKNOWN"
           ]
-        }
+        },
+        "description": "请求桌面发布已预览的工程包。用途、清单、路径均由人工指定和确认。",
+        "order": 10,
+        "effect": "local",
+        "step": "人工确认后导出文件"
       },
       "cli": [],
       "cli_note": "桌面持有预览清单和导出路径。",
@@ -9508,7 +9856,11 @@
             "MCP_STOP",
             "MCP_READ_FAILED"
           ]
-        }
+        },
+        "description": "人工批准后共享桌面已生成的只读绑定预览。仅传显式映射文本，不接受路径；不导入、不写盘或设备。",
+        "order": 11,
+        "effect": "local",
+        "step": "人工确认后共享只读绑定预览"
       },
       "cli": [],
       "cli_note": "绑定映射由 MCP 提供，便携包路径和本机目录只能由桌面持有。",
@@ -9610,7 +9962,10 @@
             "MCP_STOP",
             "MCP_UNKNOWN"
           ]
-        }
+        },
+        "description": "每次人工确认后查询主通道跨重启的脱敏任务步骤，按序号倒序最多 32 条，不重放设备操作。",
+        "order": 63,
+        "effect": "read"
       },
       "cli": [
         {

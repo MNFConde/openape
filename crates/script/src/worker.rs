@@ -37,6 +37,33 @@ impl Role {
             _ => Self::Run,
         }
     }
+
+    /// IPC 生命周期命令对两种角色开放；ABI 业务请求必须逐项授权。
+    /// 新请求没有默认权限，新增 Request 变体时这里必须一起审查。
+    fn authorize(self, request: &Request) -> Result<(), ScriptError> {
+        match (self, request) {
+            (_, Request::Hello { .. } | Request::Shutdown)
+            | (Self::Compile, Request::Load { .. })
+            | (Self::Run, Request::Init { .. } | Request::Step { .. }) => Ok(()),
+            (Self::Run, Request::Load { .. }) => {
+                Err(
+                    ScriptError::new(Phase::Load, Code::Busy, "运行角色不接受编译请求")
+                        .advice("编译走独立的 compile 工作进程，执行进程只载入已编译制品"),
+                )
+            }
+            (Self::Compile, Request::Init { .. }) => Err(ScriptError::new(
+                Phase::Init,
+                Code::Busy,
+                "编译角色不接受初始化请求",
+            )),
+            // 编译进程不持有已初始化制品，维持旧版错误码。
+            (Self::Compile, Request::Step { .. }) => Err(ScriptError::new(
+                Phase::Step,
+                Code::NotCompiled,
+                "尚未初始化制品",
+            )),
+        }
+    }
 }
 
 /// 工作进程里的服务体。测试可直接驱动它，不必起子进程。
@@ -67,6 +94,7 @@ impl WorkerService {
     }
 
     fn dispatch(&mut self, request: Request) -> Result<Response, ScriptError> {
+        self.role.authorize(&request)?;
         match request {
             Request::Hello { abi, engine } => {
                 if abi != ABI_VERSION {
@@ -92,14 +120,6 @@ impl WorkerService {
                 })
             }
             Request::Load { options, source } => {
-                if self.role != Role::Compile {
-                    return Err(ScriptError::new(
-                        Phase::Load,
-                        Code::Busy,
-                        "运行角色不接受编译请求",
-                    )
-                    .advice("编译走独立的 compile 工作进程，执行进程只载入已编译制品"));
-                }
                 let options = wire::decode_options(&options)?;
                 if source.len() > limits::SOURCE_BYTES {
                     return Err(ScriptError::new(
@@ -122,13 +142,6 @@ impl WorkerService {
                 fields,
                 limits: cap,
             } => {
-                if self.role != Role::Run {
-                    return Err(ScriptError::new(
-                        Phase::Init,
-                        Code::Busy,
-                        "编译角色不接受初始化请求",
-                    ));
-                }
                 let meta = wire::decode_meta(&meta)?;
                 if meta.abi != ABI_VERSION {
                     return Err(ScriptError::new(
@@ -253,4 +266,32 @@ fn write_frame(writer: &mut (impl Write + ?Sized), payload: &[u8]) -> io::Result
     writer.write_all(&header)?;
     writer.write_all(payload)?;
     writer.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_run_role_may_dispatch_step_even_before_payload_decoding() {
+        let step = Request::Step {
+            state: Vec::new(),
+            batch: Vec::new(),
+        };
+        assert!(Role::Run.authorize(&step).is_ok());
+        let err = Role::Compile
+            .authorize(&step)
+            .expect_err("编译进程不可执行脚本");
+        assert_eq!((err.phase(), err.code()), (Phase::Step, Code::NotCompiled));
+        for role in [Role::Run, Role::Compile] {
+            assert!(role.authorize(&Request::Shutdown).is_ok());
+            assert!(
+                role.authorize(&Request::Hello {
+                    abi: ABI_VERSION,
+                    engine: "lua54".to_owned()
+                })
+                .is_ok()
+            );
+        }
+    }
 }

@@ -1,4 +1,5 @@
 //! 主通道控制历史只读查询。
+pub use openape_history::{Stage, Terminal, TimelineStep, timeline};
 pub use openape_proto::TaskEvent;
 use openape_proto::{TaskQuery, task_history_client::TaskHistoryClient};
 use std::time::Duration;

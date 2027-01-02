@@ -13,10 +13,10 @@ impl proto::write_server::Write for OpenApeService {
                 let link = self.state.link().await;
                 let request = request.into_inner();
                 let context = self.state.write_context().cloned().ok_or_else(|| {
-            Status::failed_precondition(
-                "daemon 没有写入上下文（未加载描述文件也没给 --state-dir），无法记录快照与审计",
-            )
-        })?;
+                    Status::failed_precondition(
+                        "daemon 没有写入上下文（未加载描述文件也没给 --state-dir），无法记录快照与审计",
+                    )
+                })?;
                 let address = parse_address(&request.address)?;
                 let active = self.state.project.read().await;
                 if active.as_ref().is_some_and(|p| !p.valid) {
@@ -28,7 +28,12 @@ impl proto::write_server::Write for OpenApeService {
                     .as_ref()
                     .and_then(|p| p.tree.as_ref())
                     .or_else(|| self.state.tree().map(Arc::as_ref));
-                let (target, data) = resolve_target(tree, &request.symbol, address, &request)?;
+                let (target, data) = resolve_target(
+                    tree,
+                    active.as_ref().and_then(|p| p.a2l_tree.as_ref()),
+                    address,
+                    &request,
+                )?;
                 if target.address() != address {
                     return Err(Status::invalid_argument(format!(
                         "符号 {} 在 {address} 上不存在：它记录的首地址是 {}",
@@ -37,13 +42,16 @@ impl proto::write_server::Write for OpenApeService {
                     )));
                 }
 
-                crate::history::step("parsed", format!("bytes={}", data.len()));
+                if request.len != 0 && request.len as usize != data.bytes().len() {
+                    return Err(Status::invalid_argument("地址或长度与目标不一致"));
+                }
+                crate::history::step("parsed", format!("bytes={}", data.bytes().len()));
                 let mut guard = link.exclusive().await?;
-                let (_lease, actor) = self.authorize(token?).await?;
+                let lease = self.authorize(token?).await?;
                 crate::history::step("lease", "write");
                 crate::history::step("execute", "write_one");
-                let written = guard
-                    .write_one(&target, &data, &context.with_actor(actor))
+                let written = lease
+                    .write_one(&self.state.interaction,&mut guard,&target,data.bytes(),&context,"write_memory")
                     .await
                     .map_err(to_status)?;
                 drop(guard);
@@ -113,7 +121,7 @@ impl proto::write_server::Write for OpenApeService {
             },
         );
         let mut guard = link.exclusive().await?;
-        let (_lease, _actor) = self.authorize(token?).await?;
+        let mut lease = self.authorize(token?).await?;
         crate::history::step("lease", "write");
         if let Some(expected) = expected {
             let matched = guard.cal_page().await.map_err(to_status)? == expected;
@@ -123,12 +131,24 @@ impl proto::write_server::Write for OpenApeService {
             }
         }
         crate::history::step("execute", "set_cal_page");
-        guard.set_cal_page(page).await.map_err(to_status)?;
+        lease.recheck()?;
+        let pending = crate::lease::PendingWrite::page(&self.state.interaction);
+        if let Err(fault) = guard.set_cal_page(page).await {
+            // 从站明确拒绝 SET 时未执行。GET 拒绝不能反推此前 SET 未执行。
+            const SLAVE_REJECTED: FaultCode =
+                FaultCode::from_const(Domain::Xcp, openape_xcp::connection::seq::SLAVE_ERROR);
+            if fault.code() == SLAVE_REJECTED && fault.context("page_applied").is_none() {
+                pending.verified();
+            }
+            return Err(to_status(fault));
+        }
         crate::history::step("applied", "set_cal_page returned");
         let actual = guard.cal_page().await.map_err(to_status)?;
         let matched = actual == page;
         crate::history::step("readback", if matched { "matched" } else { "mismatch" });
-        if !matched {
+        if matched {
+            pending.verified();
+        } else {
             crate::history::outcome(false, "page mismatch".into(), None);
         }
         drop(guard);
@@ -175,19 +195,15 @@ impl proto::write_server::Write for OpenApeService {
                 let mode = active.as_ref().map_or(service.state.mode, |p| p.mode);
 
                 let mut guard = link.exclusive().await?;
-                let (_lease, _actor) = service.authorize(token?).await?;
+                let mut lease = service.authorize(token?).await?;
                 crate::history::step("lease", "write");
                 let original = guard.cal_page().await.map_err(to_status)?;
-                // 直到第一次切页前，客户端消失都应撤销请求。下发后由获准的任务独立收尾。
-                if sender.is_closed() {
-                    return Err(Status::cancelled("页比较已取消"));
-                }
-                if let Some(permit) = &permit {
-                    permit.begin_batch(&service.state.interaction, None)?;
-                } else {
-                    service.state.interaction.check()?;
-                }
-                let mut pending = PageRestoreGuard(Some(&service.state.interaction));
+                let mut pending = begin_comparison(
+                    &service.state.interaction,
+                    permit.as_deref(),
+                    &mut lease,
+                    sender.is_closed(),
+                )?;
                 crate::history::step("execute", "diff_pages");
                 let differences = guard.diff_pages(tree, reference, working, mode).await;
                 let restored = guard.set_cal_page(original).await.is_ok()
@@ -260,9 +276,10 @@ impl proto::write_server::Write for OpenApeService {
         let token = crate::lease::token(&request);
         let link = self.state.link().await;
         let mut guard = link.exclusive().await?;
-        let (_lease, _actor) = self.authorize(token?).await?;
+        let mut lease = self.authorize(token?).await?;
         crate::history::step("lease", "write");
         crate::history::step("execute", "unlock");
+        lease.recheck()?;
         guard.unlock().await.map_err(to_status)?;
         crate::history::step("output", "unlocked");
         drop(guard);
@@ -270,4 +287,23 @@ impl proto::write_server::Write for OpenApeService {
             channel: link.channel().unwrap_or_default().to_owned(),
         }))
     }
+}
+
+// 直到第一次切页前，客户端消失都应撤销请求。下发后由获准的任务独立收尾。
+fn begin_comparison<'a>(
+    gate: &'a crate::interaction::InteractionState,
+    permit: Option<&crate::interaction::Permit>,
+    lease: &mut crate::lease::AuthorizedWrite<'_>,
+    cancelled: bool,
+) -> Result<PageRestoreGuard<'a>, Status> {
+    if cancelled {
+        return Err(Status::cancelled("页比较已取消"));
+    }
+    lease.recheck()?;
+    if let Some(permit) = permit {
+        permit.begin_batch(gate, None)?;
+    } else {
+        gate.check()?;
+    }
+    Ok(PageRestoreGuard(Some(gate)))
 }

@@ -26,11 +26,8 @@ fn target(
         .as_ref()
         .and_then(|t| t.get(&symbol))
         .ok_or_else(|| Status::invalid_argument("主工程缺少标定量"))?;
-    if var.address() != entry.address()
-        || var.elem() != entry.elem()
-        || var.byte_order() != entry.byte_order()
-        || var.byte_len().is_none()
-        || var.byte_len() != entry.byte_len()
+    crate::service::compatible_target(entry, var)?;
+    if var.byte_len().is_none()
         || var.dims().len() > MAX_DIMS
         || matches!(var.elem(), ElemType::U64 | ElemType::I64)
     {

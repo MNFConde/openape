@@ -56,7 +56,8 @@ impl p::script_runtime_server::ScriptRuntime for OpenApeService {
         if input.expected.as_ref() != Some(&version(&self.state, &id)) {
             return Err(Status::aborted("脚本审批已失效"));
         }
-        let (_lease, actor) = self.authorize(token).await?;
+        let lease = self.authorize(token).await?;
+        let actor = lease.actor();
         let journal = |event: &str| {
             self.state
                 .interaction

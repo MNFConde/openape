@@ -29,6 +29,7 @@ pub struct WriteContext {
     audit: AuditLog,
     snapshot_dir: PathBuf,
     actor: String,
+    expires_at: Option<Instant>,
     mode: SourceMode,
 }
 
@@ -47,6 +48,7 @@ impl WriteContext {
             audit,
             snapshot_dir,
             actor: actor.into(),
+            expires_at: None,
             mode,
         })
     }
@@ -83,9 +85,29 @@ impl WriteContext {
         self.mode
     }
 
+    /// 绑定服务端已校验的归属与期限。调用方须持续持有租约簿锁直到核验或恢复结束。
+    pub fn with_lease(&self, lease: &crate::LeaseView) -> Self {
+        Self {
+            actor: lease.audit_label(),
+            expires_at: Some(lease.expires_at()),
+            ..self.clone()
+        }
+    }
+
+    fn check_dispatch(&self, now: Instant) -> Result<(), Fault> {
+        if self.expires_at.is_some_and(|deadline| now >= deadline) {
+            return Err(fault(seq::LEASE_EXPIRED, "写权租约已过期，未下发本项"));
+        }
+        Ok(())
+    }
+
     /// 换一个发起人。审计要记"谁"，而谁由每个请求带进来，不能在建上下文时
     /// 就固定下来。
     pub fn with_actor(&self, actor: impl Into<String>) -> Self {
+        // 仅本地未绑定上下文允许外部署名，服务端授权后始终使用租约持有者。
+        if self.expires_at.is_some() {
+            return self.clone();
+        }
         Self {
             actor: actor.into(),
             ..self.clone()
@@ -155,6 +177,85 @@ impl BatchFailure {
     }
 }
 
+fn invalid_span(target: &Variable) -> BatchFailure {
+    BatchFailure::new(format!("{} 非法、只读或地址重叠", target.address()))
+}
+
+// 原始字节与目标绑定，只有通过长度、地址、角色和量程预检的项才能进入快照阶段。
+struct PreparedWrite<'a> {
+    target: &'a Variable,
+    value: &'a [u8],
+    len: ByteLen,
+    range: RangeVerdict,
+}
+
+struct SnapshottedWrite<'a> {
+    item: PreparedWrite<'a>,
+    before: Vec<u8>,
+    snapshot_path: PathBuf,
+}
+
+impl<'a> PreparedWrite<'a> {
+    fn new(target: &'a Variable, value: &'a [u8]) -> Result<Self, Fault> {
+        let expected = target.byte_len().ok_or_else(|| {
+            write_fault(format!("{} 的维度不合法，算不出字节长度", target.symbol()))
+        })?;
+        if value.len() != expected.get() as usize {
+            return Err(write_fault(format!(
+                "{} 是 {} 字节，给了 {} 字节",
+                target.symbol(),
+                expected.get(),
+                value.len()
+            )));
+        }
+
+        let address = target.address();
+        if target.role() == Some(openape_cal_core::Role::Measurement)
+            || address
+                .get()
+                .checked_add(u32::from(expected.get()) - 1)
+                .is_none()
+        {
+            return Err(write_fault("只读目标或地址越界"));
+        }
+        let range = check_range(target, value)?;
+        Ok(Self {
+            target,
+            value,
+            len: expected,
+            range,
+        })
+    }
+
+    fn snapshot(
+        self,
+        context: &WriteContext,
+        before: Vec<u8>,
+    ) -> Result<SnapshottedWrite<'a>, Fault> {
+        let target = self.target;
+        let address = target.address();
+        #[expect(
+            clippy::expect_used,
+            reason = "上面刚校验过长度非零，Entry::new 只对空字节串报警"
+        )]
+        let entry = Entry::new(target.symbol().clone(), address, before.clone())
+            .expect("字节长度已在上面校验过非零");
+        let snapshot = Dataset::new(context.mode(), Timestamp::now(), vec![entry])
+            .map_err(|err| snapshot_fault(err.to_string()))?;
+        let snapshot_path = persist_tagged(
+            context.snapshot_dir(),
+            &snapshot,
+            context.audit().transaction(),
+        )?;
+
+        Ok(SnapshottedWrite {
+            item: self,
+            before,
+            snapshot_path,
+        })
+    }
+}
+
 impl Session {
     /// 在调用方持有的独占事务中执行。预检不碰 ECU，失败恢复包含可能只写入前缀的当前项。
     pub async fn write_batch(
@@ -214,44 +315,41 @@ impl Session {
             return Err(BatchFailure::new("批次须包含 1 至 256 项"));
         }
         let mut spans = Vec::new();
+        let mut prepared = Vec::with_capacity(writes.len());
         for (target, value) in writes {
             let start = u64::from(target.address().get());
             let end = start + value.len() as u64;
-            if target.role() == Some(openape_cal_core::Role::Measurement)
-                || target
-                    .byte_len()
-                    .is_none_or(|len| usize::from(len.get()) != value.len())
-                || end > u64::from(u32::MAX) + 1
-                || spans.iter().any(|&(a, b)| start < b && a < end)
-            {
-                return Err(BatchFailure::new(format!(
-                    "{} 非法、只读或地址重叠",
-                    target.address()
-                )));
+            if spans.iter().any(|&(a, b)| start < b && a < end) {
+                return Err(invalid_span(target));
             }
-            check_range(target, value).map_err(|fault| {
+            let item = PreparedWrite::new(target, value).map_err(|fault| {
+                if fault.code() == FaultCode::from_const(Domain::Session, seq::WRITE_LEN) {
+                    return invalid_span(target);
+                }
                 let failure = BatchFailure::new(&fault);
                 *first_fault = Some(fault);
                 failure
             })?;
+            prepared.push(item);
             spans.push((start, end));
         }
         let mut completed = Vec::new();
         let mut last_verified = None;
         let mut originals = Vec::new();
-        for (index, (target, value)) in writes.iter().enumerate() {
+        for (index, item) in prepared.into_iter().enumerate() {
+            let target = item.target;
             let address = target.address();
             let result: Result<(Written, Instant), Fault> = async {
-                let len = target.byte_len().ok_or_else(|| write_fault("长度无效"))?;
+                context.check_dispatch(Instant::now())?;
+                let len = item.len;
                 let before = self.read(address, len).await?;
                 if expected.is_some_and(|items| items[index] != before) {
                     return Err(write_fault("标定原值已变化"));
                 }
-                originals.push((target, len, before.clone()));
-                let written = self
-                    .write_checked(target, value, context, Some(before))
-                    .await?;
-                Ok(written)
+                let staged = item.snapshot(context, before)?;
+                context.check_dispatch(Instant::now())?;
+                originals.push((target, len, staged.before.clone()));
+                self.write_checked(staged, context).await
             }
             .await;
             match result {
@@ -312,54 +410,54 @@ impl Session {
         value: &[u8],
         context: &WriteContext,
     ) -> Result<Written, Fault> {
-        self.write_checked(target, value, context, None)
+        self.write_one_observed(target, value, context, || {}).await
+    }
+
+    /// 在快照与期限复核都通过、即将首次下发时通知事务所有者。
+    /// 回调只标记边界，读回和审计仍在本方法返回之前完成。
+    pub async fn write_one_observed(
+        &mut self,
+        target: &Variable,
+        value: &[u8],
+        context: &WriteContext,
+        dispatched: impl FnOnce(),
+    ) -> Result<Written, Fault> {
+        let item = PreparedWrite::new(target, value)?;
+        context.check_dispatch(Instant::now())?;
+        let before = self.read(target.address(), item.len).await?;
+        let staged = item.snapshot(context, before)?;
+        context.check_dispatch(Instant::now())?;
+        dispatched();
+        self.write_checked(staged, context)
             .await
             .map(|(written, _)| written)
     }
 
     async fn write_checked(
         &mut self,
-        target: &Variable,
-        value: &[u8],
+        staged: SnapshottedWrite<'_>,
         context: &WriteContext,
-        original: Option<Vec<u8>>,
     ) -> Result<(Written, Instant), Fault> {
-        let expected = target.byte_len().ok_or_else(|| {
-            write_fault(format!("{} 的维度不合法，算不出字节长度", target.symbol()))
-        })?;
-        if value.len() != expected.get() as usize {
-            return Err(write_fault(format!(
-                "{} 是 {} 字节，给了 {} 字节",
-                target.symbol(),
-                expected.get(),
-                value.len()
-            )));
-        }
-
+        let SnapshottedWrite {
+            item,
+            before,
+            snapshot_path,
+        } = staged;
+        let PreparedWrite {
+            target,
+            value,
+            len: expected,
+            range,
+        } = item;
         let address = target.address();
-        let range = check_range(target, value)?;
-        let before = match original {
-            Some(bytes) => bytes,
-            None => self.read(address, expected).await?,
-        };
-        #[expect(
-            clippy::expect_used,
-            reason = "上面刚校验过长度非零，Entry::new 只对空字节串报警"
-        )]
-        let entry = Entry::new(target.symbol().clone(), address, before.clone())
-            .expect("字节长度已在上面校验过非零");
-        let snapshot = Dataset::new(context.mode(), Timestamp::now(), vec![entry])
-            .map_err(|err| snapshot_fault(err.to_string()))?;
-        let snapshot_path = persist_tagged(
-            context.snapshot_dir(),
-            &snapshot,
-            context.audit().transaction(),
-        )?;
-
         self.write_raw(address, value).await?;
         let after = self.read(address, expected).await?;
         if after != value {
-            return Err(write_fault("最终读回值不符"));
+            return Err(Fault::new(
+                FaultCode::from_const(Domain::Xcp, openape_xcp::connection::seq::VERIFY),
+                Severity::Error,
+                "最终读回值不符",
+            ));
         }
 
         let verified_at = Instant::now();
@@ -586,479 +684,4 @@ fn range_fault(message: impl Into<String>) -> Fault {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-
-    use super::*;
-    use crate::engine::SessionConfig;
-    use async_trait::async_trait;
-    use openape_bus::{Bus, BusCapabilities, BusError, CanFrame, CanId};
-    use openape_cal_core::{ElemType, Range, Semantics, Symbol, VariableTree};
-    use openape_xcp_proto::Response;
-
-    fn symbol(name: &str) -> Symbol {
-        Symbol::new(name).expect("测试符号合法")
-    }
-
-    fn tempdir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "openape-write-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("建临时目录");
-        dir
-    }
-
-    struct ScriptedBus {
-        inbound: Mutex<VecDeque<CanFrame>>,
-        sent: Mutex<Vec<CanFrame>>,
-    }
-
-    impl ScriptedBus {
-        fn new(responses: impl IntoIterator<Item = Response>) -> Self {
-            let inbound = responses
-                .into_iter()
-                .map(|response| {
-                    CanFrame::new(CanId::standard_const(0x601), response.encode())
-                        .expect("测试响应不超过帧上限")
-                })
-                .collect();
-            Self {
-                inbound: Mutex::new(inbound),
-                sent: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn sent_commands(&self) -> Vec<u8> {
-            self.sent
-                .lock()
-                .expect("锁未中毒")
-                .iter()
-                .map(|frame| frame.data[0])
-                .collect()
-        }
-    }
-
-    #[async_trait]
-    impl Bus for ScriptedBus {
-        fn backend(&self) -> &'static str {
-            "scripted"
-        }
-
-        fn channel(&self) -> &str {
-            "scripted0"
-        }
-
-        fn capabilities(&self) -> BusCapabilities {
-            BusCapabilities::CLASSIC_SOFT_TIMESTAMP
-        }
-
-        async fn send(&self, frame: CanFrame) -> Result<(), BusError> {
-            self.sent.lock().expect("锁未中毒").push(frame);
-            Ok(())
-        }
-
-        async fn recv(&self, timeout: Duration) -> Result<CanFrame, BusError> {
-            self.inbound
-                .lock()
-                .expect("锁未中毒")
-                .pop_front()
-                .ok_or(BusError::Timeout {
-                    waited_ms: timeout.as_millis() as u64,
-                })
-        }
-    }
-
-    fn ok(payload: Vec<u8>) -> Response {
-        Response::Ok { payload }
-    }
-
-    fn connect_ok() -> Response {
-        ok(vec![0x05, 0x00, 8, 8, 0, 1, 1])
-    }
-
-    fn write_dialog(before: &[u8], after: &[u8]) -> Vec<Response> {
-        vec![
-            connect_ok(),
-            ok(before.to_vec()),
-            ok(Vec::new()),
-            ok(Vec::new()),
-            ok(after.to_vec()),
-            ok(after.to_vec()),
-        ]
-    }
-
-    #[tokio::test]
-    async fn write_one_reads_persists_writes_verifies_and_audits() {
-        let dir = tempdir();
-        let context =
-            WriteContext::open(&dir, "cli:alice", SourceMode::WithA2l).expect("写入上下文");
-        let bus = Arc::new(ScriptedBus::new(write_dialog(
-            &[0x00, 0x00, 0x00, 0x00, 0x01],
-            &[0x00, 0x00, 0x00, 0x00, 0x02],
-        )));
-        let mut session =
-            Session::open_with_bus(SessionConfig::new("fake0"), bus.clone()).expect("会话能打开");
-        session.connect(0).await.expect("从站能应答");
-        let target = Variable::new(symbol("kp"), Address::new(0x1000), ElemType::U8)
-            .with_dims(vec![5])
-            .expect("维度非零");
-
-        let written = session
-            .write_one(&target, &[0x00, 0x00, 0x00, 0x00, 0x02], &context)
-            .await
-            .expect("写入应完成");
-
-        assert_eq!(written.before, vec![0x00, 0x00, 0x00, 0x00, 0x01]);
-        assert_eq!(written.after, vec![0x00, 0x00, 0x00, 0x00, 0x02]);
-        assert_eq!(written.range, RangeVerdict::Unchecked);
-        let snapshot = read_snapshot(&written.snapshot).expect("快照可读回");
-        assert_eq!(snapshot.mode(), SourceMode::WithA2l);
-        assert_eq!(snapshot.entries().len(), 1);
-        assert_eq!(snapshot.entries()[0].address(), Address::new(0x1000));
-        assert_eq!(snapshot.entries()[0].raw(), &[0x00, 0x00, 0x00, 0x00, 0x01]);
-        assert_eq!(
-            context.audit().records().expect("审计可读回"),
-            vec![written.audit.clone()]
-        );
-        assert_eq!(
-            bus.sent_commands(),
-            vec![0xFF, 0xF4, 0xF6, 0xF0, 0xF4, 0xF4],
-            "建链后应依次写前读、SET_MTA、DOWNLOAD、内置校验和写后读"
-        );
-    }
-
-    #[tokio::test]
-    async fn batch_external_change_preserves_conflicting_item_and_restores_prior_write() {
-        let dir = tempdir();
-        let context = WriteContext::open(&dir, "cli:alice", SourceMode::WithA2l).expect("上下文");
-        let mut replies = write_dialog(&[1], &[2]);
-        replies.extend([
-            ok(vec![9]),
-            ok(vec![2]),
-            ok(vec![]),
-            ok(vec![]),
-            ok(vec![1]),
-            ok(vec![1]),
-        ]);
-        let bus = Arc::new(ScriptedBus::new(replies));
-        let mut session =
-            Session::open_with_bus(SessionConfig::new("fake0"), bus.clone()).expect("会话");
-        session.connect(0).await.expect("建链");
-        let writes = [
-            (
-                Variable::new(symbol("a"), Address::new(0x1000), ElemType::U8),
-                vec![2],
-            ),
-            (
-                Variable::new(symbol("b"), Address::new(0x1001), ElemType::U8),
-                vec![4],
-            ),
-        ];
-        let mut recovered = Vec::new();
-        let err = session
-            .write_batch_with_originals(
-                &writes,
-                &context,
-                &mut recovered,
-                Some(&[vec![1], vec![3]]),
-                &mut None,
-            )
-            .await
-            .expect_err("第二项已被外部修改");
-        assert!(err.failure.contains("原值已变化"));
-        assert!(err.unrestored.is_empty());
-        assert_eq!(recovered, [(0, true)]);
-        assert_eq!(
-            bus.sent_commands().iter().filter(|&&op| op == 0xf0).count(),
-            2
-        );
-        let records = context.audit().records().expect("审计");
-        assert_eq!(records.len(), 2);
-        assert!(records.iter().all(|record| record.symbol == symbol("a")));
-        assert_eq!(records[1].after, [1]);
-    }
-
-    #[tokio::test]
-    async fn batch_preflight_rejects_invalid_size_and_length_without_io() {
-        let dir = tempdir();
-        let context =
-            WriteContext::open(&dir, "cli:alice", SourceMode::WithA2l).expect("写入上下文");
-        let bus = Arc::new(ScriptedBus::new(std::iter::empty()));
-        let mut session =
-            Session::open_with_bus(SessionConfig::new("fake0"), bus.clone()).expect("打开");
-        let target = Variable::new(symbol("kp"), Address::new(0x1000), ElemType::U16);
-        for writes in [
-            vec![],
-            vec![(target.clone(), vec![1, 2]); 257],
-            vec![(target, vec![1])],
-        ] {
-            let error = session
-                .write_batch(&writes, &context)
-                .await
-                .expect_err("无效批次");
-            assert!(error.unrestored.is_empty());
-        }
-        assert!(bus.sent_commands().is_empty());
-    }
-
-    #[tokio::test]
-    async fn changed_final_readback_cannot_be_audited_as_success() {
-        let dir = tempdir();
-        let context =
-            WriteContext::open(&dir, "cli:alice", SourceMode::WithA2l).expect("写入上下文");
-        let mut replies = write_dialog(&[0; 5], &[1; 5]);
-        replies[5] = ok(vec![2; 5]);
-        let bus = Arc::new(ScriptedBus::new(replies));
-        let mut session = Session::open_with_bus(SessionConfig::new("fake0"), bus).expect("打开");
-        session.connect(0).await.expect("连接");
-        let target = Variable::new(symbol("kp"), Address::new(0x1000), ElemType::U8)
-            .with_dims(vec![5])
-            .expect("维度");
-        let error = session
-            .write_one(&target, &[1; 5], &context)
-            .await
-            .expect_err("最后读回不符");
-        assert!(error.to_string().contains("最终读回值不符"));
-        assert!(context.audit().records().expect("审计").is_empty());
-    }
-
-    #[tokio::test]
-    async fn write_one_rejects_a_wrong_length_before_touching_the_bus() {
-        let dir = tempdir();
-        let context =
-            WriteContext::open(&dir, "cli:alice", SourceMode::WithA2l).expect("写入上下文");
-        let bus = Arc::new(ScriptedBus::new(std::iter::empty()));
-        let mut session =
-            Session::open_with_bus(SessionConfig::new("fake0"), bus.clone()).expect("会话能打开");
-        let target = Variable::new(symbol("kp"), Address::new(0x1000), ElemType::U16);
-
-        let error = session
-            .write_one(&target, &[0x01], &context)
-            .await
-            .expect_err("长度不符必须拒绝");
-
-        assert_eq!(
-            error.code(),
-            FaultCode::from_const(Domain::Session, seq::WRITE_LEN)
-        );
-        assert!(bus.sent_commands().is_empty());
-    }
-
-    #[tokio::test]
-    async fn restore_rejects_a_snapshot_from_the_other_input_mode() {
-        let dir = tempdir();
-        let context =
-            WriteContext::open(&dir, "cli:alice", SourceMode::WithA2l).expect("写入上下文");
-        let snapshot = Dataset::new(
-            SourceMode::ElfOnly,
-            Timestamp::from_unix_ms(1),
-            vec![Entry::new(symbol("kp"), Address::new(0x1000), vec![0, 1]).expect("非空")],
-        )
-        .expect("快照合法");
-        let bus = Arc::new(ScriptedBus::new(std::iter::empty()));
-        let mut session =
-            Session::open_with_bus(SessionConfig::new("fake0"), bus.clone()).expect("会话能打开");
-
-        let error = session
-            .restore_snapshot(&snapshot, &context)
-            .await
-            .expect_err("不同输入档不能混写");
-
-        assert_eq!(
-            error.code(),
-            FaultCode::from_const(Domain::Session, seq::RESTORE)
-        );
-        assert!(bus.sent_commands().is_empty());
-    }
-
-    #[tokio::test]
-    async fn restore_snapshot_writes_each_entry_and_marks_the_rollback_actor() {
-        let dir = tempdir();
-        let context =
-            WriteContext::open(&dir, "cli:alice", SourceMode::WithA2l).expect("写入上下文");
-        let snapshot = Dataset::new(
-            SourceMode::WithA2l,
-            Timestamp::from_unix_ms(1),
-            vec![
-                Entry::new(symbol("kp"), Address::new(0x1000), vec![0, 0, 0, 0, 1]).expect("非空"),
-            ],
-        )
-        .expect("快照合法");
-        let bus = Arc::new(ScriptedBus::new(write_dialog(
-            &[0x00, 0x00, 0x00, 0x00, 0x02],
-            &[0x00, 0x00, 0x00, 0x00, 0x01],
-        )));
-        let mut session =
-            Session::open_with_bus(SessionConfig::new("fake0"), bus.clone()).expect("会话能打开");
-        session.connect(0).await.expect("从站能应答");
-
-        let written = session
-            .restore_snapshot(&snapshot, &context)
-            .await
-            .expect("回滚应完成");
-
-        assert_eq!(written.len(), 1);
-        assert_eq!(written[0].before, vec![0x00, 0x00, 0x00, 0x00, 0x02]);
-        assert_eq!(written[0].after, vec![0x00, 0x00, 0x00, 0x00, 0x01]);
-        assert_eq!(written[0].audit.actor, "cli:alice (回滚)");
-        assert_eq!(
-            written[0].snapshot.as_path(),
-            context.snapshot_dir(),
-            "回滚不另造快照，返回上下文快照目录"
-        );
-        assert_eq!(
-            bus.sent_commands(),
-            vec![0xFF, 0xF4, 0xF6, 0xF0, 0xF4, 0xF4]
-        );
-    }
-
-    #[test]
-    fn snapshot_file_name_carries_time_and_symbol() {
-        let dir = tempdir();
-        let dataset = Dataset::new(
-            SourceMode::WithA2l,
-            Timestamp::from_unix_ms(1234),
-            vec![
-                Entry::new(symbol("cal_gains.kp"), Address::new(0x1000), vec![1, 2]).expect("非空"),
-            ],
-        )
-        .expect("合法");
-        let path = persist_snapshot(&dir, &dataset).expect("能落盘");
-        assert_eq!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some("1234-cal_gains_kp.json"),
-            "文件名要能一眼看出时刻与对象"
-        );
-        let second = persist_snapshot(&dir, &dataset).expect("同毫秒再写");
-        assert_ne!(path, second);
-        assert_eq!(read_snapshot(&second).expect("第二份"), dataset);
-        assert_eq!(read_snapshot(&path).expect("能读回"), dataset);
-    }
-
-    #[test]
-    fn variable_byte_len_guards_the_write_length() {
-        // 长度校验依赖 IR 算出的字节长度：2 个 i16 就是 4 字节。
-        let variable = Variable::new(symbol("kp"), Address::new(0x1000), ElemType::I16)
-            .with_dims(vec![2])
-            .expect("维度合法");
-        let tree = VariableTree::new(vec![variable.clone()]).expect("无重复");
-        let target = tree.get(&symbol("kp")).expect("查得到");
-        assert_eq!(target.byte_len().map(|len| len.get()), Some(4));
-    }
-
-    fn ranged(name: &str, semantics: Semantics) -> Variable {
-        Variable::new(symbol(name), Address::new(0x1000), ElemType::U16).with_semantics(semantics)
-    }
-
-    #[test]
-    fn ascii_rejects_controls_truncation_and_embedded_nuls_even_without_range() {
-        let text = Variable::new(symbol("title"), Address::new(0x1000), ElemType::U8)
-            .with_dims(vec![4])
-            .expect("维度")
-            .with_semantics(Semantics::none().with_ascii());
-        for valid in [b"ABCD", b" A\0\0", b"\0\0\0\0"] {
-            assert!(check_range(&text, valid).is_ok());
-        }
-        for invalid in [b"A\0BC".as_slice(), b"A\nBC", b"ABC", b"ABC\xff"] {
-            assert!(check_range(&text, invalid).is_err());
-        }
-    }
-
-    #[test]
-    fn complete_array_is_checked_including_last_element() {
-        let semantics = Semantics::none().with_range(Range::new(0.0, 100.0).expect("合法量程"));
-        let target = ranged("map", semantics)
-            .with_dims(vec![2, 2])
-            .expect("形状");
-        let mut bytes = [0, 1, 0, 2, 0, 3, 0, 100];
-        assert_eq!(
-            check_range(&target, &bytes).expect("逐项"),
-            RangeVerdict::Within {
-                physical: 1.,
-                min: 0.,
-                max: 100.
-            }
-        );
-        bytes[7] = 101;
-        assert!(
-            check_range(&target, &bytes)
-                .expect_err("末值越界")
-                .to_string()
-                .contains("第 4 个")
-        );
-        assert!(check_range(&target, &bytes[..6]).is_err());
-    }
-
-    #[test]
-    fn value_inside_the_range_passes_and_reports_the_physical_value() {
-        let semantics = Semantics::none().with_range(Range::new(0.0, 100.0).expect("合法量程"));
-        let target = ranged("kp", semantics);
-        let verdict = check_range(&target, &[0x00, 0x32]).expect("50 在量程内");
-        assert_eq!(
-            verdict,
-            RangeVerdict::Within {
-                physical: 50.0,
-                min: 0.0,
-                max: 100.0
-            }
-        );
-        assert!(verdict.checked());
-    }
-
-    #[test]
-    fn value_outside_the_range_names_min_max_and_the_value() {
-        let semantics = Semantics::none().with_range(Range::new(0.0, 100.0).expect("合法量程"));
-        let target = ranged("kp", semantics);
-        let err = check_range(&target, &[0x00, 0xC8]).expect_err("200 越界");
-        assert_eq!(
-            err.code(),
-            FaultCode::from_const(Domain::Session, seq::RANGE)
-        );
-        assert_eq!(err.context("field"), Some("values[0]"));
-        assert_eq!(err.context("expected"), Some("0..=100"));
-        assert_eq!(err.context("actual"), Some("200"));
-        let message = err.to_string();
-        assert!(message.contains("200"), "{message}");
-        assert!(message.contains("0..=100"), "{message}");
-        assert!(err.hint().is_some());
-    }
-
-    #[test]
-    fn range_is_judged_on_the_physical_value_not_the_raw_one() {
-        // 原始值 100，factor 0.5 → 物理值 50；量程按物理值判。
-        let semantics = Semantics::none()
-            .with_scale(openape_cal_core::Scale::Linear {
-                factor: 0.5,
-                offset: 0.0,
-            })
-            .with_range(Range::new(0.0, 60.0).expect("合法量程"));
-        let target = ranged("kp", semantics);
-        assert!(check_range(&target, &[0x00, 0x64]).is_ok());
-        let err = check_range(&target, &[0x00, 0xC8]).expect_err("物理值 100 越界");
-        assert!(err.to_string().contains("100"), "{err}");
-    }
-
-    #[test]
-    fn without_a_range_the_check_is_reported_as_unchecked() {
-        let target = ranged("kp", Semantics::none());
-        let verdict = check_range(&target, &[0x00, 0xC8]).expect("没量程就不拦");
-        assert_eq!(verdict, RangeVerdict::Unchecked, "仅 ELF 档标 [raw]");
-        assert!(!verdict.checked());
-    }
-
-    #[test]
-    fn unparsable_bytes_are_a_range_fault_not_a_silent_pass() {
-        let semantics = Semantics::none().with_range(Range::new(0.0, 100.0).expect("合法量程"));
-        let target = ranged("kp", semantics);
-        let err = check_range(&target, &[0x00]).expect_err("1 字节解不成 u16");
-        assert_eq!(
-            err.code(),
-            FaultCode::from_const(Domain::Session, seq::RANGE)
-        );
-    }
-}
+mod tests;

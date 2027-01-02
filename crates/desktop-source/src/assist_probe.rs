@@ -9,13 +9,12 @@
 //! 错误码，不截断为不可读的配置或原始文本。
 
 use crate::assist_read::{
-    ERR_ARGUMENT, ERR_FAILED, ERR_REJECTED, ERR_TIMEOUT, ERR_TOO_LARGE, ERR_UNAVAILABLE,
+    ERR_ARGUMENT, ERR_FAILED, ERR_TIMEOUT, ERR_TOO_LARGE, connect_loopback, map_status,
 };
 use openape_assembly::config::BootConfig;
 use openape_proto as p;
 use serde::Serialize;
 use std::time::Duration;
-use tonic::transport::Channel;
 
 /// 协作查询结果信封版本。
 pub const SCHEMA_VERSION: u32 = 1;
@@ -28,9 +27,6 @@ pub const CHANNEL_PROBE_CAPABILITY: &str = "session.channel.probe";
 /// 通道输入的最大 ASCII 字节数。
 pub const CHANNEL_MAX_BYTES: usize = 64;
 
-const LOOPBACK_HOST: &str = "127.0.0.1";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-const RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const OVERALL_TIMEOUT: Duration = Duration::from_secs(7);
 
 const MAX_RPC_MESSAGE_BYTES: usize = 2 << 20;
@@ -160,32 +156,6 @@ async fn probe_channel_inner(port: u16, channel: &str) -> Result<String, String>
         .map_err(map_status)?
         .into_inner();
     render_channel_probe(reply)
-}
-
-async fn connect_loopback(port: u16) -> Result<Channel, String> {
-    let endpoint = crate::history::endpoint(format!("http://{LOOPBACK_HOST}:{port}"))
-        .map_err(|_| ERR_FAILED.to_owned())?;
-    endpoint
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(RPC_TIMEOUT)
-        .connect()
-        .await
-        .map_err(|_| ERR_UNAVAILABLE.to_owned())
-}
-
-fn map_status(status: tonic::Status) -> String {
-    match status.code() {
-        tonic::Code::DeadlineExceeded => ERR_TIMEOUT,
-        tonic::Code::Unavailable => ERR_UNAVAILABLE,
-        tonic::Code::PermissionDenied
-        | tonic::Code::Unauthenticated
-        | tonic::Code::FailedPrecondition
-        | tonic::Code::NotFound => ERR_REJECTED,
-        tonic::Code::InvalidArgument | tonic::Code::OutOfRange => ERR_ARGUMENT,
-        tonic::Code::ResourceExhausted => ERR_TOO_LARGE,
-        _ => ERR_FAILED,
-    }
-    .to_owned()
 }
 
 #[derive(Serialize)]
@@ -434,6 +404,7 @@ fn device_lock_label(raw: &str, redacted: &mut bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assist_read::{ERR_REJECTED, ERR_UNAVAILABLE};
     use serde_json::Value;
 
     const VALID_EXPORT: &str = r#"# TOPSECRET_COMMENT

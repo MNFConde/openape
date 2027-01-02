@@ -255,7 +255,7 @@ impl proto::calibration_server::Calibration for OpenApeService {
                     let semantic = active.as_ref().and_then(|p| p.a2l_tree.as_ref());
                     let inputs = batch_inputs(tree, semantic, reqs)?;
                     let mut guard = link.exclusive().await?;
-                    let (_lease, actor) = service.authorize(token).await?;
+                    let mut lease = service.authorize(token).await?;
                     if let Some(check) = &checked {
                         if check.epoch != link.events().metadata().epoch().get()
                             || check.mode != mode_label(context.mode())
@@ -282,7 +282,8 @@ impl proto::calibration_server::Calibration for OpenApeService {
                             }
                         }
                     }
-                    let mut context = context.with_actor(actor);
+                    lease.recheck()?;
+                    let mut context = lease.context(context);
                     let journal = state.write_journal().cloned();
                     let tx_id = if let Some(journal) = &journal {
                         let items = inputs
@@ -318,6 +319,11 @@ impl proto::calibration_server::Calibration for OpenApeService {
                     if let Some(trace) = &trace {
                         trace.batch(tx_id.as_deref(), inputs.len());
                     }
+                    let pending = InFlightBatch {
+                        gate: &state.interaction,
+                        transaction: tx_id.as_deref().unwrap_or("write_batch"),
+                        phase: BatchPhase::Unknown,
+                    };
                     let mut recovered = Vec::new();
                     let mut first_fault = None;
                     let result = guard
@@ -356,7 +362,7 @@ impl proto::calibration_server::Calibration for OpenApeService {
                             Err(err) => (false, err.failure.clone(), err.unrestored.clone()),
                         };
                         if let Err(err) = journal.finish(tx_id, committed, &failure, &unrestored) {
-                            state.interaction.quarantine_batch(tx_id);
+                            pending.journal_failed();
                             tracing::error!(
                                 tx_id,
                                 %err,
@@ -367,12 +373,7 @@ impl proto::calibration_server::Calibration for OpenApeService {
                             )));
                         }
                     }
-                    if let Some(permit) = &permit {
-                        permit.finish_batch(
-                            result.is_ok(),
-                            result.as_ref().is_err_and(|e| !e.unrestored.is_empty()),
-                        );
-                    }
+                    pending.finish(permit.as_deref(), &result);
                     let readback_us = result
                         .as_ref()
                         .ok()
@@ -484,35 +485,133 @@ fn batch_inputs(
     let mut inputs = Vec::new();
     for req in reqs {
         let address = parse_address(&req.address).map_err(write_preflight_rejected)?;
-        // 双来源时保留主工程的身份校验，再使用 A2L 的角色和量程复核整批。
-
-        let selected = if let Some(symbol) = Symbol::new(req.symbol.trim())
-            && let Some(var) = semantic.and_then(|t| t.get(&symbol))
-        {
-            let primary = tree.and_then(|t| t.get(&symbol)).ok_or_else(|| {
-                write_preflight_rejected(Status::invalid_argument("主工程缺少目标"))
-            })?;
-            if var.address() != primary.address()
-                || var.elem() != primary.elem()
-                || var.byte_len() != primary.byte_len()
-                || var.byte_order() != primary.byte_order()
-            {
-                return Err(write_preflight_rejected(Status::failed_precondition(
-                    "标定目标布局冲突",
-                )));
-            }
-            semantic
-        } else {
-            tree
-        };
-        let (target, data) = resolve_target(selected, &req.symbol, address, &req)
-            .map_err(write_preflight_rejected)?;
-        if address != target.address() || (req.len != 0 && req.len as usize != data.len()) {
+        let (target, data) =
+            resolve_target(tree, semantic, address, &req).map_err(write_preflight_rejected)?;
+        if address != target.address() || (req.len != 0 && req.len as usize != data.bytes().len()) {
             return Err(write_preflight_rejected(Status::invalid_argument(
                 "地址或长度与目标不一致",
             )));
         }
-        inputs.push((target, data));
+        inputs.push((target, data.into_bytes()));
     }
     Ok(inputs)
+}
+
+// 从首个可能改变设备的调用到结果落盘之间，任务异常退出按结果未知处理。
+enum BatchPhase {
+    Unknown,
+    Settled,
+    Unrestored,
+    JournalFailed,
+}
+
+struct InFlightBatch<'a> {
+    gate: &'a crate::interaction::InteractionState,
+    transaction: &'a str,
+    phase: BatchPhase,
+}
+
+impl InFlightBatch<'_> {
+    fn finish<T>(
+        mut self,
+        permit: Option<&crate::interaction::Permit>,
+        result: &Result<T, openape_session::write::BatchFailure>,
+    ) {
+        let unrestored = result.as_ref().is_err_and(|e| !e.unrestored.is_empty());
+        if let Some(permit) = permit {
+            permit.finish_batch(result.is_ok(), unrestored);
+        }
+        self.phase = if unrestored {
+            BatchPhase::Unrestored
+        } else {
+            BatchPhase::Settled
+        };
+    }
+
+    fn journal_failed(mut self) {
+        self.phase = BatchPhase::JournalFailed;
+    }
+}
+
+impl Drop for InFlightBatch<'_> {
+    fn drop(&mut self) {
+        match self.phase {
+            BatchPhase::Unknown => self.gate.quarantine_interrupted(self.transaction),
+            BatchPhase::JournalFailed => self.gate.quarantine_batch(self.transaction),
+            BatchPhase::Unrestored => self.gate.quarantine_unrestored(self.transaction),
+            BatchPhase::Settled => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+    use openape_session::write::BatchFailure;
+
+    fn pending(gate: &crate::interaction::InteractionState) -> InFlightBatch<'_> {
+        InFlightBatch {
+            gate,
+            transaction: "tx-1",
+            phase: BatchPhase::Unknown,
+        }
+    }
+
+    #[test]
+    fn no_unrestored_items_do_not_lock_out_confirmed_recovery() {
+        let gate = crate::interaction::InteractionState::default();
+        pending(&gate).finish(None, &Ok(()));
+        pending(&gate).finish(
+            None,
+            &Err::<(), _>(BatchFailure {
+                failure: "结果未知，已恢复".into(),
+                unrestored: Vec::new(),
+            }),
+        );
+        assert!(gate.check_write().is_ok());
+    }
+
+    #[tokio::test]
+    async fn unrestored_denies_even_a_current_lease_and_keeps_independent_reads() {
+        let state = Arc::new(AppState::idle(Arc::new(Metrics::new())));
+        let service = OpenApeService::new(state.clone());
+        let actor =
+            openape_session::Actor::new(openape_session::ActorKind::Human, "test").expect("主体");
+        let token = state
+            .leases
+            .lock()
+            .await
+            .acquire(actor, std::time::Instant::now())
+            .expect("写权")
+            .token()
+            .clone();
+        drop(service.authorize(token.clone()).await.expect("授权"));
+        pending(&state.interaction).finish(
+            None,
+            &Err::<(), _>(BatchFailure {
+                failure: "文案任意".into(),
+                unrestored: vec!["a".into()],
+            }),
+        );
+        assert!(state.interaction.check().is_ok());
+        assert_eq!(
+            service.authorize(token).await.expect_err("隔离").code(),
+            tonic::Code::FailedPrecondition
+        );
+    }
+
+    #[test]
+    fn abandoned_and_unjournaled_batches_remain_quarantined() {
+        for journal_failed in [false, true] {
+            let gate = crate::interaction::InteractionState::default();
+            let batch = pending(&gate);
+            if journal_failed {
+                batch.journal_failed();
+            } else {
+                drop(batch);
+            }
+            assert!(gate.check().is_err());
+            assert!(gate.check_write().is_err());
+        }
+    }
 }

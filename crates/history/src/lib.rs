@@ -1,5 +1,9 @@
 //! 控制面任务历史。单写入者、有限队列，无采集回调，无设备重放入口。
+mod operation;
 mod store;
+mod timeline;
+pub use operation::{DiagnosticRef, Notice, OperationEvent, Stage, Terminal};
+pub use timeline::{TimelineStep, timeline};
 #[cfg(test)]
 mod tests;
 use openape_proto as proto;
@@ -11,8 +15,10 @@ use std::{
     },
 };
 use store::Store;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tonic::Status;
+
+const SUBSCRIPTION_CAPACITY: usize = 64;
 
 // 最后一个发送端先析构，接收线程排空已接受的事件并释放 Windows 文件句柄。
 #[derive(Debug)]
@@ -40,6 +46,7 @@ enum Command {
 pub struct History {
     tx: mpsc::Sender<Command>,
     lost: Arc<AtomicBool>,
+    notices: broadcast::Sender<Notice>,
     _writer: Arc<Writer>,
 }
 
@@ -50,20 +57,27 @@ impl History {
         let (tx, mut rx) = mpsc::channel(256);
         let lost = Arc::new(AtomicBool::new(false));
         let alarm = lost.clone();
+        let (notices, _) = broadcast::channel(SUBSCRIPTION_CAPACITY);
+        let publisher = notices.clone();
         let loss_file = dir.join("tasks.history-loss");
         let thread = std::thread::Builder::new()
             .name("task-history".into())
             .spawn(move || {
                 let mut marked = false;
+                let mut notified = false;
                 while let Some(command) = rx.blocking_recv() {
                     match command {
-                        Command::Append(e) => {
-                            if let Err(error) = store.append(&e)
-                                && !alarm.swap(true, Ordering::Relaxed)
-                            {
-                                tracing::error!(%error,"历史写入失败，请核对独立审计");
+                        Command::Append(mut e) => match store.append(&e) {
+                            Ok(seq) => {
+                                e.seq = seq;
+                                publish(&publisher, &e);
                             }
-                        }
+                            Err(error) => {
+                                if !alarm.swap(true, Ordering::AcqRel) {
+                                    tracing::error!(%error, "历史写入失败，请核对独立审计");
+                                }
+                            }
+                        },
                         Command::Page(query, reply) => {
                             let _ = reply.send(store.page(&query).map(|events| proto::TaskPage {
                                 events,
@@ -74,6 +88,10 @@ impl History {
                     }
                     // 队列溢出也由写线程持久化，避免控制链路同步访问磁盘。
                     if !marked && alarm.load(Ordering::Acquire) {
+                        if !notified {
+                            let _ = publisher.send(Notice::HistoryLoss);
+                            notified = true;
+                        }
                         marked = mark_loss(&loss_file);
                     }
                 }
@@ -84,6 +102,7 @@ impl History {
         Ok(Self {
             tx,
             lost,
+            notices,
             _writer: Arc::new(Writer(Some(thread))),
         })
     }
@@ -96,6 +115,12 @@ impl History {
             tracing::error!("任务历史队列不可用，须核对独立审计");
         }
     }
+    /// 本写入者的有界增量流。先订阅再查页，按 seq 去重。
+    /// Lagged 或 HistoryLoss 后须核对持久页及独立审计。订阅不持有写线程。
+    pub fn subscribe(&self) -> broadcast::Receiver<Notice> {
+        self.notices.subscribe()
+    }
+
     /// 通过同一队列读取之前已提交的完整页。
     pub async fn page(&self, query: proto::TaskQuery) -> Result<proto::TaskPage, Status> {
         if !query.task.is_empty() && !valid_id(&query.task) {
@@ -123,3 +148,20 @@ fn mark_loss(path: &Path) -> bool {
 }
 
 use proto::valid_task_id as valid_id;
+
+fn publish(tx: &broadcast::Sender<Notice>, event: &proto::TaskEvent) {
+    if tx.receiver_count() == 0
+        && !tracing::enabled!(target: "openape::operation", tracing::Level::DEBUG)
+    {
+        return;
+    }
+    let Some(operation) = OperationEvent::from_task(event) else {
+        let _ = tx.send(Notice::HistoryLoss);
+        return;
+    };
+    tracing::debug!(target: "openape::operation",
+        task = %operation.task, seq = operation.seq, step = operation.step,
+        stage = ?operation.stage, diagnostic = ?operation.diagnostic,
+        elapsed_us = operation.elapsed_us, "控制操作已记录");
+    let _ = tx.send(Notice::Committed(operation));
+}
