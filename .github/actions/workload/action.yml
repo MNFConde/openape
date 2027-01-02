@@ -1,0 +1,41 @@
+name: 混合标定工作负载
+description: 按提交构建测试程序，核对程序摘要并采样单进程 CPU 与常驻内存
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw '检出版本与运行版本不符' }
+        $build = cargo test --locked --release -p openape-daemon --test workload --no-run --message-format=json
+        if ($LASTEXITCODE -ne 0) { throw '工作负载构建失败' }
+        $programs = @($build | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+          Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'workload' -and $_.executable } |
+          ForEach-Object { $_.executable })
+        if ($programs.Count -ne 1) { throw '未定位唯一的测试程序' }
+        $binary = $programs[0]
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $binary).Hash
+        $out = $env:OPENAPE_STRESS_OUT
+        New-Item -ItemType Directory -Path $out | Out-Null
+        $csv = Join-Path $out 'resources.csv'
+        'elapsed_ms,cpu_ms,rss_bytes' | Set-Content $csv
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $process = Start-Process -FilePath $binary -ArgumentList '--nocapture' -NoNewWindow -PassThru
+        try {
+          while (-not $process.WaitForExit(10000)) {
+            $process.Refresh()
+            if ($process.HasExited) { break }
+            $cpu = [long]$process.TotalProcessorTime.TotalMilliseconds
+            "$($clock.ElapsedMilliseconds),$cpu,$($process.WorkingSet64)" | Add-Content $csv
+          }
+          if ($process.ExitCode -ne 0) { throw "压测程序退出码 $($process.ExitCode)" }
+        } finally {
+          if (-not $process.HasExited) { $process.Kill() }
+          $process.Dispose()
+        }
+        $manifest = Get-Content (Join-Path $out 'manifest.json') -Raw | ConvertFrom-Json
+        $result = Get-Content (Join-Path $out 'samples.jsonl') -Tail 1 | ConvertFrom-Json
+        if ($manifest.sha -ne $env:GITHUB_SHA -or $manifest.binary_sha256 -ne $hash -or
+            $manifest.seconds -ne 14400 -or $clock.Elapsed.TotalSeconds -lt 14400 -or
+            $result.verified -ne $true -or $result.bursts -ne 240 -or
+            @(Import-Csv $csv).Count -lt 1400) { throw '压测证据不完整或版本不符' }
