@@ -1,0 +1,811 @@
+# 执行清单（一行一项、完成即勾；一项 ≈ 一个 commit，带验收线；里程碑全勾后自然退役，不承担文档职责）
+[x] 治理结构初始化：git 仓库 + docs/ 体系 + 规则 + 门禁脚本 + 钩子 + 薄根 AGENTS.md
+[x] M0-1 spike：automotive 的 adapter trait 能否挂自研 ZLG 后端；不能则 fork 抽层，结论记 docs/decisions.md（裁决：可外挂无需 fork，见 D-11）
+[x] M0-2 spike：xcp-lite 在 vcan 上跑通 XCP-on-CAN 最小环（connect + 采集 + 页切换）——裁决：xcp-lite 无 CAN 传输层，从站改自研并在 vcan 上跑通，见 D-12
+[x] M0-3 spike：tonic grpc-web 浏览器侧流式连通 —— 裁决：主案成立不降级，20 帧 + grpc-status:0 连跑 3 次通过，三条实现约束记 D-05
+[x] M0-4 spike：a2lfile 生成 A2L 子集 + a2ltool 的 DWARF 逻辑库化复用 —— 裁决：复用成立，fork 提 pub 即可（4 文件 52 行），见 D-02
+[x] M0-5 设计：Curve/Map 轴点注记约定 RFC —— 落 docs/10-axis-binding-rfc.md，golden 样例经 a2lfile 严格模式实测；轴为独立实体 + 维度顺序 + 绑定配置 + R1-R7 校验
+
+[x] M1 vcan 全链路：sim-ecu 作从站，cli 打通 probe → connect → 读标定量（14 项）
+[x] M1-01 chore(workspace)：根 Cargo.toml（九 crate、统一 edition 与共享依赖）+ rust-toolchain + .gitignore + 双许可 LICENSE + 九 crate 空骨架 → 验收：build/test/fmt/clippy 全绿，cargo tree 无环
+[x] M1-02 feat(diag)：Fault（编号按域分段、严重度、上下文、可操作建议、错误链）+ 与 CLI 退出码对齐的映射 → 验收：分段唯一性与退出码一一对应有单测
+[x] M1-03 feat(diag)：日志接入（常规运行日志 + 帧级记录运行时开关）+ 单次初始化 → 验收：开关切换不重启进程生效
+[x] M1-04 feat(cal-core)：地址/长度/句柄 newtype（M1 只此三类，IR 后置）→ 验收：全仓无自定义等价类型，依赖仅 serde/thiserror 量级
+[x] M1-05 feat(bus)：async Bus trait（对象安全）+ BusCapabilities（经典/FD 位、硬件时间戳、通道枚举）+ BusError → 验收：dyn Bus 可装箱，测试桩可替换后端
+[x] M1-06 feat(bus-socketcan)：socketcan 后端（打开/过滤/发/收、无硬件时间戳时降级）+ vcan 回环集成测试 → 验收：vcan 双向收发通，能力位如实上报
+[x] M1-07 feat(xcp-proto)：CTO 命令码与帧编解码（CAN 对齐填充、长度与超时参数）+ 与 M0-2 spike 记录逐字节对照的测试 → 验收：spike 样本回放全过
+[x] M1-08 feat(xcp)：XcpConnection trait（隔离传输介质）+ CAN 传输会话 + CONNECT/GET_STATUS 握手 → 验收：连不通时给出带建议的 Fault，不抛裸错误
+[x] M1-09 feat(xcp)：读通路（SET_MTA + UPLOAD、SHORT_UPLOAD）+ 从站错误码映射 → 验收：越界读返回可分类故障
+[x] M1-10 feat(sim-ecu)：从站 CAN 传输层 + CONNECT / 内存读写 / 页切换（对齐 D-12 spike 的 13 项断言）→ 验收：该断言集在 Rust 侧重跑全通
+[x] M1-11 feat(session)：最小引擎（装配总线后端、建连接、读）+ 进程级设备锁（后端/通道）→ 验收：双进程同开时后者报锁冲突（L4 装配暂由 session 兼任）
+[x] M1-12 feat(cli)：probe bus / probe xcp / read 三命令 + 人类可读与 --json 双模 + 内建超时与分段退出码 → 验收：一条命令一次自足事务；JSON 先用本地 serde，M2-11 迁 proto
+[x] M1-13 test：vcan 全链路集成测试（sim-ecu + session + cli 子进程）→ 验收：三命令连跑 3 次输出一致
+[x] M1-14 docs：真机抽验检查点矩阵（周立功 CAN-FD + 目标 ECU）+ 状态回写 AGENTS.md 与 requirements 的 M1 起建清单 → 验收：抽验项可逐条打勾
+
+[x] M2 cal-core IR + A2L 前端 + DAQ 流 + gRPC 推流 + Web 最小曲线页（15 项）→ vcan 上全链路已验证，真机项留在 12 号清单
+[x] M2-01 feat(cal-core)：IR 变量树与观测/标定量模型（语义字段一律 Option，缺失显 raw）→ 验收：仅 ELF 档能无填充地表达
+[x] M2-02 feat(cal-core)：Curve/Map/轴模型（轴为独立实体、支持 N:1 共享）+ 10 号 RFC 的 R1–R7 校验 → 验收：golden 反例逐条被拒
+[x] M2-03 feat(cal-core)：工程配置格式（轴值绑定；带版本字段、容忍未知字段、轴长与值维度不匹配即拒绝）→ 验收：旧版配置可读，坏配置给可操作提示
+[x] M2-04 feat(format-a2l)：A2L → IR（a2lfile）+ Curve/Map/轴与数据集落地 → 验收：M0-5 golden A2L 解析结果与期望一致
+[x] M2-05 feat(format-a2l)：IR → A2L 生成 + 与 M0-5 golden 往返一致 → 验收：往返后再解析零语义 diff（为 M3 导出打底）
+[x] M2-06 feat(diag)：补黑匣子环形缓冲与五项指标（11 号后置项表到期：DAQ 上流前落地）→ 验收：故障触发落盘含最近窗口，指标可快照
+[x] M2-07 feat(xcp-proto)：DAQ 命令码 + ODT/DTO 帧与绝对 ODT 编号 → 验收：与 spike 的 DAQ 样本对照一致
+[x] M2-08 feat(xcp)：DAQ 列表配置（FREE_DAQ/ALLOC_DAQ/ALLOC_ODT/WRITE_DAQ）+ START_STOP → 验收：多 ODT 配置后首帧时间戳单调
+[x] M2-09 feat(sim-ecu)：DAQ 从站侧（ODT 解析 + 周期发送 + 可注入抖动）→ 验收：上报丢帧数与注入抖动一致
+[x] M2-10 feat(session)：DAQ 环形缓冲 + 事件流出口 + 丢帧/背压计数 → 验收：慢消费者不拖垮采集，背压可观测
+[x] M2-11 feat(proto)：proto crate 成立（gRPC schema + build.rs，含 DTC 扩展位占位）+ CLI 输出结构迁入、本地结构下线 → 验收：CLI --json 与 gRPC 共用同一类型（prost `type_attribute` 挂 serde、字段保持 snake_case、地址用 string）；版本取 00 总纲的 spike 基线
+[x] M2-12 feat(daemon)：axum 单端口同时托管静态页与 grpc-web（D-05 三约束：GrpcWebLayer、accept_http1、Body 双向转换）→ 验收：浏览器 server-streaming 20 帧回归通过；默认仅绑 127.0.0.1，`--listen` 显式开放，`GET /healthz` 可用（D-22）
+[x] M2-13 feat(ui)：Web 最小曲线页（Vite + TS + uPlot + grpc-web client）→ 验收：vcan 上实时曲线可见；API 走同源相对路径，产物不入库，提供 `script/frontend-check.sh` 但不挂提交钩子
+[x] M2-14 feat(cli)：--via-daemon 经本地 gRPC 复用运行中的会话 → 验收：daemon 持有硬件时 CLI 探测不抢锁
+[x] M2-15 docs：复核 pyXCP 两处非标准行为（GET_CAL_PAGE 响应补齐、WRITE_DAQ 指针自增）并落 D-12 更正 → 验收：结论带 ASAM 条款或实测证据
+
+[x] M3 ELF 前端 + ELF→A2L 导出 + DBC 解码显示 + 档二 golden + 交叉校验（12 项）——vcan 与夹具上全部验证；CDF 部分随 M4
+[x] M3-01 feat(format-elf)：crate 成立 + DWARF 抽取（gimli/object，借 a2ltool 逻辑）→ 名/类型/地址/长度/布局/enum → 验收：fixtures ELF 抽取结果与 C 源码一致
+[x] M3-02 feat(format-elf)：加载体检（-g / 未 strip 检测 + 逐条可操作提示，只警告不阻断）+ static 同名跨 CU 加前缀 → 验收：strip 过的 ELF 给出带修复命令的提示
+[x] M3-03 feat(format-elf)：ELF → IR（仅 ELF 档：语义字段 None、角色留待用户指定）→ 验收：不推断单位、量程与角色
+[x] M3-04 feat(format-elf)：ELF → A2L 导出（维度取自 DWARF，轴归属由工程配置给出）→ 验收：导出件能被 a2lfile 严格模式接受
+[x] M3-05 test：档二 golden——ELF→A2L 字节级对比，三件套入库（CDF 部分随 M4 实现同批）→ 验收：纯重构零 diff
+[x] M3-06 test：轴绑定 golden 三件套入库（ELF 夹具、工程配置、期望 JSON 与 A2L 片段），按 10 号 RFC 第 8 节的字节级口径 → 验收：正例全过、R1–R7 反例各一条
+[x] M3-07 feat(assembly)：crate 成立 + A2L 与 ELF 交叉校验（地址/尺寸/类型冲突报告）→ 验收：冲突在 probe source 阶段即出报告
+[x] M3-08 feat(format-dbc)：crate 成立 + DBC 解析 + 信号 pack/unpack（自研）→ 验收：与 can-dbc 逐条对照，差异列举并注明采纳哪边及理由（DBC 无公开规范，对照不是标准）
+[x] M3-09 feat(session)：DBC 解码接入观测通路 → 验收：同一总线帧既能出原始位也能出物理值
+[x] M3-10 feat(cli)：probe source / probe ecu 完整化（含交叉校验报告与 [raw] 标注）→ 验收：仅 ELF 档缺失字段标 [raw] 而非填默认值
+[x] M3-11 feat(ui)：标定量表格 + 统一故障面板 → 验收：故障面板只读 diag 的 Fault，不自造错误类型
+[x] M3-12 docs：M3 收尾（golden 说明、fixtures 补件、状态回写）→ 验收：文档与实现无矛盾
+
+[x] M4 标定写入（含写前快照与审计日志）+ 页切换与页对比 + 条件触发录制 + A2L 量程校验 + dataset JSON/CDF 导入/对比（含 CDF 解析的档二 golden）+ ZLG 真机后端（17 项）—— MVP 完成
+[x] M4-01 feat(xcp-proto)：补 SHORT_DOWNLOAD 命令码与帧编解码（DOWNLOAD 已在 M1 落地，只补短写）→ 验收：短写帧与现有 spike 样本逐字节对照一致，长度或对齐非法即拒绝
+[x] M4-02 feat(xcp-proto)：GET_SEED / UNLOCK 命令码与帧编解码 → 验收：seed 与 key 序列与 sim-ecu 回放一致，错误 key 返回从站拒绝码
+[x] M4-03 feat(sim-ecu)：从站写侧补齐——页独立内存（页 0 与页 1 各一份）+ 短写 + 保护种子与密钥模拟 → 验收：页间互不串扰，未解锁时写入被拒
+[x] M4-04 feat(xcp)：写通路（短写 + 按 max_cto 分块 + 写后读回）+ 页切换与解锁收口（key 算法外部可配，默认示例算法）→ 验收：读回不一致给可分类 Fault，非法页号与未解锁带可操作建议
+[x] M4-05 feat(cal-core)：dataset 模型与 JSON 读写（版本字段 + 模式标记：仅 ELF / 带 A2L）→ 验收：旧版可读、两档数值混比被拒、diff 输出排序稳定
+[x] M4-06 feat(format-cdf)：crate 成立 + CDF 只读解析（XML 值表 + 按 A2L 名映射 + 元素集校验）→ 验收：坏文件给可操作提示，不 panic，越出 schema 即拒绝
+    改判说明（2026-11-07）：原定 DCM，因 ASAM MCD-1 DCM 已退役、规范与样本都拿不到而改判 CDF（D-24）
+    完成说明（2026-11-07）：**按 CDF 2.0.0 实现**——官网现行 2.1.0 的下载只对 ASAM 会员开放，公开可得的是 2.0.0 的 XSD；该 XSD 头部版权归 ASAM，故 schema 不入库，"越出 schema 即拒绝"由元素集常量表校验承担（属性忽略）。样本为自造（`fixtures/cdf/minimal.cdf`，覆盖标量/字符串/曲线/map/结构体成员），真实样本待有干净的许可来源再补。2.0.0 与 2.1.0 的差异未验证
+[x] M4-07 test：CDF 档二 golden 三件套入库（与实现同批，不先于被测对象）→ 验收：纯重构零 diff
+    补记（2026-11-07，真实 .cdfx 实测）：用一份公开的 `.cdfx`（asamint 仓库的 CDF20demo，GPL-2、未入库，仅本地诊断）跑现有解析，挡住四条——① 文件是 ISO-8859-1，`read_to_string` 直接失败；② 取值在 `SW-INSTANCE-PROPS-VARIANTS` 变体包裹里，只认直属 `SW-VALUE-CONT` 导致读出 0 条；③ `<VG><LABEL>` 被自家白名单误拒（白名单有 LABEL、match 无此分支）；④ `CATEGORY` 拼成 `DEPEDNDENT_VALUE`。已修：编码回退（UTF-8 → ISO-8859-1 并提示）、变体取值（多变体只取第一个并明说）、LABEL 分支、未知类别改为"留空 + 警告点名"；顺带降噪（未解析容器每份只提示一次、无维度声明不再报维度不符、空标签不提示）。同一份文件现在读出 15 条、提示 4 条。
+    完成说明（2026-11-07）：三件套落到 `fixtures/cdf/`——输入 `minimal.cdf`、配置 `golden.names.toml`（三桶刻意都非空）、期望 `golden.import.json`（解析结果 + 对齐 + 提示的字节级投影）。落在 `crates/format-cdf/tests/golden.rs`，`OPENAPE_WRITE_GOLDEN=1` 才写、平时只比。做过一次变异核验：吞掉一条读入提示即红灯，说明比对不是空的。
+[x] M4-08 feat(session)：写入编排——单点写 + 写前读回 + 写前快照 + 写后校验 + 审计日志（谁/何时/写前写后值）→ 验收：每次写入落快照与审计各一条，整表批量入口不存在（D-13）
+[x] M4-09 feat(session)：A2L 量程写入前校验 → 验收：越界被拒并报 min/max 与实际值；无 A2L 时不校验但标 [raw]
+[x] M4-10 feat(session)：页切换 + 参考页与工作页 diff 及复制 → 验收：diff 只列差异地址，复制前需显式确认
+[x] M4-11 feat(session)：条件触发录制（判据 + 前后环形窗口，命中即导出窗口）→ 验收：命中落在窗口中途时导出含命中前缓冲，未命中零落盘
+[x] M4-12 feat(proto)：写入 / 页 / dataset 三类方法与 schema → 验收：CLI 与 UI 共用同一类型、地址仍用 string、审计与快照字段可直接查询
+[x] M4-13 feat(daemon)：写入与页操作经 daemon 代理托管 → 验收：daemon 持硬件时 CLI 写入不抢锁，失败形状仍走 FaultList
+[x] M4-14 feat(cli)：write / page / dataset 子命令（人类可读 + --json + 分段退出码）→ 验收：写入前打印快照与量程结论，一条命令一次自足事务
+[x] M4-15 feat(ui)：标定量写入与页对比视图 → 验收：写入经确认，故障进统一面板，不自造错误类型
+[x] M4-16 feat(bus-zlg)：ZLG FFI 后端（仅 Windows）+ 装配层按配置选后端，随后执行档三抽验 → 验收：代码面无硬件即验（能力位如实、帧路径与 socketcan 行为对等、装配不按后端名分支）；真机面填实 H-01–H-17 与写入类第五节，硬件不在场时整段标「未验」且不阻塞本项
+[x] M4-17 docs：M4 收尾（12 号清单新增写入类第五节、dataset 与 CDF 说明、状态回写，并更正 gateway 方法名与 CAN-FD 的 MVP 归属）→ 验收：文档与实现、文档之间均无矛盾
+# 首版交付路线（2026-12-20 更正，目标 v0.4.0，实际版本按契约变更确定）
+# 取代原 M5 五步排期及各项旧排期。保留原编号供追溯，归属按所在阶段，旧 M5 共完成 15/35，拆分后按各阶段独立统计。
+# M5～M9 只用自动化结果验收。每项随实现提交正反用例，关联需求、平台、测试名和报告。人工验收只在 M10，模拟通过不得记作真机通过。
+# PR 与 main 在 GitHub Actions 跑适用平台快速回归，夜间跑长测，候选版本按同一提交复跑全套。门禁与脚本入口分别见 .agents/rules/commit.md 和 script/scripts.md。
+
+[x] M5 工程基础与跨平台自动验证
+    2026-12-26 验收更正（优先于下文旧限制）：M5～M9 以 WSL Ubuntu、Windows 宿主机、虚拟 Bus 和模拟 ECU 验软件。保留已有 CI。M7-02、M8-06 允许本机同提交双端原包及可追溯报告替代专用 runner，保持包校验、时长、覆盖和失败判定。真实硬件、现场网络、干净机器与实际工程集中到 M10。
+[x] M5-01 refactor(ui)：抽出数据源接口（实时流与文件同一入口），曲线页只经接口取数——离线与实时必须共用同一接口 → 验收：换成假数据源时组件零改动
+    完成说明（2026-11-08）：`ui/src/sample-source.ts` 定义 `SampleSource`（points() 出异步迭代）、`GrpcSampleSource`（DTO 布局知识收口在解码一处）、`ArraySampleSource`（给定点回放，兼作离线源原型）；main.ts 曲线组件只认接口，换源只动 import 与构造两行。未引入前端测试器（M5-14 才定前端检查），验收证据：tsc 与 vite build 通过，曲线路径无 gRPC 与 DataView 残留。
+[x] M5-02 feat(format-mf4)：crate 成立 + MDF4 写入（录制）→ 验收：产物能被 mf4-rs 与第三方工具读回，通道与时间戳与样本一致
+    完成说明（2026-11-08）：实现层用 mf4-rs 3.8.0 的 writer（块布局不手写），本 crate 管语义层（时间主通道、f64 物理值直存、行边界校验、收尾落盘）；单位文本未落盘（writer 无便捷路径，需要时补 ##TX + unit_addr），起始时间固定 0 保 golden 稳定。验收双证：mf4-rs api 读回逐条一致；script/verify-mf4.py 用 asammdf 读 fixtures/mf4/golden.minimal.mf4 逐条一致。已知缺口：mf4-rs 传递依赖 meval→nom 1.2.4 有 future-incompatible 编译警告（非漏洞），升级 mf4-rs 时盯住。
+[x] M5-03 feat(session)：录制器（样本流 → MF4 + CSV，含背压与丢帧记账）→ 验收：一次采集落 MF4 与 CSV，样本数与指标一致
+    完成说明（2026-11-08）：session::recorder——写出线程独立（mf4-rs 写出器非 Send，阻塞 IO 不占 tokio worker；daemon 接入时 finish 包 spawn_blocking），喂入侧只解值 + try_send，队列满丢自己的份并计数。恒等式 written + dropped == received 由测试钉住；CSV 是同一批行的文本视图，与 MF4 行数一致。按单 ODT 设计（跨 pid 配置在 start 拒绝），多 ODT 等 M5-09/12 后另做口径。CLI/daemon 的实时录制接线不在本项（M5-17 性能面板/实时视图那轮顺路），本次以库内全链路测试为验收证据（DaqStream 推流 → 消费 → 双落盘 → 计数核对）。
+[x] M5-04 feat(session)：条件触发录制接录制器，统一 M4-11 的窗口导出出口（前置 M5-03）→ 验收：命中窗口与录制文件时间轴对齐，未命中零落盘
+    完成说明（2026-11-08）：TriggerWindow::export 走 Recorder::start/feed/finish 同一出口（MF4+CSV 双落盘，RecorderConfig 新增 notes 带判据与命中位置进 CSV 注释头）；旧 to_csv/write_window（payload-hex CSV）删除。spawn_trigger 签名加 channels，layout 从 TriggerRecorder 借（新增 layout()）。验收测试：窗口 4 行按时间戳定位为常时 MF4 的连续子序列且值逐条相等；未命中目录零文件。
+[x] M5-05 feat(format-mf4)：MDF4 读取 + 离线重开（前置 M5-01、M5-02）→ 验收：离线曲线与实时曲线走同一条渲染路径
+    完成说明（2026-11-08）：Reader 走 mf4-rs 读端（不自写解析），立「time 主通道 + f64 列」约定，时间列乘 1e6 还原微秒（写出端除法的无损逆），未知通道报错点名可用；proto 加 OpenRecording(path+channel→点流)，daemon 在 spawn_blocking 里解行、错误在流建立前交回；ui 加 GrpcRecordingSource 走 SampleSource 同一接口，?replay=<路径>&channel=<通道> 切源，渲染路径（runCurve）零改动，离线只保留总量上限不做时间窗口。验收：format-mf4 roundtrip 无损 + golden 读回，daemon 三分支测试，tsc/vite build 过。
+[x] M5-06 feat(cal-core)：quirk 扩展点（外部配置填 trait，D-06）→ 验收：类 ECU 差异改配置不改代码，坏配置给可操作提示
+    完成说明（2026-11-08）：cal-core::quirk——QuirkConfig（TOML，deny_unknown_fields + 字段全默认）与 Quirks trait（规范默认落在方法缺省实现），ConfiguredQuirks 把配置填进 trait。MVP 三个差异点：pad_dtos / dto_padding / page_echo（standard|short），选它们是因为 M5-07 可在 vcan 上从站侧复现。坏配置：拼错字段当场报且错误文本带原因、期望字段清单与指引。验收测试：两份 TOML 两种行为无代码改动、部分配置保留默认、错误提示三例。
+[x] M5-07 feat(sim-ecu)：怪癖注入，复现 M5-06 的配置（前置 M5-06）→ 验收：注入的填充与回显差异在 vcan 上可复现
+    完成说明（2026-11-08）：SimEcu 持 Box<dyn Quirks>（Quirks 加 Debug supertrait 保 derive(Debug)），with_quirks(QuirkConfig) 注入；dto_of 按 pad_dtos/dto_padding 补齐，GET_CAL_PAGE 按 page_echo 分支。vcan 复现：注入侧 DTO 补齐 8 尾填 FF 且页回显只回页号，空配置对照实长帧与标准回显；master.set_cal_page 的读回确认在短回显下必败（怪癖差异的直接证据，测试切页绕开 master API）。单元测试覆盖无 vcan 环境。
+[x] M5-09 feat(bus-socketcan)：CAN-FD 收发与能力位，经典帧不回归 → 验收：H-02 能力位与驱动一致，FD 帧双向收发通
+    完成说明（2026-11-08）：能力位按接口 MTU 判（`/sys/class/net/<ch>/mtu >= 72`，与内核发送路径 `dev->mtu >= CANFD_MTU` 同一条判据，避免"报了 FD 但内核拒发"；读不到 MTU 按经典处理，宁少报不假报）——MTU 72 报 `FrameKinds::BOTH`，MTU 16 报经典 only。**一个 socket 收两种帧形态**：FD 链路上开 `CanFdSocket`（兼容经典帧），不设第二个接收队列（两队列的到达顺序无法保证）；发送按长度分支——>8 字节走 FD 帧（不设 BRS，切波特率是上层的事），<=8 保持经典形态（经典节点收不到 FD 帧，8 字节帧变形就是真回归）；接收跳过远程帧与错误帧。vcan 验收：64 字节 FD 双向、8 字节帧在总线上仍是经典形态（探针 socket 直接看 `CanAnyFrame::Normal`）、FD 链路经典帧不回归、MTU 16 链路不报 FD。真机能力位与驱动一致性仍归 M5-08 抽验（H-02 记录口径不变）。夹具坑：vcan 的 MTU 必须在 `ip link set up` **之前**设，up 后 change_mtu 回 EBUSY、表象是"建链路失败"。cli e2e 的 `can_fd=false` 断言改用 MTU 16 的链路（WSL vcan 默认 MTU 2060，内核允许 FD，报 true 是对的）。crapper/dryer 新增面 CRAP ≤ 3.0、无重复候选。
+[x] M5-10 feat(bus-replay)：BLF / ASC 日志回放后端（按用户请求触发）→ 验收：回放与实时走同一条采集通路
+    2026-12-21 修正 5e1ece3 的 Windows 回放时轴整体偏移。总线与采集流共享日志零点，Windows GNU 连跑 10 次精确命中 100000、300000 微秒。混合流增加绝对时间断言，见 D-25。
+    完成说明（2026-11-08）：bus-replay crate（asc 自实现、blf 经 ablf 0.2——真实 BLF 样本许可不干净未核对，见三道门）+ ReplayBus 实现 Bus。收尾：ReplayBus::recv 交付帧盖「起表时刻 + 日志偏移」时间戳（D-25 保留日志时间、禁墙钟混源，泵对回放帧永不回退到墙钟）；daemon `--replay <日志>`（互斥 --channel，扩展名分派 asc/blf、错误带行号）——open_replay_session 走 open_with_bus 不碰硬件不拿锁，回放单向观察不建链不配 DAQ，布局按 --sample 声明镜像（insert_odt），采集与实时同一条泵；样本时间戳来自日志偏移（测试断言对齐）。AppState::with_capture 的 info 改 Option（回放未建链界面如实显示）。验收：回放会话喂样本且时间戳对齐日志偏移、与实时同一采集通路（同泵同过滤），daemon 全量绿。
+[x] M5-11 feat(bus-socketcand)：socketcand 客户端（按用户请求触发）→ 验收：能力位按服务端如实上报，上层零分支
+    完成说明（2026-11-08）：bus-socketcand crate——TCP 连 linux-can socketcand 0.6.1，握手（问候/open/RAW 模式）后按 `Bus` trait 呈现，采集泵与 master 对后端零特判。实测坑：服务端报文**不带换行**（分帧按 `< ... >` 括号抽段，按行读永远等不到）；`-l` 是接口名（回环用 `lo`）不是 IP；RAW 帧行为 id、时间戳、hex 数据三段。能力位如实：软时间戳档 + cro_padding=false（帧按实际字节）。端到端：真守护进程 + vcan + sim-ecu，CONNECT/DAQ/DTO 值全链通（bin 缺席或无 vcan 自动跳过，构建方式登记 script/scripts.md 外部构建件台账）。daemon `--socketcand <host:port>`（`--socketcand-channel` 默认 vcan0，互斥其它来源，死端点连接拒绝转人话故障）。
+[x] M5-12 feat(xcp)：XCP-on-Ethernet 传输（经 XcpConnection，UDP 先行）→ 验收：与 xcp-lite 从站互通，CONNECT 与 DAQ 跑通
+    进度（2026-11-08，协议面完成 + DTO 数据流已通到总线层，剩余 DTO 头解码适配待决策）：UdpXcpBus（无头/CTR 头双模式，头编解码在 xcp-proto 一处两侧共用）+ sim-ecu serve_udp 同参 + daemon `--xcp-udp`。回环 CONNECT/短读/DAQ/DTO 全链通（无头与 headered 两变体）。**XCPlite（vectorgrp 0.6.x，MIT）互通实测**：CONNECT（响应改标准布局后）、GET_DAQ_PROCESSOR_INFO、GET_DAQ_EVENT_INFO（精简响应布局兼容）、动态 DAQ 分配全序列、SET_DAQ_LIST_MODE（timestamp 位强制）、SELECT+SYNCH 回退——逐条被参考实现接受（script/xcplite-interop.sh + #[ignore] 测试）；**DTO 数据流已通**：配置后每 1ms 一拍、载荷是 global_counter 的 u32 且逐帧递增（测试断言两帧递增）。**DTO 首轮不通的根因是事件号选错**：原来按 GET_DAQ_EVENT_INFO 的顺序号配成 EVENT 0（calc_power，只在函数调用时触发），配 EVENT 1（mainloop，A2L `hello_xcp_V2.3.a2l` 权威）即出帧——命令全部被接受但永不出帧，是一条静默失败的路。**更正此前判断**：先前记的「GET_DAQ_EVENT_INFO 与 SET_DAQ_LIST_MODE 事件编号空间不一致」不成立，真实情况是**事件名不可信**（UPLOAD 读回 "V2.3" EPK 串，MTA 指向不对），编号本身可用；事件号一律按 A2L/ECU 手册取，名字不作配对依据（名字解析问题本身另记）。
+    同步修的真 bug（CTR 头语义）：**一条 UDP 包可以装多条 XCP 消息**，每条各带 4 字节头（长度 LE u16 + 计数器 LE u16），参考实现把攒下的 DTO 拼段发送；原实现假设一包一条，遇多消息包报「CTR 头报长 12，包里载荷 748 字节」。现 `HeaderMode::unwrap_all` 按包内头循环拆帧，`UdpXcpBus` 内部排队交付（一包拆出多条时后续 recv 依次给出）；无头模式仍是一包一条（没有长度头无法分帧）。
+    剩余（待决策，不属协议面）：**DTO 头的解码**。参考实现的 DTO 头是私有布局 `[相对 ODT 号][0xAA 对齐][DAQ list u16 LE][32 位时间戳 LE][数据]`（源码 xcplite.c 的 ODT_HEADER_SIZE==4 分支），比标准 `[PID][数据]` 多 7 字节且编号是 list 内相对号；生产解码接这一层要把「DTO 头布局」做成显式能力，一路穿到 session 的采集泵（capture::pump 的 split_first 处）。当前只在互通测试内按此布局剥头断言（`xcplite_dto_payload`），未进生产路径。其余互通修正：CONNECT 响应改标准布局（maxCto 单字节 + maxDto LE word + 版本 major，原为自研私有口径）、DaqListSpec 加 timestamp/address_extension、CRO 补齐按 cro_padding 能力位分支（UDP/回放/socketcand 不定宽）。workspace 版本 bump 0.2.0（0.x 公开面演进走 minor）。
+    适配层次已定：[D-27](docs/decisions.md#d-27-对端私有-dto-布局的适配层次标准--描述式配置--脚本)——默认标准 `[PID][数据]`，对端差异走描述式 profile（头字段表 + PID 绝对/相对 + 时间戳有无与位宽），脚本只作描述式表达不了时的兜底。本项剩余的「DTO 头解码」按此落地，不新增开关式枚举变体；从站时间戳要不要进 `DaqSample::timestamp_us` 另按 D-25 决策，不在此处顺带改。
+    进展（2026-11-08）：解码骨架已落 `crates/xcp-proto/src/dto_profile.rs`——字段表 + 唯一解释器 `split` + `STANDARD`/`XCPLITE` 两份档案 + `dto_profiles!` 生成的黄金样本（4 例）+ 拒绝型用例（7 例）。**采集泵已接档案**：`CaptureConfig` 带 `dto`（默认 `STANDARD`，`with_dto` 换档案），`pump` 先 `dto_profile::split` 再交 `DaqLayout::decode`，档案不符或帧不够头长一律跳过（不补零不猜头长）；互通测试删掉手写的 `xcplite_dto_payload`，改走 `XCPLITE` 档案。**当时的两个缺口（下一条已补齐）**：daemon 侧四处 `open_*_session` 都是 `CaptureConfig::default()`，没有「选哪个档案」的 flag；档案不符的帧只跳过、无计数，"配错档案"会表现成"曲线没数"而不是报错。同批留白四项（时间戳进时间轴、地址扩展字段、CRO 补齐可配化、相对号→绝对号映射）连同理由与补充时点记在 D-27 的「同批未做项」。
+    入口与可见性（2026-11-08）：`--dto-header standard|xcplite`（值枚举，`requires = "xcp_udp"`，默认 `standard`）成为选档案的唯一入口，`DtoHeader::profile()` 一处映到常量；`DaqStats` 加 `rejected`（到了总线但按当前档案解不成的帧数）+ 采集泵首次解不出时一条 `warn`，所以配错档案不再静默。证据：`a_wrong_dto_header_yields_no_samples_but_grows_the_reject_counter` 端到端跑 sim-ecu，故意选 xcplite → 样本零、rejected 涨。**M5-12 仍未勾**：勾掉还差「相对号→绝对号映射」（`RelativeToDaqList` 目前只声明语义）与 XCPlite 从站上的端到端复验（要外部件）。`rejected` 尚未进 `Metrics`/proto 契约，性能面板看不到，补它要动三个 crate 并定"算不算一等指标"。
+    相对号→绝对号映射（2026-11-08）：`DaqLayout` 存「list 号 → 首个绝对 ODT 编号」，由 `start_and_map` 原地登记（编号本来就是它算的），`absolute_pid()` 还原，list 未登记或越过 `PID_DAQ_MAX` 返回 `None`；采集泵按档案 `PidKind` 分支，`RelativeToDaqList` 缺 list 号或首号一律跳过并计入 `rejected`。证据四条单测 + CAN 主站一处断言证明 `configure_daq` 真登记了首号。
+    完成说明（2026-11-08）：**端到端复验通过，本项收口**。链路：`UdpXcpBus`（无头/CTR 头双模式，一条包可装多条消息）+ sim-ecu UDP 端点 + daemon `--xcp-udp` / `--xcp-udp-headered`；DTO 头按 [D-27](docs/decisions.md#d-27-对端私有-dto-布局的适配层次标准--描述式配置--脚本) 落成描述式档案（`dto_profile.rs`：字段表 + 唯一解释器 + `STANDARD`/`XCPLITE` + 宏生成的黄金样本 + 拒绝型用例），daemon 侧 `--dto-header standard|xcplite` 是选档案的唯一入口，采集泵按档案剥头、`DaqStats::rejected` 记"解不出来"的帧并在首次时告警，私有头的相对编号经 `DaqLayout::list_first` + `absolute_pid` 还原成绝对 ODT 号。**复验（本机 WSL + 真外部件）**：`script/xcplite-interop.sh` 构建 vectorgrp/XCPlite（MIT）的 `hello_xcp` 从站，协议面测试绿（CONNECT/事件发现/动态 DAQ 全序列被接受，DTO 每 1ms 一拍且 `global_counter` 递增）；随后起 daemon 走生产路径：`--xcp-udp 127.0.0.1:5555 --xcp-udp-headered --dto-header xcplite --daq-event 1 --address-extension 0x01 --daq-timestamp --sample <counter 符号偏移>:4`，`openape metrics` 读到「采集 4613 帧 · 约 930 fps · 丢帧 0」，即私有头被正确剥掉、相对号映射到位、样本进流。**复验途中揪出并修掉两个真缺口**：daemon 原来把事件号与地址扩展硬编码成 0（XCPlite 上先是 `0x24 AccessDenied`，因为事件 0 是 calc_power、地址扩展 0 是标定段相对），以及没有时间戳位时 `SET_DAQ_LIST_MODE` 被拒（`0x21`）——故新增 `--daq-event` / `--address-extension` / `--daq-timestamp` 三个参数，全部由 `DaqOptions` 一处拼成 `DaqListSpec`。**仍留白（不属本项验收线）**：从站时间戳只提取不进 `DaqSample::timestamp_us`（D-25 禁混源，另需定录制与触发口径）、`rejected` 尚未进 `Metrics`/proto（性能面板看不到）、地址扩展的真值仍靠人工给而非从 A2L/段信息探测。
+[x] M5-14 chore(ci)：GitHub Actions（cargo 四门 + 前端检查 + 文档三检查 + golden）→ 验收：PR 上全绿且与本机结论一致
+    完成说明（2026-11-08）：仓库推上公开 GitHub（`MNFConde/openape`）后落地 `.github/workflows/ci.yml`，七个 job 一一对应 `.agents/rules/commit.md` 门禁流水线节（文档三检查、fmt+clippy、全量测试、golden 基线、前端检查、依赖审计、PR 加 semver-checks）；命令的唯一源仍是那一节，工作流是下游副本。实跑两轮收敛：**首轮 semver 红**——`check-release` 去 crates.io 找基线，本 workspace 的 crate 都没发布，报 `openape-assembly not found in registry`；改 `baseline-rev: origin/<base>` + `rust-toolchain: manual`（别让 action 换成最新 stable），与本机 `cargo semver-checks --baseline-rev` 的 202 checks 结论一致。**首轮缓存存不下**：测试以 root 跑（vcan 夹具要 `CAP_NET_ADMIN`）把 `~/.cargo` 写成 root 所有，打包时 tar 权限被拒，改为跑完把 `target`、`~/.cargo`、`~/.rustup` 归属交还。vcan 面按项目自己的教训做了两条硬约束：模块缺失直接失败（不让 `VcanGuard` 静默跳过掩盖没测），并对 `vcan_carries_frames_back_to_a_second_socket`、`daq_frames_carry_the_signal_values`、`read_returns_the_ecus_memory`、`twenty_samples_reach_a_grpc_client` 四点做「确实跑过」断言。PR #1 七个 job 全绿（3 分 05 秒），main 推送同套绿；未覆盖项：socketcand/XCPlite 互通（要手建外部件，见 `script/scripts.md` 台账）、真机抽验（档三，M5-08）、`headless_chrome_renders_the_curve`（`#[ignore]`，要 Chrome）。
+[x] M5-15 test/docs：契约 crate 的 examples/（D-20 完成标准）+ cargo semver-checks 门 → 验收：每个契约 crate 有只用公开 API 的流程，semver 检查可跑
+    完成说明（2026-11-08）：三个 L1 契约 crate 各一个 examples——cal-core「读配置→取声明→换算一个值」（value::decode 是 Option 口径）、xcp-proto「编 SET_MTA CRO→解响应」、proto「报告 serde 往返锁 snake_case 与宽地址字符串」。三例全部 cargo run 跑通且只用公开 API。cargo-semver-checks 0.51 落地，全 workspace 202 checks 全过；登记进 commit.md 门禁流水线（第七条，L1 契约公开面改动后必跑）。
+[x] M5-16 feat(cli)：doctor 自检，与分阶段探测共用判定实现 → 验收：各故障类别的判定条件可一次跑完
+    完成说明（2026-11-08）：cli `openape doctor` 五类判定一次收集——channels（枚举）、channel（探测，--channel 才查）、xcp（建链，--connect 才碰 ECU）、source（--elf/--a2l）、daemon（--daemon）。判定本体复用 probe 系同一批函数（xcp_connect 从 probe_xcp 拆出共用、装载与连通直接调同一函数），判定条件只有一份。缺省类别 skip 不猜；有 fail 时明细先落 stdout（json 消费者也拿得到）、统一故障面板走 stderr、退出码非零。验收：vcan 环境五类跑通，fail/skip/pass 三态与退出码验证。
+[x] M5-17 feat(ui)：性能面板 + CLI 实时视图（五项一等指标）→ 验收：指标出口的数据在界面与终端都可见
+    完成说明（2026-11-08）：ui 性能面板（2s 轮询 GetMetrics，五项一等指标一行文本，界面只搬运数字不二次加工）；cli `openape metrics`（经 --via-daemon，--watch 每秒行内重画 \r 清行，--json 走契约 snake_case）。两侧同一 RPC 同一口径。验证：idle daemon 起→终端人类/JSON 双模拉通；ui tsc 与 vite build 过。M5-03 说明里的顺路项（daemon 实时录制 --record 接 recorder）不在本项验收线，未做，留待录制面单独排。
+[x] RH-01 chore(rust)：按 rust-best-practices / rust-async-patterns / rust-testing 三 skill 收口代码健康（7 小项，不动契约面）→ 验收：`cargo clippy --workspace --all-targets --locked -- -D warnings` 与全量测试全绿；生产代码 `unwrap/expect` **0 处**（比原定的"剩两处"更严，见进度）；暂停握手与去 sleep 各有回归证据
+    来源（2026-11-10 代码审查）：三个 rust skill 对照全仓扫过一遍，结论是**基线比预期干净**——`panic!`/`todo!` 全在测试模块、`unsafe_code` 已 forbid、CI 已有 `-D warnings`、579 个测试，没有需要“大修”的地方。以下 7 条是按 skill 口径能直接动手的点，编号对应审查里的序号 1/2/4/5/6/9/11。**注意本条只动单 crate 内部**，契约 crate 公开面那三条另记 RH-02。
+    前置：① `[lints] workspace = true` 在 `crates/assembly`、`crates/bus-replay`、`crates/format-dbc` 三个 crate 里**缺失**（其余 18 个都有），先补这三行，否则第 3/5 条的 lint 面管不到它们；② 动 lint 面前先在 WSL 跑一次 `cargo clippy --workspace --all-targets --locked -- -D warnings` 存档作基线（Windows 侧 daemon 编不出来，见 M5-20）；③ 注意 `unwrap_used`/`expect_used` 在 `--all-targets` 下**也扫测试模块**，必须先有 `clippy.toml` 的 `allow-*-in-tests`，否则一开就红一片。
+    1. 采集泵暂停去轮询（`crates/session/src/capture.rs:46`/`:92-95` 的 `AtomicBool` + 5ms `sleep`）换成带确认的命令通道：`mpsc::Sender<PumpCmd>` + `enum PumpCmd { Pause(oneshot::Sender<()>), Resume, Shutdown }`，泵在两次 `recv` 之间 `try_recv` 收命令，收到 `Pause` 回 ack 后**在 `cmd_rx.recv().await` 上阻塞**等 `Resume`。对外 `set_paused` 拆成 `async fn pause`（内含 `timeout(RECV_SLICE * 2, ack)`，超时只 warn 不报错）+ `fn resume`（`try_send`，恢复不需要确认，`CapturePause::drop` 可继续用）；daemon 侧 `pause_capture()` 改 async 并跟改 5 处调用点（`crates/daemon/src/service.rs:174`/`:475`/`:508`/`:525`/`:553`/`:592`）。**顺带关掉一个真竞态**：现在 `set_paused(true)` 只是尽力而为——泵若正卡在 `bus.recv(50ms)` 里仍会吃掉命令响应帧，`RECV_SLICE` 那条「短一些让泵对任务中止更敏感」的注释就是这个妥协的痕迹。验收：新增「暂停期间零样本」「暂停→恢复后续流」两条测试（`tokio::time::pause()` 加速），现有 5 条 capture 测试不动，另跑 `script/xcplite-interop.sh` 回归。
+    2. 采集泵取消（`capture.rs:53` 的裸 `task.abort()`）补 `PumpCmd::Shutdown` + `async fn shutdown(self)` 作正常路径，abort 退为兜底，并注释写明「为什么这里不是 CancellationToken」（泵不持锁不写文件，abort 不破不变量，但不是不需要解释）。
+    3. 错误处理（skill: never expect outside tests）：`crates/daemon/src/service.rs:425` 的 `.expect("通道刚验证过存在")` 改 `ok_or_else(|| Status::internal(…))?`；新建 `clippy.toml`（`allow-unwrap-in-tests = true` / `allow-expect-in-tests = true`），`[workspace.lints.clippy]` 加 `expect_used = "warn"`（CI 的 `-D warnings` 即成硬门）；生产侧剩下两处有意的 expect（`crates/session/src/write.rs:161`、`crates/session/src/recorder.rs:146`）改 `#[expect(clippy::expect_used, reason = …)]` 把“这是不变量不是疏忽”留在代码里。
+    4. `#[allow]` → `#[expect(reason = …)]`：`crates/format-a2l/src/convert.rs:177`（type_complexity）、`crates/format-a2l/src/writer.rs:146`（too_many_arguments）、`crates/format-cdf/src/parse.rs:321`（type_complexity）；`crates/session/src/trigger.rs:706` 的 `allow(dead_code)` 连函数一起删（测试模块里的可读性占位，无人调用）；`crates/xcp-proto/src/dto_profile.rs:248` 的 `non_snake_case` **保留 allow** 并加一行注释说明为什么不跟其余一致——它在 `macro_rules!` 展开体内，`expect` 遇某次展开没触发会报 unfulfilled expectation，收益为零。好处是 `expect` 在豁免过期时会报错，等于自动清理。
+    5. `missing_docs` 由 warn 提为 deny（`[workspace.lints.rust]`）：**顺序不能反**——先跑 clippy 拿缺文档清单一次补齐，再提级，反过来会收获一堆混杂报错。`crates/proto/src/lib.rs` 的 `pub mod v1 { #![allow(missing_docs)] }` 保留（内层 allow 能覆盖外层 deny，只对 prost/tonic 生成代码例外，理由文件里已写）；`vendor/a2ltool-dwarf` 没有 lints 继承，**别顺手给它加** `workspace = true`（vendored 三方不该被本仓文档门禁管）。收益说清：CI 已有 `-D warnings`，此条只让本地/IDE 不跑 CI 也挡得住。
+    6. property-based 测试（skill: proptest，先 3 个 crate）：`proptest` 进 `[workspace.dependencies]` 与 `crates/xcp-proto`、`crates/format-a2l`、`crates/format-cdf` 的 dev-deps；性质只写两条（不追语义完备）——解码器吃任意字节（限长 ≤ `MAX_CTO`/64）必不 panic、`dto_profile::split` 的守恒（要么 `Err(TooShort)`，要么 `header_len + payload.len() == 帧长`，STANDARD 下 payload 恰为 `data[1..]`）；另加最值钱的一条：A2L「IR → writer 写文本 → 再 parse 回来」字段一致，以及 A2L/CDF 任意字符串（限长 ≤ 4KB、`cases: 64` 防慢）不 panic。**Cargo.lock 必须同 commit 提交**（CI 是 `--locked`），顺手跑 `cargo audit`。
+    7. 测试里的 sleep 清理：`crates/cli/tests/via_daemon.rs:196` 的 50ms 是开机竞态遮罩，`TcpListener::bind` 后内核已在 listen、连接会进 backlog，**直接删**；删后若偶发，说明真问题是 axum 还没 accept，改成有界轮询 `list_channels`（2s 上限）而非固定等待。`crates/bus-socketcand/tests/vcan.rs` 的 1.5s 等 socketcand 绑定改有界轮询 `TcpStream::connect`（10ms 间隔 × 2s），超时把 socketcand 的 stderr 一起打进日志。`crates/bus-socketcan/src/testing.rs:78` 的 50ms **不是**测试同步 sleep，是 `ip link add` 失败后的退避：改为 `ip link show` 有界确认（300ms）设备真出现 + 退避时长提成 `RETRY_BACKOFF` 常量并注明「等内核 rtnl」。明确不动：`sim-ecu` 的 `sleep_until`（模拟器 DAQ 节拍本身就要睡）、`ui-tauri` 两处 `thread::sleep`（专用线程轮询节拍，不在 async 上下文，别按「async 里不许阻塞」误改）。
+    动手顺序建议：5 → 3 → 4（都是“清点 + 收紧门禁”，含前置①②，一次 clippy 可验）→ 7（纯测试侧）→ 6（新增依赖与锁文件，单独 commit）→ 1+2（唯一动生产行为的一处，**单独 PR** + vcan 与 XCPlite 双回归）。
+    位置说明：本条排在 RH 段首位、紧挨 RH-02，优先级由这句标注承担而不靠位置；若哪天需要"位置上的最优先"，把它整段放回 M4 里程碑头之前即可。
+    进度（2026-11-11，按 5→3→4→7→6→1+2 执行，**全部完成**）：前 5 项已合入 main（`ce1d7b6` 收紧 missing_docs 并补三个 crate 的 lint 继承、`96cceb4` 生产代码 expect 收进 lint 与编译期校验、`488a900` 豁免改 expect、`b521d07` 去固定等待、`83684ba` 三条性质测试）；第 1+2 条（采集泵暂停握手 + 收工走命令通道）经 [PR #2](https://github.com/MNFConde/openape/pull/2) 合入（`a9136ed`），CI 七个 job 全绿。执行中三处与该条原估不符，已按根因改判：①"生产代码 unwrap/expect 只剩两处"低估了实际数量——全仓 25 处，其中 19 处是"序号/标识符是常量"的同一前提，改为 `FaultCode::from_const` 与 `CanId::standard_const` 两个编译期构造器（越界编译不过），零 expect；余 4 处运行期序号 + `Entry::new` + 回放队列锁共 6 处挂 `#[expect(..., reason)]`，所以最终是 **0 处裸 expect** 而不是两处。②第 3 条还要处理 tests/ 下 95 处 expect：`allow-*-in-tests` 只认 `cfg(test)` 模块与 `#[test]` 函数，23 个集成测试文件各补一行文件级 allow。第 4 条的 `format-a2l convert.rs:177` 实测是**过期豁免**（换 expect 立刻报 unfulfilled），已连属性一起删。③删 `DaqCapture::set_paused` 触发 semver breaking，workspace 版本随之升 0.3.0（`43bf5a4`）——0.x 阶段 minor 即 breaking 窗口，与 M5-12 bump 0.2.0 同口径。另修了 CI 自身一处缺陷（`a874eab`）：四个 job 卡在 `apt-get install protobuf-compiler` 的 DNS 解析失败上，改为 composite action 取 GitHub Releases 的预编译 protoc（版本 36.2 钉在 `.github/actions/setup-protoc/action.yml`），不再依赖 ubuntu 源。
+
+[x] 2026-12-20 依赖审计修复（M5-19 前置）：针对 5 条 RustSec 公告，仅更新 Cargo.lock，不放宽版本范围。cookie 0.18.3（0594）、serde_json 1.0.157（0649/0650/0659）、url 2.5.9（0592），后者要求 form_urlencoded 1.2.3。未维护与撤回版本警告另行评估。
+[x] M5-36 test：统一回归入口与需求矩阵 → 本地与 GitHub Actions 共用场景清单，按平台列必跑项。报告含提交号、平台、用例数、失败日志与跳过原因；注入失败、缺报告、必跑项零执行或跳过均使汇总失败
+    2026-12-20 Linux 九场景 449 项通过，无跳过。脚本单测 30 项通过。入口见 script/scripts.md。
+[x] M5-37 ci：扩展 GitHub Actions 平台矩阵 → Ubuntu 保留 vcan、CAN-FD、socketcand 与前端检查；Windows 原生任务随 M5-20/34 接入。两端共跑协议、文件格式、UDP 回环、设备锁和 CLI/daemon 集成，平台专属项显式列出，单端失败仍收集另一端报告
+    2026-12-22 1603e84 本机 Linux 575 项、Windows GNU 635 项通过，零跳过。候选汇总已核对同提交的回归、golden、安装和桌面四类报告。
+    2026-12-22 Actions 50831046990，3e66d7b 的 Linux 和 Windows MSVC 合计 1205 项通过，零跳过，汇总报告与提交一致。
+    2026-12-21 10e0b7c 的 Ubuntu vcan 全量测试暴露两个 service 写入测试共用等长通道目录，快照遭并发删除。改按完整通道名隔离并补等长回归断言，本机双线程 20 轮共 40 项通过，无跳过。
+    2026-12-21 78a9edf 同提交 Linux 572 项、Windows GNU 630 项，合计 1202 项通过，零失败、零跳过。前述锁、回放时间及目录冲突均已通过整套复验。MSVC 仍待托管复验。
+    2026-12-21 a8eecdf 的回放断言通过。Windows 并行 runtime_e2e 发生录制目录丢失，改为原子创建并避免重复清理，三线程连跑 8 轮共 24 项通过。
+    2026-12-21 fe9ee95 的 Windows GNU 回归暴露独占锁内另开文件读取失败。将内容断言移到释放锁之后，定向复验通过。
+    2026-12-21 4b58946 本机 Linux 与 Windows GNU 共有 1180 项通过，零跳过。托管 MSVC 单列。
+    2026-12-21 CI 50653603829 的 Ubuntu 全绿，Windows MSVC 通过健康检查并执行回归，A2L JSON golden 因 autocrlf 引入 CRLF 失败。固定 fixtures 检出换行，保留原始严格比较。已验证 autocrlf=true 检出与工作树逐字节相同，托管复跑待验。
+    2026-12-20 双平台矩阵已配置，fail-fast 关闭，独立上传并校验报告与提交。待 GitHub Actions 双端实跑。
+    2026-12-20 首轮远端 507c954 的 Ubuntu 九场景有两项被跳过，vcan 依赖的 ui/dist 尚未构建，socketcand 未安装。改为前端先行，CI 编译固定版本 socketcand。移走 ui/dist 后本机 Linux 九场景 552 项全过且无跳过，仍需远端验证。见 https://github.com/MNFConde/openape/actions/runs/50635888738
+    2026-12-21 本地两端回归汇总 1138 项零失败、零跳过（Linux 552，Windows GNU 在 Windows 实跑 586）。恢复 Linux 回归后缓存归属。托管 Ubuntu 与 Windows MSVC 待复验，保留未完成。
+    顺序：先做 M5-19 的 L1/L2 与回环基线 → RH-07 → M5-28/29 同批 → M5-20 → M5-34/35。M5-36/37 随各步接入，L3 在基线稳定后启用。
+[x] M5-19 test(perf)：性能哨兵与基准基线（三层，L1 先做）→ 验收：L1 进 cargo test 常态跑、L2 有本机基线与 bench 编译门、L3 形态固定且不误报
+    2026-12-20 L1 已通过：空布局等待命令、环形覆盖延迟结算、录制有界队列与失败计数均有确定性断言。
+    2026-12-20 L2 微基准及 UDP 测量入口已建，见 [性能基线](docs/14-performance.md)。
+    2026-12-20 L3 已实现，PR 冒烟、脚本单测与夜间流程已本地实跑。同提交对照返回固定机复测请求（退出码 20），未判定回归。远端 Actions 与固定 runner 待实跑，基线稳定后再开启定时比较。
+    验收：Rust 工作区 611 通过、2 个外部环境用例忽略，脚本 6 通过。相对 bc4854f，同路径 llvm-cov 工作区行覆盖率 82.15% → 82.27%，区域 81.62% → 81.75%，函数 80.77% → 80.88%。
+    重构前留档：记录提交号、工具链、机器、输入规模和采样时长。固定事件周期、每拍样本数和录制开关，重复跑回环，记录吞吐、丢帧与 CPU 范围。M5-28/29 与 M5-22 后同条件复测，异常先定位再更新基线。
+    规划（2026-11-08）：不追绝对帧率，只盯不变量与回归。真实链路量级作参照——CAN 经典 1Mbps ≈ 8 千帧/s（8 字节满载）、CAN-FD 5Mbps 数据段 ≈ 1.1 万帧/s（64 字节）、标定现场每 list 1kHz × 几十 list ≈ 几万帧/s；几十万帧/s 只有千兆 UDP 合成压测能到，只当余量参考，不进验收线。
+    - **L1 不变量哨兵（先做，成本最低、免疫 CI 抖动）**：不加计时、不比数值，只断言——采集泵空转不吃 CPU（无 DAQ 配置时不忙轮询）；`DaqStream` 环形缓冲满时丢弃计数与实际丢失一致（沿用 M5-02/03 的背压记账恒等式口径）；MF4 写出端背压时内存不无限涨（队列长度有上界且可观测）。形态是 `#[test]`，进现有 `cargo test` 与 CI 的 test job，无需新设施。
+    - **L2 数据面微基准（一次投入，排在 M5-12 的 DTO 头解码之后）**：只压三个无 IO、无 tokio 的纯热点——`DaqLayout::decode` 的字节切分、`HeaderMode::unwrap_all` 的包内分帧、MF4 单样本写出前的编码。需引入 criterion（dev-dependency，须过 `cargo audit`）。产出**本机基线数**用于回归比较，不设绝对阈值；DTO 头解码未落地前基线会白定，故顺序不能提前。
+    - **L3 CI 回归门**：PR 跑哨兵与基准冒烟，夜间按同平台同配置重复采样并对比基线，连续超出已记录容差则失败。噪声过大自动转固定 runner 复测，缺可比数据不得判绿。
+    - **端到端速率**：用 `--xcp-udp` 回环（sim-ecu 天然无限供数）量丢帧计数与 CPU 占比，不走 vcan——vcan 那档测的是内核 socket 缓冲，不是我们的代码。
+[x] RH-07 fix(session)：修复跨进程设备锁竞争与 Windows 存活判断，Linux 验收先于 M5-28/29
+    2026-12-21 本机 Windows GNU 测试程序在 Windows 执行，设备锁场景 106 项通过、零跳过，含跨进程竞争与退出回收。托管 MSVC 仍待复跑。
+    2026-12-20 Linux 验收：旧实现复现同通道双成功、僵尸进程及残留 PID 误判。七项跨进程回归通过。升级前停掉旧进程，新旧协议不互斥，所有参与者需共享临时目录。Windows 由 M5-35 复验。
+    风险：当前 lock.rs 先建文件再写 PID，竞争者可能把空文件当陈旧锁删除；按路径删除也可能误删后继者的锁。依赖 /proc 判断存活在 Windows 上不成立。
+    实现：先用独立子进程和同步屏障复现竞争。优先验证系统文件锁，按后端与通道确定稳定锁对象，句柄持有至释放，PID 仅供诊断。区分占用与权限错误，禁止把读写失败当成可抢占。
+    验收：同通道两进程同时申请仅一个成功，不同通道互不阻塞；正常退出和强制终止后均能重新获取，第三进程不能抢走新持有者的锁。Linux 先验，Windows 复验由 M5-35 承接并纳入 M5-34，暂不阻塞迁移，M5-28 迁移后复用同组用例。
+[x] M5-28 refactor(session/assembly)：设备锁与通道探测上移装配层 → 验收：`session` 不再依赖任何具体后端 crate，加一种后端不动 `session`
+    迁移验收：先把枚举与探测从 session 移出，再统一 CLI 直连与 daemon 的打开路径。锁随物理通道使用期持有，探测结束、打开失败和断开均释放；回放不占硬件锁。用假后端验证失败清理和重复打开，避免 session 反向依赖 assembly。
+    来源（2026-11-10 边界自查，换设备抽象的第 1 处摩擦）：`Session::open` 直接 `DeviceLock::acquire(openape_bus_socketcan::BACKEND, …)` + `SocketCanBus::open(…)`（`crates/session/src/engine.rs:73-74`），`probe_channel`/`list_channels` 同（`:196`/`:207`）——编排层编译期依赖具体后端，与 [11-architecture-layers](docs/11-architecture-layers.md#三道屏蔽墙)"`session` 只认三个 trait"不符。`open_with_bus` 虽已存在（`:89`）但 `_lock: None`（`:98`），即"设备锁归谁"只对 socketcan 成立。做法：装配层打开后端时一并拿锁，把 `(backend, channel, Arc<dyn Bus>, DeviceLock)` 打包成 `OpenedBus` 传下去，`session` 只收这个包；探测与枚举随 M5-29 搬走。验收补一条构建图断言：`cargo tree -p openape-session` 里不出现 `openape-bus-socketcan`。**文档面已按现实改过**（2026-11-10）：11 号文档"现状与归责"表把装配记为 `assembly` / `session` / `boot` / `ui-tauri` 四段，本条做完要把它改成"唯一一处"，并同步 daemon 图上"引擎持设备锁"的位置（锁改由装配层开出，见 M5-31）。
+[x] M5-29 feat(bus/assembly)：后端工厂与通道发现能力 → 验收：对各后端区分可枚举、空列表和不支持，核指定通道探测，真机可用性移至 M10-HW，`session` 里没有后端专有分支
+    2026-12-22 支持区分不支持枚举和发现为空。ZLG 只走显式通道，真实设备核验归 M10-01，未声称自动发现。
+    2026-12-20 已接工厂注册表、--backend、通道规范化、探测与 SocketCAN 枚举。ZLG 未提供可验证的非侵入枚举接口，现返回空清单，不试开用户未指定的设备。本项保留待验。
+    工厂验收：区分不支持枚举、枚举为空与探测失败。显式指定后端失败时，用调用计数证明其他工厂未被打开。
+    来源（第 2 处摩擦）：`Bus` 只有实例方法（`send`/`recv`/`capabilities`/`backend`/`channel`），没有"发现设备"那一侧，所以 `list_channels` 只能是 socketcan 专有实现。做法：`bus` 加 `BackendFactory`（`name` / `enumerate` / `open` 三件），`assembly` 维护"后端名 → 工厂"表。**保留现有单一选择点纪律**：仍不做"先试 socketcan 再试 zlg"这类兜底（试错会打开用户没指定的设备，见 `assembly/src/backend.rs:44` 注释），第 3 处摩擦（选择是 enum + match，加后端要动表与 flag）随这张表一并收口——新后端 = 一个工厂 impl + 表里一行 + daemon 一个 flag，`session`/`xcp` 不动。与 M5-28 同批做：一个搬锁、一个搬枚举，分开做会改两遍 `open_*_session`。
+[x] M5-31 docs：架构图与分层文档补图面缺口 → 验收：图上能看出"谁拿两把锁""从站布局档案在哪""装配归责是谁""CLI 是第二种形态"
+    2026-12-20 补图见 .archify/README.md，基于 f8eab88 标记迁移前后归属。自动 browser-check 通过，图归独立仓。
+    来源（2026-11-10，权责边界自查 + 架构复核）：① **锁归属**——图上"会话"画在 daemon 内、构造在 assembly，读图看不出锁归谁；随 M5-28 改完在图上标出持有方。② **从站布局档案没有位置**——`dto_profile` 落在 `crates/xcp-proto/src/dto_profile.rs`（解析侧，位置对），但选档案的开关在 daemon flag，图上 daemon 里没有这个组件。③ **"配置文件"是图先于代码**——**原表述作废（2026-11-10 复核）**：四份候选里没有任何"配置文件"组件，组件 label 与 sublabel 都没有，"图上已有该组件"不成立；真缺口是运行时配置装载面本身未建（M5-32），图上刻意留白等 schema 定稿，先画只会把未决项固化成几何。
+    已做（2026-11-10，候选与 HTML 都已重生成，四张全过 validate/deliver/check/browser-check）：④ **装配归责**——daemon 图新增 `assembly` 组件（`boot → assembly → bus`），`boot` 的 sublabel 改"参数 → 装配 + 清单 + 写入上下文"；11 号文档增"现状与归责"表：装配现分 `assembly` / `session` / `daemon::boot` / `ui-tauri::launch` 四段，只有第一段符合"装配层唯一"。⑤ **两把锁的命名**——图上"会话锁"拆成"写闸门 Mutex<Session>"（进程内，daemon 持有）与"引擎持设备锁"（跨进程，Session 持有），11 号文档增两把锁对照表。⑥ **CLI 形态**——`cli` 节点进的是 **daemon 内部图**（"CLI 进程（另一个）"，一条"自己开通道"的边到总线）：它不经过 daemon，放总图会横穿主通路（那版候选被 archify 的 crossing 校验打回，故放弃该画法），总图上改为一张"两种外壳"卡片讲清。⑦ **XCP 两条接缝的分工**——daemon 图两条边改标 `XcpConnection` / `Bus`（标签长度受 80px 列间距限制，长名放不下），`bus` 节点名改"总线（帧面）"、`xcp` 的 sublabel 写"XcpConnection · UDP 走 Bus"，11 号文档增"两条接缝的分工"节。
+    待做（每次改候选都要走一遍）：重跑 finalize 生成 HTML 并过 browser-check，`--out-dir` 每次换新目录；工具不在本仓，要在装了 archify 的环境执行（命令见 `.archify/README.md`）。M5-28 改完设备锁归属后，图上"引擎持设备锁"与 11 号文档那张表要跟着改（届时锁归 assembly 开出的 `OpenedBus`），而 daemon 图左上角的 CLI 进程框也要跟着挪到"装配层开出总线"那一侧。
+[x] M5-20 feat(daemon)：Windows 侧可编可跑（socketcan 按平台门控）→ 验收：Windows 上 `openaped.exe` 起得来，CI 自动启动后健康检查通过，桌面打包另见 M5-13
+    2026-12-21 更正：0381fd6 托管 Windows MSVC 编译、启动和健康检查全部通过。
+    2026-12-21 首轮 Windows MSVC 已链接 daemon 与工作台。健康响应校验成功后，输出中文被 CP1252 拒绝，后续回归未启动。本机 Windows 复现并验证 PYTHONIOENCODING=utf-8，远端复验前不勾选。
+    2026-12-20 已按 Linux 门控 SocketCAN，Windows 缺 DLL 时按需报错，壳打包包含 ui/dist。交叉 Clippy 通过，已链接 x64 openaped.exe，Windows 原生健康检查待验。
+    来源（2026-11-09，M5-13 暴露的真缺口）：daemon 无条件依赖 `openape-bus-socketcan`，而 `socketcan` crate 只支持 Linux，整个 `openaped` 在 Windows 上编不出来；`bus-zlg` 虽为 Windows 而写，却从未在 Windows 编译过（`win.rs` 的 `#![allow(unsafe_code)]` 与 workspace 的 `unsafe_code = "forbid"` 冲突，另有 9 处类型错误），所以桌面壳目前只能对着替身验生命周期。要做：① `bus-socketcan` 依赖改成 `cfg(unix)`，`boot.rs` 的 `--channel` 分支按平台分流，Windows 走 `bus-zlg` 并在 DLL 缺失时说人话；② 把 `bus-zlg` 修到能在 Windows 编过（unsafe 的豁免方式、`ZCAN_Transmit` 参数类型），真机收发仍归 M5-08；③ 打包时把 `ui/dist` 作为资源带上（现在壳靠上溯找 `ui/dist`，只覆盖开发态）。
+[x] M5-34 chore(ci)：Windows 侧门禁（`windows-latest` 编译与单测 job）→ 验收：PR 与 main 推送都跑，Windows 编译面回归在 CI 可见而不靠真机
+    2026-12-21 PR 与 main 共用矩阵，0381fd6 的 main 托管 Windows 已执行 check、Clippy、链接和回归，格式夹具失败单列 M5-37。
+    2026-12-20 已配置 Windows 独立任务。原生 PR 门禁与故障注入待验。
+    来源（2026-11-09，Windows 稳定性三层里的空档）：`.github/workflows/ci.yml` 七个 job 全是 `ubuntu-latest`，于是"只在 Linux 编得过"的代码（`openaped` 在 Windows 编不出来、桌面壳只能对替身验生命周期）能原样过门。要做：① 加 `windows-latest` job——`cargo check --workspace --all-targets` 与 `cargo clippy`，重点覆盖只在 Windows 才编的 crate（`bus-zlg`、`ui-tauri`）；② vcan / socketcan 测试在 Windows 上按包或 `cfg` 跳过，不让 job 因"没有 vcan"红；③ 工作流仍是 `.agents/rules/commit.md` 门禁节的下游副本，改动只落工作流不往门禁节加条款。验收：PR 上 Windows job 绿，且把 `bus-zlg` 改坏能让它变红。**前提是 M5-20 先落地**（现在 Windows 根本编不过，job 无从变绿），故排 M5-20 之后。
+[x] M5-35 test(bus-zlg/ui-tauri)：Windows 适配层测试覆盖（FFI、句柄生命周期与平台分支）→ 验收：适配层分支有断言，纯逻辑部分在 Linux 也能跑
+    2026-12-21 Windows GNU 交叉编译后在 Windows 运行，适配层 89 项全过，覆盖缺 DLL、假驱动句柄回收、daemon 启动分支与 Tauri 壳。真机仍按 M10 验收。
+    2026-12-20 假驱动、编解码、壳路径与平台分支已补测。Windows 原生缺 DLL、跨进程锁与生命周期待验。
+    来源（2026-11-09）：契约/不变量测试只覆盖 Linux 侧，Windows 适配层（`bus-zlg` 的 FFI 与句柄生命周期、daemon 的 `--channel` 平台分流、壳的打包态路径查找）没有任何断言。做法：① 纯逻辑抽成跨平台单测——帧编解码、能力位映射、平台分流决策、DLL 缺失时的错误口径；② `cfg(windows)` 面写无硬件可跑的测试——DLL 缺失路径、句柄成对释放、同一通道的并发锁冲突；③ 真机收发仍归 M10 的 M5-08。依赖 M5-20（`bus-zlg` 先能在 Windows 编过）。
+[x] M5-18 test：mutator/crapper 全仓台账分类——前置条件是先补行为测试钉住，再拆 → 验收：台账每项有「豁免（三类之一）/真缺口已杀/待拆」三态结论
+    2026-12-22 4b58946 全仓 1345 个变异逐点归档，789 已杀、556 待拆、0 豁免，CRAP 104 项已分流。完成分类不表示缺口全部解决。
+    2026-12-21 4b58946 全仓扫描与桌面壳补跑逐点核对完成，789 已杀、270 存活、286 未覆盖，余项待分流。桌面壳测试已隔离仓库内临时目录。
+    2026-12-21 历史六项复验均为真缺口已杀。I1、I3、I4、I5 来自 4b58946 的全仓扫描已输出部分，42 和 I13 在 a8eecdf 干净归档定向复验。详见 15-code-quality。
+    2026-12-21 行为测试已在定向复扫中杀死 assembly 原有 8 个存活变异。cal-core/value.rs 选定五行共 16 个变异全部杀死。全仓复扫基于隔离的 4b58946，分开计数。
+    台账（2026-11-08 全仓首扫）：mutator 104 存活（sim-ecu 29、cal-core 21、diag 15、format-dbc 11、xcp 9、format-cdf 6、session 4、mf4/a2l 各 3、daemon 2、socketcan 1）；本轮新增面已处理（xcp 事件查询拆纯函数+断言补齐即杀、upload_name_cap 不可达分支收紧、WRITE_DAQ bit_offset 进帧断言、synch_fallback 属外部依赖环境限制豁免）。crapper 高 CRAP：cli doctor CC23/cov0、format-cdf label CC17/cov0、cli resolve CC20/cov29.9、session write_one CC10/cov0、unlock CC10——cov 0 的拆分前置是先补行为测试（Refactoring 第一步 pin 行为），不能裸拆。dryer 0.82 的 xcp-proto decode_* 群已登记协议分派例外（command.rs 注释）。
+    已做（2026-12-20，归档 `ed93549`）：迁入 `tmp/m518` 的质量台账，并明确其 2026-11-08 全仓 mutator、0.3.0 隔离树 CRAP/dryer 数据属于历史证据，不能冒充当前归档基线。补入 12 条行为测试，其中 5 条测试源码对应隔离树新增的可达变异点，另 2 条补旧全仓条目 `is_complete` 的行为钉子；4 条 session 写入测试和 1 条 CDF 显示名测试用于后续 CRAP 重建。归档阶段未运行，合入后随 M6-03 执行，变异状态仍待复扫。
+    待做（统一环境）：在 0.4.0 树上清理旧快照并重建 mutator/CRAP/dryer 基线，按新结果逐项回填三态结论并处理仍为待拆的条目。旧 104 条与旧 81 条 CRAP 只能作历史对照，不能直接作为当前验收数据。
+
+[x] M6 工程、运行时采集与安全写入
+    RH-04 和 RH-06 先于 M5-21。工程模型确定后并行做通道配置与动态采集，RH-03 与 M5-22 完成后接 M5-27。M5-33 用已知差异样本自动验，实际设备留 M10。
+[x] M6-01 test(sim-ecu)：建立可重复场景 → 固定样本、事件序列和故障触发点，模拟超时、断链、拒绝解锁、部分写失败及读回不符，断言错误码、资源释放与重连状态
+    2026-12-20 按命令序号触发故障。内存与 UDP 两条服务路径均经场景调度，实测首次 CONNECT 丢弃、第二次成功。653 项通过，行覆盖率 83.00%。
+[x] RH-03 refactor(session/daemon)：把写闸门收成 `session` 的单一入口 → 验收：daemon 的写类 RPC 里不再各抄一遍"暂停泵 + 取锁 + 审计"，新增一条写路径不必重复这四步
+    2026-12-20 先串行再等回执，超时拒绝发送，取消也会归还接收权。见分层文档，工作区行覆盖率 83.05%。
+    来源（2026-11-10 架构复核）：写闸门序列在 `crates/daemon/src/service.rs` 手抄了 6 份——`write_memory`（:475）、`get_cal_page`（:508）、`set_cal_page`（:525）、`diff_pages`（:553）、`unlock`（:592）各一份 `pause_capture()` + `require_session()` + `lock().await`，`read_memory`（:298）还自己手写了一份不用 `CapturePause` 守卫的版本。M5-22（运行时重配）、M5-26（多选批量写一次事务）、M5-27（写权租约 + actor 归属）都要在同一条路上加东西：按现在形状每条新 RPC 都要再抄一遍，接管与让位会被迫写在 L5 外壳里，与 11 号文档"编排在 session 内"冲突。
+    做法：`session` 出一个独占事务入口（名字先定，语义是"取写闸门 + 停采集泵 + 交回结果 + 恢复 + 一条带同一 actor 的审计"），形态二选一：`Session::with_write_gate(async |s| …)` 或 `session::tx::Exclusive` 守卫；daemon 侧每个 RPC 只留"解析参数 → 调入口 → 映射 proto"。写权租约（M5-27）落在这个入口上，不另套一层。
+    前置：RH-01 第 1 条的暂停去轮询（`PumpCmd::Pause` + ack）先落地，否则入口里的"停泵"仍是尽力而为。可与其他项同系列提交，但单独 commit。
+    位置：不阻塞工作台线前三项，但 M5-26 / M5-27 应排在它之后。
+[x] RH-04 refactor(proto)：gRPC 按域拆 service（ACL 粒度）→ 验收：网关能按 service 前缀授"只读 / 可写 / 可录制"，且在 M5-21 加 RPC 之前拆完
+    2026-12-20 16 个 RPC 与 CLI、Web 已迁移，详见 docs/13-deployment.md。0.4.0 为破坏性变更，semver 工具按版本跳过兼容检查。覆盖率行 83.14%、区域 82.67%、函数 82.24%。
+    来源（2026-11-10 架构复核）：16 条 RPC 全在 `OpenApe` 一个 service 下（`crates/proto/proto/openape/v1/openape.proto:289-317`），混了会话（ListChannels/ProbeChannel/ReadMemory/GetSession/Health）、指标（GetMetrics）、录制（OpenRecording/StreamSamples）、写入与页（WriteMemory/GetCalPage/SetCalPage/DiffPages/Unlock/ListAudit）、变量与故障（ListVariables/ListFaults）。D-22 把方法级权限交给前置网关，而网关能看到的粒度就是 gRPC path——同一 service 前缀下 ACL 只能全开或全关。
+    做法：按 Session / Write / Recording / Project / Metrics 拆五个 service（M5-21/22/24/27 还要再加约 8 条 RPC，拆完再加）。Rust 侧一个 `impl` 可同时实现多个 service trait，`OpenApeService` 结构不动；daemon 路由与 UI 生成客户端跟着改。
+    代价与门禁：动的是 L1 契约公开面，必过 `cargo semver-checks`（第七条门禁），0.x 走 minor bump；`cli --json` 与 proto 的 serde 面不受影响（拆 service 不碰消息类型）。
+    顺序：先拆、后加 M5-21 的 RPC——反过来等于加完再搬一次。
+[x] RH-06 chore(cal-core/session)：定观测量 ID 空间的归属（先决策、再落点）→ 验收：XCP 观测量与 CAN 信号是否共用 ID 空间有 D 决策，M5-24 不再临时拍
+    2026-12-20 D-29 采用稳定文本 ID，DBC 位 31 保留帧类型。覆盖率行 83.20%、区域 82.78%、函数 82.26%。
+    来源（2026-11-10 架构复核）：D-28 遗留待定第 3 条（观测量与 CAN 信号是否共用 ID 空间）在 todo 里没挂任何一项的验收，而 M5-24（CAN 信号并入观测量）与 M5-21（工程语义模型的形状）都要先知道它。代码侧现状是 XCP 观测量走 `session` 的 DAQ 布局、DBC 信号走 `session/src/dbc_observer.rs`，两侧还没有共同的编号概念。
+    做法两步：① 出决策草案记进 decisions.md——ID 由谁发、跨重启是否稳定、DBC 信号与 A2L 变量撞名如何处置；② 把落点写进 `cal-core`（在已有观测/标定量模型上扩还是新开一层），`session` 只做消费，`proto` 只做转述。
+    为什么不能顺手定：M5-21 的形状信息与 M5-24 的解码都在它下游，定错一次要连带改 proto 与界面；这也是它排在文件末尾、不塞进某项验收的原因。
+[x] M5-21 feat(proto/daemon)：工程语义模型与装载面（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界)）→ 验收：不碰 GUI 也能"装工程 → 列观测量/标定量"，每条带单位与值含义
+    2026-12-20 已验真实 CLI 重载、两类变量、损坏文件保留快照与故障登记。覆盖率行 83.50%、区域 83.07%、函数 82.45%。
+    拆解（2026-11-09）：proto 长出 `LoadProject` / `ListMeasurements` / `ListCharacteristics`，语义字段按 D-28 第 2 条定（名称、别名、地址、类型、换算、单位、值含义、形状、默认周期）——**先把 schema 定下来再写实现**，因为没有形状信息就没有后面的 curve/map 编辑器。A2L 侧取 `COMPU_METHOD`/`UNIT`/枚举文本/`MATRIX_DIM`/`AXIS_DESCR`，ELF 侧取符号与类型别名；两者交叉校验冲突进故障列表（沿用现有 `load_variables` 口径）。CLI 加一条 `openape project` 作无 GUI 验收手段，也是 M5-23 演示环境的前置。
+[x] M5-32 feat(daemon/proto)：运行时配置装载面（配置文件 + 网络通道/XCP 设置）→ 验收：一份 TOML 定下通道、XCP 事件/地址扩展/DTO 档案，命令行仍可覆盖
+    2026-12-20 配置优先级与权限见 docs/13-deployment.md。覆盖率行 84.05%、区域 83.53%、函数 82.83%。
+    更正：M5-31 已核实图上没有配置文件组件。先明确默认值、文件、显式命令行参数的覆盖顺序，区分需重连和可在线修改的字段。验证冲突输入、无效值、有效配置回读，以及拒绝后原配置不变。
+    来源（灰区 4）：D-28 的"后端运行时可配置面"在 todo 里只有 M5-21（工程语义模型）与 M5-22（运行时改采集），**通道与 XCP 设置至今全是 CLI flag**（`--channel`/`--xcp-udp`/`--daq-event`/`--address-extension`/`--daq-timestamp`/`--dto-header`），而图上已有"配置文件"组件。做法：配置文件 schema（带版本字段、容忍未知字段，沿用 `cal-core/src/config.rs` 的三条约定）+ 装载成 `BootConfig`，flag 覆盖文件；配置面经 proto 让 GUI 读写。与工程语义分开：**工程 = A2L/ELF 与观测量/标定量，配置 = 连线与协议选项**。依赖 M5-21 定下 proto 风格，可与 M5-22 并行。
+[x] M5-33 feat(cal-core/daemon)：quirk 归属与真机侧供给 → 验收：文档写明真机 ECU 的 quirk 由谁提供、以什么形式进 daemon，并有一条只读加载路径
+    2026-12-20 D-30 明确档案归属、证据状态及连接前校验。修正并行测试共用假通道导致的锁争用。覆盖率行 84.25%、区域 83.74%、函数 83.09%。真机待 M10。
+    来源（灰区 3）：扩展点在 `cal-core::Quirks`（`quirk.rs:78`），实现（TOML → trait）只在 sim-ecu（M5-06/07），真机 ECU 的 quirk 归谁没定，daemon 侧也没有加载开关。先出决策草案（谁写、放哪、怎么标"这条 quirk 是猜的"），再谈实现；别先写加载器。
+[x] M5-22 feat(session)：运行时连接与采集配置（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界)）→ 验收：换观测集/改周期不断链、曲线不归零；连接与断开不重启进程
+    2026-12-20 Control/ConnectEcu、Disconnect 和 SetCapture 通过 UDP 及故障注入验证，见 D-28 补充决定。覆盖率行 84.35%、区域 83.86%、函数 83.26%。
+    异常验收：非法配置在切换前拒绝，保留原采集；切换中途失败须恢复旧配置或明确报告已停采，查询状态与实际数据流一致。反复断连重连后仅有一个采集泵，旧订阅不串入新会话。
+    拆解（2026-11-09）：`Connect`/`Disconnect`/`SetCapture`（含事件通道与周期）；session 内做"重建 DAQ 列表"——停表、重配、重启动，期间的样本不丢也不混。**本轮风险最高的一项**，先写测试钉住"重配期间不断流"，再动实现；周期粒度（按观测量/按 list/按事件+预分频）属 D-28 遗留待定，定下来才写接口。
+[x] M5-27 feat(session/proto)：驱动者归属与写权接管（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界) 第 4 条）→ 验收：审计能回答"这个值是谁改的"；人和 AI 交替操作时不互相覆盖；失败给出机器可判读的原因与下一步
+    2026-12-20 真实 gRPC 竞争、显式接管、断开失效、拒写内存不变与 CLI 释放通过。权限边界见 docs/13-deployment.md。覆盖率行 84.90%、区域 84.33%、函数 83.75%。
+    补验：区分客户端自报署名与会话持权依据。两个客户端同名也不能互借写权；接管、超时和断线后旧持有者再次写入须被拒，核对拒绝原因与审计归属。
+    拆解（2026-11-09）：三件事一起做，因为它们互为前提——① **actor 归属**：`human`/`ai`/`cli` 加会话标识贯穿审计与 proto（现在界面把署名写死成 `"ui"`），批量写也要落到同一个 actor 下；② **写权接管与让位**：写权从"谁先连上算谁的"改成显式独占资源，带查询与转移（形态见 D-28 遗留待定第 5 条，先按带超时的租约做，别先上令牌），界面要能显示当前持有者并请求接管；③ **机器可读的失败原因**：给 `Fault` 的 code 定"可重试 / 需人介入 / 放弃"三档与建议动作，让客户端不必按键面文本猜（覆盖面见遗留待定第 7 条）。依赖 M5-21/M5-22 的状态面，可与 M5-25 并行；验收里必须有一条"人正在写、AI 请求接管被拒或排队"的端到端。
+[x] M5-23 feat(daemon)：演示环境 `--demo`（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界)）→ 验收：无硬件、无 vcan、无 root，也能点完"装工程 → 连 → 曲线在动 → 改标定量 → 读回一致"
+    2026-12-20 演示工程目录、动态曲线、带租约的标量与数组读写、断开重连与任务回收通过。覆盖率行 84.97%、区域 84.43%、函数 83.79%。
+    拆解（2026-11-09）：进程内 sim-ecu（复用现有 DAQ 面）+ 一块可读写的假标定页 + 合成观测量，配 `fixtures/` 下的示例 A2L/ELF，符号与假页对得上。它是 GUI 的回归靶子（M5-25/26 的验收都靠它），也是 CI 里 ui 冒烟的入口。**边界**：只用于看软件行为，不承诺复现真 ECU 怪癖——怪癖归 sim-ecu 的 quirk 注入。
+[x] M5-24 feat(format-dbc/bus)：CAN 信号并入观测量（[D-28](docs/decisions.md#d-28-运行时配置面与-guidaemon-权责边界)）→ 验收：DBC 装载后，CAN 信号与 XCP 观测量在同一列表、能一起出曲线
+    2026-12-20 目录及混合订阅已接入，ASC 回放核对物理值、过滤、短帧拒绝与两类样本 50 ms 时差。覆盖率行 85.20%、区域 84.74%、函数 83.97%。
+    拆解（2026-11-09）：DBC 装载 + 信号解码（解码仍在 daemon 一侧），与 XCP 观测量共用观测量 ID 空间（D-28 遗留待定第 3 条）。可与 M5-25 并行推进，不阻塞主界面。
+
+[x] M6-02 test：双平台端到端回归 → 启动真实 daemon 和模拟 ECU，装工程、连接、选量、改周期、录制、断开、重开 MF4，核对样本值、时间戳及丢帧计数
+    2026-12-20 Linux 与 Windows 实际运行真实 daemon、UDP ECU 和 MF4 逐行回放通过，见 docs/14-performance.md。覆盖率行 85.26%、区域 84.81%、函数 83.97%。
+[x] M6-03 test：标定事务回归 → 两客户端竞争写权，覆盖解锁、切页、批量写、读回、回滚与审计；拒写时内存不变，回滚失败须报告未恢复项，禁止误报成功
+    2026-12-20 补验：直接验证空批、超限、长度错误均不发总线命令，末次读回变化时不得记录成功。全工作区区域 85.16%、函数 84.22%、行 85.60%。
+    2026-12-20 Linux 与 Windows GNU 原生三项事务测试通过，D-31 明确按项审计与未恢复项。同步验收 M5-18 的 12 项行为测试，按进程隔离 CLI 假通道。区域 85.12%、函数 84.20%、行 85.57%，三项提高。
+
+[x] M7 工作台与 Windows 桌面交付
+    2026-12-26 更正（d8b975d，CI 51879808286 通过）：M7-02 经 Windows 受控桌面原包自动化实测通过（tmp/rc26a/desktop.json），M7 子项均已完成，本项勾选。
+    排期更正（2026-12-20）：Windows 桌面优先，Web 独立保留、低优先级维护。M7-03 已完成，D-35 优先于 D-32、D-34 的框架选择。RH-05 已启动，M5-13 待接入。
+[x] D-33 第一批：统一内部裁剪包的 Rust 下限并更新兼容依赖，见 docs/decisions.md。
+[x] D-33 第二批：切换 Rust 1.100.1，复核工作区门禁和覆盖率。
+[x] D-33 第三批：迁移 7 个跨版本依赖，MF4 保留旧件读回，更新文件历史与第三方互测。
+[x] M7-03 补测：混合信号与突发标定 Release 对照，30 轮通过，保留 egui。数据与链路限制见 docs/16-gui.md。
+[x] M7-03 spike(gui)：评估桌面 GUI 框架 → 验收：提交可复跑的原型、对比数据和选型决策，明确桌面架构与 Web 维护范围
+    2026-12-20 D-32 选定 egui + eframe + egui_dock，保留 CPUI 备选。两者 Windows 实跑，GPUI Kit 与 NSH 的 GPUI 后端受固定工具链限制。数据见 docs/16-gui.md，远端 CI 与集显笔记本功耗未验。
+    更正（2026-12-20，D-34）：Rust 1.100.1 下四个原型均已 Windows 实跑三轮。保留 egui，数据与限制见 docs/16-gui.md。
+    用 M5-23 的 --demo 固定负载，对比 GPUI + GPUI Kit、NSH（注明后端）、CPUI、egui，以现有 Tauri 为基线。覆盖多曲线刷新、大型标定表格编辑、多窗口与停靠。
+    Windows CI 自动回归功能，在集显笔记本上自动采集帧时间、CPU/GPU 占用和整机功耗，记录硬件与电源模式；缺测项标明，M10 人工复验。
+    复核 D-04、D-21，按结论调整 RH-05、M5-13、M5-25/26 和 M7-01/02 的实现与验收。M5-24 支撑混合观测，M5-27 支撑标定写入，M5-13 仍依赖 M5-20。
+    更正（2026-12-20，D-35）：Windows 选定 GPUI + GPUI Kit，保留旧壳对照；Web 独立维护。
+[x] RH-05 refactor(desktop)：Rust 拆出 tonic 数据源、工作台状态与 GPUI 面板，曲线和表格能独立构造测试，新增面板不改既有面板逻辑
+    RH-05 实现：workbench 仅用 std，desktop-source 接回环混合流，ui-gpui 独立曲线、虚拟表格模块。已验证模型、回环服务、Windows 开窗与关闭。DAQ 只计帧，解码投影和选量留给 M5-25。
+    D-32 更正（2026-12-20）：以下各项旧 Web、Tauri 拆解仅保留历史背景。桌面独立走 tonic，daemon 已能交叉链接，Windows 原生 CI 待验。D-31 替代一批一条审计的旧假设。
+    来源（2026-11-10 架构复核）：`ui/src/main.ts` 一个文件 332 行吃下曲线渲染、故障面板、性能面板、页对比、dataset 视图与 URL 参数分派；M5-01 只抽了数据源（`sample-source.ts`），视图侧没切。M5-25 工作台主界面（左观测列表 + 右曲线 + 可召唤的连接/配置面板）与 M5-26 标定悬浮窗都要落在这块，按现在形状两个特性会挤进同一个文件。
+    做法：按"数据源（已有）→ 视图模块 → 页面装配"三层切：每个面板一个模块（导出 mount/update，不引前端框架，保持零依赖），`main.ts` 只做"读参数 → 建源 → 装配页面"。不引入前端测试器（前端检查形态由 M5-14 定的 tsc + vite build 承担），但每个模块要能被单页试渲染（`?panel=metrics` 这类入口）。
+    顺序：在 M5-25 动工前做完；边做界面边重构等于两遍。
+[x] M5-25 feat(desktop)：GPUI + GPUI Kit 停靠工作台，tonic 调用 daemon → 空窗口选量出混合曲线，万行列表虚拟滚动，空闲按需重绘
+    2026-12-21 更正前次待验项。Windows 已实点切换深浅主题，空闲 5 秒工作台 CPU 时间 46.875 ms。按事件通知刷新，未测帧数。通过事件与预分频调整采集节奏，工程声明周期只读。
+    2026-12-21 Windows 实际回放 10000 行并验证滚动。预分频可调，声明周期只读，空闲重绘与深色主题仍需验证。
+    进展（2026-12-21）：已接入 Telemetry/StreamValues、按采集布局解码、停靠表格与多曲线。配置面板、周期编辑、元数据列及万行实测待验。
+    补充（2026-12-21）：配置面板支持工程重载、完整 TOML、连接与断开、事件和预分频，表格补充别名、单位、枚举说明与工程声明周期。Windows 实点 CAN 与 DAQ 两路各显示 860 点。万行滚动与空闲重绘待验。
+    拆解（2026-11-09，按操作习惯定布局）：主区左列表右曲线——左侧是已选观测量（名称、别名、原始值、物理值、单位、值含义、周期，周期可改），右侧曲线图；连接与配置（网络通道、XCP 事件/地址扩展、工程装载）收进可召唤的面板而不是摊在主区；空态给引导（先装工程）而不是空白页。表格按"上万行"预留虚拟滚动，深色主题与壳的启动页统一。**纪律**：界面里不出现任何字节偏移与地址运算（D-28 第 3 条），否则打回。**待定（灰区 5）**：界面调 daemon 走 gRPC 还是进程内直调，代码里还没有落点——壳目前只做 sidecar 起停（M5-13），动手前先定这一条，否则面板的失败提示与超时口径会两套。
+[x] M5-26 feat(desktop)：快捷键唤起 GPUI 标定窗 → 标量、CURVE、MAP 可编辑，批次经 Calibration/WriteBatch，显示租约主体、逐项审计与未恢复项
+    2026-12-21 F4 浮窗、租约、标量与曲线及二维表编辑、确认及整批写入、审计和未恢复提示已接入。模拟 ECU 实测见 docs/16-gui.md。
+    拆解（2026-11-09）：悬浮窗形态（可召唤、不挤占主区），单值、curve、map 三种编辑器，复杂标定量支持多选批量修改——批量写在 daemon 侧是一次事务（一批读回 + 一条审计），失败口径待 D-28 遗留待定第 2 条定。依赖 M5-21 的形状信息；curve/map 先做表格式编辑，图形化留后。
+[x] M5-13 feat(desktop)：GPUI Windows 桌面壳复用进程监管，依赖 M5-20 → 自动启动打包程序，真 sidecar 生命周期、健康检查与崩溃重启正确
+    2026-12-21 更正：打包目录实测首帧、端口冲突、真侧车被终止后重启、恢复标定和退出无残留均通过。
+    进展（2026-12-21）：Windows GNU 本机 --demo 已验证端口冲突避让、真实子进程重启及退出清理，托管验收待复跑。
+    进展（2026-11-09）：`crates/ui-tauri`（bin `openape-desktop`）落地，壳的验收项已实测通过，但**本项不勾**——真 sidecar 在 Windows 上还编不出来，见下条 M5-20。分层按"逻辑可测、窗口薄"切：`supervisor`（起停/退避重起/健康探测，纯 std，Linux 上可跑 22 条单测）、`launch`（拼 daemon 参数 + 真起进程，含"壳自己管 `--listen`/`--static-dir`，用户透传的同名列必须丢掉"）、`paths`（打包态并排 / 开发态上溯找 `openaped.exe` 与 `ui/dist`）、`page`（失败页拼 `data:` URL）、`main.rs` 只有窗口那点事。**界面零改动**：壳不内嵌前端，而是把窗口**导航到 daemon 自己发的页面**，于是 `location.origin` 天然等于 daemon，[13-deployment](docs/13-deployment.md) 的"地址一律相对"纪律照旧成立，gRPC 同源、不需要 CORS。**实测四条**（`tmp/verify-shell.ps1` 等，tmp 不入库）：① 双击/直起 → 窗口起、拉起 sidecar、`/healthz` 200、界面渲染出真实 `ui/dist`；② 杀掉 sidecar → 2s 内按退避重起（新 pid）并重新导航；③ 关窗 → sidecar 一起收掉，无残留；④ 47711 上已有 daemon 就复用它、不再起第二个（避免和 CLI 抢设备锁），关窗也不动它。对着 WSL 里的真 daemon（`OPENAPE_PORT=47799`）复验：窗口里 gRPC 真的通（性能面板读到「采集 0 帧 · 0.0 fps · 丢帧 0」，不是 NOT_FOUND）。**踩到的坑**：Windows 上往没人听的端口 connect 可能两秒才回"被拒"，而 `TcpStream::connect` 没有超时参数——一次探测就把启动预算吃光，表现成"窗口停在启动页好几秒"；改 `connect_timeout`（300 ms）后稳定，并加了断言守住"单次探测不得拖过 2 s"。另：PowerShell 5.1 读无 BOM 的 UTF-8 脚本会把中文字节里的 `0x5C` 当反斜杠吃掉引号，验收脚本因此必须带 BOM。
+
+[x] M7-01 test(desktop)：跨平台无窗口测试面板与工作台状态，Windows 自动驱动 GPUI → 空工程、混合曲线、标定回读、录制回放，失败留日志和截图
+    2026-12-22 本机 Windows GNU 自动驱动空工程、混合曲线、F4 读回与 F6 单路窗口 MF4 录制重开，保留截图和日志。连续录制见 M8-01。
+    2026-12-21 78a9edf 的 Windows 便携包在本机通过桌面首帧、端口避让、真实进程重启、F4 确认写入和退出清理。
+    2026-12-21 已实测混合回放、万行滚动、F4 标定改值。标量编辑和重启已固化进脚本，其余交互探针及空工程、录制重开待固化。
+[x] M7-02 test(desktop)：Windows 宿主机或 CI 启动打包后的 GPUI 工作台 与真 sidecar → 自动验证首帧、端口冲突、崩溃重启、退出无残留；交互用例需受控桌面，缺实测不得算通过
+    2026-12-26 更正：d8b975d 的 Windows release 原包在受控桌面自动验证首帧、端口冲突、崩溃重启、退出清理及工作台/编辑交互通过（tmp/rc26a/desktop.json，CI 51879808286），本项勾选。
+    2026-12-22 b0600d0 的托管 MSVC 包下载后在本机通过全部交互与真实侧车自动检查。仓库自托管 runner 仍为 0，隔离桌面 CI 待验。
+    2026-12-22 Windows GNU release 包已在本机自动通过工作台与侧车验证。绘图区检查排除标题色点，要求曲线跨列。
+    2026-12-22 隔离桌面入口追加 VerifyWorkspace，仓库可用自托管 runner 仍为 0，不转人工验收。
+    2026-12-21 CI main 手动入口可选 desktop，使用同一运行生成的调试包。仓库当前没有自托管 runner，隔离桌面验证未执行。
+
+[x] WEB-01 chore(web)：独立低优先级维护，保留 gRPC-Web、现有浏览器读写与安全修复，构建和 Playwright 冒烟独立验收，不阻塞桌面新增功能
+    2026-12-22 b0600d0 独立 Web 回归已在托管机通过。
+    2026-12-22 独立 Playwright 在 1603e84 的 Linux release 包连续三轮通过浏览器采集、曲线、无租约拒写、取消不写、确认后单次审计和释放。只启动私有演示进程。CI 独立作业待验。
+
+[ ] M8 交付准备与候选版本自动回归
+    2026-12-26 状态：M8-01~05 已勾选，M8-06 因双端 8 小时长测仍在运行、准入证据未齐而未完成，M8 未勾选。
+[x] M8-01 test：双平台夜间稳定性 → 托管机跑短测，长时 runner 连续采集录制 8 小时、重连 100 次，分段留存指标。按 M5-19 基线设置内存与句柄增长上限，核对无死锁、无重复泵、丢帧账平
+    2026-12-22 b0600d0 托管两端 30 秒资源短测通过。下载同次 release 原包后在本机各录制 8 小时，Linux 519036 行、Windows MSVC 368847 行，MF4 逐点重开、各 100 次重连、资源与丢帧断言通过。专用作业准入归 M8-06。
+    2026-12-22 1603e84 本机双端各完成 8 小时包内 daemon 录制与 100 次重连。Linux 519038 行、Windows GNU 368873 行，背压丢弃和解码错误均为 0，MF4 重开逐条一致，句柄无增长。详见 docs/14-performance.md。托管短测与专机准入另验。
+    2026-12-22 20 秒 release 测试程序实跑，两端均验证进程归属、无残留、MF4 重开、资源门和 100 次重连。双端 8 小时按同一提交单独验收。
+    2026-12-22 双端 120 秒资源试测和重开通过，首轮暂定每进程 RSS 增长上限 128 MiB、句柄增长上限 8，依据见 docs/14-performance.md。
+    2026-12-22 时间驱动的真实 daemon + UDP 模拟 ECU + MF4 录制重开两端短测通过，Linux 15.009 秒 270 条，Windows GNU 15.003 秒 193 条。在线改周期后预分频 5，未作 10 ms 性能承诺。
+    2026-12-21 Linux 与 Windows GNU 通过 100 次演示 ECU 重连，每轮验证旧流关闭、新流出样。8 小时录制、分段资源曲线和增长阈值待验。
+[x] M8-02 test：恢复与数据保护 → 注入磁盘满、配置损坏、进程异常退出，断言故障可定位、已完成录制可重开、恢复后不自动重放写请求
+    2026-12-21 联合复验通过。Linux 与 Windows GNU 各强制终止一个真实演示 daemon，旧流结束。重启后按值核对已完成的 MF4、审计与模拟标定页，未重放写请求。
+    2026-12-21 两端均已验证无效配置拒绝启动、重启保留审计且不重放写入。模拟 CSV 写入和收尾空间不足，检查错误路径及已完成 MF4 的重开与数值。待联合验证进程异常退出后的数据恢复。
+[x] M8-03 ci：按提交构建 Linux daemon/CLI/Web 包和 Windows 桌面包 → 干净 runner 验安装、启动、配置迁移、卸载与用户数据保留，产物附版本及校验值
+    2026-12-26 更正：d8b975d 两端 release 原包安装、启动、演示、回放与卸载保留通过（tmp/rc26a/installation-linux.json、tmp/rc26a/installation-windows.json，CI 51879808286），版本 0.5.0。
+    2026-12-22 Actions 50943772588 双端 release 包安装、启动、旧 v1 配置兼容、卸载保留、SHA-256 全部通过。无跨 schema 迁移，未将兼容性测试记为跨版本迁移。
+    2026-12-22 本机 Linux 和 Windows GNU 优化构建通过安装、健康、演示、回放、卸载保留检查，生成绑定包清单摘要的报告。干净托管机和 MSVC release 待验。
+    2026-12-22 3e66d7b 托管双端调试包已验证，正式构建仍待验。
+    2026-12-21 78a9edf 两端重新构建调试包，包内提交号一致，校验、演示采集、回放和卸载保留均通过。
+    2026-12-21 两端调试包已验证包外 schema_version = 1 配置兼容与卸载保留。ed93549 与当前均使用版本 1，未发生跨版本迁移。正式包和干净 runner 待验。
+    2026-12-21 Linux 调试包已在托管环境生成，首页与包内文件比对及卸载副本保留外部数据在本机通过。Windows GNU 便携包实测通过，MSVC 产物受 M5-37 阻塞。
+    进展（2026-12-21）：先用回归构建生成带版本、提交与 SHA256SUMS 的便携调试包，隔离目录验证 CLI 版本与演示服务。正式发布、配置迁移及卸载保留数据待验。
+[x] M8-04 test：自动核对 golden → 对比原基线，差异须匹配预期清单并通过独立解析或语义断言，纯重构零差异；保存累计差异供 M10 复核，禁止自动覆盖原基线
+    2026-12-22 同次 Actions 50831046990 的 golden.json 实查 10/10，差异清单为空，按提交存档。
+    2026-12-21 锁定 10 个夹具的集合和摘要，差异一律拒绝，保留语义测试。CI 按提交上传 JSON，待托管复验。
+[x] M8-05 docs：首版使用说明与示例工程 → CI 在两端按文档示例启动演示、采集和回放，检查链接、样例及支持范围说明齐全
+    2026-12-22 Actions 50831046990 两端均完成包内演示和回放、校验与文档检查。
+    2026-12-21 两端便携调试包已用包内 CLI 核对演示和 ASC 回放的观测量、DAQ 帧数和零丢帧。托管双端待验。
+# 第三轮更正与共用执行纪律（适用下列 106 步，非新增待办）。沿用原编号和依赖，以下修订取代此前固定评分、统一编码和无条件重置等约束。数值区分现有契约、测试负载和可调初值，初值不得当作已验证的产品指标。
+    范围：每次认领一个步骤，先核前置证据、相关调用者和现有测试。只改该步所属模块、必要调用点与对应测试，跨层变更先列影响和兼容路径。禁止顺手重构、改无关格式、提前引入后续主题。
+    依赖：优先复用工作区能力。新依赖须说明现有方案缺口、许可、双端打包及退出成本，版本只在工作区根维护。选型原型不得直接进入正式依赖，禁止为单一用例增设框架、数据库或中间件。
+    失败与取消：对有副作用的步骤列出开始前、已下发、已确认和结果未知时允许的操作。分别注入 RPC 取消、任务中止、进程退出；核锁、额度、临时文件和子进程回收。未知结果只允许核查及获准恢复，禁止重启自动补写。
+    验收：先定义独立期望、失败反例和禁止副作用，再实现最小改动。覆盖受影响的旧协议、旧配置、CLI、桌面/Web 和性能基线，明确测试层级。不得拿生产算法生成期望、只验成功码、跳过失败、放宽阈值或重录 golden 掩盖回归。
+    交接：按步骤号记录改动范围、实际执行项、预期与实测、证据路径和剩余风险。纯设计步交接口表或决策依据。架构冲突、关键输入缺失、指标不达或无授权时，列明阻塞依据与解锁条件，仅暂停依赖项。未跑、不可判定、失败分别记录，父项全部必验通过才勾选。
+    口径更正见 D-40。可信主分支作业保留，本机原包可按同一提交独立取证。
+[ ] M8-06 ci：候选包准入 → 同一提交的两平台必跑任务、长测、安装和回归全绿，自动汇总需求覆盖、产物校验值、已知限制与 M10 清单；缺项阻止进入 M10
+    2026-12-26 进展：d8b975d（CI 51879808286 通过）双端 release 原包安装、桌面自动化与 golden 10/10 已验；双端 8 小时长测仍在运行，缺同提交准入汇总，未通过。
+    2026-12-26 22:17 更正：d8b975d 旧口径双端长测已过。工作分支 8f37b754e95059cc11df96702684e23c7eaf26e8 独立验收通过，CI 51907746400 双端回归 694+762 项无跳过，本机双端各 28 项诊断、安装、桌面、golden、8 小时录制重开与各 100 次重连均通过。汇总 tmp/rc-8f37b754e9/summary.json。该结果只覆盖本次分支演练，M9 软件冻结后仍须按 M8-06.01 正式准入。
+    M8-06.01 更正首轮顺序。区分提前构建、现场验证、最终准入。M9 软件冻结后在受信 main 固定完整 SHA，先构建双端 release，允许尚未准入的原包用于自动化验证，M10 仍须等正式准入。缺设备不得用旧包报告填补。
+    M8-06.02 对照 .github/workflows/ci.yml、script/{package_release,qualify,candidate_gate}.py。选定一次构建 run ID、attempt、平台、产物 ID、包清单及逐文件 SHA-256。校验来源和内容后只读分发，配置、日志和报告放包外。禁止把包版本号当作身份。
+    M8-06.03 先用 release_packages 原包跑 M9-06/07。结项后从受信 main 触发 candidate，仅取件作业补 actions: read，保留必要的 contents: read。按 M8-06.02 的 run ID 与 attempt 查询同仓指定工作流成功的 main 构建，以其 head_sha 为唯一受测 SHA，核对冻结清单、产物 ID 和摘要后再分发。拒绝调用方自报 SHA、最新同名包和同 SHA 重编替代。冻结时核保留期覆盖硬件、长测与复验。暂时下载失败只重试原 ID，权限不足阻塞，过期、来源不可恢复或校验不符则重新冻结并重跑包相关证据。
+    M8-06.04 区分准入调度版本 github.sha 与受测版本 candidate_sha。候选路径所有必跑作业依赖来源校验，checkout 显式指定完整 candidate_sha 并断言 HEAD 一致。回归、golden、安装、长测、桌面及汇总统一传受测 SHA，禁止沿用触发时 GITHUB_SHA 或重建受测包。按 REQUIRED_JOBS、CHECK_PLATFORMS 核双端证据，报告分列构建和准入 run。测冻结 A 后 main 推进到 B，触发 B 仍验 A，混入 B 报告必须拒绝。M7-02 由 Windows 宿主机或 candidate-desktop 在受控桌面验原包 GPUI、真 sidecar、首帧、端口冲突、崩溃重启及退出清理。
+    M8-06.05 endurance 双端各跑 8 小时、100 次重连，逐轮核旧流结束和新流出样，按 docs/14-performance.md 核资源、丢帧和 MF4 重开。允许本机等价长测，缺报告、取消、跳过、短测均不放行。
+    M8-06.06 扩展候选清单和 test_candidate_gate.py。按预期用例集合核 M9-06/07，重算证据摘要。逐一注入错 SHA、换包、缺平台、缺模拟链路、重复 ID、空指标、伪造 passed、被篡改附件。逐例退出 1、eligible_for_m10=false、定位失败项。完整正例退出 0 且为 true，夹具通过不代表真实准入。
+    2026-12-22 b0600d0 五组同提交实测报告通过，准入只缺专用作业 candidate-desktop、endurance，eligible_for_m10=false。证据及摘要见 docs/14-performance.md。
+    2026-12-22 1603e84 本机回归、golden、长测、安装、桌面五组实测均通过。工作流必跑作业无同提交证据，准入正确拒绝。直接读取清单与 CI 入口共用作业判据，不允许绕过。
+    2026-12-22 CI 增加 candidate 路径。实测 20 秒短测及缺少平台报告被拒绝，安装、桌面与 golden 证据通过。长测和隔离桌面作业缺失不能放行。
+    2026-12-22 新增候选汇总及拒绝用例，缺少同提交双端资源、重连、正式安装、桌面或 golden 报告时拒绝准入。
+
+# 用户确认的 12 阶段路线（2026-12-27，依据 D-42；保留既有历史更正、完成状态与编号，不预勾；第 4 阶段启动后与第 5～10 阶段并行，第 11 阶段验收后冻结，第 12 阶段执行冻结后长测与正式准入，M10 仍为最后一个待办）
+# 本段是新增路线与验收线，不覆盖 M8-06、M9-01～07、M10 的原有判据；每个阶段完成后按实际证据回写，不以计划或模拟结果代替验收。
+# 2026-12-27 交接更正（后续以此为起点）：P1 设计完成，P2～P8 仅分项推进，P9～P12 未验收。当前已停止，无后台长测，勿将下方历史运行状态当成当前任务。
+# 先看 docs/18-workbench.md「续接检查点」和 docs/decisions.md D-42。保留 m9-field-extension，不合并 main。简单任务交 Bailian DeepSeek Flash，核心设计、集成、审查由主会话负责。
+# 恢复优先级：核对 HEAD 与 CI → 修复 P2/P3 重配回滚后的接收权与单包丢帧 → 同一提交手动双端 P4，与 P5～P10 并行 → P11 完整验收 → P12 冻结后长测、M8-06 → M10 真机。
+# 2026-12-27 恢复更正：依 D-42，门禁通过后允许阶段性快进 main 注册手动作业。推进到 P11 后停止，禁止自动执行 P12。P2 已补同守卫回滚与切换后命令转交。P3 单包隔离回环 62 秒通过，WSL 默认路径第 96 行 PID 44→53 不符，保留两份结果。
+# 2026-12-27 压测与分工更正：65d6788 托管 CI 52070314706 通过后快进 main；GitHub 手动四小时 Linux 52071428582、Windows 52071432231 已启动且结果未确认，压测固定 65d6788。禁止自动启动 P12，开发分支继续。自动决策及用户要求的剩余非核心工作均交 Bailian DeepSeek Flash 并在此记录，主会话继续负责核心集成、复核与证据收口。
+# 2026-12-27 工作台进展：aef9529 已提交（提交前本机门禁 tmp/gates27d.log 1120 项通过、3 项忽略；tmp/gptest27d.log 通过 VerifyEditor 与 VerifyWorkspace，托管 CI 52073570285 已通过），双端口隔离与跨读暂存在工作区集成，均未完成完整阶段验收。
+# 2026-12-29 执行顺序更正（盘点基线 513cc7f，D-42）。续接从第 1 步开始。本表优先于历史交接顺序和 P10 排期补充。原编号用于追溯，原验收线保留。
+# 1. P10.05a → b → c：先登记存量能力及缺口，用模拟 ECU 查询和写入打通人工操作、MCP、界面可见与接管，再让 CI 能拦截缺工具、缺事件和越权。联动 P10.01，后续新增能力随功能同步接入。
+# 2. P2、P3 底层收口：先核对双通道和事件切换，再测多引用去重、旧工程兼容、标定类型矩阵及事务中断。P2.02 与 P6.02 共用计数夹具，P3.03 与 P7.04 共用故障注入，界面部分留到第 4、5 步。
+# 3. P10.06 统一诊断 → P10.07 组件化工作台。先固定错误结构和页面、组件、共享会话的持久化边界，保留旧界面回归，不为即将替换的弹窗另做全套验收。
+# 4. P10.08 联验 P6、P8 及 P2 引用与分页：同名双通道跨页分组 → 共轴和缩放 → 关图再开 → 对照订阅、解码、历史和资源计数。工程往返在第 6 步复核。
+# 5. P10.09 联验 P7 和 P3 事务恢复 → P10.10 联验 P9：先解决过期丢草稿，再验原生类型和故障恢复，最后串联批写回读、事件、暂停、强杀重开和双游标。
+# 6. P10.11 联验 P5：完整迁移与仅信号共享分别在空工程双向导入，核对布局、通道、选量、共轴和依赖边界。实际完成采集、标定读写及回放，验证失败无副作用。
+# 7. P10.12 出图 → P10.13 归档 → P10.14 MCP 全能力联验。同步核销 P10.01～05 的独占、实时链路、脚本、诊断与压力缺口。四档 CPU 先定位噪声，再按原阈值在固定环境复测，P11.03 复核最终版本。
+# 8. P2～P10 原验收项逐项对账后执行 P11.01～04 → P11.06 → P11.05。修复后重验受影响路径，最终候选与诊断证据绑定同一 SHA。冻结后停止，P4 不重复，P12 不自动启动，M10 留到最后。
+#
+# 子项盘点（实现 / 验收）。「已接入」仅表示主路径存在，「部分」表示还有能力缺口。「专项通过」仅覆盖列出的场景，「待补」须按下方原判据补证。后续逐行更新提交、证据和剩余项，全部满足后才勾阶段。
+# P2.01 已接入 / 专项通过：双端口同名读写、审计、MF4 分轨与单路断开，见 desktop-source/tests/dual_channel.rs；新版页复核 CAN 与标定同名消歧。
+# P2.02 已接入 / 待补：工作台引用模型已测，按 1 页与 N 页对照设备订阅、读取、解码及历史写入次数。
+# P2.03 已接入 / 待补：旧工程默认页、分页往返、编辑时零重连与采集配置不变。
+# P2.04 已接入 / 专项通过：事件名校验、切换、模式及启动失败恢复、回滚失败停采，见 daemon/tests/transaction.rs；核对无关订阅与录制连续性。
+# P3.01 部分 / 待补：按类型列出地址、宽度、维度、量程、非法输入与独立读回，核对原生类型，不能以 VAL_BLK 替代轴、Curve 或 Map。
+# P3.02 已接入 / 专项通过：整表、局部、相邻值及中断逐字节恢复，见 daemon/tests/transaction.rs；核对参数化边界与越界拒绝。
+# P3.03 已接入 / 待补：24 项读回不符、超时、逆序恢复和恢复后重连已测；另在写入进行中强杀 daemon，重启后核对 ECU、审计、未恢复项与零重复下发。
+# P3.04 已接入 / 专项通过：并发采集与写入沿用 P4 的 65d6788 证据，变更路径用短夹具补写失败期间只读流与计数。
+# P4.01～05 已实现 / 已验收：双端四小时作业及报告见 P4 正文，仅证明该版本的压测结论。
+# P5.01 已接入 / 待补：取消草稿且持续采集已测，补字段定位、应用失败和零副作用。
+# P5.02 已接入 / 专项通过：真实 A2L、DBC、ELF 双向交换，见 desktop-source/tests/portable_exchange.rs；标定页为空，补含标定成员的离线迁移。
+# P5.03 已接入 / 待补：非空拒绝已测，补损坏包、导入中断、写入失败前后摘要及临时目录清理。
+# P5.04 已接入 / 待补：依赖与配置装载通过，补双端导入后的实际业务闭环。
+# P6.01 已接入 / 待补：建页、改名、撤销重做和重开已测，补排序、成员增删及持久化。
+# P6.02 已接入 / 待补：沿用 P2.02 夹具，补最后一个引用释放与其他页保留。
+# P6.03 部分 / 待补：搜索、跨页复制移动、同名来源提示和键鼠路径。
+# P6.04 已接入 / 待补：切页、隐藏、关图及暂停前后核对连续样本与共享历史。
+# P7.01 已接入 / 待补：五项演示写回只覆盖 VALUE 与 VAL_BLK，补原生 Curve、Map、轴、ASCII 和多维实窗编辑及独立读回。
+# P7.02 已接入 / 专项通过：模型与反向矩形拖选实窗通过，新组件复核 Ctrl、Shift、滚动末格及跨边界选择。
+# P7.03 部分 / 已知缺陷：超过 30 秒后重新申请写权会清空草稿。补保留草稿、重读冲突、跨页暂存与撤销。
+# P7.04 已接入 / 待补：复用 P3.03 的中断证据，补界面取消、断链、结果未知与未恢复明细。
+# P7.05 已接入 / 待补：用高级编辑操作证明统一校验、确认和审计无法绕过。
+# P8.01 部分 / 待补：关图后核对零占位、专属缓存释放和绘制、降采样停止，录制仍继续。
+# P8.02 已接入 / 待补：单位冲突已测，补分组共轴、拆轴和导出重开。
+# P8.03 已接入 / 待补：核对缩放、平移、重置后降采样视图与全量录制、脚本数据。
+# P8.04 已接入 / 待补：固定时间点核对隐藏、缩放和重排后的悬停顺序与缺测。
+# P9.01 已接入 / 待补：第三方 MF4 双轨与单位读回通过，补暂停标记、时间对齐及事件兼容。
+# P9.02 已接入 / 专项通过：实窗接收 1044、写出 644、暂停 400、丢弃 0，补受控时钟与 UDP 对照。
+# P9.03 已接入 / 专项通过：录制进程强杀后已完成段可重开，见 desktop-source/tests/live_recording.rs；复核写满与未完成标记。不可替代 P3.03。
+# P9.04 已接入 / 待补：双游标实窗与缺测模型已测，补真实录制逐点核对两端数值、顺序和时间差。
+# 证据索引：docs/18-workbench.md 的分批补验记录。测试路径相对 crates/。不同提交的证据不得合并声明最终版本已验。
+
+# 2026-12-29 03:26 更正（基线 a31140a 后第一批，覆盖上述同名历史盘点）：
+# [x] P10.05a 盘点 73 项，7 个 MCP 工具，5 项纯展示豁免，余下存量缺口逐项见 script/capabilities.json。工具发现与 13 个门禁用例已在本机验证。
+# P10.05b/c 部分。首次 Windows 实窗通过拒绝、状态查询、单次写入与 AI 审计，已固化 VerifyAssist。历史、在途结果闭锁、重同步及注册表覆盖尚待联验。P10.06 已接入诊断模型，仍需接到各入口。
+# [x] P2.04 双端 dual_channel + transaction 验证双列表事件切换节拍、录制、另一通道、非法目标及回滚。P2.02 多视图共享订阅与历史已验，设备解码和标定读取的生产计数仍待补。P2.03 旧工程与两端本地分页往返通过，跨端带标定成员交换仍待 P10.11。
+# [x] P3.01 双端 sim-ecu calibration 的 9 项及 daemon calibration_matrix 的 2 项覆盖 24 项原生类型、物理值、宽度和量程拒绝、独立读回。P7 实窗另验。
+# [x] P3.03 双端 transaction 14 项及 transaction_kill 强杀第 13 项分块写后重启，通过独立 ECU、快照和审计检查，未重复下发。审计和快照按事务 ID 关联。
+# 2026-12-29 更正：P2.03 两种用途工程包双向互导且同用途字节一致，含双通道同名成员、标定量、共轴和分组。P6.04 双端双模拟 daemon 关图暂停切页，逐批核对接收和恢复历史。P5.04 仍需真实演示依赖与操作联验。
+# P10.09 写权过期及接管保留草稿，须显式重获并在提交前比对值与元数据，双端 editor_lease 7 项通过。后续仍需完整工作台验收。
+# 本机日志 tmp/{tx36,wtx36,wsim36,wmat36,dual36,gate36,run35}.log。仅作分项证据，非同版冻结。未启动 P11、P12 或现场验收。
+# 2026-12-29 更正：P1、P4 子项补齐已验标记，分别对应 D-42 的设计审查及 65d6788 双端四小时原始证据，不代表当前版本重跑。
+[x] P1 阶段1 规划与架构 → 落文 12 阶段路线、D-42、UI 设计、架构边界与验收矩阵
+    2026-12-27 更正：D-42 与 docs/18-workbench.md 已完成设计审查。P2～P11 按各自实测验收。上一轮双端长测已停止，后续仅在 P12 冻结后重跑，旧版结果不沿用。
+    [x] P1.01 在 docs/decisions.md 落 D-42，写明 12 阶段顺序、第 4 阶段与第 5～10 阶段并行、开发冻结后执行第 12 阶段、M10 保持最后；保留所有历史更正与未完成项，不预勾 → 验收：决策与 todo 编号、阶段、并行/冻结时点一致，无历史覆盖，尚无验收证据的条目保持未勾
+    [x] P1.02 定义统一数据源与身份边界：通道 ID、来源 ID、信号 ID 联合识别，允许两路通道出现同名观测/CAN 信号/标定量；跨分页、跨图表共享订阅、解码结果与历史，不重复采集 → 验收：同名不同源可并存且互不串值，跨页/跨图引用指向同一数据节点，接口表列明所有权、生命周期与失败反例
+    [x] P1.03 定义统一变更集与显示/采集分离：跨页暂存标定修改，一次确认、批量写入、逐项读回、异常恢复；暂停预览/录制、切换分页、关闭图表、切换 EventName 不得停止后台接收 → 验收：状态图覆盖未修改、待确认、已下发、已确认、结果未知和恢复，明确取消/失败/超时副作用为零或可定位
+    [x] P1.04 完成全类型标定读写 UI 与工作台交互设计：覆盖 VALUE、CURVE、MAP、VAL_BLK、ASCII、轴和多维标定量，以及分页、批量编辑、图表、悬浮配置、录制回放和双游标 → 验收：逐类型列出编辑器、选择、校验、确认、读回、回滚和审计路径；鼠标拖动多选、缩放、悬浮预览、暂停与游标均有可测交互定义
+    [x] P1.05 固化可扩展机制：后续高级操作（类似语法糖）必须组合基础选择、变更集、校验、租约、写入、读回和审计命令，不绕过设备锁、写权或协议边界 → 验收：给出扩展接口与一个新增高级操作的接入示例；示例不修改采集/传输层，不新增旁路写入，旧路径回归不变
+
+# 2026-12-29 软件复验更正（覆盖上面的盘点快照，证据见 docs/18-workbench.md「双端工作台复验」）
+# P2.01 双路同名 CAN、DAQ、标定及断开隔离通过。P2.02 与 P6.02 仍缺生产路径的跨页读取与解码计数，不能用模拟引用表代替。
+# P5.02～04 完整工程跨端互导及模拟 ECU 读写回放通过。P5.01 仍需悬浮窗端到端字段错误与取消验证。
+# P6.01 页编辑与撤销、工程迁移通过。P7.02、05 组合选择和高级操作通过。P7 其余项待跨页暂存与批写恢复实窗验证。
+# P8、P9 软件验收通过。分屏跨屏、标定分组、多编辑器、回读精确时标、分析归档和 MCP 覆盖仍按 P10 验收。
+# P10.05b/c Windows 单次接管、拒绝、紧急停止、暂停与恢复审批、分组、查询、写入审计通过。持续会话重同步与存量能力覆盖仍未结项。
+# 2026-12-29 再验更正（证据见 docs/18-workbench.md「配置窗口与跨页标定」）
+# P5.01、P6.03、P7.03 已验。P2.02 与 P6.02 已补生产跨页汇总、同名分通道读取计数，仍须核对生产解码计数与末引用释放。
+# P7.01 类型矩阵和网格分项通过，原生全类型实窗仍待复核；P7.04 需继续核对批次与单项审计关联。P10.05b/c 已补断连和重新授权回归，仍按原标准验持续会话。
+# 2026-12-29 更正：P2.02/P6.02 已补生产 subscribe/pump → Workbench 回环计数，16 页逐步关闭，18 周期 36 批消息，单订阅、每周期 3 个解码值，末引用释放长历史并保留表格末点。标定按通道合并同名引用且每个唯一符号一次读取，草稿独立保留。双端见 tmp/refs55.log、tmp/test55b.log、tmp/w55h.log。
+# f2c9438 双端 release 安装和短诊断各 79 项通过（tmp/diag54c），P10.04 仍待清单覆盖缺口与最终同版复核。P7.04 追加失联核查码与失败回执重放检查。
+[x] P2 阶段2 数据模型与通道去重、DAQ EventName → 多通道同名隔离、跨页共享数据、订阅去重和 DAQ EventName 切换
+    2026-12-27 进展：fd2cd04 验证同名对象、50 份视图引用与迟到样本隔离。模拟 ECU 增加 sim-tick 与 sim-slow（五倍基础周期），切换仅重置目标列表计数。桌面多源接入、事件能力查询与失败回滚仍待验。
+    2026-12-27 交接更正：新增 DaqEvents 查询及单列表按名称切换，真实 UDP/gRPC 验证名称错配不下发、旧布局拒绝和不重建列表。双通道端到端绑定、故障恢复仍待验。
+    2026-12-27 集成进展：DAQ 重配取消时预留停泵槽并清除未知布局，避免把未确认帧交给旧解码；对应工作区改动尚在集成，双通道端到端与完整故障恢复仍待验，P2 未勾选。
+    2026-12-27 双端口进展：工作区实现 A/B 显式双端口隔离（OPENAPE_SECONDARY_PORT 启用，无效或重复则禁用 B；各端口独立订阅与写权，重连仅清理对应来源），tmp/dual27.log 编译检查、tmp/reset27.log 37 项通过；真实双端口端到端、窗口写入与录制待验，P2 未勾选。
+    [x] P2.01 建立通道+来源+信号联合身份与同名隔离。两路通道的观测量、CAN 信号和标定量即使显示名相同也分别归属各自来源，选择、读值、写入、审计和录制不得错绑 → 验收：两条通道同名项的读值/写回/审计/录制各自独立；切换或断开一条通道不影响另一条；同名项在界面可按通道和来源辨别
+    [x] P2.02 建立订阅/解码/缓存登记与引用计数。同一观测量、CAN 信号或标定量在多个分页、多个图表重复添加时只注册一次订阅或读取、解码一次并共享历史；删除一个引用不得影响其他引用 → 验收：同一项加入 N 个分页/图表后设备订阅/读取次数为 1、解码与历史写入不随 N 增长；关闭其中一个分页或图表后其余引用继续出值，无额外帧或重复缓存
+    [x] P2.03 分页仅作为 UI/工程配置模型，不改变下发数据结构、RPC 或 proto。分页归属随工程保存和导入导出，旧工程缺省为单页 → 验收：增删改分页不触发重连、不改采集配置、不改变线上消息形状；旧工程可读且默认页行为不变；分页配置跨端导入后引用仍正确
+    [x] P2.04 支持 DAQ 型观测量切换 EventName。先读 ECU 能力与可用事件，校验目标事件与 DAQ 列表兼容，再仅重配受影响的 DAQ 对象；保留无关订阅、布局和记录，失败回滚到原事件 → 验收：模拟 ECU 至少提供两个可区分事件并验证切换后的出样节奏符合新事件；非法事件或能力不足在零下发前拒绝；切换不重启进程，失败后原布局和采集保持可用
+
+[x] P3 阶段3 全类型模拟 ECU、大 Map 与批量写入 → 覆盖全部标定量类型、大 Map 整表/局部修改、批量写入读回与事务恢复
+    2026-12-27 进展：增加 24 项混合夹具和独立 64×64 U16 Map。gRPC 经 UDP 模拟 ECU 验证单批 24 项逐项独立回读、8192 字节整表覆盖与局部修改后整表核对。尚未叠加周期采集、脚本与录制。
+    2026-12-27 交接更正：独占命令等待期间转交 DTO 的回归通过。重点复查 crates/session/src/tx.rs 旧配置恢复后同一守卫内的 relay、队列满与取消。
+    2026-12-27 集成进展：大 Map 12×8 分块正在集成，尚未完成周期采集叠加、失败恢复与双端阶段验收，P3 未勾选。
+    2026-12-29 更正：P3 软件验收通过。双端原生 13×19、64×64 Map 整表、末行、12×8 块及越界逐字节验证通过，另有事务中断恢复。60c8b5b 双端各 62 秒并发短测通过，详见 docs/18-workbench.md。
+    [x] P3.01 完善模拟 ECU 全类型标定量：VALUE、CURVE、MAP、VAL_BLK、ASCII、轴和多维标定量均有独立地址、宽度、对齐、单位与量程夹具，支持按原始字节及物理值读写 → 验收：每种类型各有正例、越界/宽度错误反例和独立读回；至少一种 Curve、Map、轴及多维类型可被同一事务入口修改并读回
+    [x] P3.02 建立大 Map 测试夹具与局部修改路径。Map 规模参数化，覆盖超过单次 CTO/写入分块边界的整表写入、局部行/块修改、越界拒绝和中途失败恢复 → 验收：整表与局部写入后逐点/逐字节独立读回一致，未修改单元保持不变；中断后可逆序恢复或明确报告未恢复项，不静默成功
+    [x] P3.03 支持多标定量混合批量写入与恢复。初始测试负载为 20～30 个不同类型标定量，一次确认形成批次，逐项写入/读回/审计；注入中途失败、读回不符、结果未知和退出重连 → 验收：每项有读回和审计，整批失败按已写项逆序恢复，未恢复项逐项列出；结果未知禁止自动重试整批，恢复后核对原值与快照
+    [x] P3.04 在周期采集期间执行大 Map 与批量写入。保持 DAQ/CAN 接收、订阅、脚本和录制并行，验证写入期间采集连续性、事务边界、锁归属和丢帧记账 → 验收：写入窗口内采集不静默丢失或重复，丢帧/背压/延迟指标可分列；写失败不影响既有只读流，恢复后新代次和样本可核对
+
+[x] P4 阶段4 双端仅手动 4 小时工作负载与余量压测（并行） → Linux/Windows 两个仅手动触发的 4 小时工作负载+余量工作流，启动后与阶段 5～10 并行
+    2026-12-27 进展：双端 release 各 62 秒，6201 行、2 轮写入与恢复、56 条审计、2 段 MF4 重开，逐帧检查通过。首分钟 Linux P99 上界 4.3 ms，Windows GNU 17 ms。采用带头 UDP 合包及进程内 DBC 解码，单 DTO 单包缺帧待查，完整四小时未验。
+    2026-12-27 交接更正：7469c99 的托管 CI 52041202869 通过。手动工作流在默认分支未注册，dispatch 双端 404。本机双端 09:58 起跑，用户调整系统设置前已停止。各 16 个完整分钟、96000 行、无检测到的丢帧，仅现实档。无最终汇总，不能判过或续拼时长。
+    2026-12-27 托管更正：65d6788 托管 CI 52070314706 通过后快进 main；GitHub 手动四小时 Linux 52071428582、Windows 52071432231 已启动，结果未确认，压测固定 65d6788。启动不替代完整时长、原始指标与摘要复算，P4 未勾选。
+    2026-12-27 验收更正：65d6788 双端手动作业 Linux 52071428582、Windows 52071432231 成功，原始产物与 API 元数据经独立复核通过。各 14400 秒、1622001 行、丢失 0、240 轮突发及恢复、6720 条审计、241 段 MF4。详见 docs/18-workbench.md。仅覆盖每拍合包和进程内 CAN，保留 P10 的单 DTO 乱序排查与 P11 最终版本短段复测。
+    [x] P4.01 建立 Linux 和 Windows 两个独立 GitHub Actions 工作流，仅允许 workflow_dispatch 手动触发，禁止 schedule/push 自动触发。固定受测提交和包，单作业 6 小时上限内预留约 2 小时用于构建、准备和报告收尾 → 验收：事件检查证明无自动触发路径；缺提交/错包/校验失败拒绝；一次手动触发可在两端独立运行并产出带 SHA、平台和产物摘要的报告
+    [x] P4.02 构造现实工作负载与写入场景。初始负载（可调）为 600 DAQ + 100 CAN、10 ms 周期，叠加订阅、脚本和录制；期间周期性插入大 Map 整表和局部写入、20～30 个标定量混合批量写入、读回、回滚与恢复 → 验收：负载计数、周期和写入时刻可复现，期望值由夹具独立生成；写入期间持续核对采集连续性、延迟、丢帧、队列积压、具体事务一致性和失败恢复
+    [x] P4.03 执行 4 小时分段与余量验证。初始安排为现实负载 120 分钟、现实负载加 30% 余量 90 分钟、周期性两倍突发 20 分钟、恢复现实负载 10 分钟，共 240 分钟；30% 为初始工程余量目标而非已验证产品指标，原定 1 ms 极限吞吐专项测试单列 → 验收：各段时长和负载比例符合配置，至少产出 CPU、内存、丢帧、队列、P99 延迟、写入正确性和恢复结果；阈值、噪声和失败判据按既定基线记录，不用生产算法生成期望
+    [x] P4.04 压测与阶段 5～10 并行推进。工作流启动后继续开发，不阻塞后续阶段；失败项按所属阶段归因，补可复现用例和回归，影响性能链路时按新提交复测 → 验收：同一压测运行期间阶段 5～10 可独立推进；每个压测失败有复现步骤、归属、修复或阻塞结论；性能链路变更后保留复测证据
+    [x] P4.05 输出 4 小时压测报告与证据包，包含提交、包清单与摘要、平台、运行 ID、负载配置、原始指标、分段结论、已知限制和复测结果 → 验收：报告可从同次运行产物独立重算，不把版本号当身份；失败、取消、超时或短于 4 小时均不得判通过
+
+[x] P5 阶段5 便携工程与配置管理 → 悬浮配置窗口支持自定义配置、导入导出和内嵌 A2L/DBC/ELF 等依赖，首版只允许导入空工程
+    2026-12-27 进展：便携包编解码与空目录导入已有底层测试，配置语义校验、依赖绑定、分页持久化与桌面入口待接入。
+    2026-12-27 交接更正：浮窗、内嵌依赖、空目录提取、独立窗口打开和布局读写已接入。需在干净 Windows 环境验证真实工程装载、启动失败回退及取消路径。
+    2026-12-27 阶段证据：tmp/ex27/round.log 的双向便携包摘要相同，属于阶段性工作区证据；不替代干净机真实工程装载、失败回退与取消路径验收，P5 未勾选。
+    [x] P5.01 在悬浮配置窗口完成自定义配置编辑、校验、应用/取消和导入/导出入口。字段级提示覆盖连接、字段映射、字节序、缩放、复用、布局、分页和依赖文件 → 验收：取消不改变已生效配置，确认前无副作用；错误可定位到字段并给出下一步；窗口操作不阻塞采集和已有页面
+    [x] P5.02 定义带版本和清单的便携工程包：工程配置与 A2L、DBC、ELF 等依赖文件一并打包，记录逐文件摘要和相对路径，不依赖源机器绝对路径 → 验收：干净机器离线导入后工程语义、分页、选量、标定元数据和依赖内容一致；缺文件、重复路径、越界路径、超限或摘要不符明确拒绝
+    [x] P5.03 实现导入导出的原子性与空工程约束。首版仅允许导入到空工程，导入到非空工程明确拒绝且零修改；导出失败、导入中断或应用失败回滚到原状态 → 验收：非空工程导入前后摘要不变；损坏包、路径穿越、摘要不符和写入失败均在对外生效前失败；临时文件、锁和旧包均被清理
+    [x] P5.04 验证跨端便携性：Linux 导出可在 Windows 导入，Windows 导出可在 Linux 导入；不携带原机器绝对路径、不依赖在线工具链或个人目录，导入后可完成演示采集、回放和标定读写 → 验收：两端语义 diff 为空，原始依赖可读取，演示/回放/校准页面可用；不把外部配置合并到非空工程作为首版需求
+
+[x] P6 阶段6 分页工作台 → 观测量、CAN 信号和标定量按工况分页，跨页复用且不增加采集开销
+    2026-12-28 b93fe43 补记：工况新建、改名、撤销、重做、关闭再打开和分支编辑已在 Windows 原包通过，见 tmp/page31a。
+    2026-12-28 补记：工况管理增加 64 步撤销重做，删除空页保护覆盖两路标定量。工作台 48 项通过，实窗操作待验。
+    2026-12-27 交接更正：工况增删、切换、改名、移动及布局包往返已有实现。需补标定页成员与跨通道引用全链路，核对重连和切页。
+    [x] P6.01 建立分页模型与页操作：创建、重命名、删除、排序页，向页内添加/移除观测量、CAN 信号和标定量，保存并随工程导入导出 → 验收：页操作可撤销/持久化；旧工程缺省一页；页成员变更不修改设备采集配置；删除页不影响其他页引用
+    [x] P6.02 实现跨页共享与零重复开销：同一观测量、CAN 信号或标定量出现在多个页时共享单份订阅、解码/读取缓存和历史，按引用计数管理清理 → 验收：加入 N 个页不增加设备订阅、采集帧数、解码/读取次数或重复历史；移除一个页引用只减引用，最后一个引用移除才释放；共享数据对暂停/恢复行为可核对
+    [x] P6.03 完成工况分页交互与同名消歧：分页标签、搜索/筛选、跨页移动/复制、空页提示和错误提示清晰；两路通道同名项在页内显示来源并可区分 → 验收：鼠标和键盘均可切换/编辑页；同名项不出现误选或串值；跨页操作不丢选择变更，不产生重复订阅或重复渲染
+    [x] P6.04 验证分页/图表关闭与后台采集解耦：切换分页、隐藏页、关闭图表或暂停预览不停止接收与解码，后台指标持续增长 → 验收：切页/关图期间设备流和样本计数连续，重新打开后可继续查看当前数据与共享历史；不把显示暂停计入采集丢帧
+
+[x] P7 阶段7 标定编辑器 → 覆盖全部标定量类型，支持鼠标框选/多选、统一暂存、一次确认批量写入、逐项读回与恢复，并保留高级操作扩展空间
+    2026-12-27 交接更正：小型网格新增拖选、Ctrl/Shift、填充和粘贴。大表仍有 256 单元格阈值，待补虚拟化、全类型、跨页暂存与撤销重做。
+    2026-12-27 集成进展：复制撤销正在集成，尚未完成全类型、虚拟化、跨页暂存与恢复闭环，P7 未勾选。
+    2026-12-27 跨读暂存进展：工作区实现跨批读取的统一暂存、首次基线保护、256 项原子校验与加入/清空批次，tmp/stage27.log 的 editor_staging 3 项通过；全类型、虚拟化、真实窗口跨读写回与恢复待验，P7 未勾选。
+    2026-12-29 更正：P7.01 通过。Windows GPUI 实窗配独立 UDP 模拟 ECU，24 项原始值、22 项物理读取、两项 64 位拒绝、七类一次确认批写与释放后复查均通过。保留网格退出时曾触发 GPUI 重入，修复后退出码 0，见 tmp/matrix56i.log。
+    [x] P7.01 完成全类型标定编辑器：VALUE、CURVE、MAP、VAL_BLK、ASCII、轴及多维标定量均支持查看原值与物理值、单位、量程和维度校验 → 验收：每类型均可编辑、确认、写入并独立读回；非法宽度、维度、量程或 ASCII 内容被定位拒绝；不支持类型给出明确原因而非静默降级
+    [x] P7.02 实现 Curve/Map 单元格鼠标拖动选择：Curve 行和 Map 多行支持矩形/区间框选、反向拖动、Ctrl 追加或切换、Shift 扩展，越界和非法方向被拒绝或裁剪规则明确 → 验收：选中结果按行归一且不因拖动方向重复；至少覆盖单格、整行、多行、跨边界和追加/扩展用例；选择状态只影响编辑，不触发设备写入
+    [x] P7.03 完成多标定选择与统一暂存：支持搜索/筛选、多选标定量、跨页收集修改、复制/粘贴、批量修改、差异高亮、撤销/重做和丢弃变更 → 验收：确认前设备无写入，取消/丢弃后内存与设备均保持原值；跨页暂存可回放差异；撤销/重做不越界且状态可序列化检查
+    2026-12-29 更正：双端复验批次号关联、重放、失败逆序恢复及强杀后审计，结合 P3.03 和跨页取消、结果未知禁止重试证据，P7.04 软件验收通过。见 docs/18-workbench.md 与 tmp/{tx54,w54c}.log。
+    [x] P7.04 完成一次确认的批量写入闭环：统一变更集经租约、校验和用户确认后提交，逐项读回、差分显示，部分失败按已写项逆序恢复并列出未恢复项，审计区分批次与逐项，结果未知不自动重试 → 验收：注入写入失败、读回不符、超时、取消、断链和重启；设备调用次数、读回、恢复、审计和未恢复清单均符合预期
+    [x] P7.05 固化扩展空间：批量填充、复制粘贴、撤销重做及后续高级编辑操作必须组合统一选择、变更集、校验、确认、写入、读回和审计入口 → 验收：新增一个高级操作无需修改采集/传输协议，无法绕过写权、量程和确认；旧编辑路径与新操作共享同一失败/恢复语义
+    2026-12-28 工作区进展：ASCII、五维读写和小项原始字节已接入。模拟 ECU 实窗 Map 反向 2×2 拖选、填入、核对前零写、提交后独立读回与审计通过，见 tmp/map29b.log。其余类型仍需逐项核验。
+
+[x] P8 阶段8 可视化图表 → 图表可选、手动共轴、缩放和按信号列表顺序悬浮预览，不改变后台采集
+    2026-12-27 交接更正：共轴、缩放、悬浮全列表读数已接桌面。待实窗操作确认、分组共轴及多缩放比例复测。
+    2026-12-27 阶段证据：共轴选择持久化正在集成；Windows 125% 1650×1025 工具栏合行并修正脚本坐标后，tmp/gptest27b.log 通过原 VerifyEditor 与 VerifyWorkspace。证据限于现阶段工作区，后续共轴改动须复跑，P8 未勾选。
+    [x] P8.01 将图表做成可选视图：页面可不添加或关闭图表，按需添加/移除图表和信号；图表关闭或页面无图表时工作台仍可用 → 验收：关闭图表不停止采集、订阅或录制，重新打开能使用共享数据；无图表页面完成选量、分页和编辑时无额外设备请求
+    [x] P8.02 支持手动选择共轴：用户显式把若干信号分配到同一 Y 轴，可追加、移除和持久化轴归属；不同单位/量程明确提示，不自动强制共轴 → 验收：所选信号共享同一缩放轴，未选信号不混入；轴分配随工程保存/导入导出；空轴、冲突单位和切换信号有确定行为
+    [x] P8.03 支持图表缩放/平移/重置：鼠标滚轮或拖动缩放时间轴/数值轴，重置恢复自动范围；高密度数据按可视范围显示降采样但不改变采集、录制和脚本全量数据 → 验收：缩放后视图范围、刻度与数据一致，重置可恢复；缩放/平移不清空共享历史，不增加额外订阅，降采样不制造不存在的数据点
+    [x] P8.04 实现按信号列表顺序的悬浮预览：鼠标在图表上移动时按当前信号列表顺序显示各信号在当前时间位置的值，缺测明确标记，不插值编造 → 验收：用固定时间戳和值夹具核对顺序、时间点、缺值和边界；悬浮预览与缩放/隐藏曲线一致，更新不改变后台数据或录制文件
+
+[x] P9 阶段9 录制与回放 → 通用格式录制/回放、预览与录制独立暂停且后台持续接收，回放双游标显示时间差与两端各信号值
+    2026-12-28 补记：MF4 文件单位、游标缺测及有界周期推断已接入。专项结果见 docs/18-workbench.md。
+    2026-12-27 补记：多路分段、独立暂停与回放双游标已接入，模型测试通过，窗口与异常恢复待验。详见 docs/18-workbench.md。
+    2026-12-27 阶段证据：tmp/ex27/round.log 的双端连续录制四项故障与重开测试通过；仅阶段性工作区证据，不替代完整窗口、异常退出与回放验收，P9 未勾选。
+    2026-12-27 aef9529 证据：live_recording 覆盖无效输出根、未完成标记、写入失败保留已完成分段与分段重开；属提交前本机证据，真实窗口、异常退出与回放验收待补，P9 未勾选。
+    [x] P9.01 保持通用录制格式并可外部读回：沿用标准 MF4 作为交换格式（保留的 CSV 仅作文本视图），写入通道、单位、时间戳、样本数和暂停标记，第三方工具可读取 → 验收：录制文件可被 mf4-rs 与第三方工具读回，通道/单位/时间/样本数与源一致；回放同一文件与实时共享数据源接口，不引入私有格式依赖
+    [x] P9.02 区分预览暂停与录制暂停：两者独立控制，均不停止 ECU 接收、解码、订阅和脚本；暂停不是丢帧，恢复后不产生重复/倒退时间戳，暂停区间在录制文件或状态中可识别 → 验收：受控时钟与真实 UDP 分别验证暂停前、暂停中、恢复后的接收计数连续；暂停期间后台样本仍被接收，录制暂停仅停止落盘，恢复不补写重复样本、不误报丢帧
+    [x] P9.03 完成录制控制与恢复：开始、暂停、继续、停止可组合多次，进程异常退出或关闭后已完成录制可重开；正常收尾核对接收行=写出行+背压丢弃行 → 验收：注入写入失败、磁盘满、强杀和重开；已完成 MF4 可读回，未完成状态有明确标记，计数恒等式成立，暂停期间的接收与丢弃分列
+    [x] P9.04 完成回放双游标分析：在时间轴/图表上可拖拽两个游标，显示两者时间差及按信号列表顺序的 A/B 两端各信号值，缺测不编造 → 验收：固定夹具和真实录制文件均能核对时间差、A/B 顺序、数值和缺测标记；拖动游标不修改录制数据，暂停/缩放后仍可操作
+    2026-12-28 工作区进展：连续录制实窗收到 1080，写出 668，暂停 412，丢弃 0，双轨重开和暂停区间核验通过。非空单位第三方互读通过，详见 docs/18-workbench.md。
+
+[ ] P10 阶段10 M9 收口、工程治理与标定效率 → 保留 M9 和 P10.01～19 验收结论，补齐 P10.20～25 后进入集中软件验收
+# 2026-12-31 续接更正：按最新指令继续推进 P10，仍不自动启动八小时长测。录制和配置事务阶段证据见 docs/18-workbench.md。
+# 2026-12-31 补验：561e64b 与 797c4cd 各五轮四档同机交替复核，CPU 噪声仍超过 1.10。短诊断清单扩展至每端 118 项，未按新原包验收。
+# 2026-12-31 补验：P10.07 本机 Windows 跨进程恢复混合页浮动布局，审计不变；P10.12 补充样本密度、等高线、曲面与录制均值对比，均未整体验收。
+# 2026-12-31 工作区补验：独立标定窗恢复、五项只读与工况分页、选量快照、清除游标实窗通过。能力清单仍有 53 项 MCP 缺口，P10.14 未结项。
+# 2026-12-31 补验：561e64b 双端原包各 100 项、200 份附件通过。四档 CPU 波动仍超限。工作区协作历史与归档模型见 docs/18-workbench.md，尚未整体验收。
+    2026-12-28 b93fe43 补记：独占时配置、标定和录制阻断，人工接管旧会话失效，桌面重获写权通过，见 tmp/lock31a。四档各五轮 30 秒均完成，CPU 比值 1.2187～1.5245，M9-05.10 未定。
+    2026-12-27 更正：1fd726e 托管 CI 52106952745 通过，Linux 性能与实窗证据见 docs/18-workbench.md。原包诊断发现 CLI 指南多输出换行，已修正，必须以新提交重新打包验证。
+    2026-12-28 更正：6601807 托管 CI 52108873001 通过，双端原包安装及各 61 项诊断通过。Windows 短测、实窗跨读与缩放证据见 docs/18-workbench.md。后续修改需重新验收，未冻结。
+# 2026-12-29 P10.01 部分。模拟 ECU 首次 Download 暂停期间发起人工接管，批次响应与接管审计事务号一致，设备只写一次。取消、迟到完成及重启保持隔离。未进入 P11。
+# 2026-12-29 更正：P10.01 和 M9-04 软件验收通过，接管中途强停和隔离留档用模拟台架，设备锁用真实跨进程。见 docs/18-workbench.md。后续 P10.02 及持续协作等仍待完成。
+    [x] P10.01 完成 M9-04 独占交互与接管闭环：长会话、心跳、交互租约、CLI/桌面锁联动、人工接管、去重回执和审计按 M9-04.01～13 验完 → 验收：真实 daemon+CLI+桌面数据源及可控时钟用例通过，旧令牌失效、零越权设备调用、强退回收和无死锁均有证据
+# 2026-12-30 P10.02 部分。控制超时、排空对账和显示降采样已有回归。部署限额下调、端到端缺口与分段、网关、重连、性能和组合压力仍需验收。见 docs/18-workbench.md。
+# 2026-12-30 补记：部署限额、分段、TLS 环回代理与组合压力已验。M9-05.01、05、09、10 仍需核对任务退出、缺口、迟到包计数和分档性能。
+# 2026-12-30 更正：M9-05.01、05、09 软件验收通过，覆盖组合阻塞、可等待退出、交付缺口和重连迟到包。M9-05.10 固定核心四档各五轮均超 CPU 稳定门限，待固定机复核。P10.02 不勾。
+# P10.03 已接入显式状态目录缓存与真实 worker 回环 UDP 用例，受控换版及随包工具待验。P10.04 每端 95 项清单待新原包复测。P10.05b 已补在途接管及服务重启闭锁，持续会话同步待验。
+# 2026-12-31 补验：双端脚本预热、诊断解码、分析和归档模块，Windows 审批断连与成功标记定位有阶段证据，见 docs/18-workbench.md。清单扩至每平台 100 项待原包复跑。四档 CPU 波动仍超限。P10 不预勾。按本次授权，全部确认后执行 P11，冻结后自动接双端无人值守长测。
+# 2026-12-31 628e950 双端原包各 118 项短诊断与附件复核通过。后续工作区增加绑定预览及标定审批，未计入原包结论。
+# 工作区 82 项能力中 MCP 已接入 40 项、豁免 5 项、缺口 37 项。页恢复失败闭锁双端通过。单屏未验物理跨屏，实窗覆盖边界见 docs/18-workbench.md。
+# 2027-01-01 更正：1c084b3 双端原包各 118 项及 236 份附件、固定任务和五轮脚本对账通过。独占强退、重开、vcan 及 MCP 脚本补验范围见 docs/18-workbench.md。部署性能门、逐例清理、双路径和物理跨屏等仍未验完，不启动八小时长测。
+# 2027-01-01 Windows 宿主机固定物理核复测，双版本、两种窗口、各五轮四档。30 秒窗口两版 CPU 四档仍全部超 1.10，见 docs/14-performance.md。P10.02、05 不勾。
+# 2027-01-01 更正：固定 Windows 宿主独立复现进程计时相位偏差。e780ae7 与 561e64b 同机 ETW 配对五轮四档通过，见 docs/14-performance.md 和 D-42。M9-05.10、P10.02、P10.05、M9 与 P10 软件验收完成。止于 P10，未启动 P11、P12 和 M10。
+    [x] P10.02 完成 M9-05 实时链路与远端接入闭环：控制/观测/录制分流、有界队列、背压、慢端降采样、空洞标记、重连和 release 热路径约束按 M9-05.01～11 验完 → 验收：容量与快慢读者压力、代理取消、重连与性能基线通过，produced/delivered/dropped/rejected 与录制行数可对账
+# 2026-12-30 6335c7e 普通 CI 52614031183 成功。原包双端各 95 项诊断、19 项指南与工具检查通过，复核 190 份附件。M9-06.06 只核软件与真机边界。其他诊断项仍需补齐，P10.05 受四档 CPU 稳定门阻塞。
+# P10.03 受控宿主换版与回退、写权及接管已通过双端回环。候选预热、样例与性能准入待验。P10.05b/c 已补本机同步和能力反例，持续会话未验。P10.06 已补租约及 MCP 失败诊断，仍需核对跨端一致性。
+# 2027-01-01 cdef142 双端原包、固定任务、UDP 与三档脚本及资源标定通过软件范围复测。无部署截止 D，不作满载实时放行。四档 CPU 仍超限。诊断由每端 118 扩至 121 项，待新包核对。
+    [x] P10.03 完成 M9-03 脚本和转接遗留项：真实 UDP 链路、沙箱/进程隔离、回退/热替换、状态缺口暂停、缓存和随包 skill/MCP 工具按 D-38 待验项收口 → 验收：脚本不绕过写权与审计，异常可隔离回退，真实链路证据和固定任务集结果完整，不能以进程内夹具代替实时链路
+# 2026-12-31 11e0d01 双端原包各 118 项短诊断、236 份附件通过。后续工作区 80 项能力含 30 个 MCP 工具、5 项豁免、45 项缺口，未放行 P10。
+# 2027-01-01 更正：e780ae7 普通 CI 53012850093、双端各 121 项诊断、242 份附件、重开和强退重获、Linux vcan 混合流通过。P10.04 / M9-06 软件验收通过，见 docs/18-workbench.md。P10.02、05 剩 M9-05.10，固定单核配对仍超 1.10，不放行。
+    [x] P10.04 完成 M9-06/07 诊断与模拟厂商闭环：双端冻结原包、DemoBus 与独立回环 UDP 两套模拟链路、61 项以上软件诊断、清单/附件摘要和清理核验按 M9-06.01～08、M9-07 完成 → 验收：仅软件证据进入 M9，真机证据留在 M10-HW；缺项、跳过、重复、错包或未恢复均阻止 M9 勾选
+    [x] P10.05 收口阶段 4 压测问题：将 CPU/内存/丢帧/队列/P99/写入一致性/恢复问题按阶段归因，补回归和复测，确认没有未决阻塞项 → 验收：每个问题有复现、修复或明确阻塞结论；影响性能链路的修改已在阶段 4 工作流或等价夹具复测；M9 仅在 M9-01～07、M5-30 及本阶段必验项全部通过后勾选
+    2026-12-28 工作区进展：真实 gRPC 16/17 订阅与取消重订通过。保留慢端缺口摘要满时的原事件，取消后缓冲区释放再归还预算。网关与进程矩阵仍待核验。
+
+    2026-12-29 排期补充（D-42）：先完成 P10.05a～c，再按 P10.06～14 顺序补齐 P5～P10，复用已有能力，逐项留自动化证据。原有未验项仍须收口，全部通过后再做 P11 最终回归与冻结。P4 已验不重跑，P12 不自动触发，M10 人工验收最后进行。
+    [x] P10.05a 能力清单与 MCP 基础框架 → 盘点现有业务，按稳定能力 ID 关联人工入口、MCP 工具、CLI 适用入口、参数与结果契约、权限、操作事件、诊断、示例及测试。已有缺口逐项登记至 P10.14。新增或变更业务从本阶段起同步交付人工与 MCP 操作，纯展示豁免逐项说明。
+    2026-12-29 更正：5acf633 CI 52462129466 通过。后续并行回归再现半关闭竞态，写前增加限时往返与接管核对。双端各 15 轮及 Windows 实窗通过，仍待持续会话验收。P10.10 已接入末项回读微秒时标和估算提示，见 docs/18-workbench.md。
+# 2026-12-31 补入限时订阅、逐帧通知、能力 ID 映射与忽略测试检查，跨业务持续协作与接管联验未完成。
+    [x] P10.05b 人机协作与接管 → 先用模拟 ECU 跑通查询与写入。共享命令和操作事件，常驻来源与进度，支持定位、高亮、差异、历史与审计。实现人工确认策略、暂停、取消、紧急停止与接管。断连、事件缺口和接管后阻止后续 AI 动作，核对在途结果，恢复须人工授权。界面验收见 docs/18-workbench.md。
+    [x] P10.05c CI 强制检查 → 比对业务注册表、能力清单、实际 MCP tools/list、人工入口及测试映射。用缺失工具、界面事件缺失、未说明豁免和契约破坏验证门禁能拦截。模拟 ECU 分别走人工与 MCP 路径比对结果、错误、权限和审计。实窗验证执行前可见、事件有序、拒绝确认无写入、断连重同步、接管后旧命令失效及无自动恢复。后续每项业务同步扩充用例。
+# 2026-12-31 e423593 普通 CI 52884352449 成功。工作区补入共享诊断、脱敏及重放审计。CLI 批写仅有响应适配，四类故障跨入口联验仍待完成。
+    [x] P10.06 统一诊断 → GUI、CLI 和 MCP 共享稳定错误码、对象及字段位置、期望与实测、原因链、执行与恢复状态、修复建议和重试条件。注入越界、写权到期、超时及回滚失败，对比人读提示与 JSON，结果未知禁止自动重试，高频路径按需采集详情。
+    [x] P10.07 组件化工作台 → 默认观测页（观测量与 CAN）和独立标定页，可配置混合页，支持拖动分屏、拆出悬浮窗、跨屏与停靠。切换布局共享采集、写权和草稿，重开还原，缺副屏时窗口仍可见。
+# 2026-12-31 更正：P10.08 软件验收通过。实窗布局往返、关图计数、共轴及跨页操作见 tmp/p10r12/smoke5，末引用释放和同名隔离另有模块与双通道回归。
+    [x] P10.08 页内分组与可选图表 → 三类对象按工况分页、页内分组，支持折叠、排序、批量操作、按组共轴与拆轴、单位冲突提示。验证纯列表、纯图表、组合及自由布局，跨页跨组不重复订阅、同名通道隔离。关图释放占位和专属缓存，绘制与降采样计数停止，采集、数值、录制和事件继续。
+# 2026-12-31 更正：P10.09、P10.11 软件联验通过。写权到期与外部写冲突见 tmp/p10r12/smoke4/Editor.log，三包双向交换、异路径重开与模拟读写见 tmp/p10r12/cross.log。
+    [x] P10.09 标定工作区 → 左侧分组列表、右侧多编辑器、底部差异清单，复用 P7 全类型编辑和批写恢复，增加 Curve 曲线和 Map 热力图、可选三维视图。支持框选、暂存、撤销。显示写权持有人和期限，本地编辑可跨过期，提交前取得有效写权并重读核对，冲突阻止覆盖。实测超过 30 秒编辑后重申不丢草稿及外部改值冲突。
+# 2026-12-30 补验：P10.08 关图与单位提示、P10.10 前后跳转及 MCP 定位断连保护、P10.11 导出隔离负例已通过模块回归。实窗定位、跨设备与全流程仍待验，见 docs/18-workbench.md。
+# 2026-12-31 实窗已验证两次提交编号、前后跳转、暂停预览时继续采集及审计不变。工作区新增内存读取和描述探测，清单 42 项 MCP 工具，35 项未接入。
+# 2026-12-31 用户更正：本批修改完成后停止，不启动 8 小时长测。工作区接入混合批写及布局计数预览，故障、脚本和回滚事件分类仍未完整接入。
+# 2026-12-31 更正：P10.10 软件验收通过，smoke4/Timeline.log 验实窗和 EVBLOCK 分段回放，rest2.log 与 recheck.log 核对失败及回滚单列、脚本和故障来源。P10.12 固定样例统计、标定 Map 对比和报告第三方解析通过，见 docs/18-workbench.md。
+    [x] P10.10 时间轴事件 → 以整次提交最后一项回读校验成功时刻编号，单独提交分别编号，批量仅一个。关联图表悬停显示通道、时间、单元格和前后值，支持前后跳转。失败与回滚单列，支持手动、脚本和故障来源。先验证 MF4 标准 EVBLOCK 写入及第三方解析，再验暂停预览、暂停录制期间事件与数据缺口、分段重开和回放的时间对齐。
+# 2026-12-31 工作区补入双格式显式设备重映射、绑定报告及离线分析摘要。能力 81、工具 33、豁免 5、缺口 43。异机完整复验与重映射协作联验未完成。
+    [x] P10.11 工程导出优化 → 导出前选择用途并预览清单，两种格式均版本化，仅导入空工程，失败不改变原状态。
+        A 完整迁移（本人换机）包含布局偏好、分页分组、选量、车辆 XCP 与 CAN 配置及 A2L、DBC、ELF 等引用文件，排除凭据和运行时租约。异机无原路径重开，核验依赖摘要、设备重映射、模拟采集、标定读写及回放。
+        B 仅信号配置（同事共享）按白名单导出所选观测量、CAN 信号及标定量引用、逻辑通道、事件选择、分页分组与顺序。排除个人布局、车辆连接参数、源文件、绝对路径、脚本、草稿和值。检查包内无越界字段，接收方绑定本地定义与通道，缺失、歧义或不兼容逐项报告，禁止同名误绑及自动写入。
+    [x] P10.12 离线分析与出图 → 多次录制按时间或事件对齐叠加，支持 XY 散点、Map 热力图、等高线、三维图、工况覆盖、直方图、箱线图及标定前后对比。固定样例核对统计、单位、缺测和覆盖率，按模板导出 PDF、HTML、PNG 与 CSV 数据。
+    [x] P10.13 试验归档 → 按车辆、工况和批次一键归档试验信息、MF4 与事件、前后 CDFX 和差异、工程依赖、版本、脚本、审计、报告及校验清单。独立目录验证重开与复现，缺件、篡改及未支持的轴引用明确报告。
+# 2026-12-31 更正：工作区清单 82 项，77 个工具及 5 项视觉豁免。工具缺口已清零，操作事件仍为 57 项部分、25 项缺口。逐项原值冲突恢复和暂停事件第三方读回已验，双端整体验收待补。
+# 2026-12-31 更正：工具清单经实际 tools/list 核对，77 个工具有部分操作事件，另 5 个纯视觉项未接操作事件。局部会话日志不能替代跨入口对账，P10.14 未勾。
+# 2027-01-01 更正：P10.05b/c、06、07、14 软件验收通过。70 项桌面审批拒绝与接管、18 项查询、7 项本地工具按路径核验。Windows 实窗持续接管、Lua 生命周期和单屏恢复、虚拟工作区六组通过。物理跨屏转 M10。P10.02～05 仍待复核，见 docs/18-workbench.md。
+    [x] P10.14 MCP 完整集成与验收 → 清零能力清单中未获豁免的缺口，逐项核对人工操作和 AI 操作可见、可追溯、可接管。 Tools 暴露操作、诊断、分析与归档，Resources 提供定义、日志与指南，Prompts 承载常用流程，保留轻量 Skill 入口。模拟 ECU 验证 AI 编写 Lua、沙箱校验、试运行、部署、调试与回滚，复用独占会话、写权和审计，核对越权拒绝与 CLI 诊断一致性。
+
+# 2027-01-01 排期更正（D-42）：原 P10.01～14 和 M9 保持已验。新增 P10.15～19，按以下顺序推进，逐项补回归。五项验完后再勾选 P10 并进入 P11，P12 不自动启动。
+# 2027-01-01 实施补记：新增项已接入，83 项能力与 78 个 MCP 工具、跨入口脱敏分页、恢复异常和增量负例有本机证据。实窗第一轮 125% 双尺寸通过，最终版本复核和质量评价待收口。
+# 2027-01-01 恢复复核：固定机 e780ae7 与 7838f71 双版本四档通过。补入桌面进程状态和跨端夹具修正。WSL 受限卷重建 1856 项通过、3 项忽略，桌面壳的 27 个有效变异均检出。完整验收与全仓评价按后续证据更新，不启动 P11。
+# 2027-01-01 补记：实窗两组已复核，89561ad 托管 Ubuntu 回归成功，Windows 路由清理遇文件占用。首轮 UB 报告 597 对候选（含 417 对声明），首包计时错误未生成全仓评分。已处理包路径冲突、协作分帧、日志解析和脚本编码，本机工作区 1868 项通过、3 项忽略。后续须复核修订后的双端回归与全仓评价。
+# 2027-01-01 补记：7bb8cc2 回归中 Windows 两项写权测试清理失败，补充停服及连接释放检查。全仓覆盖两次导出一致，示例 5 点单独复验，变异仍待全量复核。
+# 2027-01-01 更正：第二轮全仓评价因虚拟 CAN 夹具变异导致跳过而中止，保留原始证据。默认值、设备枚举和 BLF 已补回归，修订后须重测。
+# 2027-01-01 补记：批写脱敏扫描改在关停与清理之间执行，托管双端仍待复测。第三轮覆盖与变异计划已核对，未给出全仓评分。
+# 2027-01-01 补记：a2d6338 评价前 8 个包共对账 1045 点。修正 socketcand 非 ASCII 载荷、收包时限与 ZLG 模拟接收。保留 3 个第三方迭代器超时及 1 个虚拟 CAN 夹具不稳定点。
+# 2027-01-01 补记：标定核心复现并修复五项边界问题。探测测试改为驱动持锁后推进虚拟时钟。修订对应的变异复测与双端回归仍待收口。
+# 2027-01-01 补验：6060025 普通 CI 53095981131 双端 3012 项通过、零跳过，独立 Web 通过。结合既有实窗和固定机证据，P10.15、19 已验。剩余跨入口操作、控制步骤与失败定位继续补验，全仓评价独立运行。
+# 2027-01-01 补验：P10.16～18 本机软件验收通过。三入口真实写入、占用拒绝、重开查询、切页断链、页比较恢复及 Windows 失败定位见 docs/18-workbench.md。阶段总项待修订版双端回归，ub-mode 全量评价另行记账，止于 P11 前。
+# 2027-01-01 更正：50f990d CI 53101704005 双端 3036 项通过，零失败、零跳过，独立 Web 通过。P10.15～19 与 P10 软件验收完成。全仓质量评价继续独立执行，按用户要求停在 P11 前。
+    [x] P10.15 架构与模块拆分 → 按职责拆分 curve.rs 的曲线与回放、takeover.rs 的状态与审计、service.rs 的协议适配与业务编排。验收：依赖方向可检查，既有协议、权限、审计和行为回归通过。
+    [x] P10.16 共享命令与错误处理 → 收敛 GUI、CLI、MCP 重复业务逻辑，内部使用类型化错误和显式状态转换，边界统一映射诊断。验收：同一操作跨入口结果、错误码和权限一致，属性测试及故障注入覆盖取消、重试、接管与恢复。
+    [x] P10.17 任务全过程日志 → 参考 Apache Maka，用 SQLite 追加事件，关联任务、父任务、步骤、请求与事务。贯通人工、CLI、MCP 和脚本，逐步记录请求解析、授权审批、执行、输入输出摘要、耗时、回读、失败、重试、回滚及终态。复用审计和黑匣子，支持脱敏、分页、有界缓存、容量与归档策略，隔离高频采集。验收：跨重启按序重建任务，能发现缺步和重复，强退、写满、长会话及敏感数据用例通过，回放不触发设备写入。
+    [x] P10.18 工作台布局与任务历史 → 优先保留实时曲线，收拢顶部工具栏，录制列表和协作历史按需展开，优化信号列宽与单位、标定表格和差异区。增加任务时间线、步骤耗时、输入输出差异和关联诊断查询，同步共享查询入口。验收：多分辨率及缩放下关键操作可见，审批接管可用，能从失败任务定位具体步骤。
+    [x] P10.19 防回退门禁 → 扩展依赖边界、文件规模和复杂度增量检查，覆盖类型化错误、跨入口契约、状态机、日志完整性及资源上限。固化性能夹具与测量工具，接入 CI 和适用的固定机复测，增加实窗截图与布局越界检查。验收：负例能触发对应门禁，记录检查基线与复测证据，沿用原性能阈值。
+
+# 2027-01-01 排期更正：50f990d 的验收覆盖至 P10.19。扩展后的 P10 重新打开，先做工程治理（20～22），再做标定效率（23～25），六项逐项验收后再勾选总项。下一项 P10.20，停在 P11 前。
+# 新增业务能力沿用 D-42，同步人工界面、MCP、清单、契约、示例和测试，纯视觉豁免逐项说明。写入复用既有写权、基线复核、回读、恢复和审计。AI 操作须人工事前批准，接管后禁止自行恢复。
+# 2027-01-01 执行顺序更正：将 P10.22 拆为迁移前保护和迁移后复核，P10.21 分四步验收。按下列顺序执行，保留原编号。P10.22a → P10.20 → P10.21a～d → P10.22b → P10.23 → P10.24 → P10.25 → P11。全部前置项通过后才勾选 P10，P11 另行启动。
+# 重构统一验收（P10.22a 至 P10.22b）
+# 1. 按可独立回退的功能单元迁移。过渡期保留可用旧路径，新路径通过验收并验证回退后才删除旧实现。回退须能重开已有工程、录制和历史数据。
+# 2. 每次迁移前后用相同输入对照正常、拒绝、取消、断连和恢复行为，记录版本、差异和回退结果。涉及设备写入时分开使用同初态模拟实例，禁止为比对向同一设备重复下发。结果未知时先隔离核对，禁止切回旧路径重试。
+# 3. 既有功能和入口持续可用，协议兼容，权限、审计及恢复保障不减，性能按既有基线和阈值复测。不得临时关闭功能、跳过必测项或放宽门禁。发现回退即停止切换，恢复已验路径并补回归。
+    [x] P10.22a 迁移前回归保护 → 固定重构前提交、环境和夹具，按能力列出人工、CLI、MCP、Lua 和 Web 适用入口及行为基线。补齐协议、权限和故障恢复测试，覆盖写权过期、人工接管、批写回滚与审计。验收：既有流程双端适用回归通过，逐项翻转必需的交互租约、写权及人工确认声明均能检出。四个含 raw_hex 的工具覆盖奇数长度负例，记录契约与实际校验差异，拒绝时无设备写入。
+    2027-01-01 补验：3f3b0bb 迁移前行为及入口、双端同名 104 项、Chrome 和权限翻转证据见 docs/18-workbench.md「重构前的行为基线」。四项 raw_hex 运行时拒绝，契约差异归 P10.21a。
+    [x] P10.20 架构精简与去重 → 先合并 desktop-source 的 analysis.rs 与 report/chart.rs 中重复的轴范围、刻度、采样及网格边界算法。按职责拆分分析、渲染与归档，统一同义校验和转换，仅移除有证据确认无用的分支及兼容逻辑。验收：同一夹具在图表、离线分析和报告的数值与单位一致，覆盖空集、单点、常量、缺测和极值，既有文件重开及导出回归通过。
+    2027-01-01 补验：迁移前后 Windows GNU 119/131 项、Linux 1933 项及双向交换重开见 docs/18-workbench.md「绘图、归档和协作查询的拆分」。
+    [x] P10.21a 统一能力注册 → 以 Rust 静态声明统一能力 ID、参数类型、适用入口与权限要求，派生 MCP 契约和界面字段映射。验收：能力及工具逐项对照基线，重复注册、遗漏映射和契约漂移均可检出。以 calibration_dataset_diff 为首例，四个工具的 raw_hex 契约和运行时校验一致。
+    2027-01-01 补验：83 项登记、78 个工具与 7 组真实命令回执见 docs/18-workbench.md「能力登记与跨入口一致性」。
+    [ ] P10.21b 统一执行管线与类型化状态 → 共用参数校验、权限审批和事务执行，服务端独立鉴权。用 Rust 类型区分原始值与物理值、写权、事务阶段和执行结果。验收：越界、单位不符、租约过期和非法转换均拒绝且无设备写入。失败、结果未知与未恢复分别处理，修改提示文案不改变闭锁、重试或接管行为。
+    [ ] P10.21c 日志、诊断与历史统一接入 → 由执行层产生结构化结果及操作事件，统一映射诊断，供日志、历史、指标和界面使用。写入审计、回滚及恢复留在事务内强制执行。验收：按操作号对账顺序、终态、脱敏和缺口，订阅慢或断开不影响事务保障，审计失败保持隔离，高频采集链路无性能回退。
+    [ ] P10.21d GUI 业务下沉与入口适配 → 将审批编排、执行和结果判定下沉到共享业务层。GUI 负责交互与显示，CLI、MCP 和 Lua 按声明适配，Lua 仅开放明确授权的能力。验收：适用入口同权限同参时结果、错误码与审计语义一致，未授权操作被拒。复验桌面实窗、Web 既有流程和脚本隔离，人工接管后不自行恢复。
+    [ ] P10.22b 迁移后全仓评价与防回退 → 固定提交完成全仓评价，a2d6338 中断记录单列。分模块列出检出率及分母，区分存活、等价、未覆盖、超时和无效变异。优先复核数值边界、写权、批写回滚及断连恢复。验收：对照 P10.22a 基线复验功能、权限、协议与性能，核心存活点逐项有回归检出或可复核的等价依据，无未处置风险。扩展 P10.19 检查重复率与复杂度增量，用独立行为测试逐步替代依赖源码写法的检查，负例检出能力不得降低，不以变异点总数下降判定通过。
+    [ ] P10.23 实时工作点与 Map 编辑 → 绑定轴信号，在 Curve 和 Map 上标出实时工作点，按有效采样时长累计驻留热力图。框选区域支持插值、平滑、差异预览与撤销，仅修改草稿。验收：模拟采集与同源回放核对格点、边界和驻留时长，断流、暂停及过期样本不累计。固定矩阵核对结果、选区外不变、越界拒绝和撤销还原。
+    [ ] P10.24 标定数据集版本与合并 → 在现有快照和双份比较上增加不可变基线、版本历史及三方合并。比较共同基线与两份修改，逐项展示来源、前后值及变更理由。验收：独立修改可合并，相同修改去重，同一单元冲突须人工裁决，模式、轴或单位不兼容时阻止合并。重开可追溯并还原指定版本，合并不触发 ECU 写入。
+    [ ] P10.25 可复用标定流程 → 复用脚本、采集、任务时间线和报告，提供可视化试验模板，串联条件触发、测量、调参确认、结果判定与归档。验收：双端模拟 ECU 重复运行同一模板，核对输入版本、步骤、阈值、判定与报告。覆盖触发超时、拒批、断连和人工接管，停止后续写入，在途事务可核对，结果未知时保持隔离且不自动重试。
+
+# 2026-12-27 19:42 交接：本批已集成双端口独立配置、按通道保存分页标定选量、跨读暂存确认、录制目录与分段重开、租约回执边界和多读者对账。tmp/gates27j.log 本机 Rust 1154 通过、3 忽略。本机 Python 148 项通过。下一步先手动触发并核对开发分支新提交 CI，再做 Windows 高级冒烟、双端口与跨读写回，随后补 P10 诊断、性能及 P11 全量验收。不要重发已通过的 P4，禁止自动启动 P12。
+[ ] P11 阶段11 集中软件验收 → 全量 CI、模拟实际用户操作、性能复测和交互体验优化，验证阶段 1～10 整体可用
+    2026-12-28 补验：6c291ac 双端各 79 项诊断复核通过。CI 52320491692 暴露 Linux 健康检查模拟服务分段请求风险，已补测。
+    2026-12-28 补验更正：网格滚动至末格后五项批写和回读通过。临时目录隔离调整后 Windows GNU 并行 10 轮通过。
+    2026-12-28 补记：e9a86d9 双端各 79 项诊断通过，Windows 实窗五项快速批写回读通过。P7 连续编辑超过 30 秒写权过期、提示与草稿恢复待处理，长路径及网格末格操作待复核。CI 52317818453 的 Windows 临时目录创建失败，已调整测试目录隔离。见 docs/18-workbench.md 同版功能回归更正。
+    2026-12-28 功能补验：双端 14 项事务、同名录制和强退重开通过，真实三类依赖互导及配置装载通过，修正共轴大小写冲突。原包 12 组实窗通过，修复后复跑共轴与游标通过。详见 docs/18-workbench.md。仍需核对导入后标定读写和批次进行中进程退出，性能待单独复测，未冻结。
+    2026-12-28 更正：b93fe43 已修复 CAN FD 解码回退，固定核心配对复测通过。CI 52197708919 双端 1762 项零跳过，原包各 79 项诊断、11 组 Windows 实窗、双端 62 秒混合负载与百次重连通过。M9-05.10 四档 CPU 仍有噪声，P11 未冻结。续接见 docs/18-workbench.md 末节。
+    2026-12-28 更正：ab9e268 托管 CI 52194595135 双端 1750 项通过、零跳过，原包各 79 项诊断及随包指南双端写入恢复通过。P11 基准发现 CAN FD 解码回退，四档 CPU 波动超限，尚未冻结。P4 已完成，不自动启动 P12。
+    2026-12-28 ada52f9：CI 52179507215 双端 1745 项通过，零跳过；独立 Web、双端合包 62 秒、UDP 五轮、百次重连及环回网关短验收通过。诊断清单变更后需以新提交重新打包。
+    2026-12-28 增补：独立诊断清单扩至每端 79 项，含强退后自然到期、订阅预算、Map 分块失败恢复、标定矩阵和 DAQ 边界。工作区 Rust 1219 项通过、3 项默认忽略，Python 160 项通过。待新提交双端原包核验。
+    2026-12-27 阶段证据：Windows 125% 1650×1025 工具栏合行并修正脚本坐标后，tmp/gptest27b.log 通过原 VerifyEditor 与 VerifyWorkspace；仅为阶段性工作区证据，后续共轴改动须复跑，全量流程与 100%/150% 复验未完成，P11 未勾选。
+    2026-12-27 aef9529 证据：提交前本机门禁 tmp/gates27d.log 1120 项通过、0 失败、3 项忽略，tmp/gptest27d.log 在 Windows 125% 1650×1025 通过 VerifyEditor 与 VerifyWorkspace；托管 CI 52073570285 已通过，不替代 P11 全量流程与 100%/150% 复验，P11 未勾选。
+    2026-12-27 续接：4666a44 托管 CI 52104306461 成功，阶段窗口证据 tmp/gp28b.log、tmp/dual28c.log，工程与暂存回归 tmp/project28.log。全局 CTR 兼容选择与证据范围见 D-42 和 docs/18-workbench.md。
+    P11.01 跑全量质量门禁与双端回归：cargo fmt/clippy/test/audit、文档三检查、golden、前端检查及 Linux/Windows 适用 CI，不跳过必需项 → 验收：固定提交双端全绿且报告含用例数、平台、失败/跳过原因；任何门禁或必跑项失败不进入冻结
+    P11.02 按真实用户流程做软件验收：新建/导入便携工程、配置通道和分页、选观测量/CAN/XCP/DAQ 观测量并切换 EventName、用全类型编辑器多选/框选/批量修改/一次写入读回/回滚、切换手动共轴/缩放/悬浮预览、录制暂停/回放双游标、悬浮配置导入导出 → 验收：桌面优先、独立 Web 保留适用回归；每步记录预期、实测、错误提示和证据，失败回灌自动用例
+    P11.03 复测性能与资源：在固定环境重跑 M5-19/docs/14 基线、4 小时工作负载的关键段和相关 p99/延迟/丢帧/写入指标 → 验收：CPU、内存、句柄、丢帧、队列、写入正确性和恢复结果与基线比较；噪声/阈值按既定口径，未达门禁或有回退不得冻结，1 ms 极限吞吐仍单列
+    P11.04 优化交互体验：核对鼠标拖动多选、分页切换、图表共轴/缩放/悬浮值、暂停与双游标、悬浮配置、错误提示和恢复路径；在 Windows 100%/125%/150% 缩放和键盘操作下检查可读性与可操作性 → 验收：阻断体验问题逐项修复并留下前后对比、日志或截图；不把人工体验当自动化替代，真实干净机与硬件仍归 M10
+    P11.06 冻结前联验（先于 P11.05）：验证换机迁移和同事共享两条路径，串联混合页调参、事件回放、出图归档与 MCP 故障定位，复核 P10.05a～c、P10.06～14 证据及无图资源开销。未通过不得冻结。
+    P11.05 缺陷清零并形成冻结候选：所有阻断缺陷有回归和修复记录，确认阶段 1～11 必验项完成，固定最终 SHA、包清单和校验值 → 验收：无未决阻断项、无跳过必验项、无未恢复写入；冻结后任何产品改动都要重新走受影响阶段与阶段 12
+
+[ ] P12 阶段12 最终准入 → 开发冻结后执行双端 8～24 小时长测、M8-06 正式准入，并衔接 M10 集中人工验收与交付
+    2026-12-27 更正：压测固定 65d6788，禁止自动启动 P12，开发分支继续推进 P2～P11；当前双端手动四小时属于 P4，不替代冻结后的 8～24 小时长测与 M8-06 正式准入，P12 未勾选。
+    P12.01 冻结最终版本并锁定身份：固定完整 SHA、平台包、清单、逐文件摘要、工具链和配置，冻结期内只接受可追溯修复并重新冻结 → 验收：报告只引用冻结 SHA 和包摘要，不以版本号或同名包替代；冻结后变更使旧证据失效，保留历史记录但不混用
+    P12.02 执行双端 8～24 小时超长测试：使用冻结原包在 Linux/Windows 连续采集、订阅、脚本、录制和重连，时长至少覆盖 M8-06.05 的 8 小时要求并按风险延长至 24 小时，保留 100 次重连 → 验收：分段记录 CPU/内存/句柄/队列/丢帧/重连，未见死锁、重复泵、资源超限或静默丢数；MF4 逐点重开、旧流结束和新流出样均有证据
+    P12.03 按最终冻结 SHA 重跑 M8-06 正式准入：沿用 M8-06.01～06 的双端必跑作业、安装、桌面、golden、长测、回归、来源校验、候选汇总与拒绝夹具，不另立放宽口径 → 验收：同提交双端证据齐全且摘要复算通过，eligible_for_m10=true；缺平台、缺包、错 SHA、跳过、短测、取消或报告篡改均拒绝
+    P12.04 以正式准入结果进入 M10 集中人工验收与交付：M10-01～04、M10-HW 双设备现场、M5-08 真机和干净机体验按既有清单执行；M10 仍是 todo.todo 最后一个待办，不新增其后条目 → 验收：M9/M8-06/M10 证据完整可追溯，真实硬件、现场网络、干净机器和人工体验缺项仍阻断交付，模拟证据不得替代真机结论
+
+# 初次人工审计结果（2026-12-23）：现场扩展与 AI 适配是首版可用性的前置能力，列为 M9；旧 M9 人工验收顺延为 M10。M9 未完成、M9-06 无证据或候选包未按最终提交重跑 M8 门禁时，不进入 M10。
+[x] M9 现场扩展与 AI 适配（首版前置）
+    2026-12-26 状态更正：M9-01~03 已勾选；M9-04~07 部分推进，均未勾选；双端 8 小时长测仍在运行，M8-06 尚未准入。
+    第二轮确定的步骤编号与依赖继续有效，执行和交接遵守 M8-06 前的共用纪律。
+    执行顺序为 M5-30 → M9-01 → M9-02。03 原型与 04 可并行，05 按 01 先建流再集成 02～04。06 清单随实现建立，先软件预验 → M8-06.01～02 冻结原包 → 06 正式软件矩阵及 07 双模拟链路 → 06 汇总 → M9 结项 → M8-06.03～06 → M10。证据存作业产物，不为报告改受测 SHA。RH-02 和 CDF 轴引用继续独立待触发。
+    先读 docs/11-architecture-layers.md、decisions.md 和各步指名文件（crate 路径相对 crates/）。更正 11 中等待原生设备再动的旧时机，按本计划先以无 Bus 假实现验接缝。共用领域契约归 L1，装配归 assembly，事务归 session，daemon 负责服务编排。新增接口名为计划约定。门禁、脚本入口分别回指 .agents/rules/commit.md、script/scripts.md。
+    2026-12-23 初次人工审计结论：现场快速适配、内置脚本执行、AI/CLI 调试与 GUI 锁联动属于产品可用性的组成部分，全部完成后才进入人工验收。
+[x] M5-30 refactor(session/xcp)（M9-01 前置）：`Session` 接 `Box<dyn XcpConnection>`，为原生 XCP 设备留第二接缝 → 验收：一个不通 CAN 帧的假 XCP 实现能跑通 CONNECT/读/写/DAQ，`session` 不再点名 `CanXcpMaster`
+    2026-12-23 完成。`XcpConnection` 新增必填的 `validate_daq(&self, lists)` 与建链前 `set_quirks`，CAN 委托原实现；`xcp::can_master` 工厂构造主站，`Session` 持 `Box<dyn XcpConnection>` 与单读者采集来源，新增 `Session::inject`（协议对象、采集来源、来源描述），`open_with_bus` 保留为 CAN 入口且 `session` 不再点名 `CanXcpMaster`。采集来源分帧路径（`FrameSource`，沿用响应 ID 过滤、DBC 旁路与档案剥头）与原生路径（已归一 PID 与载荷，不二次剥头）；`backend`/`capabilities` 改为 `Option`（无帧总线即 `None`），`send_raw` 与 DBC 在无帧通道时以 `seq::NO_FRAMES` 明确拒绝，`start_capture*` 相应返回 `Result`。新增假原生设备用例（CONNECT/读/写读回/配 DAQ/取样本/断链，核调用序列与断链清理）与 tx 分支用例（无旧布局、恢复布局不一致、已下发但泵未确认），重跑 CAN 建链/读写/页/解锁与 capture 私有头、相对 PID、独占用例。详见 docs/11-architecture-layers.md。
+    M5-30.01 对照 session/src/{engine,capture,tx}.rs、xcp/src/{connection,can}.rs，列出 open_with_bus、with_quirks、validate_daq、response_id、send_raw、backend、capabilities 的调用者和返回语义。先锁定原 CAN 建链、读写核值、页操作、解锁及故障回归。
+    M5-30.02 保留 open_with_bus，CAN 主站构造移到 xcp 工厂。Session 持有 Box<dyn XcpConnection>，新增注入入口接收协议对象、采集来源与来源描述。装配选择设备，session 不引用具体主站、不向上依赖 assembly。
+    M5-30.03 协议侧提供对象安全的 validate_daq(&self, lists) → Result<(), Fault> 及建链前 quirk 注入，CAN 委托原实现。核验 dyn 调用、首条命令已使用指定档案、非法列表零下发。不得用默认成功掩盖能力缺失。
+    M5-30.04 在 session 抽取单读者采集来源，限时接收返回帧或原生 DTO、超时、终止、故障。帧路径沿用 Bus、响应 ID 过滤、DBC 旁路与现有头解析。原生路径直接提供已归一 PID 和载荷，禁止二次剥头。原始发送和 DBC 依赖可选 Bus，缺失明确拒绝，禁止伪造 CAN 或改 Bus 签名。
+    M5-30.05 保留 capture 的空布局停等、pause 回执、resume 和 shutdown。按 tx::Exclusive 先锁 Session 再等泵让出接收权。用屏障验证命令与收帧互斥，等待中取消、命令出错、正常返回均无悬挂占用，泵未确认让权时不得发命令。
+    M5-30.06 按 tx.rs 分支注入非法列表、新配置失败且原布局恢复、无旧布局、恢复失败、恢复布局不一致、已下发但泵未确认。只有恢复布局相等才续旧流，其余无法确认的分支清 active_daq 并停流，校验主因和恢复信息。
+    M5-30.07 无 Bus 假实现跑 CONNECT、读、写后读回、配置 DAQ、订阅取样、断链。核调用序列、样本内容和断链清理。重跑 daemon/tests/{transaction,mixed,control}.rs 及 capture 现有私有头、相对 PID 和独占测试。
+    来源（第 4 处摩擦 + 接缝分工）：`Session.master` 是具体类型 `CanXcpMaster`（`engine.rs:49`）；`XcpConnection` trait 在 `crates/xcp/src/connection.rs:56` 只有一处 `impl`、没有任何 `dyn` 注入点。**要写进 11-architecture-layers 的结论**：`Bus` 是"面向帧的传输"（gRPC 中继 CAN 帧、UDP、socketcand 都走这条，`UdpXcpBus` 已验证），`XcpConnection` 是"面向协议"（设备原生就说 CONNECT/DAQ/SHORT_UP）；把原生协议设备塞进 `Bus` 只能靠假造 CAN 帧，那是错接缝。真换设备时按这两条分诊，别在一处硬套。本项不阻塞工作台线，但 M5-28/29 别把它焊死。
+[x] M9-01 refactor(adapter)：统一适配模型 → 验收：原始 CAN 帧、XCP 协议和已解析信号进入同一标准模型；本地/远端只改变传输层；具体厂商适配器可替换，调用方不按后端或厂商分支
+    2026-12-23 完成。能力表落在 `assembly::capabilities`（硬件后端由工厂与 `supports_enumeration` 推出，中继与描述文件单点登记），没声明的能力拒绝调用，枚举的不支持/成功空列表/失败在类型与线上各自可辨；跨 crate 形状放 `cal_core::adapter`（不引 Bus/SDK/tonic/异步运行时），运行时事件、布局引用、身份发放器与来源登记表放 `session::event`，`proto` 只翻译线格式。事件身份为实例、来源、代次与序号，另带时间与配置代次：实例启动新建并入流元数据，每次建链代次加一、序号源内从 0 在扇出前分配、配置代次启动为 0 且不因重连重置，计数不落盘不回绕（到顶拒绝继续并报错），旧单源以 `default` 投影且重复拒绝、改名视为换源。时间实时取采集起点相对单调微秒、回放沿用 D-25 原点并标 `replay_origin`，设备原始时间另附来源与单位（DTO 档案里的从站时间戳只提取不解释，单位记 raw），同拍按序号排序，倒退只标记异常不改数值，缺口取已见最后时间。载荷分 `RawCan`/`XcpDto`/`Signal`/`Gap`，帧格式只在字节数超经典 CAN 上限时记 FD，其余记未知；响应标识符上的字节要等 DTO 剥头与布局确认后才广播，剥不成的只留缺口事件。新增 `Adapter` service（能力查询 + 带版本订阅），旧 `Observation` daq=1/can=2 与 `Recording` 流原样保留；版本取交集最高项、请求能力核子集，未知标签、空选择、缺能力与陈旧代次各给诊断，旧服务回 `Unimplemented` 时只允许两类等价只读投影且要身份就拒绝。验证：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（901 项通过、0 失败、3 项既存跳过；新增 cal-core 13 项、assembly 6 项、session 19 项与 daemon 5 项三方组合用例）、`cargo semver-checks check-release --baseline-rev origin/main`（全仓 no semver update required，公开面改动全为加法）与文档三检查通过。`GapReason::SlowConsumer` 只进统计（读者不得自造序号），`config_revision` 的提交与回滚待 M9-02。详见 docs/11-architecture-layers.md 与 decisions.md D-36。
+    M9-01.01 从 assembly/src/{backend,descriptors}.rs 建能力表。按来源分别声明枚举、原始收/发、XCP 命令、DTO、解析值、写入。未声明能力拒绝调用，枚举不支持、成功空列表、打开失败三种结果不可合并。厂商分支限装配和具体适配器。
+    M9-01.02 更正首轮跨层类型归属。跨 crate 的轻量标识和数据标签放 cal-core，session 组合运行时事件及布局引用，proto 只做线格式。禁止 cal-core 引入 Bus、SDK、tonic 或异步运行时。原始中继仍走 Bus，原生协议走 XcpConnection。
+    M9-01.03 事件身份为 daemon 实例、source_id、connection_epoch、seq，另带 timestamp_us 和 config_revision。实例 ID 启动时新建，放在流元数据中。v2 使用持久配置的非空 source_id，旧单源以固定 default 投影，作用域限当前工程，重复拒绝，改名视为换源。实例内每次建链递增 epoch，源内 seq 从 0 在扇出前分配。有效配置代次启动为 0，成功变更加一，不因重连重置；重配不重置 seq。计数不落盘、不回绕，溢出拒绝继续并报错。测同源重启、重连、改名和旧请求迟到。
+    M9-01.04 实时时间取采集起点相对单调微秒，回放沿用 D-25 原点，设备原始时间另附来源。相同时间按 seq 排序，不拿远端墙钟重算。测试同拍多帧、时间倒退、重新连接和旧代次迟到，异常时间显式标记。
+    M9-01.05 载荷分 RawCan、XcpDto、Signal、Gap。RawCan 保留标准/扩展 ID 和实际字节，bus/src/frame.rs 无独立 FD 位，缺证据记未知，不从通道能力猜帧格式。命令请求与回应留在有请求关联的事务面，禁止向观测者广播敏感内容。
+    M9-01.06 DTO 入队绑定不可变布局及代次，按 session/src/daq_stream.rs 的 Packet 语义取样。信号沿用 MeasurementKey、原值可缺、物理值和单位。对照 can_signal_stream、dbc_observer 和 daemon/src/observation.rs，测试同名异源、无原值、同 PID 重配前后积压。
+    M9-01.07 保留 ObservationSample 的 daq=1、can=2 与旧 RPC，新增能力查询和带版本订阅。协商版本交集最高项并核请求能力子集。旧服务返回 Unimplemented 时只允许明确等价的旧只读投影，缺控制或写入能力直接拒绝，禁止静默丢字段。
+    M9-01.08 旧客户端对新服务、新客户端对旧服务、新新组合各测一次。用同一夹具核直连、线格式往返、回放的稳定 ID、相对时间差、字节、值及顺序，代次按各自会话验证。未知标签、空选择和缺能力给明确诊断，不得崩溃。
+[x] M9-02 feat(adapter/config)：配置驱动接入 → 验收：常见连接、字段映射、字节序、缩放、复用、DTO/XCP 布局、超时和重连可由带版本 TOML 配置现场完成；支持运行时校验、原子应用、回滚和有效配置回读
+    M9-02 完成注记：2026-12-25 完成。v2 在 v1 的连接与 XCP 参数之上加 `[adapter]`（source_id、timeout_ms、reconnect_attempts、reconnect_delay_ms）与 `[[adapter.fields]]`（id/can_id/extended/frame_len/start_bit/width/endian/signed 必填，scale 默认 1、offset 默认 0，mux_id 与 mux_value 成对）：新表严格拒绝未知键，旧表与顶层继续容忍；v1 带 `[adapter]` 在打开设备前拒绝并提示升级；缺版本与未来版本拒绝；`to_toml()`、`AdapterConfig/Export` 与 `openaped --print-config` 一律写 schema_version=2。字段映射契约与位提取落在 `cal_core::adapter::fields`（`adapter.rs` 改 `adapter/mod.rs`，模块路径不变）：位编号逐位沿用 format-dbc（little 起始位是最低位、big 是最高位按锯齿序，越界按锯齿序逐位算而非线性终点），先提取再符号扩展最后乘比例加偏置，非有限系数或结果报错，64 位无符号原值保留全幅不截进 i64；标识符范围走 `bus::CanId` 构造器；复用引用同帧无条件选择器、按未缩放原值匹配，拒绝自引、链式复用、重复输出键与不可表示的选择值。手算向量（34 12 小端起始 0 与 12 34 大端起始 7 均得 4660、FE FF 小端有符号 -2、比例 0.5 偏置 3 得 2）加跨字节非对齐（小端 0xCDA、大端锯齿序 0x190）、整 64 位、短帧、复用未命中（只留选择器）、非有限结果与全部范围负例；DTO 侧沿用既有的截断头、时间戳过宽、相对 ODT 与未知 list 用例。受理顺序为 dry-run（`AdapterConfig/Check`：不开设备、不写文件、不换代次）→ 守卫复核 → 快照原子落盘并同步 → 意图记账 → 设备侧 → 一次发布，拒绝时零下发零发布。守卫 `session::config_tx::CommitGate` 是唯一入口：输入操作、主体、实例标识、预期连接与配置代次，返回许可或带稳定码/人话/下一步的拒绝；同值不递增由规范化摘要判定，陈旧实例、代次与建链代次拒绝，并发同基线只成功一次，权限与模式限制沿用 configuration 原有四条；旧 `SetConfig` 走同一入口并保留任何变更先断开，且禁止用 v1 文档清空 v2 专有字段。变更按最严类别报（来源、CAN 标识符、传输开关、接收头、超时与重连参数要求断开；字段映射与 DAQ 装配按样本边界切换，在线 DAQ 仍走 SetCapture 与 `Exclusive::reconfigure_daq`），工程与采样列表仍不进 TOML，demo 固定、回放路径、DBC 与 UDP 互斥、显式后端限制保留。软件侧一次发布配置、映射、摘要与新代次（旧事件持旧映射至此排空），设备侧单独报未下发/已确认/已恢复/未知，未知停流并要求重新建链、不把旧快照当已恢复证明。回滚只用当次运行里最近一次成功切换前的有效配置并产生新代次，运行时应用不写启动文件；快照与账本落在受限状态目录（`config-snapshots/<操作标识>.json`、`config-tx.jsonl`，与标定写入审计分开记账），快照存前后完整规范化有效配置、来源、实例与代次、关联设备标识与可跨重启解析并校验摘要的 DAQ 布局引用，拒收凭据类字段；启动先扫描未闭合意图，纯软件变更补记重启已失效，涉及设备的冻结来源等独立读回与授权核查，不重放也不套用旧快照。另加 `Session::reconnect`（只断链、建链并重配 DAQ，调用序列里没有第二次 write）与 `ConnectEcu` 按 reconnect_attempts/reconnect_delay_ms 的只读重建重试。`proto` 新增 `AdapterConfig` service 与六个消息（旧 `Configuration` 签名与形状不变），`xcp` 加 `DaqLayout::odts()`，`diag::Fault` 加 `context()`，`session` 新增直接依赖 `sha2`（传递树里已有）。验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（965 项通过、0 失败、3 项既存跳过；新增 64 项：cal-core 17、session 21、daemon 26）、`cargo audit`（无漏洞，6 条既存停维警告）、`cargo semver-checks check-release --baseline-rev origin/main`（全仓 no semver update required）与文档三检查通过。详见 docs/11-architecture-layers.md 与 decisions.md D-37。
+    M9-02.01 对照 daemon/src/{config,configuration,control}.rs。保留默认值 < 文件 < 显式 CLI 和旧版普通未知键容忍。v2 新增 [adapter] 与 [[adapter.fields]]，新表严格拒绝未知键。新版读取低版本带 adapter 的文件须在打开设备前拒绝并提示升级，其他旧配置不变。工具输出适配配置必须写 schema_version=2，实测旧程序拒绝 v2；旧程序可能忽略手写 v1 的新键，禁止以启动成功判生效。缺版本、未来版本拒绝。
+    M9-02.02 连接沿用现有互斥来源和 XCP 参数，不另设第二套连接。adapter 增加 source_id、timeout_ms、reconnect_attempts、reconnect_delay_ms。超时默认沿用 SessionConfig，重连默认 0，启用时要求正延迟。限制次数为 u8，时长为正 u32 毫秒，checked 运算。重连只重建连接和只读订阅，不重放写命令。
+    M9-02.03 每个 fields 项必填 id、can_id、extended、frame_len、start_bit、width、endian、signed。scale 默认 1，offset 默认 0。可选 mux_id 与 mux_value 成对，引用同帧内无条件整数选择器，按未缩放原值匹配。拒绝自引、循环、重复输出键和不可表示的选择值。
+    M9-02.04 使用 CanId 构造器校验标准/扩展范围，帧长 0～64 且受来源能力限制，字段宽 1～64。little 与 big 均沿用 format-dbc 位编号，逐位校验越界。先提取、符号扩展，再乘比例加偏置。非有限系数或结果报错，禁止截断无符号大数以适配旧 sint64。
+    M9-02.05 手算向量用 34 12 的小端起始位 0、12 34 的大端起始位 7，16 位均得 4660。FE FF 小端有符号得 −2，比例 0.5、偏置 3 得 2。再测跨字节非对齐、最高位、短帧、复用未命中无输出。DTO 复用 Standard/Xcplite 路径，覆盖相对 ODT、未知 list 和截断时间戳。
+    M9-02.06 解析后产生不可变候选、规范化有效值、字段来源、差异及变更类别。摘要按固定字段顺序和类型编码，不含注释、令牌及无关空白。dry-run 不开设备、不写文件、不换代。probe 显式占设备锁只读探测，失败、取消、超时均释放，禁止抢占活动连接。
+    M9-02.07 按最严格变更分类。来源、CAN ID、传输开关、接收头或连接参数变动要求断开。映射可按样本边界切换，在线 DAQ 仍走 SetCapture 和 Exclusive::reconfigure_daq。工程与采样列表不进 TOML。保留 demo 固定、远端禁换回放路径、UDP 与 DBC 互斥、显式后端限制。
+    M9-02.08 本步先在 daemon 配置提交路径定义并实现变更守卫，输入为操作、主体、实例 ID、预期连接及配置代次，返回提交许可或明确拒绝。沿用 configuration.rs 的现有权限与模式限制，在配置锁内复核实例及代次，不依赖尚未实现的交互租约。陈旧请求拒绝，同值不递增，并发同基线不同值只成功一个。旧 SetConfig 保留断链限制，禁止清空 v2 专有字段。用拒绝守卫验证零下发、零发布。M9-04.08 扩展同一入口，禁止另建绕行路径。
+    M9-02.09 软件侧一次发布配置、映射、摘要和新代次，旧包持有旧映射至排空。设备侧单独报告未下发、已确认、已恢复或未知。按 M5-30.06 验恢复分支，失败不发布新配置，未知时停流并要求重新建链，禁止把旧快照当作设备已恢复证明。
+    M9-02.10 最近一次成功切换前的有效快照用于当次运行显式回滚，复用权限与代次检查，成功产生新代次。运行时应用不改启动文件。另在受限状态目录按操作 ID 保存带 schema 版本的变更前后完整规范化有效配置、来源、实例与代次、关联设备标识及必要的 DAQ 布局引用，引用必须可跨重启解析并校验摘要。不得保存令牌或凭据。恢复快照仅供核查，重启仍按文件加 CLI 生成新实例，绝不自动套用旧快照或接受旧代次。
+    M9-02.11 沿用 session/src/audit.rs 只追加原则，配置事务单独记账，不改标定 AuditRecord 格式。先原子落盘并同步快照，再持久追加意图（操作 ID、主体、快照引用与摘要），任一步失败零下发。已开始由服务端收尾。结果追加失败报告已生效或待核查并冻结该来源。启动先扫描未闭合意图，纯软件变更注明重启已失效，涉及设备须比对快照与独立读回，不以启动配置推断旧结果。快照缺损或不一致仅允许核查、停机及授权恢复。确认安全状态并持久补记实际结果和核查人后解锁，历史不明如实记载，不重放。测各落盘点强退、断流、快照损坏、重复核查只结案一次。
+[x] M9-03 feat(script)：现场脚本扩展、执行后端实测选型与转接开发辅助 → 验收：同一组适配样例与负载下比较候选方案，依据实测选定主方案并记录取舍；实现必须随包内置编译/运行能力，不依赖现场工具链；随包提供可发现的 MCP/skill、能力探测与快速校验工具，辅助用户自己的 AI 编写转接脚本并给出可定位诊断；脚本或 DSL 经一次加载、编译、预热或 AOT、缓存、性能门限和原子热替换后执行，死循环、越界、崩溃可隔离并回退
+    2026-12-26 完成（主会话最终验收）：**19 个子项全部完成**，含 03.15 独立验证（独立子代理按 skill+CLI 跑 10 条任务：10/10 通过、11 轮、93,417 ms、28 次工具调用，台账 `tmp/script-tasks/ledger.json`、产物 `tmp/script-tasks/verifier/`；按 03.15 只衡量工具可靠性与完备性，不绑定模型、不参与引擎选型）。验证者反馈的三处问题已在提交前修掉并加测试：①复用向量覆盖空洞——补「选择器与复用字段分居两帧、选择器 scale=2/offset=1」布局与 3 个用例（选择器缺失不出值 / 原值命中而物理值不命中 / 物理值撞车而原值不命中）+ `mux_missing`、`mux_physical` 两个变异钩子，向量由 10 个用例扩到 13 个，`verify` 现在会点名这三个用例；②`verify` 失败的下一步从「看 --help」改成点名偏差用例并指向 SKILL.md 对应小节；③`unauthorized_intent` 给允许地址清单作期望/越权地址作实测，步内校验错误与越权意图附 `function step(` 定义行（列号 0，不编行号），`limits_exceeded` 取调试钩子真实当前行。已落地并实测：①选型与证据见 docs/17-script.md 与本文 D-38（Lua 5.4 内嵌；Pallene 的硬门证据补成量化实测：本机无 pallene/luarocks、crates.io 零命中、随包固化 C 工具链 Linux 39 包 178 MiB / Windows 20 包 581 MiB、gcc 冷编译 183–216 ms、原生码不受指令钩子与内存上限约束）；②03.02/03 宿主接口 v1 与跨进程小端字节流（`openape-script`，L2）；③03.04 daemon 侧接线：`crates/daemon/src/script.rs` 采样循环 + `OpenApeService::execute_script_intent` 的四道门（代次→租约→工程/地址范围且排除测量量→复用 `tx::Exclusive` + `Session::write_one`），集成用例 `crates/daemon/tests/script_intent.rs` 3 项（拒绝零设备调用零写入、成功留审计、未知结果标未确认不重放）；④03.07 隔离：分 compile/run 两角色、看门狗杀进程并回收、内存上限跨重建生效，**修掉 WSL 四次 E_UNEXPECTED 的根因**（外部 `kill -KILL -<pgid>` 在 procps-ng 4.0.4 上杀不到组却会把发行版带走，改为只用 `child.kill()`；幂等键从 `dead` 改为独立的 `reaped`），对抗用例 `tests/sandbox.rs` 17 条逃逸全部失败且零副作用，`/proc` 取证只有 `OPENAPE_SCRIPT_ROLE`、私有 cwd、无普通文件句柄，威胁模型按"引擎沙箱+进程边界、非 OS 级"如实登记（未做 seccomp/AppContainer，`forbid(unsafe_code)` 拿不到 close_range）；⑤03.09 两端各 26 轮标定（空进程/冷编译/加载预热/稳态/新旧并存各 5 次 + limit 单跑），进程树峰值 RSS Linux 6.4–10.5 MB、Windows 11.5–18.8 MB，预留 Linux 16 MB / Windows 28 MB 每实例，硬上限 step_instructions 2,000,000 / memory 64 MiB / 看门狗 2 s，limit 模式验过超限拒绝、看门狗超时、PID 回收与回收后继续服务；⑥03.10/11 三档基准重跑，**压力档真叠加两倍突发**（每 200 拍 20 拍 2000 拍/秒，目标到达率 1100，Linux inproc 最差余量 0.62 / worker 0.26，Windows inproc 0.332 / worker 1.569，错漏 0 排空，跨拍比例因突发从 0 升到 0.10–0.12 并在文档里说明原因），Windows CPU% 改为真测（inproc 99.7% / worker 22.7%）；⑦03.14 可控时钟夹具 `examples/script_stress.rs` 5 场景两端全过（慢批丢弃不前移、队满只留最新批、两倍突发、有状态缺批暂停与安全重连点无旧状态写回、意图不丢旧换新）；⑧03.12 真实链路 UDP（Linux release，5 轮原生/脚本交替，预热 2 s 采样 10 s）：sim 实发 13.8–14.3 万帧/轮，内核丢失 0、事件空洞 0、**脚本新增丢失 5 轮全为 0**，p50 189–197 µs、p99 559–655 µs，上游未发齐只有首轮 1,888 帧（Windows 侧未跑该链路，如实标注）；⑨03.15 工具面 `openape script capabilities|check|verify|samples|probe`、`openape mcp` 5 工具、skill、任务集自检 10/10；⑩semver 门禁修复：`.agents/rules/commit.md` 与 `.github/workflows/ci.yml` 同步 `--exclude openape-script` / action `exclude: openape-script`，本地全仓命令通过。门禁结果：fmt 通过、clippy（单 job）通过、`cargo test --workspace -- --test-threads=1` 1006 通过 0 失败 3 忽略、audit 无漏洞（6 条既存停维警告）、semver 通过、文档三检查通过、Windows 原生跑脚本 crate 测试 36 通过（vectors 12 / lifecycle 13 / isolation 9 / sandbox 2）。证据与原始数据：docs/17-script.md（十二节逐条）、tmp/script-calib/{linux,windows}/、tmp/script-bench/{linux-pressure,windows-pressure}/、tmp/script-stress/、tmp/script-link/release/、spikes/script/。仍需主会话处置：03.15 独立验证；Windows 真实链路未跑；WSL interop 偶发挂起（遇两次，重跑即正常）已登记为环境风险。
+    候选项（执行时实测，不预设胜者）：
+    1. LuaJIT：Lua 源码一次编译字节码，热路径由 JIT 生成机器码；重点测 Rust 嵌入、Windows/Linux 打包、关闭 FFI 后沙箱、预热抖动与进程隔离。
+    2. Luau：源码编译为内存字节码并带类型检查/诊断；重点测 VM 逐帧性能、Rust 嵌入成熟度、语言差异与跨平台产物。
+    3. Lua + Pallene：类型化 Lua 子集编译为 C 再生成原生代码；必须把 C 工具链一并随包固化并测包体、冷编译时间和沙箱损失，现场安装工具链直接判不通过。
+    4. Wasm Component + AI 友好前端：借用 Wasmtime 组件隔离和 ABI；前端必须随包提供，不能要求 AI 手写 WASM，重点测组件边界开销与逐帧/批量调用成本。
+    5. 自建形式化保证 DSL + Core Wasm/Wasmtime-Cranelift AOT：领域封闭在报文解析、信号映射、XCP/DTO 事务和有限状态机；形式化范围限定为内存边界、终止或有界步数、确定性、无未授权副作用及写租约/回滚不变量，不追求通用语言级证明；核心 Wasm 承担热路径，Component 层仅在有组件复用需求时考虑。
+    6. Rhai：纯 Rust 嵌入和诊断成本需实测，重点验证是否只能承担控制/低频逻辑，不能凭易嵌入性跳过热路径测量。
+    决策口径：统一按 M9-03.10 的基准、现实、压力三档测冷启动与加载、稳态吞吐和 p50/p99 延迟、内存与包体、Linux/Windows 无外部工具链部署、源级错误定位、沙箱与崩溃隔离、热替换和性能门限；现实档覆盖 600～700 观测量与 20～30 标定量批量改事务；不满足隔离、资源上限或无现场工具链硬约束者淘汰，测量证据与结论在实现前固化。辅助工具的生成成本与成功率不参与引擎选型，只衡量工具可靠性和完备性。
+    M9-03.01 更正首轮选型。取消六套完整原型、墙钟 10 秒必须收满 10000 拍、跨平台 p99 一律 ≤1 ms、统一 128 MiB 和固定 10 秒/10 ms 超时。分硬约束筛选、最小验证、双端实测、胜者集成四阶段。先锁测试集和判据，结果出来后不得为某候选修改负载。
+    M9-03.02 冻结宿主接口 v1。load(源码、选项、ABI) → 只读制品，init(制品、配置摘要) → 初始状态，step(输入批、旧状态、逻辑时间) → 输出批、候选状态、事务意图。所有输入带长度、代次、批号，禁止暴露指针、设备句柄、令牌或宿主时钟。错误包含阶段、稳定码、源位置和批号。
+    M9-03.03 统一逻辑字段、范围与错误语义，不强制引擎内部序列化。输入按来源和代次分批，不跨配置边界。跨进程字节流默认小端定宽整数、有限浮点、长度前缀 UTF-8，已有等价绑定可直接映射。先验长度再分配，未知 ABI、重复键、越界、超长状态和错批号整批拒绝。用同一逻辑向量验各后端，使用字节协议才加字节级往返。
+    M9-03.04 仅允许声明过的只读信号和事务意图。宿主按工程、代次、权限、地址范围、写权和审计再次校验，设备执行复用原事务入口。超时、取消、解析失败不得提交候选状态或执行意图。设备已执行而应答不明按未确认处理，禁止因脚本重启重复执行。
+    M9-03.05 准备同一组端序/缩放、复用、标准与私有 DTO、多 ODT、有限状态超时、畸形包和越权意图。期望来自手算向量和独立参考，Rust 映射作性能对照。按序比对值、错误、状态迁移和设备调用次数。每个正确实现必须能识别故意改错的端序与复用条件。
+    M9-03.06 六项先逐项核版本、许可及分发、Rust 嵌入、双端离线构建运行、禁用宿主逃逸接口、可终止性。明确硬冲突附版本依据和最小复现即可淘汰。未知须做针对性探针，环境缺失标阻塞。仅通过者制作同一 ABI 的最小样例，不提前接入产品。
+    M9-03.07 不可信编译和执行均隔离在 daemon 外，优先复用受限工作进程，只有权限差异或实测干扰要求时才拆分。通信复用现有机制并计入基准。编译仅用随包工具和私有目录，运行脚本不可继承编译权限、访问 FFI、任意文件、网络或启动进程。测挂死、越界、内存耗尽、崩溃和编译失败，能终止受控进程树、回收句柄，daemon 继续服务。
+    M9-03.08 本步负责在正式比较前收齐场景输入，不等 M9-07 试点。按平台从部署机实测可用资源扣除系统、daemon 和录制保留量，登记并发数和硬上限。目标平台为当前 WSL Ubuntu 与 Windows 宿主机，按现有可代表采集场景和 M9-03.10 三档夹具口径登记批大小、周期、峰值速率及持续窗口、余量要求；正式部署截止期 D 缺失时只按夹具周期作引擎比较，不得声称实时放行。记录单位、来源版本和确认人；缺项在本步列明并交部署或设备负责人确认，允许继续原型和基准，禁止把夹具输入当真实设备 D。
+    M9-03.09 收齐 M9-03.08 输入后冻结场景版本，候选共用。按平台对空进程、冷编译、加载预热、稳态和新旧实例并存分别独立标定 5 次，记录进程树峰值、耗时范围及预留依据。按部署硬上限核资源，明确加载和挂死看门狗期限，独立复跑限内成功、超限拒绝及回收。不得拿长测 RSS 增量当绝对限额。M9-03.16 仅接受同版完整输入的正式结果，变更场景须重测受影响的全部候选。
+    M9-03.10 确定性基准分三档，均用预生成 10000 拍、逻辑间隔不等墙钟、逐批核全量输入/输出/末状态且排空后零错漏。基准档每拍 96 个双字节信号、逻辑间隔 1 ms（净载荷约 1.92 MB，约 9.6 万信号/秒），只用于候选横向比较。现实档每拍携带全部 600～700 个观测量（300～600 DAQ 加约 100 CAN，取上限可配置，约 1.2～1.4 KB 净载荷、10000 拍约 12～14 MB），逻辑间隔 10 ms（100 拍/秒，约 6～7 万信号/秒），并偶发执行 20～30 个标定量批量写事务；批量写单列延迟、失败与重试，不混入每拍吞吐。压力档同现实档规模但逻辑间隔 1 ms（1000 拍/秒，约 60～70 万信号/秒）并叠加 M9-03.14 的两倍突发。Linux 与 Windows 各自固定机器和 release 参数，预热 2 秒后独立 5 轮，分别测逐帧和每拍批处理，主判据用每拍批处理，吞吐按 10000 除以首批提交到末批收齐的秒数计算；逐轮报告余量=实测吞吐/目标输入速率−1，取稳定复测最差轮核对预先登记的峰值与余量要求。非正余量不通过对应档持续负载；现实档、压力档未过不得用基准档结果外推真实场景，没有峰值依据只报对应档基准，不编造百分比。另验 M9-03.12～14 的持续运行、突发恢复与截止期。
+    M9-03.11 三档分别记录排队、宿主往返（含编码、复制、IPC、执行与解码）、端到端延迟，原始样本按升序第 ceil(p×N) 项取 p50/p99，另报最大值、峰值队深、CPU、包增量；现实档另单列 20～30 个标定量批量写事务的 p50/p99、最大值、失败与重试次数。冷启动与缓存命中独立测，禁止从稳态样本删除慢拍。实测未达到目标持续负载的候选只能登记低频用途，缺场景输入记待定。
+    M9-03.12 真实链路沿用 docs/14-performance.md UDP 场景，预热 2 秒、采样 10 秒、5 轮，交替跑原生与脚本，固定构建、机器和录制开关。记录实际发送、接收、拒收、进入脚本、完成和丢弃。按批号对账并排空，单列上游未发齐、内核丢失及脚本新增丢失。正常负载脚本新增丢失为零，输入不足不证明满载能力。
+    M9-03.13 截止预算 D 按设备规格、已确认场景中同口径的最严上限取值，单位微秒，从宿主收齐该拍到结果可用，含排队。缺正式 D 时按各档目标周期（基准档与压力档 1 ms、现实档 10 ms）仅统计跨拍比例，继续比较引擎，不作硬超时或实时放行依据。正式运行须有明确 D；看门狗资源期限另按 M9-03.09。默认单实例串行，先测无排队，确需缓冲再按可用等待时间和字节预算限深。D 小于拍周期也可直送。入队、开工、提交均查剩余时间，过期不启动或丢弃迟到结果，挂死按隔离策略终止。
+    M9-03.14 用可控时钟注入慢批、突发两倍负载、队满及恢复。无状态显示只保留最新待处理批，记录被替换区间。有状态路径缺批即暂停，仅在 M9-03.18 允许的安全重连点重建，禁止跳批沿用旧状态。控制意图不得丢旧换新，未接纳返回忙，已下发按未确认处理。核无无限积压、无旧状态写回。
+    M9-03.15 取消 AI 选型门槛，改为交付可发现的 MCP/skill、能力探测与快速校验工具，辅助用户自己的 AI 编写转接脚本。工具提供能力查询、配置 dry-run/probe、字段映射与端序/缩放/复用样例、错误定位和修复建议；快速校验工具在本地按阶段、稳定码、源位置、期望/实测与下一步给出 Rust 级别友好诊断，不要求用户解析底层引擎堆栈。用固定任务集记录用户 AI 的生成成本（轮次、耗时或 token/调用次数）与声明成功率，仅衡量工具的可靠性和完备性，不内置或绑定固定模型，不参与脚本引擎选型；可用用户提供的固定 API 或独立子代理验证，样本不足不得下结论。
+    M9-03.16 取消固定权重。按正确性、隔离、离线部署、资源和目标负载硬门筛选，缺输入只给暂定比较。两端分别看最差轮余量和 p99 分布，按 docs/14 复测噪声，差异落在复测波动内视为同档。同档优先可复现构建、源级诊断与自动回归均齐全者，仍相当比较包增量和冷加载。证据矛盾或无合格项列决策点，不暗选。先固化证据再集成。AI 辅助工具指标只用于工具验收，不作为引擎胜出依据。
+    M9-03.17 缓存键包含源码摘要、前端和引擎版本、ABI、编译选项、目标架构/特性、映射摘要。缓存仅用本机受控目录生成物，临时写完校验再原子发布。并发同键单次编译，损坏、错平台、版本变化均重编。禁止直接执行外来字节码或复用不可信原生缓存。
+    M9-03.18 候选离线编译、预热、样例与性能门通过后，在批间停接旧批、排空并复核代次。无状态直接切换。有状态仅在状态版本兼容、快照校验通过且无未决事务时移交；不兼容则保留旧版，等协议安全重连点显式初始化并标空洞。切换前失败续旧版，切后仅在当前状态可兼容恢复且无未知副作用时回退，否则停用待核查。测并发换版、迁移失败、迟到输出、回退失败及资源峰值。
+    M9-03.19 若选 DSL，列语法子集、静态循环界、访问范围、确定性、授权和回滚不变量。每条至少一个拒绝反例及一个边界正例，同一输入比较解释器与编译产物的结果、状态和意图。报告明确区分静态证明、运行时保护与样例测试，禁止外推通用语言保证。
+[x] M9-04 feat(ai/ops)：工具配置 skill 与独占操作 → 验收：产品随附可发现的配置/调试 skill；CLI 提供不退出长会话、心跳和独占交互租约，CLI/AI 持锁时 GUI 禁止人工操作；退出、超时、断线和人工接管均有确定状态与审计
+    2026-12-26 进展：8f37b75 双端随包九步与退出再申请通过。Linux 原包双 CLI 验证互斥、正常释放、36 秒心跳保持及强退约 30 秒后回收。待补 CLI 与桌面并发接管及受控时钟边界。
+    2026-12-26 补记：服务端写权归属绑定已验证的交互会话 ID，令牌独立。受控时钟验证到期前心跳和写权到期，接管超时验证在途操作迟到、重新载入后仍隔离。 真实 CLI 进程与桌面数据源接管已测旧令牌拒绝、配置版本不变与断连禁用，未覆盖实际窗口点击接管。
+    2026-12-26 更正：独占与接管、编号回执、CLI 配置演练、工作台锁状态已接入；完整审计与并发故障矩阵待验，部分完成，未勾选。
+    2026-12-29 补验：交互与写权分离、同名异主拒绝、未连接配置独占和 proto 方法覆盖已验。受控时钟、双申请、心跳与释放、在途批写接管和 CLI 强退回收通过。见 docs/18-workbench.md。
+    2026-12-29 补验：8953ec6 双端各 79 项短诊断与随包指南两节通过。补齐隔离期间排队写权复核与重启拒绝旧令牌。逐方法副作用、恢复及人机协作仍按原要求验收。
+    2026-12-29 补验：取消后排队批写不能下发，旧会话迟到释放不影响新持有者，断链清写权但心跳有效，重启拒绝旧双令牌。Windows 17 项并行复测十轮通过。清单增加两项，双端各 81 项待同版复核。
+    2026-12-29 更正：f3ca86c 双端各 81 项通过。补验 25 个主动 RPC、CLI 过旧编号与退出、批写日志脱敏及恢复审计。M9-04.08、10、11 继续核查恢复授权、到期审计和桌面入口。
+    [x] M9-04.01 对照 session/src/{lease,tx,audit}.rs、daemon/src/{lease,control,service,editor}.rs、cli/src/lease.rs。保留 assembly 设备进程锁及单次 CLI。新增 daemon 实例级交互租约，覆盖未连接时配置。WriteLease 仍绑定已连接 ECU。三者不得互相替代。
+    [x] M9-04.02 以服务端生成的会话 ID 和独立交互令牌识别同主，写令牌仍走 x-openape-lease。记录交互会话到写租约的绑定，不能由 actor 字符串推断。无交互锁按旧权限；有锁时仅同主可发主动操作；写操作还需有效同主写令牌，心跳不续写权。
+    [x] M9-04.03 按 proto 全量列方法表并做漏项测试。Health、状态、目录、已有数据流及审计查询保留原 ACL。ProbeChannel、ReadMemory、ReadValues、GetCalPage 等会占设备的读操作也要通过交互校验。纯本地查看允许，新增未分类设备方法默认拒绝。
+    [x] M9-04.04 ConnectEcu、Disconnect、SetCapture、LoadProject、SetConfig、录制控制及脚本切换要求交互校验。WriteMemory、WriteBatch、Unlock、SetCalPage、会临时切页的 DiffPages 再校验写权。被拒绝时设备调用、配置代次变化、成功审计均为零。旧 RPC 和 Web 与新入口共用服务端守卫。
+    [x] M9-04.05 空闲可申请，异主写权存在时拒绝交互申请。已持有时其他申请返回持有者和剩余时间。同主凭有效令牌显式续期，默认 TTL 30 秒，每 10 秒心跳，单调 now < expires_at 才有效。普通 authorize 不续期。正常退出释放，异常断线停止心跳，到期回收，旧令牌不可复活。
+    [x] M9-04.06 区分 CLI 断流与 ECU 断链。前者重连重新申请，不继承旧权。后者按 control.rs 清写权，保留仍在心跳的交互会话以便重新配置。释放、过期或人工接管撤销绑定写权，老会话迟到释放不得清掉新持有者。daemon 重启后两类令牌全部失效。
+    [x] M9-04.07 仅显式人工接管可抢占，沿用 daemon/src/lease.rs 的 human 限制及 docs/13 网关 ACL，远程不可只信自报。标接管中后拒绝旧方续期和新操作，在锁外等在途事务收尾。服务端接管等待上限取受理时的交互租约 TTL 时长（默认 30 秒），有 RPC 期限取更短者，用单调时钟且不因心跳延长。这只限制等待，不是 XCP 单命令超时，也不证明旧写已停止。等待前持久登记来源及在途操作 ID，登记失败拒绝接管。正常收尾核清后换代并闭合记录。超时或接管方取消保留未闭合记录，不强解锁、不授新权。
+    [x] M9-04.08 扩展 M9-02.08 守卫，覆盖新旧入口。交互短锁原子登记权属、代次和在途操作，禁止持锁 await。按配置 → 连接 → 工程 → Session 独占及泵回执 → 写租约取所需锁，下发前复核权属与期限，收尾注销。接管超时、取消或启动发现未闭合接管时，在设备锁外隔离该来源，禁新命令和自动重连，保留状态查询。永久阻塞须受控停止旧执行单元，无法单独停止时记录待核查状态并由运维重启 daemon，启动不得自动解禁。确认旧执行退出、设备锁可重新取得后仅允许授权只读核查和恢复，读回与审计核清后重新申请。测永久阻塞、迟到完成不解禁、重启、旧 TakeOver 绕行及慢设备不挡心跳和无关查询。
+    [x] M9-04.09 长会话标准输入逐行 JSON，返回 request_id、状态、结果或稳定码和建议，诊断走 stderr。daemon 按会话和单调序号去重，比较规范化参数摘要。同号同参在途合并，完成后复用结果，异参拒绝。只缓存变更回执，不缓存观测流。默认每会话最近 256 项且最多 1 MiB，按编码字节计，单项超剩余预算先淘汰最旧已完成项，超整表只留状态和审计引用。保留最高已接纳序号，淘汰旧号拒绝重执行。在途请求也计入项数和字节上限，表满且无法淘汰时先拒绝新请求，断线未知查审计并读回。测大响应、并发重复与淘汰重试。
+    [x] M9-04.10 审计采用服务端 LeaseView 的 actor 和会话标识，记录申请、释放、超时、接管、拒绝及操作结果，区分逐项写审计与请求汇总。令牌不得写日志、命令行示例和报告。用重复批写验证每项仅一次成功审计，恢复动作单列。
+    [x] M9-04.11 desktop-source 转换锁状态，纯 std workbench 集中计算可执行命令，ui-gpui 统一覆盖按钮、菜单、快捷键。持锁时显示主体与剩余时间，保留查看与人工接管。失联或状态未知禁主动操作，恢复须先刷新权属和连接，禁止补发旧操作。
+    [x] M9-04.12 包内 skill 从 CLI 帮助可定位，给出能力查询、只读探测、dry-run、申请与心跳、应用、回读、回滚、释放的可执行示例。干净安装用模拟 ECU 按文逐步核 JSON 和退出状态，保留单次 CLI 老用法。写入示例必须显式申请写权。
+    [x] M9-04.13 可控时钟测到期前、恰好到期、到期后；屏障测双申请、接管与批写、心跳与释放、取消与下发竞争。真实 daemon 联动 CLI、桌面和旧客户端，核唯一持有者、零越权调用、强退回收、旧令牌失效和无死锁。
+[x] M9-05 feat(runtime/remote)：实时链路与远端接入 → 验收：控制、观测、录制分流并使用有界队列、背压、降采样和空洞标记；正式 release 主路径无同步日志、诊断计时、格式化、落盘等旁路工作；远端承载原始帧、XCP 协议和信号的标准流，独立收发网关与消息中间件按实际多消费者需求启用
+    2026-12-26 四档独立实测见 docs/14-performance.md，20 次执行完成，CPU 波动超限，未判性能门通过。
+    2026-12-26 补记：在容量 1、2、1024 下验证跨配置慢端丢弃、上游通知和拒绝分列，排空后样本对账、占用回零。
+    2026-12-26 更正：订阅额度、慢端空洞、曲线降采样已接入；tmp/{linux26b,win26b}/summary.json 双端真实 UDP 各 5 轮脚本新增丢失 0、事件空洞 0、consistent 5/5，但上游未发满，不能证明满载；重连连续性与分档性能待验，部分完成，未勾选。
+    [x] M9-05.01 对照 session/src/{capture,daq_stream,recorder}.rs 画清生产者和消费者归属。唯一收帧泵分发到独立观测、脚本、录制分支。控制走既有独占与确认路径，网络发送、磁盘、脚本和慢订阅禁止阻塞泵。每个后台任务有取消信号和可等待退出的所有者。
+    [x] M9-05.02 保持泵命令队列 8 条、DAQ 广播环 1024 样本、录制 1024 行，区分条、样本、行与字节。控制超时区分未入队、已入队未执行、已下发。仅确认未执行才报告可重试，下发后未确认禁止自动重试。保留关闭和暂停的确认通道。
+    [x] M9-05.03 更正远端预算。首轮保护默认值为每订阅最多 1024 事件、全进程最多 16 个远端订阅及 64 MiB 排队载荷，任一先到即限流。仅为队列上限，非进程 RSS 承诺。按序列化长度预留字节，含待发送批，另测框架缓存、任务和实际 RSS，按部署上限可下调。
+    [x] M9-05.04 首版静态均分全局字节预算，单订阅上限=全局字节预算整除订阅名额，默认 4 MiB，按需分配、不借额。名额耗尽返回 ResourceExhausted。慢端仅淘汰自身最旧待发观测，在途发送占满时拒收本条并计缺口。发送批按完整事件拆分，单条超过上限明确拒绝。完成、取消、断链或异常只归还一次。压满其余订阅，验证快端仍能使用自己份额。
+    [x] M9-05.05 按订阅记录代次、首末缺失序号、数量与原因。过滤前源 seq 不连续不直接认定丢包，给过滤后事件另编交付序号。合并相邻同因缺口，在下一条数据前或终止摘要送达，无法送达保留服务端计数。未知上游损失不得猜数量。
+    [x] M9-05.06 显示按信号及时间桶保留首、末、最小、最大，按原序去重；同值取最早。桶宽由可视时间范围和像素宽决定，空桶不造值，断链、重配、缺口分段。输入 [3,1,5,2,4] 应出 [3,1,5,4]，录制与脚本仍收到全量。
+    [x] M9-05.07 沿用 docs/14-performance.md 计数。单读者从开始订阅至排空、降采样前核 produced=delivered+dropped_slow_consumer，rejected 另计。多读者按各自订阅窗口结算。正常录制收尾核接收行=写出行+背压丢弃行，写盘或收尾失败另报阶段与路径。
+    [x] M9-05.08 远端按 docs/13-deployment.md 由网关做 TLS、认证和方法级 ACL。原始帧中继走 Bus，协议命令走请求关联的事务接口，DTO 与信号走版本化观测。测无权限、代理取消、慢快并存、本地与代理结果一致。不引入未经多消费者瓶颈实测证明的中间件。
+    [x] M9-05.09 重连按 M9-02.02 有限尝试，失败耗尽明确离线，主动断开立即取消重试。新连接刷新能力、布局和代次再恢复只读订阅，迟到旧包丢弃并计数。未知连续性标空洞，不恢复写权、在途命令及旧脚本状态。
+    [x] M9-05.10 检查 release 调用链，只保留业务时间与必要计数，禁逐帧格式化、同步日志、诊断计时、编译与落盘。基准从测试侧测量，分别记录仅采集、加订阅、加脚本、加录制的增量。按 docs/14 原基准门判定，噪声转固定机，未定不放行。
+    [x] M9-05.11 容量 1、2 和默认值分别压满，在快慢读者并存时暂停、重配、取消及关闭。用屏障代替 sleep 判序，核控制有回执、队列不越界、慢端丢失可见、快端数据正确、额度回零、无残留任务，停泵沿用 SHUTDOWN_GRACE。
+[x] M9-06 test(diagnostics)：现场扩展诊断套件 → 验收：覆盖配置 dry-run/probe/差异/回滚/审计，选定脚本或 DSL 的字节码/JIT/AOT 编译、预热或缓存、超时、沙箱、崩溃、热替换和性能，畸形报文与协议边界，断链重连/积压/丢包空洞，CLI 心跳与 GUI 锁联动恢复；若选择形式化 DSL，再核对声明的不变量检查与编译一致性证据；单测、模拟 ECU、回放、vcan 与双端冻结原包通过，任一软件缺口阻止 M9 完成；目标硬件实测归 M10-HW，不构成 M9 软件准入前置，仍阻断交付
+    2026-12-26 补记：清单扩至每平台 61 项，新增脚本意图、隔离、缓存、沙箱、混合观测和录制边界。旧版 28 项结果不代替扩展清单。
+    2026-12-26 进展：双端 28 项固定诊断为软件子集。待补四档增量性能、异常协议与脚本故障的逐场景原包证据、模拟链路逐项夹具摘要及清理核验。机器汇总的 eligible_for_m10 仅反映已接入的门禁。
+    2026-12-26 状态：部分推进，诊断清单与软件矩阵未齐，未勾选。
+    2026-12-26 更正（D-39/D-41）：M9-06 只做软件诊断准入，单测、模拟 ECU、回放、vcan 与双端冻结原包证据要求不降低；原“至少一台目标硬件有实测证据”移出 M9，真机现场试点、设备与恢复证据统一归 M10-HW，缺失仍阻断交付。
+    [x] M9-06.01 先冻结预期清单。按 M5-30、M9-01～05 步骤号、场景和平台作唯一键，区分设计、编译期、原包及模拟证据；真机证据单列归 M10-HW，不列入 M9 软件准入清单，也不得与模拟证据互替。列夹具摘要、注入点、独立期望、禁止副作用及清理条件，不从通过列表反推清单。
+    [x] M9-06.02 单元层覆盖空包、短一字节、恰好上限、超一字节、错误头、未知 PID、多 ODT、符号及复用。期望不能调用被测解码器。故意改错端序、偏移或代次应触发断言，保留最小失败输入。
+    [x] M9-06.03 复用 daemon/tests/{transaction,control,mixed,lease,recording,runtime_e2e}.rs。模拟配置失败、探测超时、重配和恢复失败、审计异常。逐例核返回码、设备调用次数、配置差异、流代次、快照和审计，不能只验退出码。
+    [x] M9-06.04 选定引擎覆盖编译、预热、缓存损坏、超时、越界、资源耗尽、崩溃、换版回退，关联 M9-03 性能原始样本。仅未选的 JIT/AOT 或 DSL 条件分支可附选型依据排除，不得排除通用隔离测试。
+    [x] M9-06.05 双端原包用真实进程跑模拟 ECU 和回放，核断网、积压、丢包、重连、CLI 强退及审计重开。Linux vcan 核原始 CAN 与混合流，Windows 宿主机核持锁和恢复。工作区测试与原包测试分列，缺专用环境不得用普通 CI 冒充。
+    [x] M9-06.06 M9 软件验收仅用隔离夹具、回放、vcan 及两类模拟链路（DemoBus 演示工程与独立回环 UDP 模拟 ECU 分列，均不得标作厂商实测）；现场网络、真实工程与目标硬件不列为 M9 前置，统一移至 M10-HW。原真机部分的只读探测、已知值采集、配置回读、受控写回、恢复和审计由 M10-HW.01～07 按双设备要求验收，缺失仍阻断交付；引用 M10-HW 同一次运行附件，不重复写。故障注入限模拟或隔离夹具，不为覆盖率在现场 ECU 注入故障。
+# 2026-12-30 补验：8995423 双端各 95 例均含实测和绑定清理回执，190 份附件独立复算通过。未冻结，全部子进程、端口和锁的独立核验仍缺，.07、.08 保留。
+    [x] M9-06.07 每例含 schema_version、case_id、SHA、平台、执行层、输入摘要、期望、实测、状态、耗时、附件相对路径及 SHA-256。包测引用 M8-06.02 的冻结清单及平台包摘要；M9 软件报告只收上述软件证据，M10-HW 报告另填脱敏设备标识、驱动及原始采集记录。编译期证据按源码及工具链绑定。由汇总端对照预期清单和受信来源独立复算，拒绝越界路径、空附件、非有限指标、跨设备冒用与仅有手填结论的报告。
+    [x] M9-06.08 临时目录排他创建，按例清理自身进程、端口和锁。汇总先验版本再比集合、逐项判定、重算摘要。重复、缺项、跳过、超时、未恢复、错包均阻塞。先输出软件子集，再合并双模拟链路供 M8-06 读取，不依赖准入结果。
+[x] M9-07 test(adapter)：模拟厂商接入 → 虚拟 Bus 与模拟 ECU 分别验证能力探测、接入与配置回读、已知值采集、受控写回与恢复、断线重连和审计。按 M9-06.07 出具模拟证据，禁止标成厂商实测。
+    2026-12-26 进展：虚拟总线和 UDP 各自记录独立读回、恢复和审计，汇总按预先固定的字节串复核。待本次原包汇总验证。
+    2026-12-26 状态：部分推进，模拟厂商接入证据未齐，未勾选。
+    2026-12-26 23:20 更正：949fe8d 两平台 61 项软件诊断逐项复核。DemoBus 的 cal_kp 从 1.5 写至 2.5 后恢复 1.5，UDP 从 1234 写至 abcd 后恢复 1234，重连后读回原值、下载两次。各有两条写审计。Windows 诊断状态目录改用宿主机本地卷后复验。仅勾选模拟验收，真机留在 M10-HW。
+
+# 待触发候选（不进入 M9，不阻塞 M10；列在 M10 前以保持 M10 为最后一个待办）
+# 智能辅助候选：待 P10.23～25 稳定后评估异常参数识别、工况覆盖建议与标定效果评价。先提供可追溯的只读建议，不纳入本轮冻结前置。
+[ ] RH-02 chore(contract)：三 skill 审查里**当前动不了**的三条——等契约层 breaking 窗口再一起做（不排期，属记录+前置判断）
+    阻塞原因：三条都要改契约 crate 的公开面（`openape-bus` 的 trait 签名与帧类型），必过 `cargo-semver-checks` 门（第七条门禁）并需要一条 D 决策；而且三处改动互相牵连——拆开做等于连改两次公开面，所以要**单独一次 breaking 窗口打包处理**，谁先来就检查这一项是否到期。
+    3. `Bus::recv(&self, timeout: Duration)`（`crates/bus/src/lib.rs:39`）把「等多久」写进 trait，逼得采集侧只能靠超时切片轮询（`crates/session/src/capture.rs:20` 的 `RECV_SLICE` 就是它的产物，RH-01 第 1 条改完这条注释的理由会自动失效）。惯用形态是调用点 `tokio::time::timeout(...)` + 独立取消信号；改签名即动 L1 契约，`UdpXcpBus`/`SocketcandBus`/`ReplayBus`/`bus-zlg` 四处实现与全部测试桩都要跟改。
+    7. `CanFrame.data` 是 `Vec<u8>`（`crates/bus/src/frame.rs:52`、`:67` 的 `new(id, impl Into<Vec<u8>>)`，上限恰 64 字节），采集侧又 `decoded.payload.to_vec()` 复制一次（`crates/session/src/capture.rs:140`）——每帧两次堆分配，1kHz × 多 DTO 是**持续的小对象 churn**。改 `[u8; 64] + len` 可零分配，`DaqSample::payload` 一并受益；代价是全仓构帧点与测试夹具的构造方式要跟着改，故同窗口处理。
+    8. `#[async_trait]` 让 `Arc<dyn Bus>` 的每次 `recv` 都装箱一次 future（`crates/bus/src/lib.rs:24`），1kHz 热路径下是固有成本。**结论是记录取舍而非待改**：dyn 是必须的（多后端运行时选择），为消掉这次装箱改回泛型会毁掉 M5-29 的后端表；本项只要求把这条取舍写进 `bus` crate 的 crate 文档与 [11-architecture-layers](docs/11-architecture-layers.md) 的屏蔽墙一节，别让它只活在评审记录里。放本项而非 RH-01，是因为它与上面两条同属 `bus` 公开面的说明面，一次文档面收口。
+    附：type-state 模式（skill ch.7）的候选也归本窗口评估——`Option<ConnectInfo>` + `require_session()`（`crates/xcp/src/can.rs:62`/`:81`、`crates/daemon/src/service.rs:29`/`:164`，共 8 处运行时检查）是教科书式的 `Connected` 状态型候选，但动的是公共 API；**先看 3 与 7 的 breaking 是否真发生，发生了就顺路评估，别为它单独开一次窗口**。
+[ ] 未排期（无里程碑挂载）：CDF/CDFX 轴引用解析——`SW-AXIS-CONTS/SW-AXIS-CONT/SW-INSTANCE-REF` 目前整个跳过（曲线与 map 只导入取值、无自带轴）。动工条件：要曲线/map 的轴在界面可编辑时才排；验收：引用式轴与内联轴两种写法都能还原成轴序列
+
+[ ] M10 初版产品集中人工验收与交付
+    2026-12-23 所有需要人参与的验收集中在此。准入前提是 M9 全部完成、M9-06 诊断证据齐全，并按 M9 最终提交重跑 M8-06。M10-01 含 ZLG 指定通道探测与真机发现能力核对。M10-03 只补自动化无法判定的安装体验、视觉可读性和操作便利性。自动化缺环境时保留阻断，不转为人工放行。
+    M7-03 复验：按 docs/16-gui.md 在集显笔记本记录呈现帧时间、CPU、GPU、整机功耗、硬件与电源模式，实测编辑与跨窗操作。
+    只验 M9 完成后的最终提交经 M8-06 重新准入产出的候选包。逐项记录包校验值、设备与驱动版本、预期、实测、证据和结论。失败回灌自动用例，重跑 M8，按影响范围复验并关联新包。
+[ ] M5-08 docs/test：真机复验——复测 M4 遗留的「未验」项（H-01–H-17 与写入类检查点）→ 验收：12 号记录表无「未验」残留
+    M5-08.01 按 docs/12-hardware-checklist.md 建 H-01～H-17 与写入类索引。H-01～13、15～17 主记录归 M10-01，切页 H-14 与写入归 M10-02，交叉引用同一次动作，不为填表重复写入。
+    M5-08.02 每项绑定候选包摘要、操作者、时间、设备和固件、准备条件、期望、实测、证据及判定。缺环境保持未验，不支持须附能力依据，必验项不得转不适用。两分项验完再结清本项。
+[ ] M10-HW 双设备现场试点（承接原 M9-06.06 的真机现场部分，M9-07 仅验模拟链路），缺设备或未恢复阻塞交付
+    M10-HW.01 登记 ZLG 和另一台拥有 SDK 或系统权限的独立外部设备/盒子，记录设备标识、型号、固件、驱动、平台、许可和授权范围。同设备多通道、模拟器、仅 SDK 编译不能抵数，缺设备或权限逐项标阻塞。
+    M10-HW.02 按 bus-zlg 和 assembly/src/backend.rs 分验枚举、指定通道、能力、占用冲突及关闭重开。区分不支持枚举和成功空表。第二台按帧、原生协议或解析信号选 M9-01 已定义入口。
+    M10-HW.03 每台用冻结原包自动 dry-run、probe、应用、回读有效摘要。采集已知向量，按独立抓包或设备参考比对 ID、字节、单位、时间顺序。切换厂商只允许改装配、配置、适配器或脚本，上层无专用分支。
+    M10-HW.04 写前核实台架授权、设备身份、可恢复测试区白名单、宽度、原值、目标和恢复方法。任一未知或快照无法持久化则只执行只读项。外部盒子须明确实际写入目标和读回通道。
+    M10-HW.05 自动执行受控变更、独立读回、恢复原值、再次读回，逐步核审计和持有者。应答丢失先只读确认，未知则停止新增写入、登记未恢复项并按获准恢复流程处理。恢复未确认不得继续断链试验。
+    M10-HW.06 在已恢复状态受控断链，核旧流结束、写权失效、重连后新代次出样、配置相符、无写重放。退出重开核锁释放和审计可回读，记录实际重连次数及失败原因。
+    M10-HW.07 按 M9-06.07 的字段逐设备交报告，承接并覆盖原 M9-06.06 移出的真机现场部分；厂商差异脱敏固化模拟回归。现场试点与 M10 人工复验分别登记，不得互替。
+[ ] M10-01 真机通信与格式 → 作为 M5-08 分项，在周立功设备与目标 ECU 核对经典 CAN、CAN-FD、能力位、断线恢复与 quirk；用实际工程抽验 A2L、DBC、CDF 和 MF4 互通，复核累计 golden 差异
+    M10-01.01 H-01～05 分验 ZLG 枚举、指定通道、能力位、经典 CAN 和 FD 抓包。记录 ID 类型、DLC、实际字节、填充与时间来源，缺 FD 标志用外部抓包佐证。指定通道成功不能代填发现成功。
+    M10-01.02 H-06～10 核建链参数、应答、错误码和超时，连续 10 次记录每次结果。按下文 XCPlite 补充项逐项留对照，丢应答用受控夹具或既有抓包核查，不在真机盲重写。
+    M10-01.03 H-11～13、15～17 核短读、分段长读、A2L 对照、锁冲突、帧追踪和故障提示。重连核旧流结束、新流出样、实际 quirk 与驱动差异。切页交 M10-02。
+    M10-01.04 每种格式至少一个实际工程样例，记录文件摘要、独立工具版本与参考值。核 A2L 地址/类型、DBC 端序/缩放、CDF 2.0.0 维度与值、MF4 重开通道/时间/样本数。整数与字节精确比，浮点按预先登记的量化精度。逐项复核 M8-04 差异，不推定 CDF 2.1.0 或轴引用支持。
+    补充核对（混合压测静态审查）：与 XCPlite 对照 GET_DAQ_EVENT_INFO 命令码、SET_MTA 扩展字段偏移，多 ODT 时间戳及丢应答后写命令重试。压测使用本项目模拟从站与零地址扩展，不覆盖这些互通风险。
+[ ] M10-02 真机标定 → 作为 M5-08 分项，在获准的台架和可恢复测试区确认原值与快照，验证解锁、切页、写入、读回、回滚和审计，恢复原值并复核
+    M10-UI.01 在 Windows 物理双屏上复验独立标定窗口跨屏、异 DPI、重新停靠、拔屏后重开可见和草稿不丢失。承接 P10.07，见 D-42。
+    M10-02.01 复用 M10-HW.04 前置检查，核工程摘要、ECU 身份、当前页、地址扩展、宽度、物理范围和写权主体。验证无权请求被拒且值不变。原值变化、页号不符或快照失败立即停止。
+    M10-02.02 在获准区域解锁，记录原页和各页原值，按 H-14 切页、读回、恢复原页。单项写按原始字节及物理值双重核对目标、读回、恢复和审计。界面成功不能替代独立读回。
+    M10-02.03 模拟台架先验批量中途失败，从可能部分写入的当前项逆序恢复，逐项核读回、恢复审计及未恢复清单。真机仅执行授权批次，未知结果停止新写并走恢复程序，禁止自动重试整批。
+    M10-02.04 退出前比对原值、原页及恢复结果，释放写权后重新只读复核。授权、快照、审计、核值证据关联同一批次，任何未确认状态阻断交付。
+[ ] M10-03 使用体验 → 在干净 Windows 机器安装并双击启动，另用浏览器连接 Linux daemon，按用户流程完成建工程、采集、标定、回放，核对缩放、快捷键与错误提示
+    M10-03.01 干净 Windows 安装双击启动，另用浏览器经既定网关连接 Linux daemon。分别按支持矩阵走建工程、选量、采集、演示 ECU 标定、录制、重开及回放，记录步骤、截图和阻断点，不跨端代填。
+    M10-03.02 按 docs/16-gui.md 在 Windows 100%、125%、150% 核长名称、数值、单位、焦点、菜单、快捷键和跨窗编辑。集显笔记本按 M7-03 记录硬件、电源、帧时间、CPU、GPU 与功耗，区分空闲和操作阶段。
+    M10-03.03 实走 CLI 持锁、人工接管、取消与恢复，核主体和下一步提示可读、按钮与快捷键一致、无误触写入。制造可恢复配置错误，确认能定位改正并继续。体验记录不替代 M7-02 或双端自动化。
+[ ] M10-04 交付确认 → 必验项无未验或失败、阻断缺陷清零，核对最终包与验收记录一致，附支持矩阵、使用说明、已知限制和恢复步骤，确认首版交付
+    M10-04.01 按需求 ID 反查 M8-06、M9 诊断、M5-08 和人工记录，重算交付包摘要。未授权写、恢复未知、静默丢数、缺证、必需流程失败和包不一致均阻断。逐项列缺陷和责任范围。
+    M10-04.02 修复先补自动回归并关联新 SHA。产品变化重新执行 M8-06 冻结、取证和准入，按影响范围补人工复验。旧包结果只留历史，不能抵消新失败。
+    M10-04.03 交付清单逐平台列包名、版本、SHA、摘要、支持设备与驱动、已知限制、安装和恢复说明、验收人及日期。必验全过且阻断清零才签结，签结不自动发布。

@@ -1,0 +1,42 @@
+name: Windows 压力测试
+
+# 仅手动触发；固定检出本次运行的 SHA，沿用 ci.yml 的工具链与 protoc 安装方式。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  stress:
+    name: 4 小时压力测试（Windows）
+    runs-on: windows-latest
+    timeout-minutes: 330
+    env:
+      OPENAPE_STRESS_SECONDS: "14400"
+      OPENAPE_STRESS_OUT: tmp/stress
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: 按 rust-toolchain.toml 装工具链
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: 安装 protoc
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'protoc.zip'
+          Invoke-WebRequest https://github.com/protocolbuffers/protobuf/releases/download/v36.2/protoc-36.2-win64.zip -OutFile $archive
+          Expand-Archive $archive "$env:RUNNER_TEMP/protoc"
+          "$env:RUNNER_TEMP/protoc/bin" >> $env:GITHUB_PATH
+      - uses: ./.github/actions/workload
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stress-windows-${{ github.sha }}-${{ github.run_number }}-${{ github.run_attempt }}
+          path: tmp/stress
+          if-no-files-found: error
