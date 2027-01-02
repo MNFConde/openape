@@ -1,0 +1,29 @@
+[package]
+name = "openape-xcp"
+description = "XCP master"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+socket2.workspace = true
+async-trait.workspace = true
+openape-bus.workspace = true
+openape-cal-core.workspace = true
+openape-diag.workspace = true
+openape-xcp-proto.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "daq_layout_decode"
+harness = false

@@ -1,0 +1,16 @@
+# Rust 构建产物
+target/
+# UI 依赖与构建产物（产物由 daemon 运行时读取，不入库）
+ui/node_modules/
+ui/dist/
+# Local working files, not part of the project
+/cairn/
+/.cairn/
+/tmp/
+# 质量门禁工具的产物
+.metrics/
+# Tauri 每次构建都会重写的 ACL schema（几十万字节的生成物，别进版本库）
+crates/ui-tauri/gen/schemas/
+/.openbitfun/
+# 架构图产物（本地产物，自带独立仓库，见 .archify/README.md）
+/.archify/
