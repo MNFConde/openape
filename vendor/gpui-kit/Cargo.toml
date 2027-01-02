@@ -1,0 +1,19 @@
+[package]
+name = "gpui-kit"
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[features]
+gpui-pre = ["gpui-base/gpui-pre", "gpui-component/gpui-pre", "gpui-kit-assets/gpui-pre"]
+component = ["dep:gpui-component"]
+assets = ["dep:gpui-kit-assets", "gpui-kit-assets/bundled"]
+
+[target.'cfg(windows)'.dependencies]
+gpui = { version = "=0.3.0", features = ["windows-manifest"] }
+gpui_platform_windows = "=0.3.0"
+gpui-base = { version = "1.1.0", default-features = false }
+gpui-component = { version = "1.0.0", default-features = false, optional = true }
+gpui-kit-assets = { version = "1.0.0", default-features = false, optional = true }
+gpui_macros = { version = "=0.3.16", package = "gpui-pre-macros" }
