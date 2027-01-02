@@ -1,0 +1,40 @@
+[package]
+name = "openape-desktop-source"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+roxmltree.workspace = true
+serde.workspace = true
+toml.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+openape-format-mf4.workspace = true
+openape-workbench.workspace = true
+openape-cal-core.workspace = true
+openape-assembly.workspace = true
+openape-format-a2l.workspace = true
+openape-format-cdf.workspace = true
+openape-format-dbc.workspace = true
+openape-format-elf.workspace = true
+openape-proto.workspace = true
+openape-history.workspace = true
+getrandom.workspace = true
+openape-diag.workspace = true
+tonic.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+
+[dev-dependencies]
+tokio-stream = { workspace = true, features = ["net"] }
+openape-daemon.workspace = true
+openape-sim-ecu.workspace = true
+openape-xcp.workspace = true
+axum.workspace = true
+tokio = { workspace = true, features = ["io-util", "process", "test-util"] }

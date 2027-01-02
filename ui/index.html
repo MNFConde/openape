@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>OpenAPE</title>
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        margin: 0;
+        padding: 1rem 1.5rem;
+        color: #1a1a1a;
+      }
+      h2 {
+        font-size: 1rem;
+        margin: 1.5rem 0 0.5rem;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+        font-size: 0.875rem;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 0.25rem 0.5rem;
+        border-bottom: 1px solid #e5e5e5;
+      }
+      th {
+        font-weight: 600;
+        color: #555;
+      }
+      /* [raw] 用弱化的颜色：它表示"这里没有语义"，不是警告。 */
+      td.raw {
+        color: #8a6d3b;
+      }
+      #faults {
+        padding-left: 1.25rem;
+        font-size: 0.875rem;
+      }
+      .error-meta {
+        display: block;
+        color: #8a6d3b;
+        font-size: 0.8125rem;
+      }
+      #variables-note {
+        color: #8a6d3b;
+        font-size: 0.8125rem;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>OpenAPE</h1>
+      <p id="status">连接中…</p>
+
+      <h2>写权</h2>
+      <p>
+        当前持有者：<strong id="lease-holder">查询中…</strong>
+        <button id="lease-refresh" type="button">刷新</button>
+        <button id="lease-acquire" type="button">申请 human 写权</button>
+        <button id="lease-takeover" type="button">接管写权（需确认）</button>
+        <button id="lease-release" type="button">释放写权</button>
+      </p>
+      <p id="lease-note"></p>
+
+      <h2>样本曲线</h2>
+      <div id="chart"></div>
+
+      <h2>性能面板</h2>
+      <p id="metrics">拉取中…</p>
+
+      <h2>标定量与观测量</h2>
+      <p id="variables-note"></p>
+      <table>
+        <thead>
+          <tr>
+            <th>符号</th>
+            <th>地址</th>
+            <th>类型</th>
+            <th>角色</th>
+            <th>语义</th>
+            <th>写入</th>
+          </tr>
+        </thead>
+        <tbody id="variables"></tbody>
+      </table>
+      <p id="write-result"></p>
+
+      <h2>标定页</h2>
+      <p>
+        当前页：<strong id="cal-page">未知</strong>
+        <button id="page-refresh" type="button">刷新</button>
+        <button id="page-set-0" type="button">切到页 0</button>
+        <button id="page-set-1" type="button">切到页 1</button>
+        <button id="page-unlock" type="button">解锁</button>
+      </p>
+      <p id="page-note"></p>
+      <p>
+        参考页 <input id="page-reference" type="number" min="0" max="255" value="0" />
+        工作页 <input id="page-working" type="number" min="0" max="255" value="1" />
+        <button id="page-diff" type="button">对比</button>
+      </p>
+      <p id="page-diff-note"></p>
+      <table>
+        <thead>
+          <tr>
+            <th>符号</th>
+            <th>地址</th>
+            <th>参考页</th>
+            <th>工作页</th>
+          </tr>
+        </thead>
+        <tbody id="page-diff-rows"></tbody>
+      </table>
+
+      <h2>故障</h2>
+      <ul id="faults"></ul>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
